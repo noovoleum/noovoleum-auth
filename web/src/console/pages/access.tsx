@@ -450,9 +450,9 @@ export function DirectoryDetail({ kind,id }: {kind:"orgs"|"users"; id:string}) {
             <div className="flex items-center justify-between gap-3"><dt className="text-muted-foreground">{org ? "Type" : "Email"}</dt><dd className="min-w-0 text-right [overflow-wrap:anywhere]">{org ? item.kind : item.email}</dd></div>
             <div className="flex items-center justify-between gap-3"><dt className="text-muted-foreground">Status</dt><dd><StatusWord word={status} /></dd></div>
             {org && item.parent_id && <div className="flex items-center justify-between gap-3"><dt className="text-muted-foreground">Parent</dt><dd><Link to="/system/organizations/$id" params={{id:item.parent_id}} className="underline underline-offset-4">Parent organization</Link></dd></div>}
-            {!org && admin.length > 0 && <div className="flex items-center justify-between gap-3"><dt className="text-muted-foreground">Instance admin</dt><dd className="min-w-0 text-right [overflow-wrap:anywhere]">{admin.join(", ")}</dd></div>}
+            {!org && admin.length > 0 && <div className="flex items-center justify-between gap-3"><dt className="text-muted-foreground">Instance admin</dt><dd className="min-w-0 text-right [overflow-wrap:anywhere]">{admin.join(", ")}{item.instance_admin_allowed === false && " (no access: address not verified or not allowed)"}</dd></div>}
             {me.staffManage && item.protected_user && <div className="flex items-center justify-between gap-3"><dt className="text-muted-foreground">Protection</dt><dd>Protected</dd></div>}
-            {me.staffManage && item.developer && <div className="flex items-center justify-between gap-3"><dt className="text-muted-foreground">Developer access</dt><dd>Granted</dd></div>}
+            {me.staffManage && item.developer && <div className="flex items-center justify-between gap-3"><dt className="text-muted-foreground">Developer access</dt><dd>{item.instance_admin_allowed === false ? "No access" : "Granted"}</dd></div>}
           </dl>
         </section>
         {org && me.orgManage && !item.pinned && <section className="rounded-lg border bg-card p-4">

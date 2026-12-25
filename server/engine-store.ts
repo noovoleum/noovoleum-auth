@@ -254,5 +254,5 @@ export async function migrateEngine(c: Reader = pool) {
     drop trigger if exists noov_invalidation_lock on elevation_request;
     create trigger noov_invalidation_lock before insert or update or delete on elevation_request for each statement execute function noov_invalidation_lock();
   `)
-  if (listChanged) await requireListedOwner(c)
+  await requireListedOwner(c, listChanged)
 }

@@ -504,6 +504,7 @@ async function elevationDecideCheck(c: Reader, actor: string, row: ElevationRequ
     if (actor === row.requester_id || !await isUsableOwner(c, actor)) return err(409, "second_owner_required")
     if (!await isUsableOwner(c, row.requester_id)) return err(409, "requester_ineligible")
   } else if (!await platformCapability(row.requester_id, ELEVATION_REQUEST, c)) return err(409, "requester_ineligible")
+  if (!await instanceAdmin(row.subject_id, c)) return err(409, "instance_admin_domain")
 }
 async function elevationList(c: Reader, actor: string) {
   if (!await platformCapability(actor, "auth:platform:read", c)) return err(403, "forbidden")
@@ -1835,7 +1836,7 @@ export async function engine(r: Request) {
           if (!await platformCapability(actor,isUser ? "auth:user:read" : "auth:org:read",c)) return err(403,"forbidden")
           const q = (u.searchParams.get("q") ?? "").trim().slice(0,100), after = u.searchParams.get("after") ?? ""
           if (after && !ID.test(after)) return err(400,"invalid_cursor")
-          const fields = isUser ? `id,name,email,deleted_at,(coalesce(banned,false) and ("banExpires" is null or "banExpires">now())) suspended`
+          const fields = isUser ? `id,name,email,deleted_at,(coalesce(banned,false) and ("banExpires" is null or "banExpires">now())) suspended,noov_instance_admin(id) instance_admin_allowed`
             : ORG_FIELDS
           const table = isUser ? `"user"` : `organization`
           const deleted = u.searchParams.get("deleted")

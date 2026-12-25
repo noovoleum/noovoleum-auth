@@ -9672,20 +9672,25 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
     await expect(cli("member", "noovoleum", `f3b-${hex}-outside@elsewhere.test`, "platform_support")).rejects.toThrow("instance_admin_domain")
     expect([await roleOf(refused.outside!), await receipts()]).toEqual([null, before])
 
+    const read = await q<{ a: string; ok: boolean }>(`select a, noov_instance_admin_email(a) ok from unnest($1::text[]) a`,
+      [["a@noov.test", "A@NOOV.TEST", "x@elsewhere.test@noov.test", "@noov.test", "noov.test", "a@noov.test.", "a@noov.test ", "a@n\u043eov.test"]])
+    expect(read.filter((r) => r.ok).map((r) => r.a)).toEqual(["a@noov.test", "A@NOOV.TEST"])
+
     // The same person, session and row: the role works, stops with the verified flag, and comes back with it.
     const admin = await user("on-list")
     await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_support,platform_developer',now())`, [randomUUID(), pin, admin.id])
     await qaRepair(`insert into acl_org_ceiling(org_id,resource,action) values($1,'auth:user','read') on conflict do nothing`, [pin])
     const jar = await signIn(host, admin.email)
-    const powers = async () => { const me = await (await req(host, "/v1/me", { jar })).json(); return [me.userRead, me.platformDeveloper, (await req(host, "/v1/engine/users", { jar })).status] }
+    const powers = async () => { const me = await (await req(host, "/v1/me", { jar })).json(); return [me.userRead, me.platformDeveloper, (await req(host, "/v1/engine/users", { jar })).status, (await req(host, `/api/auth/organization/list-members?organizationId=${pin}`, { jar })).status] }
+    const listed = async () => (await (await req(host, `/v1/engine/users?q=${encodeURIComponent(admin.email)}`, { jar: operatorJar })).json()).items.map((u: { instance_admin_allowed: boolean }) => u.instance_admin_allowed)
     try {
-      expect(await powers()).toEqual([true, true, 200])
+      expect([await powers(), await listed()]).toEqual([[true, true, 200, 200], [true]])
       await qa(`update "user" set "emailVerified"=false where id=$1`, [admin.id])
-      expect(await powers()).toEqual([false, false, 403])
+      expect([await powers(), await listed()]).toEqual([[false, false, 403, 403], [false]])
       const items = (await (await req(host, "/v1/engine/staff", { jar: operatorJar })).json()).items as { id: string; eligible: boolean }[]
       expect([items.find((i) => i.id === admin.id)?.eligible, items.find((i) => i.id === operatorId)?.eligible]).toEqual([false, true])
       await qa(`update "user" set "emailVerified"=true,email=$2 where id=$1`, [admin.id, `f3b-${hex}-moved@elsewhere.test`])
-      expect(await powers()).toEqual([false, false, 403])
+      expect(await powers()).toEqual([false, false, 403, 403])
       // Taking a role away always works; adding one to the same person does not.
       expect(await outcome(await staff(operatorJar, admin.id, { roles: ["platform_support", "platform_auditor"] }))).toEqual([409, "instance_admin_domain"])
       expect((await staff(operatorJar, admin.id, { roles: [], ...await fresh() })).status).toBe(200)
@@ -9710,7 +9715,17 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
     try { await expect(app.query(`insert into instance_admin_domain values('elsewhere.test')`)).rejects.toThrow("permission denied") } finally { await app.end() }
     const migrate = (INSTANCE_ADMIN_DOMAINS: string | undefined) => sh([NODE, "dist/server/server/cli.js", "migrate"], { INSTANCE_ADMIN_DOMAINS })
     for (const bad of [undefined, "", "Noov.test", "noov.test,", "@noov.test", "*.noov.test", "noov"]) await expect(migrate(bad)).rejects.toThrow("INSTANCE_ADMIN_DOMAINS must list")
-    await expect(migrate("elsewhere.test")).rejects.toThrow("leaves no instance owner")
+    await expect(migrate("elsewhere.test")).rejects.toThrow("No instance owner would keep access")
+    // The same list, but no owner is verified: a first owner from an older version, enrolled or not, or a time on that version.
+    const [{ owner_enrolled }] = await q(`select owner_enrolled from noov_platform`)
+    const state = (verified: boolean, enrolled: boolean) => Promise.all([qaRepair(`update "user" set "emailVerified"=$2 where id=any($1)`, [both, verified]), qaRepair(`update noov_platform set owner_enrolled=$1`, [enrolled])])
+    try {
+      for (const enrolled of [true, false]) {
+        await state(false, enrolled)
+        await expect(migrate(env.INSTANCE_ADMIN_DOMAINS)).rejects.toThrow("No instance owner would keep access")
+      }
+    } finally { await state(true, owner_enrolled) }
+    await migrate(env.INSTANCE_ADMIN_DOMAINS)
     expect(await list()).toEqual(configured)
     // A server whose own list is not the stored one does not start.
     const port = await freePort()
@@ -15742,9 +15757,20 @@ describe("f elevation: owner and platform-role elevation requests (AUTH-47, Deci
       await dropMember(z)
       expect((await cancelReq(ownerA, rz)).status).toBe(200)
 
+      // A subject whose address does not qualify, at request and at apply: both before a code is asked for.
+      const verified = (is: boolean) => qa(`update "user" set "emailVerified"=$2 where id=$1`, [w, is])
+      await verified(false)
+      const unlisted = await createReq(ownerA, w, ["platform_support"])
+      expect([unlisted.status, unlisted.code]).toEqual([409, "instance_admin_domain"])
+      await verified(true)
+
       // An inactive subject at apply.
       const cw = await createReq(ownerA, w, ["platform_support"], await ownerA.next!())
       expect(cw.status).toBe(201); rw = cw.body.id
+      await verified(false)
+      const unlistedApply = await approveReq(ownerB, rw)
+      expect([unlistedApply.status, unlistedApply.code, await roleOf(w)]).toEqual([409, "instance_admin_domain", null])
+      await verified(true)
       await qa(`update "user" set banned=true,"banExpires"=null where id=$1`, [w])
       const inactive = await approveReq(ownerB, rw, await ownerB.next!())
       expect([inactive.status, inactive.code]).toEqual([409, "inactive_user"])

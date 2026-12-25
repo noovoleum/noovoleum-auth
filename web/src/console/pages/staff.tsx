@@ -35,7 +35,7 @@ const DESCRIPTION: Record<(typeof ROLES)[number], string> = {
 const REFUSED: Record<string, string> = {
   self_grant: "You can remove your own roles, not add one. Ask another instance owner.",
   separation_of_duties: "Not saved: choose Instance owner or Security manager for this person, not both.",
-  owner_invariant: "Keep at least one active owner with two-step verification and no more than three owners in total.",
+  owner_invariant: "Keep at least one active owner with two-step verification and an allowed address, and no more than three owners in total.",
   inactive_user: "This user is suspended. Reactivate them before granting a role.",
   instance_admin_domain: "Not saved: this person’s address isn’t verified or isn’t on an allowed domain, so they can’t be an instance admin.",
   invalid_roles: "Choose only the roles listed here.",
@@ -64,7 +64,7 @@ export function PlatformStaff() {
       : <AccessRequests><QueryState pending={query.isPending} pendingLabel="Loading instance admins" error={query.error} errorTitle="Could not load instance admins" onRetry={() => void query.refetch()} retrying={query.isFetching}>{query.data && <>
         <dl className="flex flex-wrap gap-x-6 gap-y-1 text-sm text-muted-foreground">
           <div className="flex gap-1.5"><dt>Owners</dt><dd className="font-medium text-foreground">{query.data.owners} of at most 3</dd></div>
-          <div className="flex gap-1.5"><dt>Active owners with two-step verification</dt><dd className="font-medium text-foreground">{query.data.usable_owners}</dd></div>
+          <div className="flex gap-1.5"><dt>Owners with full access</dt><dd className="font-medium text-foreground">{query.data.usable_owners}</dd></div>
           <div className="flex gap-1.5"><dt>Allowed addresses</dt><dd className="font-medium text-foreground [overflow-wrap:anywhere]">{query.data.domains.join(", ")}</dd></div>
         </dl>
         {me.staffManage !== true && <p className="text-sm text-muted-foreground">You can view this list. Only an instance owner can change it.</p>}
@@ -197,7 +197,8 @@ function PickUser({ staff, domains, ready, close, onPick }: { staff: Member[]; d
         : !users.length && !query.isError ? <p role="status" className="text-sm text-muted-foreground">No users match.</p>
         : <ul aria-label="Users" className="divide-y rounded-lg border bg-card">{users.map((u) => {
             const why = staff.some((m) => m.id === u.id) ? "Already an instance admin" : u.suspended ? "Suspended"
-              : !domains.includes(u.email?.split("@").at(-1)?.toLowerCase() ?? "") ? "Not on an allowed domain" : undefined
+              : !domains.includes(u.email?.split("@").at(-1)?.toLowerCase() ?? "") ? "Not on an allowed domain"
+              : !u.instance_admin_allowed ? "Address not verified" : undefined
             return <li key={u.id} className="flex min-h-12 items-center justify-between gap-3 px-4 py-2 text-sm">
               <span className="min-w-0 [overflow-wrap:anywhere]"><span className="block font-medium">{u.name}</span><span className="text-muted-foreground">{u.email}</span></span>
               {why ? <span className="shrink-0 text-xs text-muted-foreground">{why}</span>

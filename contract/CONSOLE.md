@@ -77,7 +77,9 @@ These roles are shown only in Instance settings, never on an organization's own 
      verification or is written by hand gives nothing. A trigger on `member` asks it for every role being added, however it is
      added: `409 instance_admin_domain`. Taking roles away is always possible.
    - An owner who fails it is not a usable owner (§1), so the last one who passes cannot be removed, suspended or moved to
-     another address. A new list that leaves no usable owner stops the deploy.
+     another address. A new list that leaves no usable owner stops
+     the deploy, and so does any migration that finds owners of whom none passes.
+   - No SSO connection can claim a listed domain.
 5. **No flag in tokens.** Platform powers never appear as a token flag (contract §4.3.4, C03). Every
    `/v1/admin/*` request recomputes the caller's current permissions from the database. A missing
    membership, catalog entry or ceiling, or a lookup error, means deny.

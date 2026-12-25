@@ -20,10 +20,10 @@ export async function migrateInstanceAdminDomains(c: Reader) {
   const domains = instanceAdminDomains()
   await c.query(`
     create table if not exists instance_admin_domain (domain text primary key);
-    -- The part after the last @, in ASCII lower case, equal to a listed domain: no subdomains, no look-alike letters.
+    -- The part after the only @, in ASCII lower case, equal to a listed domain: no subdomains, no look-alike letters.
     create or replace function noov_instance_admin_email(address text) returns boolean language sql stable
       set search_path = pg_catalog, public, pg_temp as $$
-      select exists(select 1 from public.instance_admin_domain d where d.domain = lower(substring(address from '@([^@]*)$') collate "C"))
+      select exists(select 1 from public.instance_admin_domain d where d.domain = lower(substring(address from '^[^@]+@([^@]+)$') collate "C"))
     $$;
     create or replace function noov_instance_admin(uid text) returns boolean language sql stable
       set search_path = pg_catalog, public, pg_temp as $$
@@ -52,11 +52,13 @@ export async function migrateInstanceAdminDomains(c: Reader) {
   const added = await c.query(`insert into instance_admin_domain(domain) select unnest($1::text[]) on conflict do nothing`, [domains])
   return !!(gone.rowCount || added.rowCount)
 }
-/** Runs after noov_count_platform_owners exists, when the list changed: one that locks out every owner stops the release, and
- *  the old list stays. */
-export async function requireListedOwner(c: Reader) {
-  if ((await c.query(`select 1 from noov_platform p where p.owner_enrolled and (select usable from noov_count_platform_owners(p.org_id)) < 1`)).rowCount)
-    throw new Error("INSTANCE_ADMIN_DOMAINS leaves no instance owner who can sign in and confirm actions; add the domain of a current owner")
+/** Runs after noov_count_platform_owners exists. Owners of whom none could use the role stop every migration, whatever left them so:
+ *  an unverified first owner, a wrong list, a time on an older version. A new list must also leave one who can confirm actions now. */
+export async function requireListedOwner(c: Reader, listChanged: boolean) {
+  if ((await c.query(`select 1 from member m join noov_platform p on p.org_id=m."organizationId" where 'platform_owner'=any(string_to_array(m.role,','))
+        group by p.org_id having not bool_or(noov_instance_admin(m."userId"))
+      union all select 1 from noov_platform p where $1 and p.owner_enrolled and (select usable from noov_count_platform_owners(p.org_id)) < 1`, [listChanged])).rowCount)
+    throw new Error("No instance owner would keep access: a current owner needs a verified address on a domain in INSTANCE_ADMIN_DOMAINS. If the domain is listed, that owner verifies the address by signing in with an email code on the version that is running now")
 }
 /** Boot: the runtime's own list must be the stored one, so a changed list is never half in force. */
 export async function requireInstanceAdminDomains() {

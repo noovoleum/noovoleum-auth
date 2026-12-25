@@ -5,6 +5,7 @@ the form and the draft (also one found only after the code), and an allowed chan
 the staff list refreshes, an open form and its confirmation can't submit. A reader without staff management sees the list
 and no write controls. Set AUTH_SCREENSHOTS=<dir> for 1440, 1024 (sidebar open) and 390 captures."""
 import json
+import re
 import os
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -87,11 +88,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.route("**/v1/me/apps/overview", lambda r: r.fulfill(json=[]))
                 page.route("**/v1/engine/users?*", lambda r: r.fulfill(**problem("unavailable", 503)) if state["users_down"] else r.fulfill(json={"items": [
                     {"id": "tono", "name": "Tono Hartono", "email": "tono@cedar.example", "suspended": False},
-                    {"id": "wulan", "name": "Wulan Pertiwi", "email": "wulan@cedar.example", "suspended": False}], "next": None} if "after=devi-a" in r.request.url else {"items": [
-                    {"id": "sari", "name": "Sari Wulandari", "email": "sari@nusantara.example", "suspended": False},
+                    {"id": "wulan", "name": "Wulan Pertiwi", "email": "wulan@cedar.example", "suspended": False, "instance_admin_allowed": False},
+                    {"id": "putri", "name": "Putri Ayu", "email": "putri@nusantara.example", "suspended": False, "instance_admin_allowed": False}], "next": None} if "after=devi-a" in r.request.url else {"items": [
+                    {"id": "sari", "name": "Sari Wulandari", "email": "sari@nusantara.example", "suspended": False, "instance_admin_allowed": True},
                     {"id": "rina", "name": "Rina Putri", "email": "rina@cedar.example", "suspended": True},
                     {"id": "devi", "name": "Devi Lestari", "email": "devi@noovoleum.example", "suspended": False},
-                    {"id": "devi-a", "name": "Devi Anggraini", "email": "devi@cendana.example", "suspended": False}], "next": "devi-a"}))
+                    {"id": "devi-a", "name": "Devi Anggraini", "email": "devi@cendana.example", "suspended": False, "instance_admin_allowed": True}], "next": "devi-a"}))
 
                 def staff_read(r):
                     if state["hold"]:
@@ -284,11 +286,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     expect(picker.get_by_role("button", name=f"Add {taken}")).to_have_count(0)
                 shot("staff-pick")
                 picker.get_by_role("button", name="Load more", exact=True).click()
-                expect(users).to_have_count(6)
+                expect(users).to_have_count(7)
                 expect(users.filter(has_text="Tono Hartono")).to_contain_text("Already an instance admin")
-                # Only an address on a listed domain can be picked.
+                # Only a verified address on a listed domain can be picked.
                 expect(users.filter(has_text="Wulan Pertiwi")).to_contain_text("Not on an allowed domain")
-                expect(picker.get_by_role("button", name="Add Wulan Pertiwi")).to_have_count(0)
+                expect(users.filter(has_text="Putri Ayu")).to_contain_text("Address not verified")
+                expect(picker.get_by_role("button", name=re.compile("^Add (Wulan|Putri)"))).to_have_count(0)
                 expect(picker.get_by_role("button", name="Load more", exact=True)).to_have_count(0)
                 with page.expect_request(lambda r: "/v1/engine/users?" in r.url and "q=devi" in r.url):
                     picker.get_by_label("Search users").fill("devi")
