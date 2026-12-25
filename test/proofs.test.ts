@@ -17587,9 +17587,11 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect(deleted().length).toBe(2)
   }), 120_000)
 
+  /** What an earlier test left waiting would count towards the limits. */
+  const none = () => qa(`delete from mcp_proposal where user_id=$1`, [me])
   const newest = async (id: string) => (await q<{ status: string; arguments: string | null; result: string | null }>(`select status,arguments,result from mcp_proposal where id=$1`, [id]))[0]
   test("a yes counts once, for this proposal and this connection, and not after its time", () => at(async () => {
-    await fresh(); seen = []
+    await fresh(); await none(); seen = []
     const key = await softPasskey(me), t = (await connect([aEdit, bView])).access_token
     const make = async (n: number) => (await ask(t, { n })).proposal
     const once = await make(1)
@@ -17633,13 +17635,14 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
   }), 180_000)
 
   test("one person has at most ten waiting, a second connection learns nothing, and the sweep ends what is over", () => at(async () => {
-    await fresh(); seen = []
+    await fresh(); await none(); seen = []
     const t = (await connect([aEdit, bView])).access_token, first = jar
     const mine: string[] = []
     for (const n of [1, 2, 3, 4, 5]) mine.push((await ask(t, { n })).proposal)
     let other = ""
     try {
-      jar = await signIn(host, email)
+      jar = await signIn(host, email) // half of it: this person has an authenticator by now
+      expect((await req(host, "/api/auth/two-factor/verify-totp", { method: "POST", jar, headers: { ...json(0), origin: `http://${host}` }, body: JSON.stringify({ code: (await steps.next()).code }) })).status).toBe(200)
       other = (await connect([aEdit, bView])).access_token
       expect(JSON.parse((await outcomeOf(other, mine[0]!))[0]!)).toEqual({ error: "not_found" })
       await fresh()
