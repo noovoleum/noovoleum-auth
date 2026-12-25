@@ -64,7 +64,7 @@ def check_workflows(ci, dev, prod):
             if \[ -n "\$changed" \] && \[ "\$\(grep -cvE '([^']+)' <<< "\$changed"\)" = 0 \]; then suites='\[\]'; fi
           fi
 """, ci)
-    assert scope and ci.count('proofs=false') == 1 and ci.count("suites='[]'") == 1, 'the proofs and the browser suites may be skipped in one place only'
+    assert scope and ci.count('proofs=false') == 1 and ci.count("suites='[]'") == 1 and ci.count('suites=') == 3, 'the proofs and the browser suites may be skipped in one place only'
     for path in ('web/src/console/main.tsx', 'packages/ui/src/index.tsx', 'test/members.browser.py'):
         assert re.search(scope.group(1), path), path + ' cannot affect the proofs'
     for path in ('server/main.ts', 'server/web/x.ts', 'shared/api.ts', 'clients/ts/src/index.ts', 'test/proofs.test.ts', 'test/saml-idp.fixture.ts',
@@ -74,9 +74,16 @@ def check_workflows(ci, dev, prod):
     browser = ci[ci.index('\n  browser:\n'):ci.index('\n  container:\n')]
     assert ("    needs: [hygiene, server-web]\n    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && "
             "needs.hygiene.outputs.suites != '[]')\n") in browser, 'every run outside a pull request must run the browser suites'
-    assert '        suite: ${{ fromJSON(needs.hygiene.outputs.suites) }}\n' in browser and re.search(
-        r'\n      - name: Browser suite\n        env:\n(?:          .*\n)+        run: \|\n(?:          .*\n)*'
-        r'          timeout -k 5 \d+ "\$RUNNER_TEMP/venv/bin/python" -u "test/\$SUITE\.browser\.py"\n(?: *#.*\n)*      - ', browser)
+    # Exact blocks: an include, an exclude, a fixed suite name or an early exit would pass without running a suite.
+    assert '\n      matrix:\n        suite: ${{ fromJSON(needs.hygiene.outputs.suites) }}\n    steps:\n' in browser and """
+      - name: Browser suite
+        env:
+          SUITE: ${{ matrix.suite }}
+          AUTH_SCREENSHOTS: ${{ runner.temp }}/screenshots
+        run: |
+          mkdir -p "$AUTH_SCREENSHOTS"
+          timeout -k 5 420 "$RUNNER_TEMP/venv/bin/python" -u "test/$SUITE.browser.py"
+      # Anyone can download these.""" in browser
     for path in ('server/main.ts', 'clients/ts/src/index.ts', 'test/proofs.test.ts', 'e2e/stack.ts', 'Dockerfile', 'contract/routes.json'):
         assert re.search(scope.group(2), path), path + ' cannot affect the browser suites'
     for path in ('web/src/console/main.tsx', 'web/public/x.svg', 'packages/ui/src/index.tsx', 'shared/api.ts', 'test/members.browser.py', 'test/browser-requirements.txt', 'contract/build/ci-tools.sh',
@@ -222,6 +229,10 @@ def main():
     reject(check_workflows, ci.replace("grep -cvE '^(server|", "grep -cvE '^(server|web|", 1), dev, prod)
     reject(check_workflows, ci.replace("printf '%s\\n' *.browser.py", "printf '%s\\n' account.browser.py", 1), dev, prod)
     reject(check_workflows, ci.replace('-u "test/$SUITE.browser.py"\n', '-u "test/$SUITE.browser.py" || true\n', 1), dev, prod)
+    reject(check_workflows, ci.replace('          echo "server proofs:', '          suites=account\n          echo "server proofs:', 1), dev, prod)
+    reject(check_workflows, ci.replace('SUITE: ${{ matrix.suite }}', 'SUITE: account', 1), dev, prod)
+    reject(check_workflows, ci.replace('          timeout -k 5 420', '          exit 0\n          timeout -k 5 420', 1), dev, prod)
+    reject(check_workflows, ci.replace('outputs.suites) }}\n', 'outputs.suites) }}\n        exclude: [{ suite: members }]\n', 1), dev, prod)
     reject(check_workflows, ci.replace('      - name: Browser suite\n', '      - name: Browser suite\n        if: false\n', 1), dev, prod)
     reject(check_workflows, ci.replace('run: timeout 480 bun run e2e\n', 'run: "true"\n', 1), dev, prod)
     for condition in ('if: false', 'if: failure()'):

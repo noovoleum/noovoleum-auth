@@ -123,7 +123,7 @@ jobs:
           path: |
             dist/web
             dist/developer
-          retention-days: 1
+          retention-days: 7 # a failed browser job can be re-run this long
           if-no-files-found: error
       - name: Build publishable @noovoleum/ui package
         run: |
