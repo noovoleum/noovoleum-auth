@@ -83,7 +83,8 @@ def check_workflows(ci, dev, prod):
         run: |
           mkdir -p "$AUTH_SCREENSHOTS"
           timeout -k 5 420 "$RUNNER_TEMP/venv/bin/python" -u "test/$SUITE.browser.py"
-      # Anyone can download these.""" in browser
+      # Anyone can download these. Every person, organization and address in the suites is made up; keep it that way.
+      - uses: actions/upload-artifact@""" in browser
     for path in ('server/main.ts', 'clients/ts/src/index.ts', 'test/proofs.test.ts', 'e2e/stack.ts', 'Dockerfile', 'contract/routes.json'):
         assert re.search(scope.group(2), path), path + ' cannot affect the browser suites'
     for path in ('web/src/console/main.tsx', 'web/public/x.svg', 'packages/ui/src/index.tsx', 'shared/api.ts', 'test/members.browser.py', 'test/browser-requirements.txt', 'contract/build/ci-tools.sh',
@@ -189,6 +190,15 @@ def check_settle_waits(suites):
                         assert SETTLED in s and s.index(SETTLED) < s.index('document.getAnimations()'), f'{name}: settle wait ignores ui-sdk enter/exit frames'
 
 
+def check_bundle_imports(file, text, skip):
+    """No relative import of the web bundle names a file on the browser suites' skip list, with or without its extension."""
+    for path in re.findall(r'''["'](\.\.?/[^"'?]+)''', text):
+        target = Path(os.path.normpath(file.parent / path))
+        if target.is_relative_to(root):
+            name = target.relative_to(root).as_posix()
+            assert not any(re.search(skip, name + ext) for ext in ('', '.ts', '.tsx')), f'{file.name} imports {path}: take it off the browser skip list'
+
+
 def main():
     ci = (root / '.github/workflows/ci.yml').read_text()
     dev = (root / '.github/workflows/deploy-dev.yml').read_text()
@@ -230,6 +240,7 @@ def main():
     reject(check_workflows, ci.replace("printf '%s\\n' *.browser.py", "printf '%s\\n' account.browser.py", 1), dev, prod)
     reject(check_workflows, ci.replace('-u "test/$SUITE.browser.py"\n', '-u "test/$SUITE.browser.py" || true\n', 1), dev, prod)
     reject(check_workflows, ci.replace('          echo "server proofs:', '          suites=account\n          echo "server proofs:', 1), dev, prod)
+    reject(check_workflows, ci.replace('is made up; keep it that way.\n', 'is made up; keep it that way.\n        if: false\n', 1), dev, prod)
     reject(check_workflows, ci.replace('SUITE: ${{ matrix.suite }}', 'SUITE: account', 1), dev, prod)
     reject(check_workflows, ci.replace('          timeout -k 5 420', '          exit 0\n          timeout -k 5 420', 1), dev, prod)
     reject(check_workflows, ci.replace('outputs.suites) }}\n', 'outputs.suites) }}\n        exclude: [{ suite: members }]\n', 1), dev, prod)
@@ -256,9 +267,9 @@ def main():
     # The browser suites' skip list holds only while the web bundle imports nothing on it.
     skip = re.search(r"grep -cvE '([^']+)' <<< \"\$changed\"\)\" = 0 \]; then suites=", ci).group(1)
     for p in [*(root / 'web').rglob('*.ts*'), *(root / 'web').rglob('*.css'), *(root / 'packages/ui/src').rglob('*.ts*'), *(root / 'shared').rglob('*.ts')]:
-        for path in re.findall(r'''["'](\.\.?/[^"'?]+)''', p.read_text()):
-            target = Path(os.path.normpath(p.parent / path))
-            assert not (target.is_relative_to(root) and re.search(skip, target.relative_to(root).as_posix())), f'{p.name} imports {path}: take it off the browser skip list'
+        check_bundle_imports(p, p.read_text(), skip)
+    reject(check_bundle_imports, root / 'web/src/x.ts', 'import { a } from "../../server/acl"', skip)
+    reject(check_bundle_imports, root / 'web/src/x.ts', 'import { a } from "../../test/saml-idp.fixture"', skip)  # no extension
     launch = next(l for l in proofs.splitlines() if 'await sh(["docker", "run"' in l)
     assert launch.count('PG_IMAGE') == 2 and 'postgres:16' not in launch
     assert 'DB_POOL_MAX: "2"' in proofs and 'listener replacement missing' in proofs
