@@ -196,7 +196,7 @@ def check_bundle_imports(file, text, skip):
         target = Path(os.path.normpath(file.parent / path))
         if target.is_relative_to(root):
             name = target.relative_to(root).as_posix()
-            assert not any(re.search(skip, name + ext) for ext in ('', '.ts', '.tsx')), f'{file.name} imports {path}: take it off the browser skip list'
+            assert not any(re.search(skip, name + ext) for ext in ('', '.ts', '.tsx', '/index.ts', '/index.tsx')), f'{file.name} imports {path}: take it off the browser skip list'
 
 
 def main():
@@ -270,6 +270,7 @@ def main():
         check_bundle_imports(p, p.read_text(), skip)
     reject(check_bundle_imports, root / 'web/src/x.ts', 'import { a } from "../../server/acl"', skip)
     reject(check_bundle_imports, root / 'web/src/x.ts', 'import { a } from "../../test/saml-idp.fixture"', skip)  # no extension
+    reject(check_bundle_imports, root / 'web/src/x.ts', 'import { a } from "../../test"', skip)  # a folder's index
     launch = next(l for l in proofs.splitlines() if 'await sh(["docker", "run"' in l)
     assert launch.count('PG_IMAGE') == 2 and 'postgres:16' not in launch
     assert 'DB_POOL_MAX: "2"' in proofs and 'listener replacement missing' in proofs
