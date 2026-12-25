@@ -1,5 +1,5 @@
 // What a connected agent may do: per app, a level or an exact choice of that app's permissions. Only what the person holds can be chosen;
-// what they lack is shown greyed, and what the agent asked for is marked (mcp-gateway.md rule 16).
+// what they lack is shown greyed, and what the agent asked for is marked (mcp-gateway.md rule 17).
 import { useId, useState, type ReactNode } from "react"
 import { Check, ChevronDown } from "lucide-react"
 import { Button } from "@/components/ui/button"

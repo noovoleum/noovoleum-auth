@@ -40,7 +40,7 @@ export const adminGrants = (held: readonly string[]): Grant[] => {
 /** What a client of this kind can be granted of `held`, as the page shows it. */
 export const grantsFor = (kind: McpKind | null, held: readonly string[], c: Reader): Promise<Grant[]> => kind === "app" ? appGrants(c, held) : Promise.resolve(kind ? adminGrants(held) : [])
 const permissionsIn = (grants: Grant[]) => grants.flatMap((g) => g.resources.flatMap((x) => x.actions.map((a) => a.permission)))
-/** Rule 16: what the page shows beside the grants, never what it may grant. `lacking`: what the person does not hold, without
+/** Rule 17: what the page shows beside the grants, never what it may grant. `lacking`: what the person does not hold, without
  *  pictures, which only someone in the app may load. `asked`: what the agent named, as far as it is on the page. `others`: how
  *  many names are not; for the log alone, because the page would tell the person that they exist. */
 export async function besideGrants(userId: string, kind: McpKind | null, held: readonly string[], asked: string | null, c: Reader) {

@@ -121,13 +121,13 @@ async function appEntries(userId: string, c: Reader): Promise<OrgEntry[]> {
   const audiences = await mcpApps(c)
   return audiences.length ? orgAccess(userId, audiences, c) : []
 }
-/** Rule 16: the permissions a page may name to this person, held or not. Only for showing: what can be granted is `mcpHeld`. */
+/** Rule 17: the permissions a page may name to this person, held or not. Only for showing: what can be granted is `mcpHeld`. */
 export const mcpReach = async (userId: string, kind: McpKind | null, c: Reader): Promise<string[]> => {
   if (kind === "app") return orgReach(userId, await mcpApps(c), c)
   const pid = kind === "admin" ? await platformOrgId(c) : null
   return pid ? pathCeiling([pid], "auth", c) : []
 }
-/** Rule 16: a scope with two colons or more names a permission. */
+/** Rule 17: a scope with two colons or more names a permission. */
 const askedIn = (scope: unknown) => {
   const all = typeof scope === "string" ? [...new Set(scope.split(" ").filter(Boolean))] : [], asked = all.filter((s) => s.split(":").length > 2)
   return { asked: asked.join(" "), rest: all.filter((s) => !asked.includes(s)) }
@@ -556,7 +556,7 @@ async function authorizeGuard(ctx: Ctx) {
   // Allow takes `consent` off before it re-enters here.
   if (direct && q?.client_id && forMcp(input(q.resource))) {
     if (silent(q)) return redirectError(ctx, await offerRedirect(q), q, "consent_required", "approval is required")
-    // Rule 16: the provider refuses a scope the client is not registered for, so the permissions it asks for go on in a
+    // Rule 17: the provider refuses a scope the client is not registered for, so the permissions it asks for go on in a
     // parameter of ours. requireFreshness has just dropped every one a client sent, and the provider signs this one.
     const { asked, rest } = askedIn(q.scope)
     if (asked) {
@@ -642,7 +642,7 @@ async function tokenGuard(ctx: Ctx) {
     if (!(await hasAppAccess(rt.userId, aud, rt.clientId))) throw invalidGrant("no_app_access")
     if (forMcp(aud)) {
       if (!await mcpGrant(rt, rt.authorizationCodeId)) throw invalidGrant("not_confirmed")
-      // A client may repeat what it asked for (rule 16); the provider refuses a scope that is not stored with the token.
+      // A client may repeat what it asked for (rule 17); the provider refuses a scope that is not stored with the token.
       const { asked, rest } = askedIn(b.scope)
       if (asked && rest.length) b.scope = rest.join(" "); else if (asked) delete b.scope
       // Without offline_access the provider would stop rotating, and reuse would go unnoticed.

@@ -16967,7 +16967,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     const o = await offer(), context = await (await req(host, `/v1/consent-context?${o.query}`, { jar })).json() as any
     const offered = context.grants.flatMap((g: any) => g.resources.flatMap((r: any) => r.actions.map((a: any) => a.permission)))
     expect([context.kind, offered.sort()]).toEqual(["admin", [...ALL].sort()])
-    // Asked for by name, an app's permission is no more shown here than one of Auth's that its tools do not use (mcp-gateway.md rule 16).
+    // Asked for by name, an app's permission is no more shown here than one of Auth's that its tools do not use (mcp-gateway.md rule 17).
     const asking = await offer({ scope: "mcp offline_access auth:org:manage auth:user:read nexus:box:read" }), named = await (await req(host, `/v1/consent-context?${asking.query}`, { jar })).json() as any
     expect([named.asked, named.lacking, JSON.stringify(named).includes("nexus")]).toEqual([["auth:org:manage"], [], false])
     for (const permissions of [undefined, [], ["auth:app:read", "auth:app:read"], ["auth:user:read"], ["auth:app:read", "nexus:box:read"], ["*"], "auth:app:read"]) {
@@ -17389,7 +17389,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     for (const permissions of [[], [aView, aView], [`${A}:ticket:delete`], ["nexus:box:read"], ["auth:app:manage"]]) expect([permissions, await refused(permissions)]).toEqual([permissions, [400, "invalid_permissions"]])
   }))
 
-  // Rule 16: the agent says what it needs.
+  // Rule 17: the agent says what it needs.
   const pageOf = async (query: string, who: Jar = jar) => {
     const r = await req(host, `/v1/consent-context?${query}`, { jar: who }), page = await r.json() as Record<string, any>
     const names = (grants: any[] = []) => grants.flatMap((g) => g.resources.flatMap((x: any) => x.actions.map((a: any) => a.permission))).sort()
