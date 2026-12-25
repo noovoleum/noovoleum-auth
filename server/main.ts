@@ -16,6 +16,8 @@ import { instanceAdmin, requireInstanceAdminDomains } from "./instance-admin.ts"
 import { activeUser, asActor, discoveryPool, pool, readSnapshot, type Actor } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
 import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, offerRedirect, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
+import { adminGrants, confirmMcpConnection, endMcpConnection, listMcpConnections, mcp, mcpMetadata } from "./mcp.ts"
+import { MCP_RESOURCE, mcpHostRefusal, requireMcpConfig } from "./mcp-resource.ts"
 import { ENROLMENT_ROUTES } from "./enrollment.ts"
 import { chains, pathCeiling } from "./acl.ts"
 import { confirmPasskeyEnrolment, engine, stepUp, stepUpEmailCode, stepUpPasskey } from "./engine.ts"
@@ -548,6 +550,7 @@ const SCOPE_WORDS: Record<string, { title: string; detail: string } | null> = {
   email: { title: "See your email address", detail: "email" },
   offline_access: { title: "Stay signed in while this browser session lasts", detail: "Sign out here to stop it" },
 }
+const MCP_WORDS = [{ scope: "offline_access", title: "Stay connected while you’re signed in here", detail: "Sign out of this browser to stop it" }]
 /** Supported UserInfo claims -> the scope row that already words them (sub/sid/auth_time are the "who" row itself). */
 const CLAIM_ROWS: Record<string, string> = { email: "email", email_verified: "email", name: "profile", picture: "profile" }
 const consentContext = (req: HttpServerRequest.HttpServerRequest) => db(async () => {
@@ -573,6 +576,10 @@ const consentContext = (req: HttpServerRequest.HttpServerRequest) => db(async ()
   const app = (await pool.query<{ name: string }>(
     `select coalesce(manifest->>'display_name', app) name from acl_app where audience = any($1) order by app limit 1`, [eligible])).rows[0]?.name
     ?? (URL.canParse(eligible[0]!) ? new URL(eligible[0]!).host : eligible[0])
+  // The MCP endpoint is Auth itself: the page offers what the person may grant, and asks for one confirmation after Allow.
+  if (eligible[0] === MCP_RESOURCE) return HttpServerResponse.jsonUnsafe({ client: client.name || offer.get("client_id"), redirectHost: new URL(redirect).host,
+    user: { name: s.user.name, email: s.user.email }, binding: s.user.id, permissions: MCP_WORDS,
+    kind: "admin", grants: adminGrants(await readSnapshot((c) => platformPermissions(s.user.id, c))) }, { headers: { "cache-control": "no-store" } })
   // r1 M4: signed claims.userinfo names (bounded by claims_supported, as the provider does) disclose the same rows.
   let claimed: string[] = []
   try {
@@ -716,6 +723,18 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
     HttpServerResponse.fromWeb(await stepUpEmailCode(new Request(await Effect.runPromise(HttpServerRequest.toWeb(req)))))))
   yield* router.add("POST", "/v1/step-up/passkey", (req) => db(async () =>
     HttpServerResponse.fromWeb(await stepUpPasskey(new Request(await Effect.runPromise(HttpServerRequest.toWeb(req)))))))
+  yield* router.add("POST", "/v1/mcp/connections", (req) => db(async () =>
+    HttpServerResponse.fromWeb(await confirmMcpConnection(new Request(await Effect.runPromise(HttpServerRequest.toWeb(req)))))))
+  yield* router.add("GET", "/v1/mcp/connections", (req) => db(async () =>
+    HttpServerResponse.fromWeb(await listMcpConnections(new Request(await Effect.runPromise(HttpServerRequest.toWeb(req)))))))
+  yield* router.add("DELETE", "/v1/mcp/connections/:id", (req) => db(async () => {
+    const web = await Effect.runPromise(HttpServerRequest.toWeb(req))
+    return HttpServerResponse.fromWeb(await endMcpConnection(new Request(web), new URL(web.url).pathname.split("/").at(-1)!))
+  }))
+  // The MCP host only (mcpHostRefusal in the Security middleware).
+  yield* router.add("POST", "/mcp", (req) => db(async () =>
+    HttpServerResponse.fromWeb(await mcp(new Request(await Effect.runPromise(HttpServerRequest.toWeb(req)))))))
+  yield* router.add("GET", "/.well-known/oauth-protected-resource/mcp", (req) => Effect.sync(() => HttpServerResponse.fromWeb(mcpMetadata(req.headers.host))))
   yield* router.add("POST", "/v1/sessions/:sid/end", endSession) // server-only class: the ingress does not route it publicly
   yield* router.add("GET", "/v1/setup", (req) => (bootstrapEmail || setupPort) && req.headers.host === setupHost
     ? setupInfo(true) : Effect.sync(setupUnavailable))
@@ -729,6 +748,8 @@ const Security = HttpRouter.middleware(
   (app) => Effect.gen(function*() {
     const req = yield* HttpServerRequest.HttpServerRequest
     const path = new URL(req.url, origin).pathname
+    const refused = mcpHostRefusal(req.headers.host, req.method, req.url.split("?")[0]!)
+    if (refused) return HttpServerResponse.empty({ status: refused, headers: { "cache-control": "no-store", ...(refused === 405 && { allow: path === "/mcp" ? "POST" : "GET" }) } })
     const setupLanding = !!(bootstrapEmail || setupPort) && req.method === "GET" && path === "/" && req.headers.host === setupHost
     const openSetup = setupLanding && (yield* db(async () => {
       try {
@@ -821,6 +842,7 @@ const boot = Effect.promise(async () => {
     await requireRestrictedRole()
     await requirePlatformOrg()
     await requireInstanceAdminDomains()
+    await requireMcpConfig(pool)
     await requireIdTokenKey()
     await warnPlatformCeiling()
     await loadCatalog()

@@ -85,6 +85,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 page.route("**/v1/meta", meta)
                 fixture("**/v1/setup", {"code": "not_found"}, 404)
+                fixture("**/v1/mcp/connections", {"code": "not_found"}, 404)  # no MCP endpoint here: Account security shows no agents
                 fixture("**/v1/me/apps", [])
                 fixture("**/v1/me/apps/overview", [])
                 fixture("**/v1/engine/users?*", {"items": [user], "next": None})
