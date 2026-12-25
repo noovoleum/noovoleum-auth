@@ -437,6 +437,10 @@ test("first-owner bootstrap in the browser is atomic and grants real platform ac
     await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
     const configured = await platformConfig()
     expect((await bootstrap("owner@noov.test")).status).toBe(409)
+    // The operator vouches for the address, not for its domain (CONSOLE §0.4).
+    const offList = await bootstrap("setup-owner@elsewhere.test")
+    expect([offList.status, await offList.text()]).toEqual([400, expect.stringContaining("Only those can be instance admins")])
+    expect(await q(`select 1 from "user" where email='setup-owner@elsewhere.test'`)).toEqual([])
     const tenantOwner = ids["owner@noov.test"]
     await qaRepair(`update member set role=$3 where "organizationId"=$1 and "userId"=$2`, [platform,tenantOwner,"owner,platform_owner"])
     try {
@@ -586,6 +590,7 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
     await start()
     expect((await request("/", { redirect: "manual" })).headers.get("location")).toBe("/setup")
     expect(await (await setup()).json()).toEqual({ platform: "Noovoleum", emailInvite: true })
+    await expect(send({ BOOTSTRAP_EMAIL: "setup@elsewhere.test" })).rejects.toThrow("Only those can be instance admins")
     expect(messages).toHaveLength(0)
     expect((await postSetup("/v1/setup", fields)).status).toBe(404)
     expect((await bootstrap(randomBytes(32).toString("base64url"))).status).toBe(404)
