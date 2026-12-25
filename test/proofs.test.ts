@@ -7610,6 +7610,11 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
       await show(spent)
       expect([(await refresh(c, next.body.refresh_token)).status, await besideWorks()]).toEqual([400, 200])
     }
+    // A token that does not say which sign-in it came from ends all of them.
+    const unknown = (await agentLogin(replayJar, c)).refresh_token
+    await refresh(c, unknown)
+    await qa(`update "oauthRefreshToken" set "authorizationCodeId"=null,"rotatedAt"=now()-interval '11 seconds', "rotationReplayExpiresAt"=now()-interval '1 second' where token=$1`, [createHash("sha256").update(unknown).digest("base64url")])
+    expect([(await refresh(c, unknown)).status, await besideWorks()]).toEqual([400, 400])
     // A client with a secret keeps the wide rule: there a spent token means that the one place holding them all leaked.
     const [here, there] = [await login(replayJar, nexus), await login(await signIn(A_HOST, "staff@cendana.test"), nexus)]
     const again = (refresh_token: string) => token(nexus, { grant_type: "refresh_token", refresh_token, resource: AUD })
@@ -17703,9 +17708,16 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     // Nor does a server that has MCP switched off end it, as during a rollout.
     expect(await inServer(`await sweepProposals(); console.log("swept")`, { MCP_RESOURCE: "" })).toBe("swept")
     expect((await newest(mine[5]!))!.status).toBe("open")
+    // A lost permission ends it, also when the agent renewed its token a moment ago and has the new one.
+    await qa(`insert into "oauthRefreshToken" select (jsonb_populate_record(t,jsonb_build_object('id',$2::text,'token',$2::text,'revoked',now(),'rotatedAt',now()+interval '1 minute'))).* from "oauthRefreshToken" t where t.id=$1`, [renewed[0]!.id, randomUUID()])
     await holds([bView])
     try { expect(await inServer(`await sweepProposals(); console.log("swept")`)).toBe("swept") } finally { await holds([aView, aEdit, bView]) }
     expect((await newest(mine[5]!))!.status).toBe("cancelled") // its connection is still there
+    // And a token spent 11 seconds ago with none after it is no renewal any more.
+    await qa(`update mcp_proposal set status='open',finished_at=null where id=$1`, [mine[5]])
+    await qa(`update "oauthRefreshToken" set revoked=now(),"rotatedAt"=now()-interval '11 seconds' where "authorizationCodeId"=$1`, [open.code])
+    expect(await inServer(`await sweepProposals(); console.log("swept")`)).toBe("swept")
+    expect((await newest(mine[5]!))!.status).toBe("cancelled")
     expect(deleted().length).toBe(1)
     await qa(`delete from mcp_proposal where user_id=$1`, [me])
   }), 180_000)

@@ -49,9 +49,15 @@ async function stillAllowed(c: Reader, p: Row): Promise<string[]> {
   const live = m ? await mcpConnection(c, tokenOf(p)) : null
   return live?.kind === "app" && (await appsOf(c, live.permissions)).some((a) => a.app === p.app) ? live.permissions.filter((x) => x.startsWith(`${p.app}:`)) : []
 }
-/** The agent is renewing its token right now: the old one is spent just before the new one is there, so nothing looks connected. */
-const renewing = async (c: Reader, p: Row) => !!(await c.query(`select 1 from "oauthRefreshToken" where "authorizationCodeId"=$1 and "userId"=$2 and "sessionId"=$3 and "clientId"=$4
-  and "rotatedAt">clock_timestamp()-interval '10 seconds'`, [p.code_identifier, p.user_id, p.session_id, p.client_id])).rowCount
+/** The same before a proposal is ended for it. Null = the agent is renewing its token right now: the old one is spent just before the
+ *  new one is there, so for a moment nothing looks connected. A token that was never exchanged for a new one means that this is over. */
+async function allowedOrRenewing(c: Reader, p: Row): Promise<string[] | null> {
+  const held = await stillAllowed(c, p)
+  if (held.length) return held
+  const { rows: [t] } = await c.query<{ renewing: boolean | null }>(`select bool_or("rotatedAt">clock_timestamp()-interval '10 seconds') and not bool_or("rotatedAt" is null) renewing from "oauthRefreshToken"
+    where "authorizationCodeId"=$1 and "userId"=$2 and "sessionId"=$3 and "clientId"=$4`, [p.code_identifier, p.user_id, p.session_id, p.client_id])
+  return t!.renewing ? null : stillAllowed(c, p) // once more: the new token can have come between the two reads
+}
 /** Good for a minute, and only inside Auth: it stands for the connection, and is never signed or sent. */
 const tokenOf = (p: Row): McpToken => ({ userId: p.user_id, clientId: p.client_id, sessionId: p.session_id, exp: Math.floor(Date.now() / 1000) + 60, code: p.code_identifier })
 
@@ -144,8 +150,8 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
     isOpen(p, digest)
     const args = await unseal(p.arguments!)
     if (digestOf(p, args, p.expires_at) !== p.digest) return refuse(409, "proposal_changed")
-    if (!(await stillAllowed(c, p)).length) {
-      if (await renewing(c, p)) return refuse(503, "agent_renewing") // nothing is spent or ended: the person tries again
+    const held = await allowedOrRenewing(c, p) ?? refuse(503, "agent_renewing") // the proof is not spent, and the person tries again
+    if (!held.length) {
       await end(c, p, "open", "cancelled")
       return null // returned, so the end is kept
     }
@@ -178,7 +184,7 @@ export async function sweepProposals() {
     else if (p?.status === "open") {
       if (p.expires_at.getTime() <= Date.now()) await end(c, p, "open", "expired")
       // A server with MCP switched off knows no connection, so it cannot tell: next to one that has it on, it would end them all.
-      else if (MCP_RESOURCE && !(await stillAllowed(c, p)).length && !await renewing(c, p)) await end(c, p, "open", "cancelled")
+      else if (MCP_RESOURCE && (await allowedOrRenewing(c, p))?.length === 0) await end(c, p, "open", "cancelled")
     }
   }))
   await pool.query(`update mcp_proposal set result=null where result is not null and finished_at<clock_timestamp()-interval '15 minutes'`)

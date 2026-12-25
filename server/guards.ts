@@ -563,7 +563,7 @@ async function authorizeGuard(ctx: Ctx) {
 export async function oneSignIn(where: { field: string; value: unknown; operator?: string }[], row: Record<string, unknown> | undefined) {
   const is = (field: string) => where.some((w) => w.field === field && (w.operator ?? "eq") === "eq" && w.value === row?.[field])
   if (!row?.authorizationCodeId || !is("clientId") || !is("userId")) return where
-  if (!await one(`select 1 from "oauthClient" where "clientId"=$1 and "tokenEndpointAuthMethod"='none' and "clientSecret" is null`, [row.clientId])) return where
+  if (!await one(`select 1 from "oauthClient" where "clientId"=$1 and "tokenEndpointAuthMethod"='none' and "clientSecret" is null`, [row.clientId]).catch(() => undefined)) return where
   return [...where, { field: "authorizationCodeId", value: row.authorizationCodeId }]
 }
 
