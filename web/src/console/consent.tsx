@@ -199,7 +199,7 @@ export function Consent() {
               <div className="flex min-w-0 flex-col gap-3 md:row-span-2">
                 <GrantPicker grants={ctx.grants} selected={granted} onChange={setGranted} />
                 <p className="text-[13px] text-pretty text-muted-foreground">{ctx.kind === "admin" ? "It can’t delete apps or remove people." : "Destructive changes are blocked."}<br />
-                  Stays connected until you sign out here or disconnect it in Account security.</p>
+                  Stays connected until you sign out here or disconnect it in Account › Devices.</p>
               </div>
               <div className="flex flex-col gap-3">{decision}</div>
             </CardContent>
