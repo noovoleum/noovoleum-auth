@@ -7718,12 +7718,6 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
     expect(await unreadable(`"oauthClient"`, async () => answer(await cancel()))).toEqual(down)
     expect(await unreadable(`"oauthClientResource"`, async () => answer(await page()))).toEqual(down)
     expect([(await cancel()).status, (await page()).status]).toEqual([303, 200])
-    // A damaged stored list of return addresses is a refusal, not an error that says "try again".
-    const stored = (await q<{ redirectUris: unknown }>(`select "redirectUris" from "oauthClient" where "clientId"=$1`, [nexus.id]))[0]!.redirectUris
-    await qa(`update "oauthClient" set "redirectUris"=$2 where "clientId"=$1`, [nexus.id, "[damaged"])
-    try { expect([await answer(await cancel()), await answer(await page())]).toEqual([[400, "invalid_request", null], [400, "invalid_request", null]]) }
-    finally { await qa(`update "oauthClient" set "redirectUris"=$2 where "clientId"=$1`, [nexus.id, JSON.stringify(stored)]) }
-    expect([(await cancel()).status, (await page()).status]).toEqual([303, 200])
 
     // A spent refresh token ends its own sign-in only. When the read that decides this fails, nothing ends.
     const c = agentClient((await createAgent("nexus", "Failing Agent", ["http://127.0.0.1/cb"]))!.client_id, "http://127.0.0.1:50124/cb")

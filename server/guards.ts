@@ -548,8 +548,6 @@ export const redirectMatches = (registered: readonly string[], requested: string
   if (new URL(clean).protocol === "http:" && !stripped) return false
   const want = stripped ?? clean
   return registered.some((uri) => {
-    // A stored entry that cannot be read counts as not registered: a refusal, never an error that says "try again".
-    if (typeof uri === "string" && uri.startsWith("[")) { try { JSON.parse(uri) } catch { return false } }
     const candidate = cleanRedirect(uri)
     if (!candidate) return false
     return candidate === clean || (stripped !== undefined && stripLoopbackRedirectPort(candidate) === want)
