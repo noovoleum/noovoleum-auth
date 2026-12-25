@@ -16,7 +16,7 @@ import { approvalOwnedWrite, platformOrgGrantable } from "../shared/grants.ts"
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
-export const MIGRATION_VERSION = 9
+export const MIGRATION_VERSION = 10
 
 // Better Auth checks role writes against ac.statements and authorizes builtin roles via role.statements.
 // Both are plain objects held by reference, so we mutate them in place when the catalog changes (no redeploy).
@@ -145,6 +145,10 @@ export async function migrate(backfillAudit = false) {
       check (status in ('open','running','unknown') or arguments is null));
     create unique index if not exists mcp_proposal_open_call on mcp_proposal (connection_id, call_hash) where status='open';
     create index if not exists mcp_proposal_person on mcp_proposal (user_id, created_at desc);
+    alter table mcp_proposal add column if not exists locked boolean not null default true; -- its tool always asks
+    -- What a person chose to be asked about, for all their agents (mcp-gateway.md P12). An empty tool is "every change".
+    create table if not exists mcp_ask (user_id text not null references "user"(id) on delete cascade, app text not null references acl_app(app) on delete cascade,
+      tool text not null, ask boolean not null, at timestamptz not null default clock_timestamp(), primary key (user_id, app, tool), check (tool<>'' or ask));
     -- contract/designs/mcp-gateway.md rule 1: a token for an app's MCP address must never be good for another app, so every
     -- audience and MCP address shares one primary key, which also holds between two writes at the same moment.
     alter table acl_app add column if not exists mcp_url text;

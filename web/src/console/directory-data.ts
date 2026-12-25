@@ -25,6 +25,10 @@ export async function json<A>(url: string, options?: RequestInit): Promise<A> {
     if (code === "proposal_closed" || code === "proposal_changed") throw fail("This request already ended.")
     if (code === "proposal_cancelled") throw fail("Nothing was sent: the agent was disconnected or lost its access.")
     if (code === "agent_renewing") throw fail("The agent is just renewing its sign-in. Nothing was sent. Try again.")
+    if (code === "setting_changed") throw fail("This was changed somewhere else. Check it and save again.")
+    if (code === "too_many_settings") throw fail("You can keep up to 1,000 of these choices.")
+    if (code === "always_asks") throw fail("This action asks every time, so that choice can’t be saved.")
+    if (code === "rate_limited") throw fail("Too many requests. Try again in a minute.")
     if (code === "step_up_failed") throw fail("That code isn’t right. Check it and try again.")
     // A locked mailed code cannot be retried: only a new one works.
     if (code === "step_up_locked") throw fail("Too many wrong tries. Send a new code.")

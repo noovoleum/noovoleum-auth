@@ -228,7 +228,11 @@ const FIELD_ERRORS = ["invalid_email", "invalid_name", "email_taken"]
  *  add an authenticator on an account with no password, (`passkey`) to add a passkey, or (`connect`, with the approval page's
  *  signed request) to connect an agent to the person's apps. Send, then a 30 s countdown before Resend. */
 /** What a code or passkey may confirm: any critical action, or only this one connection or proposal. */
-type Bound = { connect: string } | { proposal: string; digest: string }
+type Bound = { connect: string } | { proposal: string; digest: string; remember?: true } | { ask: { app: string; changes: AskChange[] } }
+/** One setting of what needs approval, as the page showed it and as it should be (null = never chosen, an empty tool = every change). */
+export type AskChange = { tool: string; from: boolean | null; to: boolean }
+/** Being asked less is never confirmed with a mailed code: the server makes none for it. */
+const byMail = (purpose: "confirm" | "passkey" | Bound) => typeof purpose === "string" || !("ask" in purpose || "remember" in purpose && purpose.remember)
 export function useMailedCode(purpose: "confirm" | "enroll" | "passkey" | Bound) {
   const [sent, setSent] = useState(false), [wait, setWait] = useState(0), [pending, setPending] = useState(false)
   useEffect(() => {
@@ -268,7 +272,7 @@ export function ConfirmIdentity({ busy, blocked = false, error, setError, attemp
   const me = useMe()
   const meta = useAtomValue(metaAtom)
   const on = { passkey: me.passkey === true && passkeySupported(), totp: me.mfaEnabled === true && me.authenticator !== false,
-    email: AsyncResult.isSuccess(meta) && !!meta.value.emailCode }
+    email: byMail(purpose) && AsyncResult.isSuccess(meta) && !!meta.value.emailCode }
   const ways = (["passkey", "totp", "email"] as const).filter((w) => on[w])
   const [chosen, setChosen] = useState<Proof["method"]>()
   // The list can grow once /v1/meta answers; never keep a way that isn't available.
@@ -285,7 +289,7 @@ export function ConfirmIdentity({ busy, blocked = false, error, setError, attemp
     const mine = prompt.current = new AbortController()
     setWorking(true); setError("")
     try {
-      const options = await json<unknown>("/v1/step-up/passkey", { method: "POST", signal: mine.signal, ...(typeof purpose === "object" && "proposal" in purpose && { body: JSON.stringify(purpose) }) })
+      const options = await json<unknown>("/v1/step-up/passkey", { method: "POST", signal: mine.signal, ...(typeof purpose === "object" && !("connect" in purpose) && { body: JSON.stringify(purpose) }) })
       const code = await passkeyCredential("get", options, mine.signal).catch(() => {
         throw new Error(`No passkey was used. Try again${ways.length > 1 ? ", or use another way" : ""}.`)
       })
@@ -302,7 +306,8 @@ export function ConfirmIdentity({ busy, blocked = false, error, setError, attemp
     finally { if (prompt.current === mine) setWorking(false) }
   }
   if (!way) return <div className="space-y-4">
-    <p className="text-sm">This needs a passkey, an authenticator code or an emailed code, and none is available for your account.</p>
+    <p className="text-sm">{byMail(purpose) ? "This needs a passkey, an authenticator code or an emailed code, and none is available for your account."
+      : "This needs a passkey or an authenticator app. Add one in Account › Security."}</p>
     <DialogFooter>{back}<Button variant="outline" type="button" onClick={onCancel}>{cancel}</Button></DialogFooter>
   </div>
   return <form onSubmit={(event) => {

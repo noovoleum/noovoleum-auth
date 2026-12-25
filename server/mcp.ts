@@ -16,6 +16,7 @@ import { callGateway, gatewayTools, runApproved, type GatewayApp } from "./gatew
 import { assertOffer, byResource, mayUseMcp, mcpConfirmation, mcpConnection, mcpHeld, mcpKind, mcpSignedIn, mcpTick, verifyMcpToken, type McpKind, type McpToken } from "./guards.ts"
 import { origin } from "./keys.ts"
 import { appGrants, appsOf, openApp } from "./mcp-apps.ts"
+import { asks, askTools, changeAsk, listAsks, settled } from "./mcp-ask.ts"
 import { MCP_RESOURCE, mcpMetadataUrl, MCP_SCOPES, onMcpHost } from "./mcp-resource.ts"
 import { decideProposal, listProposals, proposalOutcome, propose } from "./proposals.ts"
 
@@ -85,6 +86,11 @@ export const endMcpConnection = (r: Request, connection: string) => consoleReque
 export const listMcpProposals = (r: Request) => consoleRequest(r, listProposals)
 export const decideMcpProposal = (r: Request, proposal: string) => consoleRequest(r, (s) => decideProposal(s, r, proposal,
   (token, p) => runApproved(token.userId, () => openApp(token, p.app, true, null), p)))
+
+/** GET /v1/mcp/asks, and POST and PUT /v1/mcp/asks/:app: what this person is asked about, an app's actions, and one change. */
+export const listMcpAsks = (r: Request) => consoleRequest(r, listAsks)
+export const mcpAskTools = (r: Request, app: string) => consoleRequest(r, (s) => askTools(s, app))
+export const changeMcpAsk = (r: Request, app: string) => consoleRequest(r, (s) => changeAsk(s, r, app))
 
 // ---- the one confirmation (rule 6) --------------------------------------------------------------------------------------
 /** POST /v1/mcp/connections, from the consent page: {oauth_query, permissions, method, code}. Spends one step-up proof and
@@ -231,7 +237,10 @@ async function callApps(caller: Caller["Service"], name: string, input: unknown)
     return await callGateway({
       person: token.userId, apps: caller.apps, cacheKey: JSON.stringify([token.userId, token.sessionId, token.clientId, caller.permissions]),
       // The request itself was counted at the gate, so the first app is; every further app counts again (rule 6).
-      open: (app, _kind, tool) => { const counted = !asked.size || asked.has(app); asked.add(app); return inPlace(() => openApp(token, app, counted, tool)) },
+      open: (app, _kind, tool, change) => { const counted = !asked.size || asked.has(app); asked.add(app); return inPlace(() => openApp(token, app, counted, tool, change)) },
+      // If this fails, the same call only asks once more.
+      settled: (mark) => inPlace(() => settled(mark)).catch((e) => console.error("mcp call not settled", e instanceof Error ? e.name : "unknown")),
+      asks: (app, tool, byDefault) => inPlace(() => readSnapshot((c) => asks(c, token.userId, app, tool, byDefault))),
       propose: (call) => inPlace(() => propose(token, call)),
       outcome: (id) => inPlace(() => proposalOutcome(token, id)),
       done: (app, _kind, tool, outcome) => app === null ? auditRefused(as, outcome)

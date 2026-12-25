@@ -97,6 +97,8 @@ const fields = {
   "mcp.expired": { userId: id, app: id, operation: verbatim },
   "mcp.cancelled": { userId: id, app: id, operation: verbatim },
   "mcp.outcome": { userId: id, app: id, operation: verbatim, status: identifier },
+  "mcp.actions_read": { userId: id, app: id, status: identifier },
+  "mcp.ask_changed": { userId: id, app: id, operation: verbatim, ask: bool },
   "app.custom_permissions": { ...catalog, custom_permissions: custom },
   "registry.pull": registry,
   "registry.pull_error": { app: id, error: identifier },

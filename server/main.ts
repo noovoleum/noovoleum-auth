@@ -17,7 +17,8 @@ import { instanceAdmin, requireInstanceAdminDomains } from "./instance-admin.ts"
 import { activeUser, asActor, discoveryPool, pool, readSnapshot, type Actor } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
 import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, mcpHeld, mcpKind, offerRedirect, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
-import { confirmMcpConnection, decideMcpProposal, endMcpConnection, grantsFor, listMcpConnections, listMcpProposals, mcp, mcpMetadata } from "./mcp.ts"
+import { changeMcpAsk, confirmMcpConnection, decideMcpProposal, endMcpConnection, grantsFor, listMcpAsks, listMcpConnections, listMcpProposals, mcp, mcpAskTools, mcpMetadata } from "./mcp.ts"
+import { appsUnasked } from "./mcp-ask.ts"
 import { MCP_RESOURCE, mcpHostRefusal, onMcpHost, requireMcpConfig } from "./mcp-resource.ts"
 import { ENROLMENT_ROUTES } from "./enrollment.ts"
 import { chains, pathCeiling } from "./acl.ts"
@@ -582,7 +583,7 @@ const consentContext = (req: HttpServerRequest.HttpServerRequest) => db(async ()
   // The MCP endpoint: the page offers what the person may grant to this kind of client, and asks for one confirmation after Allow.
   if (eligible[0] === MCP_RESOURCE) return HttpServerResponse.jsonUnsafe({ client: client.name || offer.get("client_id"), redirectHost: new URL(redirect).host,
     user: { name: s.user.name, email: s.user.email }, binding: s.user.id, permissions: [],
-    ...await readSnapshot(async (c) => { const kind = await mcpKind(offer.get("client_id"), c); return { kind, grants: await grantsFor(kind, await mcpHeld(s.user.id, kind, c), c) } }) }, { headers: { "cache-control": "no-store" } })
+    ...await readSnapshot(async (c) => { const kind = await mcpKind(offer.get("client_id"), c); return { kind, grants: await grantsFor(kind, await mcpHeld(s.user.id, kind, c), c), unasked: kind === "app" ? await appsUnasked(c, s.user.id) : [] } }) }, { headers: { "cache-control": "no-store" } })
   // r1 M4: signed claims.userinfo names (bounded by claims_supported, as the provider does) disclose the same rows.
   let claimed: string[] = []
   try {
@@ -741,6 +742,16 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
   yield* router.add("POST", "/v1/mcp/proposals/:id", (req) => db(async () => {
     const web = await Effect.runPromise(HttpServerRequest.toWeb(req))
     return HttpServerResponse.fromWeb(await decideMcpProposal(new Request(web), new URL(web.url).pathname.split("/").at(-1)!))
+  }))
+  yield* router.add("GET", "/v1/mcp/asks", (req) => db(async () =>
+    HttpServerResponse.fromWeb(await listMcpAsks(new Request(await Effect.runPromise(HttpServerRequest.toWeb(req)))))))
+  yield* router.add("POST", "/v1/mcp/asks/:app", (req) => db(async () => {
+    const web = await Effect.runPromise(HttpServerRequest.toWeb(req))
+    return HttpServerResponse.fromWeb(await mcpAskTools(new Request(web), new URL(web.url).pathname.split("/").at(-1)!))
+  }))
+  yield* router.add("PUT", "/v1/mcp/asks/:app", (req) => db(async () => {
+    const web = await Effect.runPromise(HttpServerRequest.toWeb(req))
+    return HttpServerResponse.fromWeb(await changeMcpAsk(new Request(web), new URL(web.url).pathname.split("/").at(-1)!))
   }))
   // The MCP host only (mcpHostRefusal in the Security middleware).
   yield* router.add("POST", "/mcp", (req) => abortable(req, mcp))

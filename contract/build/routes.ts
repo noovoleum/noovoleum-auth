@@ -98,6 +98,9 @@ const OURS: Record<string, Class> = {
   "GET /v1/mcp/connections": "public-v1", "DELETE /v1/mcp/connections/:id": "public-v1", // the caller's own connections: session
   "GET /v1/mcp/proposals": "public-v1", // what agents ask the caller to approve: session
   "POST /v1/mcp/proposals/:id": "public-v1", // the caller's yes or no: session, and a step-up proof for a yes
+  "GET /v1/mcp/asks": "public-v1", // what the caller chose to be asked about: session
+  "POST /v1/mcp/asks/:app": "public-v1", // one app's actions, asked through the caller's own connections: session
+  "PUT /v1/mcp/asks/:app": "public-v1", // the caller's changes for one app: session, and a step-up proof to be asked less
   "GET /docs": "public-canonical", // 302 to the developer docs
   "GET /healthz": "server-only", // kubelet probe
   // Cookie-session console routes.
