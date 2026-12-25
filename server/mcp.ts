@@ -12,11 +12,12 @@ import { writeAudit } from "./audit-write.ts"
 import { auth } from "./auth.ts"
 import { activeUser, asActor, pool, poolMax, readSnapshot, type Actor, type Reader } from "./db.ts"
 import { addMember, boundedBody, changeMemberRoles, listApps, listAppRoles, PERM, provisionApp, provisionCheck, readApp, readOrg, saveAppRole, stepUp, transaction } from "./engine.ts"
-import { callGateway, gatewayTools, type GatewayApp } from "./gateway.ts"
+import { callGateway, gatewayTools, runApproved, type GatewayApp } from "./gateway.ts"
 import { assertOffer, byResource, mayUseMcp, mcpConfirmation, mcpConnection, mcpHeld, mcpKind, mcpSignedIn, mcpTick, verifyMcpToken, type McpKind, type McpToken } from "./guards.ts"
 import { origin } from "./keys.ts"
 import { appGrants, appsOf, openApp } from "./mcp-apps.ts"
 import { MCP_RESOURCE, mcpMetadataUrl, MCP_SCOPES, onMcpHost } from "./mcp-resource.ts"
+import { decideProposal, listProposals, proposalOutcome, propose } from "./proposals.ts"
 
 const refuse = (status: number, code: string): never => { throw new ManifestError(status, code) }
 const noStore = { "cache-control": "no-store" }
@@ -56,11 +57,13 @@ async function consoleRequest(r: Request, f: (s: { user: { id: string }; session
 }
 
 /** GET /v1/mcp/connections: the agents connected as this person, from any of their sessions. One whose tokens were revoked,
- *  spent twice or expired is not connected any more, though its row stays until its session ends. */
+ *  spent twice or expired is not connected any more, though its row stays until its session ends. One that was approved a moment
+ *  ago and has not exchanged its code yet is listed, so that the person can end it. */
 export const listMcpConnections = (r: Request) => consoleRequest(r, async (s) => {
   const { rows } = await pool.query<{ id: string; name: string | null; created_at: Date; permissions: string[]; kind: McpKind }>(`select m.id,cl.name,m.created_at,m.permissions,cl.metadata->>'noovMcpClient' kind
     from mcp_connection m join "oauthClient" cl on cl."clientId"=m.client_id
-    join session s on s.id=m.session_id and s."expiresAt">clock_timestamp() where m.user_id=$1 and ${mcpSignedIn} order by m.created_at desc,m.id`, [s.user.id])
+    join session s on s.id=m.session_id and s."expiresAt">clock_timestamp() where m.user_id=$1
+      and (${mcpSignedIn} or exists (select 1 from verification v where v.identifier=m.code_identifier and v."expiresAt">clock_timestamp())) order by m.created_at desc,m.id`, [s.user.id])
   return Response.json(await Promise.all(rows.map(async ({ permissions, kind, ...m }) => ({ ...m, grants: await grantsFor(kind, permissions, pool) }))), { headers: noStore })
 })
 /** DELETE /v1/mcp/connections/:id: ends one of them. Only takes access away, so it asks for no confirmation. */
@@ -77,6 +80,11 @@ export const endMcpConnection = (r: Request, connection: string) => consoleReque
   }))
   return Response.json({ ok: true }, { headers: noStore })
 })
+
+/** GET /v1/mcp/proposals and POST /v1/mcp/proposals/:id: what agents ask this person to approve, and the answer. */
+export const listMcpProposals = (r: Request) => consoleRequest(r, listProposals)
+export const decideMcpProposal = (r: Request, proposal: string) => consoleRequest(r, (s) => decideProposal(s, r, proposal,
+  (token, p) => runApproved(token.userId, () => openApp(token, p.app, true, null), p)))
 
 // ---- the one confirmation (rule 6) --------------------------------------------------------------------------------------
 /** POST /v1/mcp/connections, from the consent page: {oauth_query, permissions, method, code}. Spends one step-up proof and
@@ -100,7 +108,7 @@ export const confirmMcpConnection = (r: Request) => consoleRequest(r, async (s) 
   }), granted = b.permissions
   if (!Array.isArray(granted) || !granted.length || new Set(granted).size !== granted.length || !granted.every((p) => offered.includes(p))) return refuse(400, "invalid_permissions")
   return await asActor({ actor: `user:${userId}`, userId, op: "mcp.confirm" }, async () => {
-    const verify = await stepUp(userId, sid, [], b.method, b.code, (c) => mayUseMcp(userId, kind, c), kind === "app" ? "connect" : "email")
+    const verify = await stepUp(userId, sid, granted, b.method, b.code, (c) => mayUseMcp(userId, kind, c), kind === "app" ? "connect" : "email")
     const identifier = mcpConfirmation(userId, sid, q)
     await transaction(async (c) => {
       await verify(c)
@@ -213,16 +221,19 @@ async function callTool(caller: Caller["Service"], name: string, input: unknown)
 
 /** One call by an app client. gateway.ts does the work; each request to an app passes openApp first and leaves one record. */
 async function callApps(caller: Caller["Service"], name: string, input: unknown): Promise<McpSchema.CallToolResult | undefined> {
-  const { token } = caller, label = gatewayTools.some((t) => t.name === name) ? name : "unknown_tool"
+  const { token } = caller, known = gatewayTools.some((t) => t.name === name), label = known ? name : "unknown_tool"
   const as: Actor = { ...caller.as, op: `mcp:${label}`, mcp: { ...caller.as.mcp, tool: label } }
   const asked = new Set<string>()
+  const inPlace = <T>(f: () => Promise<T>) => asActor(as, () => caller.turn(f, (): never => { throw new ManifestError(503, "busy") }))
+    .catch((e) => { if (e instanceof ManifestError && e.status === 401) caller.end = 401; throw e })
   try {
-    if (label !== name) { await auditRefused(as, "unknown_tool"); return undefined }
+    if (!known) { await auditRefused(as, "unknown_tool"); return undefined }
     return await callGateway({
       person: token.userId, apps: caller.apps, cacheKey: JSON.stringify([token.userId, token.sessionId, token.clientId, caller.permissions]),
       // The request itself was counted at the gate, so the first app is; every further app counts again (rule 6).
-      open: (app, _kind, tool) => { const counted = !asked.size || asked.has(app); asked.add(app); return asActor(as, () => caller.turn(() => openApp(token, app, counted, tool), () => { throw new ManifestError(503, "busy") }))
-        .catch((e) => { if (e instanceof ManifestError && e.status === 401) caller.end = 401; throw e }) },
+      open: (app, _kind, tool) => { const counted = !asked.size || asked.has(app); asked.add(app); return inPlace(() => openApp(token, app, counted, tool)) },
+      propose: (call) => inPlace(() => propose(token, call)),
+      outcome: (id) => inPlace(() => proposalOutcome(token, id)),
       done: (app, _kind, tool, outcome) => app === null ? auditRefused(as, outcome)
         : asActor(as, () => writeAudit(pool, as.actor, "mcp.call", { userId: token.userId, app, ...(tool && { operation: tool }), status: outcome })),
     }, name, input, caller.signal)

@@ -5,13 +5,15 @@
 // signing_key and imports every row as ES256, so it must never see an RSA row).
 import { exportJWK, generateKeyPair, importJWK, SignJWT, type JWK, type JWTPayload } from "jose"
 import { symmetricDecrypt, symmetricEncrypt } from "better-auth/crypto"
-import { randomUUID } from "node:crypto"
+import { createHmac, randomUUID } from "node:crypto"
 import { actorCtx, asActor, pool, type Reader } from "./db.ts"
 
 export const issuer = process.env.ISSUER ?? `${process.env.BETTER_AUTH_URL}/api/auth`
 export const origin = new URL(issuer).origin
 // m5: a dedicated secret, so rotating BETTER_AUTH_SECRET (cookies/HMAC) never makes signing keys undecryptable.
 const secret = () => process.env.KEY_ENCRYPTION_SECRET ?? process.env.BETTER_AUTH_SECRET!
+/** A key for one use only, so what is stored for it can be read by nothing else that shares the secret. */
+export const derivedKey = (use: string) => createHmac("sha256", secret()).update(`noov:${use}`).digest("hex")
 export type Alg = "ES256" | "RS256"
 const TABLE = { ES256: "signing_key", RS256: "signing_key_rsa" } as const
 export const keyTable = (alg: Alg) => {

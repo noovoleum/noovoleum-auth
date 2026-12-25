@@ -158,7 +158,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     expect(page.locator("[data-slot=toast]")).to_have_count(0)
 
                 # 1. The queue: deadline ordering, requester/subject/roles, row capabilities and a ticking countdown.
-                page.goto(origin + "/approvals")  # the old address
+                page.goto(origin + "/system/staff")
                 expect(page).to_have_url(origin + "/system/staff")
                 expect(page.get_by_role("heading", name="Instance admins", exact=True)).to_be_visible()
                 if not phone:

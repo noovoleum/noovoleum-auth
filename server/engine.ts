@@ -17,6 +17,7 @@ import { appMcpUrl } from "./outbound.ts"
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider"
 import { insertKeyRotationRequest, listKeyRotationRequests } from "./key-rotation-requests.ts"
 import type { ElevationRequestRow } from "./elevation-requests.ts"
+import { proposalBinding } from "./proposals.ts"
 import { recordId, SLUG, USERNAME, usernameOf } from "./identity.ts"
 import { registryDiff, registryTarget, stageRegistry } from "./registry.ts"
 import { authorizationWakeup } from "./wakeup.ts"
@@ -126,7 +127,7 @@ const pinnedRole = async (c: Reader, user: string) => {
 // gave this session, the enrolled authenticator, or the code that POST /v1/step-up/email-code mailed to this session.
 // Never a password, a backup code, a passkey sign-in, SSO freshness, a refreshable step-up token or a trusted-device cookie.
 const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage", "auth:audit:export", "auth:settings:manage", "auth:system:manage", "auth:app:manage", "auth:org:manage", "sso:connection:manage", "auth:remote.elevation:request", "auth:remote.elevation:decide"]
-export async function stepUp(actor: string, sid: string, required: string | string[], method: unknown, code: unknown, authorized?: (c: Reader) => Promise<boolean>, mail: "email" | "connect" = "email") {
+export async function stepUp(actor: string, sid: string, required: string | string[], method: unknown, code: unknown, authorized?: (c: Reader) => Promise<boolean>, mail: "email" | "connect" | { proposal: string } = "email") {
   const permissions = Array.isArray(required) ? required : [required]
   // The platform path (platformPermissions) or an org-scoped gate supplied by the route: a connection action's
   // sso:connection:manage lives in an organization role, so its step-up checks that org's entries instead (SSO §5).
@@ -142,7 +143,9 @@ export async function stepUp(actor: string, sid: string, required: string | stri
   const digits = (method === "totp" || method === "email") && typeof code === "string" && /^\d{6}$/.test(code) ? code : undefined
   if (!assertion && !digits) return err(403,"step_up_required")
   if (method === "email" && !emailFrom) return err(403,"step_up_email_unavailable")
-  const mailed = `noov:step-up-${mail}:${actor}:${sid}`, challenged = `noov:step-up-passkey:${actor}:${sid}`
+  // A proposal's code or challenge has the proposal and its digest in its name, so it is never found for anything else.
+  const only = typeof mail === "object" ? `proposal:${mail.proposal}` : undefined
+  const mailed = `noov:step-up-${only ?? mail}:${actor}:${sid}`, challenged = `noov:step-up-passkey:${only ? `${only}:` : ""}${actor}:${sid}`
   // The row the code proves: the one enrolled authenticator, the live mailed issuance (row id + keyed hash), or this
   // session's live challenge together with the account's own passkey that answered it.
   // Exactly one factor row, or none (r1 #1): the provider's own verifier picks any row for the user and can fall back to
@@ -235,7 +238,15 @@ async function passkeyChallenge(r: Request) {
   if (r.headers.get("origin") !== origin) return err(403, "invalid_origin")
   const { active: s } = await auth.api.noovLiveSession({ headers: r.headers })
   if (!s || !await activeUser(s.user.id)) return err(401, "unauthorized")
-  const userId = s.user.id, identifier = `noov:step-up-passkey:${userId}:${s.session.id}`, challenge = randomBytes(32).toString("base64url")
+  let only = ""
+  const asked = (await boundedBody(r)).toString("utf8")
+  if (asked) {
+    let b: Record<string, unknown> | null = null
+    try { b = JSON.parse(asked) } catch { /* refused below */ }
+    if (!b || typeof b !== "object" || Object.keys(b).sort().join() !== "digest,proposal") return err(400,"invalid_request")
+    only = `proposal:${await proposalBinding(s, b.proposal, b.digest)}:`
+  }
+  const userId = s.user.id, identifier = `noov:step-up-passkey:${only}${userId}:${s.session.id}`, challenge = randomBytes(32).toString("base64url")
   return asActor({ actor: `user:${userId}`, userId, op: "step-up.passkey" }, () => transaction(async (c) => {
     const { rows } = await c.query<{ id: string; transports: string | null }>(`select "credentialID" id,transports from passkey where "userId"=$1 order by "createdAt",id`, [userId])
     if (!rows.length) return err(404,"step_up_passkey_unavailable")
@@ -263,7 +274,8 @@ export async function confirmPasskeyEnrolment(userId: string, session: { id: str
  *  "enroll"`) to enrol an authenticator on an account with no password (enrollment.ts verifies it on the provider routes),
  *  or (`"passkey"`) to add a passkey: the same code as "confirm", for every account and not only for operators,
  *  or (`"connect"`, with the approval page's signed `oauth_query`) to connect an MCP app client: a code of its own that
- *  confirms nothing else, for anyone who may use that client.
+ *  confirms nothing else, for anyone who may use that client; or (`"proposal"`, with its ID and digest) to approve one
+ *  proposal of an agent, for the person it belongs to.
  *  One live code per session and purpose, five minutes, three wrong tries; a new one replaces the old. At most five
  *  mails per user in the trailing 15 minutes, and one per session and purpose every 30 seconds: SES is shared with
  *  sign-in. Each send leaves its own record for both, so the cooldown outlives the code it mailed and the budget does
@@ -275,18 +287,20 @@ async function mailStepUpCode(r: Request) {
   const { active: s } = await auth.api.noovLiveSession({ headers: r.headers })
   if (!s || !await activeUser(s.user.id)) return err(401, "unauthorized")
   const text = (await boundedBody(r)).toString("utf8")
-  let purpose: unknown = "confirm", offer: unknown
+  let purpose: unknown = "confirm", offer: unknown, proposal: unknown, digest: unknown
   if (text) {
     let b: unknown
     try { b = JSON.parse(text) } catch { return err(400,"invalid_request") }
-    if (!b || typeof b !== "object" || Array.isArray(b) || Object.keys(b).some((k) => k !== "purpose" && k !== "oauth_query")) return err(400,"invalid_request")
-    purpose = (b as Record<string, unknown>).purpose ?? "confirm"; offer = (b as Record<string, unknown>).oauth_query
+    if (!b || typeof b !== "object" || Array.isArray(b) || Object.keys(b).some((k) => !["purpose", "oauth_query", "proposal", "digest"].includes(k))) return err(400,"invalid_request")
+    const body = b as Record<string, unknown>
+    purpose = body.purpose ?? "confirm"; offer = body.oauth_query; proposal = body.proposal; digest = body.digest
   }
-  if (purpose !== "confirm" && purpose !== "enroll" && purpose !== "passkey" && purpose !== "connect") return err(400,"invalid_request")
-  if ((offer !== undefined) !== (purpose === "connect")) return err(400,"invalid_request")
+  if (purpose !== "confirm" && purpose !== "enroll" && purpose !== "passkey" && purpose !== "connect" && purpose !== "proposal") return err(400,"invalid_request")
+  if ((offer !== undefined) !== (purpose === "connect") || (proposal !== undefined || digest !== undefined) !== (purpose === "proposal")) return err(400,"invalid_request")
   const client = purpose === "connect" ? await appOffer(offer) : null
+  const bound = purpose === "proposal" ? await proposalBinding(s, proposal, digest) : null
   const enroll = purpose === "enroll", userId = s.user.id, sid = s.session.id
-  const identifier = `noov:step-up-${enroll ? "enroll" : client ? "connect" : "email"}:${userId}:${sid}`
+  const identifier = `noov:step-up-${enroll ? "enroll" : client ? "connect" : bound ? `proposal:${bound}` : "email"}:${userId}:${sid}`
   const sends = `noov:step-up-send:${userId}`
   const code = String(randomInt(1_000_000)).padStart(6,"0")
   const value = `${createHmac("sha256",(await auth.$context).secret).update(code).digest("base64url")}:0`
@@ -298,7 +312,7 @@ async function mailStepUpCode(r: Request) {
       const allowed = enroll
         ? !await hasPassword(userId,c) && !(await c.query(`select 1 from "twoFactor" where "userId"=$1 and verified is true`,[userId])).rowCount
         : client ? await mcpKind(client,c) === "app" && await mayUseMcp(userId,"app",c)
-        : purpose === "passkey" || (await platformPermissions(userId,c)).some((p) => STEP_UP_ACTIONS.includes(p))
+        : bound || purpose === "passkey" || (await platformPermissions(userId,c)).some((p) => STEP_UP_ACTIONS.includes(p))
           || (await orgAccess(userId,null,c)).some((e) => e.permissions.includes("sso:connection:manage"))
       if (!allowed) return err(403,"forbidden")
       // Still this live session when it spends its budget (r2 C5): the lookup above ran before the body arrived.

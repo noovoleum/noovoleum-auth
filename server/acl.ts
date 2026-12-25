@@ -16,7 +16,7 @@ import { approvalOwnedWrite, platformOrgGrantable } from "../shared/grants.ts"
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
-export const MIGRATION_VERSION = 8
+export const MIGRATION_VERSION = 9
 
 // Better Auth checks role writes against ac.statements and authorizes builtin roles via role.statements.
 // Both are plain objects held by reference, so we mutate them in place when the catalog changes (no redeploy).
@@ -135,6 +135,16 @@ export async function migrate(backfillAudit = false) {
       code_identifier text not null, permissions text[] not null, created_at timestamptz not null default clock_timestamp(), unique (session_id, client_id));
     -- Where an app client's permissions were held when they were granted: [{id, scope, permissions}] (mcp-gateway.md rule 5).
     alter table mcp_connection add column if not exists orgs jsonb not null default '[]';
+    -- Destructive calls waiting for their person's yes (contract/designs/mcp-gateway.md, Proposals). No foreign key to the
+    -- connection: a proposal outlives it, to say that it was cancelled.
+    create table if not exists mcp_proposal (id text primary key, user_id text not null references "user"(id) on delete cascade,
+      connection_id text not null, code_identifier text not null, session_id text not null, client_id text not null, client_name text,
+      app text not null, app_name text not null, tool text not null, title text not null, definition text not null, call_hash text not null, digest text not null,
+      arguments text, result text, created_at timestamptz not null default clock_timestamp(), expires_at timestamptz not null, decided_at timestamptz, finished_at timestamptz,
+      status text not null default 'open' check (status in ('open','running','done','failed','unknown','not_sent','tool_changed','denied','expired','cancelled')),
+      check (status in ('open','running','unknown') or arguments is null));
+    create unique index if not exists mcp_proposal_open_call on mcp_proposal (connection_id, call_hash) where status='open';
+    create index if not exists mcp_proposal_person on mcp_proposal (user_id, created_at desc);
     -- contract/designs/mcp-gateway.md rule 1: a token for an app's MCP address must never be good for another app, so every
     -- audience and MCP address shares one primary key, which also holds between two writes at the same moment.
     alter table acl_app add column if not exists mcp_url text;

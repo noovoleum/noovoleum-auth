@@ -17,7 +17,7 @@ import { instanceAdmin, requireInstanceAdminDomains } from "./instance-admin.ts"
 import { activeUser, asActor, discoveryPool, pool, readSnapshot, type Actor } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
 import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, mcpHeld, mcpKind, offerRedirect, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
-import { confirmMcpConnection, endMcpConnection, grantsFor, listMcpConnections, mcp, mcpMetadata } from "./mcp.ts"
+import { confirmMcpConnection, decideMcpProposal, endMcpConnection, grantsFor, listMcpConnections, listMcpProposals, mcp, mcpMetadata } from "./mcp.ts"
 import { MCP_RESOURCE, mcpHostRefusal, onMcpHost, requireMcpConfig } from "./mcp-resource.ts"
 import { ENROLMENT_ROUTES } from "./enrollment.ts"
 import { chains, pathCeiling } from "./acl.ts"
@@ -32,6 +32,7 @@ import { CONNECTION_SIGN_IN, connectionSignIn, trySamlLinkAcs } from "./sso.ts"
 import { startDetectionWorker } from "./detections.ts"
 import { RedactedQuery, SpanNames, Telemetry } from "./telemetry.ts"
 import { startElevationWorker } from "./elevation-requests.ts"
+import { sweepProposals } from "./proposals.ts"
 import { createHash } from "node:crypto"
 import { bootstrapEmail, checkOwnerInvite, createFirstOwner, prepareInstallation, publicSetupStatus, SetupError, setupStatus } from "./bootstrap-owner.ts"
 
@@ -735,6 +736,12 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
     const web = await Effect.runPromise(HttpServerRequest.toWeb(req))
     return HttpServerResponse.fromWeb(await endMcpConnection(new Request(web), new URL(web.url).pathname.split("/").at(-1)!))
   }))
+  yield* router.add("GET", "/v1/mcp/proposals", (req) => db(async () =>
+    HttpServerResponse.fromWeb(await listMcpProposals(new Request(await Effect.runPromise(HttpServerRequest.toWeb(req)))))))
+  yield* router.add("POST", "/v1/mcp/proposals/:id", (req) => db(async () => {
+    const web = await Effect.runPromise(HttpServerRequest.toWeb(req))
+    return HttpServerResponse.fromWeb(await decideMcpProposal(new Request(web), new URL(web.url).pathname.split("/").at(-1)!))
+  }))
   // The MCP host only (mcpHostRefusal in the Security middleware).
   yield* router.add("POST", "/mcp", (req) => abortable(req, mcp))
   yield* router.add("GET", "/.well-known/oauth-protected-resource/mcp", (req) => Effect.sync(() => HttpServerResponse.fromWeb(mcpMetadata(req.headers.host))))
@@ -870,6 +877,9 @@ const boot = Effect.promise(async () => {
   startOutboxWorker()
   startDetectionWorker()
   startElevationWorker()
+  // Always on, also with MCP switched off: what is still open then has to run out too.
+  const sweep = () => sweepProposals().catch((e) => console.warn(`mcp proposals: ${(e as Error).name}`)).finally(() => setTimeout(sweep, 60_000).unref())
+  setTimeout(sweep, 1000).unref()
 })
 
 const Servers = bootstrapEmail || setupPort === 0 ? Main : Layer.merge(Main, PrivateSetup)

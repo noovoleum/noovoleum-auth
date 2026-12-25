@@ -227,7 +227,9 @@ const FIELD_ERRORS = ["invalid_email", "invalid_name", "email_taken"]
 /** The code that POST /v1/step-up/email-code mails to the signed-in user: to confirm one critical action, (`enroll`) to
  *  add an authenticator on an account with no password, (`passkey`) to add a passkey, or (`connect`, with the approval page's
  *  signed request) to connect an agent to the person's apps. Send, then a 30 s countdown before Resend. */
-export function useMailedCode(purpose: "confirm" | "enroll" | "passkey" | { connect: string }) {
+/** What a code or passkey may confirm: any critical action, or only this one connection or proposal. */
+type Bound = { connect: string } | { proposal: string; digest: string }
+export function useMailedCode(purpose: "confirm" | "enroll" | "passkey" | Bound) {
   const [sent, setSent] = useState(false), [wait, setWait] = useState(0), [pending, setPending] = useState(false)
   useEffect(() => {
     if (wait <= 0) return
@@ -237,7 +239,7 @@ export function useMailedCode(purpose: "confirm" | "enroll" | "passkey" | { conn
   const send = async () => {
     setPending(true)
     try {
-      await json("/v1/step-up/email-code", { method: "POST", ...(purpose !== "confirm" && { body: JSON.stringify(typeof purpose === "string" ? { purpose } : { purpose: "connect", oauth_query: purpose.connect }) }) })
+      await json("/v1/step-up/email-code", { method: "POST", ...(purpose !== "confirm" && { body: JSON.stringify(typeof purpose === "string" ? { purpose } : "connect" in purpose ? { purpose: "connect", oauth_query: purpose.connect } : { purpose: "proposal", ...purpose }) }) })
       setSent(true); setWait(30)
     } finally { setPending(false) }
   }
@@ -259,9 +261,9 @@ const INSTEAD = { passkey: "Use passkey instead", totp: "Use authenticator OTP i
  *  then an authenticator code, then a code mailed to the account's own address. There is no password. The proof goes to
  *  `onProof`, which sends it inside the action's own request. `attempt` empties the code boxes when it changes.
  *  `onSignedOut` takes over when asking for a passkey or a code finds no session. */
-export function ConfirmIdentity({ busy, blocked = false, error, setError, attempt, onProof, onCancel, onSignedOut, submit = "Verify and confirm", purpose = "confirm", back, cancel = "Cancel" }: {
+export function ConfirmIdentity({ busy, blocked = false, error, setError, attempt, onProof, onCancel, onSignedOut, submit = "Verify and confirm", destructive = false, purpose = "confirm", back, cancel = "Cancel" }: {
   busy: boolean; blocked?: boolean; error: string; setError: (error: string) => void; attempt: number; onProof: (proof: Proof) => void; onCancel: () => void; onSignedOut?: () => void
-  submit?: string; purpose?: "confirm" | "passkey" | { connect: string }; back?: ReactNode; cancel?: string
+  submit?: string; destructive?: boolean; purpose?: "confirm" | "passkey" | Bound; back?: ReactNode; cancel?: string
 }) {
   const me = useMe()
   const meta = useAtomValue(metaAtom)
@@ -283,7 +285,7 @@ export function ConfirmIdentity({ busy, blocked = false, error, setError, attemp
     const mine = prompt.current = new AbortController()
     setWorking(true); setError("")
     try {
-      const options = await json<unknown>("/v1/step-up/passkey", { method: "POST", signal: mine.signal })
+      const options = await json<unknown>("/v1/step-up/passkey", { method: "POST", signal: mine.signal, ...(typeof purpose === "object" && "proposal" in purpose && { body: JSON.stringify(purpose) }) })
       const code = await passkeyCredential("get", options, mine.signal).catch(() => {
         throw new Error(`No passkey was used. Try again${ways.length > 1 ? ", or use another way" : ""}.`)
       })
@@ -318,7 +320,7 @@ export function ConfirmIdentity({ busy, blocked = false, error, setError, attemp
       <Code key={`${way}-${attempt}`} label={way === "email" ? "Email code" : "Authenticator code"} busy={busy || blocked || working} onCommit={(code) => onProof({ method: way, code })} />
     </>}
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-    <DialogFooter>{back}<Button variant="outline" type="button" onClick={onCancel}>{cancel}</Button>{way !== "passkey" && <Button disabled={blocked}>{busy ? "Verifying…" : submit}</Button>}</DialogFooter>
+    <DialogFooter>{back}<Button variant="outline" type="button" onClick={onCancel}>{cancel}</Button>{way !== "passkey" && <Button variant={destructive ? "destructive" : "default"} disabled={blocked}>{busy ? "Verifying…" : submit}</Button>}</DialogFooter>
     {ways.length > 1 && <div className="flex flex-col items-center border-t pt-2">{ways.filter((w) => w !== way).map((w) =>
       <Button key={w} type="button" variant="link" size="sm" onClick={() => { prompt.current?.abort(); setWorking(false); setError(""); setChosen(w) }}>{INSTEAD[w]}</Button>)}</div>}
   </fieldset></form>

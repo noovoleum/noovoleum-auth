@@ -91,6 +91,12 @@ const fields = {
   "mcp.refused": { userId: id, error: identifier },
   // The tool name is the app's own; gateway.ts only calls names of a fixed pattern. Arguments and results are never stored.
   "mcp.call": { userId: id, app: id, operation: verbatim, status: identifier },
+  "mcp.proposed": { userId: id, app: id, operation: verbatim },
+  "mcp.approved": { userId: id, app: id, operation: verbatim },
+  "mcp.denied": { userId: id, app: id, operation: verbatim },
+  "mcp.expired": { userId: id, app: id, operation: verbatim },
+  "mcp.cancelled": { userId: id, app: id, operation: verbatim },
+  "mcp.outcome": { userId: id, app: id, operation: verbatim, status: identifier },
   "app.custom_permissions": { ...catalog, custom_permissions: custom },
   "registry.pull": registry,
   "registry.pull_error": { app: id, error: identifier },

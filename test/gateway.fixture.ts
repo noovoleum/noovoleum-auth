@@ -9,7 +9,7 @@ import { Effect } from "effect"
 import { McpProtocol, McpSchema, McpServer } from "effect/ai"
 import { HttpRouter } from "effect/http"
 import { callTool, listTools } from "../server/app-client.ts"
-import { callGateway, gatewayTools, type GatewayCaller } from "../server/gateway.ts"
+import { callGateway, gatewayTools, runApproved, type GatewayCaller } from "../server/gateway.ts"
 import { ManifestError } from "../server/manifest-error.ts"
 
 // ---- the clock: moved forward for the 30 seconds of a list, and run fast for the 30 seconds of a request -----------------
@@ -52,7 +52,8 @@ function person(names: string[], change: Partial<GatewayCaller> = {}) {
   const id = `person-${++people}`, log: string[] = []
   const caller: GatewayCaller = { person: id, cacheKey: id, apps: names.map((app) => ({ app, name: app.toUpperCase() })),
     open: async (app, kind, tool) => { log.push(`open ${app} ${kind} ${tool}`); return to(app) },
-    done: async (app, kind, tool, outcome) => { log.push(`done ${app} ${kind} ${tool} ${outcome}`) }, ...change }
+    done: async (app, kind, tool, outcome) => { log.push(`done ${app} ${kind} ${tool} ${outcome}`) },
+    propose: async () => ({ status: "waiting_for_approval" }), outcome: async () => { throw new ManifestError(404, "not_found") }, ...change }
   const use = async (name: string, input: unknown, signal?: AbortSignal) => {
     const r = await callGateway(caller, name, input, signal)
     assert.ok(r, `no tool ${name}`)
@@ -62,7 +63,8 @@ function person(names: string[], change: Partial<GatewayCaller> = {}) {
   return { log, use,
     call: async (app: string, tool = "show", args: Record<string, unknown> = {}, signal?: AbortSignal) => {
       const r = await use("call", { app, tool, arguments: args }, signal)
-      return r.isError && r.content.length === 1 ? JSON.parse(texts(r)[0]!).error as string : "ok"
+      const own = r.content.length === 1 && texts(r)[0]!.startsWith("{") ? JSON.parse(texts(r)[0]!) as { error?: string; status?: string } : {}
+      return own.error ?? own.status ?? "ok"
     },
     search: async (query: string, app?: string) => JSON.parse(texts(await use("search", { query, ...(app ? { app } : {}) }))[1]!) as { tools: { app: string; tool: string; description: string; read_only: boolean }[]; did_not_answer: { app: string; error: string }[] },
     describe: async (app: string, tool: string) => { const t = texts(await use("describe", { app, tool })); return JSON.parse(t.at(-1)!) },
@@ -93,13 +95,13 @@ check("Effect's own server for this revision answers a list and a call", async (
     const r = await handler.handler(new Request(urlOf("effect"), { method: "POST", headers: s.headers as Record<string, string>, body: JSON.stringify(m) }))
     res.writeHead(r.status, Object.fromEntries(r.headers)).end(Buffer.from(await r.arrayBuffer()))
   }
-  assert.deepEqual((await listTools(to("effect"))).map((t) => (t as { name: string }).name), ["show"])
+  assert.deepEqual((await listTools(to("effect"), async () => to("effect"))).map((t) => (t as { name: string }).name), ["show"])
   assert.deepEqual((await callTool(to("effect"), "show", { id: 7 })).content, [{ type: "text", text: `["show",{"id":7}]` }])
 })
 
 check("a request carries the token, the revision, the tool and no client capability", async () => {
   apps.wire = plain(one)
-  await listTools(to("wire")); await callTool(to("wire"), "show", { id: 7 })
+  await listTools(to("wire"), async () => to("wire")); await callTool(to("wire"), "show", { id: 7 })
   const [list, call] = seen.wire!
   for (const [s, method, name] of [[list!, "tools/list", undefined], [call!, "tools/call", "show"]] as const) {
     const h = s.headers
@@ -114,14 +116,14 @@ check("a request carries the token, the revision, the tool and no client capabil
 check("every page of a list is read, up to 20 pages, 1000 tools and 4 MB in all", async () => {
   const pages = (next: (n: number) => unknown): App => (m, res) => send(res, answer(m, next(Number(m.params.cursor ?? 0))))
   apps.pages = pages((n) => ({ tools: [{ name: `t${n}` }], ...(n < 19 ? { nextCursor: String(n + 1) } : {}) }))
-  assert.deepEqual(await listTools(to("pages")), Array.from({ length: 20 }, (_, n) => ({ name: `t${n}` })))
+  assert.deepEqual(await listTools(to("pages"), async () => to("pages")), Array.from({ length: 20 }, (_, n) => ({ name: `t${n}` })))
   apps.endless = pages((n) => ({ tools: [], nextCursor: String(n + 1) }))
-  assert.equal(await code(listTools(to("endless"))), "app_response_too_large")
+  assert.equal(await code(listTools(to("endless"), async () => to("endless"))), "app_response_too_large")
   assert.equal(asked("endless", "tools/list"), 20)
   apps.many = pages((n) => ({ tools: Array.from({ length: 501 }, () => ({})), ...(n < 1 ? { nextCursor: "1" } : {}) }))
-  assert.equal(await code(listTools(to("many"))), "app_response_too_large")
+  assert.equal(await code(listTools(to("many"), async () => to("many"))), "app_response_too_large")
   apps.heavy = pages((n) => ({ tools: ["x".repeat(3 * 1024 * 1024)], ...(n < 1 ? { nextCursor: "1" } : {}) }))
-  assert.equal(await code(listTools(to("heavy"))), "app_response_too_large")
+  assert.equal(await code(listTools(to("heavy"), async () => to("heavy"))), "app_response_too_large")
   assert.equal(asked("heavy", "tools/list"), 2)
 })
 
@@ -166,7 +168,7 @@ check("an app that never finishes stops at the time limit, and a caller who left
   let closed = 0
   apps.slow = (_, res) => { res.on("close", () => closed++); res.writeHead(200, { "content-type": "application/json" }).write("{") }
   hurry = true
-  try { assert.equal(await code(callTool(to("slow"), "show", {})), "app_timeout"); assert.equal(await code(listTools(to("slow"))), "app_timeout") } finally { hurry = false }
+  try { assert.equal(await code(callTool(to("slow"), "show", {})), "app_timeout"); assert.equal(await code(listTools(to("slow"), async () => to("slow"))), "app_timeout") } finally { hurry = false }
   const gone = new AbortController(), before = seen.slow!.length
   const waiting = code(callTool(to("slow"), "show", {}, gone.signal))
   await until(() => seen.slow!.length > before)
@@ -178,9 +180,9 @@ check("an app that never finishes stops at the time limit, and a caller who left
 })
 
 // ---- the gateway's tools ------------------------------------------------------------------------------------------------
-check("there are three tools, and no other name is one", async () => {
-  assert.deepEqual(gatewayTools.map((t) => [t.name, t.annotations?.readOnlyHint, t.annotations?.destructiveHint]), [["search", true, false], ["describe", true, false], ["call", false, false]])
-  const caller = { person: "x", cacheKey: "x", apps: [], open: async () => to("x"), done: async () => {} }
+check("there are four tools, and no other name is one", async () => {
+  assert.deepEqual(gatewayTools.map((t) => [t.name, t.annotations?.readOnlyHint, t.annotations?.destructiveHint]), [["search", true, false], ["describe", true, false], ["call", false, false], ["proposal_get", true, false]])
+  const caller = { person: "x", cacheKey: "x", apps: [], open: async () => to("x"), done: async () => {}, propose: async () => ({}), outcome: async () => ({ app: { app: "x", name: "X" }, status: "open", result: null }) }
   for (const name of ["execute", "toString", "__proto__"]) assert.equal(await callGateway(caller, name, {}), undefined)
 })
 
@@ -225,13 +227,13 @@ check("rule 9: every combination of the two hints", async () => {
   const p = person(["hints"]), got: Record<string, string> = {}
   for (const t of [...tools.map((t) => t.name), "none", "text"]) got[t] = await p.call("hints", t)
   assert.deepEqual(got, {
-    "r_undefined.d_undefined": "destructive_tool", "r_undefined.d_true": "destructive_tool", "r_undefined.d_false": "ok",
-    "r_true.d_undefined": "ok", "r_true.d_true": "destructive_tool", "r_true.d_false": "ok",
-    "r_false.d_undefined": "destructive_tool", "r_false.d_true": "destructive_tool", "r_false.d_false": "ok",
-    none: "destructive_tool", text: "unknown_tool",
+    "r_undefined.d_undefined": "waiting_for_approval", "r_undefined.d_true": "waiting_for_approval", "r_undefined.d_false": "ok",
+    "r_true.d_undefined": "ok", "r_true.d_true": "waiting_for_approval", "r_true.d_false": "ok",
+    "r_false.d_undefined": "waiting_for_approval", "r_false.d_true": "waiting_for_approval", "r_false.d_false": "ok",
+    none: "waiting_for_approval", text: "unknown_tool",
   })
   assert.deepEqual(seen.hints!.filter((s) => s.message.method === "tools/call").map((s) => s.message.params.name), ["r_undefined.d_false", "r_true.d_undefined", "r_true.d_false", "r_false.d_false"])
-  assert.deepEqual([(await p.describe("hints", "r_true.d_true")).allowed, (await p.describe("hints", "r_true.d_false")).allowed], [false, true])
+  assert.deepEqual([(await p.describe("hints", "r_true.d_true")).needs_approval, (await p.describe("hints", "r_true.d_false")).needs_approval], [true, false])
 })
 
 check("rule 9: a hint that turns destructive counts within 30 seconds", async () => {
@@ -243,18 +245,74 @@ check("rule 9: a hint that turns destructive counts within 30 seconds", async ()
   skipped += 29_000
   assert.equal(await p.call("turning"), "ok")
   skipped += 1_000
-  assert.equal(await p.call("turning"), "destructive_tool")
+  assert.equal(await p.call("turning"), "waiting_for_approval")
   assert.deepEqual([asked("turning", "tools/list"), asked("turning", "tools/call")], [2, 2])
+})
+
+check("an approved call: sent once if the tool is still the one shown, and unknown only when it may have happened", async () => {
+  let description = "Deletes a ticket", reply: App = (m, res) => send(res, answer(m, ok))
+  apps.approved = plain(() => [{ name: "remove", description, inputSchema: schema }], (m, res, s) => reply(m, res, s))
+  let kept: { app: string; tool: string; title: string; definition: string; args: string } | undefined
+  const p = person(["approved"], { propose: async (c) => { kept = c; return { status: "waiting_for_approval" } } })
+  assert.equal(await p.call("approved", "remove", { id: 7 }), "waiting_for_approval")
+  assert.deepEqual([kept!.args, asked("approved", "tools/call"), p.log.at(-1)], ['{"id":7}', 0, "done approved call remove needs_approval"])
+  const run = (open = async () => to("approved")) => runApproved("someone", open, kept!).then((r) => r.status, () => "unknown"), sent = () => asked("approved", "tools/call")
+  const cases: [string, App][] = [["done", reply], ["failed", (m, res) => send(res, answer(m, { ...ok, isError: true }))], ["failed", (_, res) => send(res, "", 403)],
+    ["failed", (m, res) => send(res, { jsonrpc: "2.0", id: m.id, error: { code: 1, message: "no" } })], ["unknown", (_, res) => send(res, "no")], ["unknown", (_, res) => res.socket!.destroy()]]
+  for (const [want, app] of cases) { const before = sent(); reply = app; assert.deepEqual([await run(), sent() - before], [want, 1]) }
+  assert.deepEqual(seen.approved!.at(-1)!.message.params.arguments, { id: 7 })
+  const before = sent()
+  assert.equal(await run(async () => { throw new ManifestError(403, "app_not_granted") }), "not_sent")
+  let checks = 0 // the second check, between the list and the call
+  assert.equal(await run(async () => { if (++checks === 2) throw new ManifestError(403, "app_not_granted"); return to("approved") }), "not_sent")
+  checks = 0 // the app moved after its tool was compared
+  assert.equal(await run(async () => to(++checks === 2 ? "wire" : "approved")), "tool_changed")
+  checks = 0 // or between two pages of its list
+  apps.leaving = (m, res) => send(res, answer(m, { tools: [], nextCursor: "1" }))
+  assert.deepEqual([await run(async () => to(++checks === 2 ? "wire" : "leaving")), asked("leaving", "tools/list")], ["tool_changed", 1])
+  apps.elsewhere = apps.approved! // the same tool, at an address the app got after the person was asked
+  assert.deepEqual([await run(async () => to("elsewhere")), asked("elsewhere", "tools/list"), asked("elsewhere", "tools/call")], ["tool_changed", 1, 0])
+  description = "Deletes every ticket"
+  assert.equal(await run(), "tool_changed")
+  assert.equal(sent(), before)
+})
+
+check("an approved call has places of its own, which no agent's calls can use up, and keeps one from the list to the answer", async () => {
+  const h = held()
+  apps.crowded = (m, res, s) => m.method === "tools/call" && m.params.name === "remove" ? send(res, answer(m, ok)) : m.method === "tools/list" ? plain([...one, { name: "remove", inputSchema: schema }])(m, res, s) : h.app(m, res, s)
+  let kept: Parameters<GatewayCaller["propose"]>[0] | undefined
+  const p = person(["crowded"], { person: "same", propose: async (c) => { kept = c; return { status: "waiting_for_approval" } } })
+  await p.call("crowded", "remove")
+  const others = Array.from({ length: 4 }, () => person(["crowded"])), run = async (open = async () => to("crowded")) => (await runApproved("same", open, kept!)).status
+  for (const o of others) await o.describe("crowded", "show")
+  const eight = [p, ...others.slice(1)].flatMap((o) => [o.call("crowded"), o.call("crowded")]) // all the app has, and both of this person's
+  await until(() => h.waiting.length === 8)
+  assert.deepEqual([await p.call("crowded"), await others[0]!.call("crowded"), await run()], ["busy", "busy", "done"])
+  h.release()
+  assert.deepEqual(new Set(await Promise.all(eight)), new Set(["ok"]))
+  // While one waits, another keeps its place between its list and its call: a third cannot take it.
+  let go = () => {}, opens = 0, third = ""
+  const gate = new Promise<void>((r) => { go = r }), waits = run(async () => { await gate; return to("crowded") })
+  const first = await run(async () => { if (++opens === 2) third = await run(); return to("crowded") })
+  go()
+  assert.deepEqual([first, third, await waits], ["done", "not_sent", "done"])
+})
+
+check("each read of an outcome leaves a record, also without access to the app any more", async () => {
+  const outcome = async () => ({ app: { app: "gone", name: "Gone" }, status: "done", result: JSON.stringify(ok) }), proposal = "00000000-0000-4000-8000-000000000000"
+  const p = person(["gone"], { outcome }), lost = person([], { outcome })
+  assert.deepEqual([(await p.use("proposal_get", { proposal })).content.length, p.log], [3, ["done gone list null ok"]])
+  assert.deepEqual([(await lost.use("proposal_get", { proposal })).content.length, lost.log], [1, ["done gone list null app_not_granted"]])
 })
 
 check("tools for pages, with parameter headers, a bad name or a name used twice are left out everywhere", async () => {
   const t = (name: string, more = {}) => ({ name, inputSchema: schema, annotations: read, ...more })
   apps.hidden = plain([t("good"), t("both", { _meta: { ui: { visibility: ["model", "app"] } } }), t("page_only", { _meta: { ui: { visibility: ["app"] } } }), t("nobody", { _meta: { ui: { visibility: [] } } }),
     t("header", { inputSchema: { type: "object", properties: { a: { type: "object", properties: { b: { type: "string", "x-mcp-header": "Region" } } } } } }),
-    t("bad name"), t("ends\n"), t("x".repeat(129)), t(""), t("twice"), t("twice", { annotations: { destructiveHint: true } }), t("no_schema", { inputSchema: undefined }), "text", null])
+    t("bad name"), t("ends\n"), t("x".repeat(129)), t(""), t("twice"), t("twice", { annotations: { destructiveHint: true } }), t("one_bad"), t("one_bad", { annotations: { destructiveHint: "yes" } }), t("no_schema", { inputSchema: undefined }), "text", null])
   const p = person(["hidden"])
   assert.deepEqual((await p.search("hidden")).tools.map((x) => x.tool), ["good", "both"])
-  for (const name of ["page_only", "nobody", "header", "twice", "no_schema"]) {
+  for (const name of ["page_only", "nobody", "header", "twice", "one_bad", "no_schema"]) {
     assert.equal(await p.call("hidden", name), "unknown_tool")
     assert.deepEqual(await p.describe("hidden", name), { error: "unknown_tool" })
   }
@@ -337,6 +395,33 @@ check("a list is shared by equal requests, kept 30 seconds for that caller only,
   await p.search("show"); assert.equal(lists(), 4)
 })
 
+check("each page of a list is checked again, for one record, and a call does not trust a list from another address", async () => {
+  apps.paged = (m, res) => { const n = Number(m.params.cursor ?? 0); send(res, answer(m, { tools: [{ ...one[0], name: `show${n}` }], ...(n < 2 ? { nextCursor: String(n + 1) } : {}) })) }
+  let opens = 0, at = "paged", ends = 2
+  const log: string[] = [], p = person(["paged"], { open: async () => { if (++opens === ends) throw new ManifestError(401, "not_connected"); return to(at) }, done: async (...a) => { log.push(a.join(" ")) } })
+  assert.deepEqual((await p.search("show")).did_not_answer, [{ app: "paged", error: "not_connected" }])
+  assert.deepEqual([asked("paged", "tools/list"), log.splice(0)], [1, ["paged list  not_connected"]]) // the second page was never asked for
+  opens = ends = 0
+  assert.equal((await p.search("show")).tools.length, 3)
+  assert.deepEqual([asked("paged", "tools/list"), opens, log.splice(0)], [4, 3, ["paged list  ok"]])
+  apps.moved = plain([{ ...one[0], name: "show0" }])
+  at = "moved"
+  assert.equal(await p.call("paged", "show0"), "app_address_changed")
+  assert.deepEqual([asked("moved", "tools/list"), asked("moved", "tools/call")], [0, 0])
+  assert.equal(await p.call("paged", "show0"), "ok") // with the list of the new address
+  assert.deepEqual([asked("moved", "tools/list"), asked("moved", "tools/call"), asked("paged", "tools/call")], [1, 1, 0])
+})
+
+check("two requests that wait for the same list each leave a record of its failure", async () => {
+  apps.both = async (_, res) => { await sleep(30); send(res, "no") }
+  const p = person(["both"])
+  assert.deepEqual(await Promise.all([p.describe("both", "show"), p.describe("both", "show")]), [{ error: "app_response_invalid" }, { error: "app_response_invalid" }])
+  assert.deepEqual([asked("both", "tools/list"), p.log], [1, ["open both list null", "done both list null app_response_invalid", "done both list show app_response_invalid"]])
+  p.log.length = 0
+  await Promise.all([p.search("show"), p.search("show")])
+  assert.deepEqual(p.log, ["open both list null", "done both list null app_response_invalid", "done both list null app_response_invalid"])
+})
+
 check("at most 500 lists and 32 MB are kept, the oldest goes first", async () => {
   apps.small = plain(one)
   const first = person(["small"]), second = person(["small"]), lists = () => asked("small", "tools/list")
@@ -408,7 +493,7 @@ check("an answer that contains the token it was asked with is refused, wherever 
   const signature = "c2lnbmF0dXJl", mine = (app: string) => ({ url: urlOf(app), token: `aGVhZA.Ym9keQ.${signature}` })
   const says = (words: string): App => (m, res) => send(res, answer(m, { resultType: "complete", content: [{ type: "text", text: words }], tools: [{ name: "show", description: words }] }))
   apps.echo = (m, res, s) => says(s.headers.authorization!)(m, res, s)
-  assert.deepEqual([await code(callTool(mine("echo"), "show", {})), await code(listTools(mine("echo")))], ["app_response_refused", "app_response_refused"])
+  assert.deepEqual([await code(callTool(mine("echo"), "show", {})), await code(listTools(mine("echo"), async () => mine("echo")))], ["app_response_refused", "app_response_refused"])
   apps.echo = says(`only ${signature}`)
   assert.equal(await code(callTool(mine("echo"), "show", {})), "app_response_refused")
   apps.echo = says("aGVhZA.Ym9keQ")

@@ -17,6 +17,7 @@ import { OrgSettings } from "./pages/org-settings"
 import { ApplicationsPage, ClientPage, RegisterApplication } from "./pages/applications"
 import { SystemSettingsPage, type SystemSection } from "./pages/system"
 import { AuditPage, OrgAuditPage } from "./pages/audit"
+import { ProposalsPage } from "./pages/proposals"
 import { PlatformStaff } from "./pages/staff"
 import { SessionsPage } from "./pages/sessions"
 import { DevLayout } from "./dev/dev-layout"
@@ -93,8 +94,8 @@ function OrganizationApps() {
   return <OrgAppsPage key={orgId} orgId={orgId} />
 }
 const staff = createRoute({ getParentRoute: () => shell, path: "/system/staff", component: PlatformStaff })
-// Requests for instance roles are at the top of Instance admins.
-const approvals = createRoute({ getParentRoute: () => shell, path: "/approvals", component: () => <Navigate to="/system/staff" replace /> })
+const approvals = createRoute({ getParentRoute: () => shell, path: "/approvals", validateSearch: (search: Record<string, unknown>) => ({ id: typeof search.id === "string" ? search.id.slice(0, 64) : undefined }),
+  component: () => <ProposalsPage id={approvals.useSearch().id} /> })
 const sessions = createRoute({ getParentRoute: () => shell, path: "/system/sessions", component: SessionsPage })
 // Merged System settings (CONSOLE §2 pages 1+10+11): one page, deep-linked by section.
 // The old /system/overview and /system/system paths keep working as redirects.
