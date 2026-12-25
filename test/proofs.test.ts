@@ -17243,6 +17243,7 @@ describe("maple wiring: OTLP traces from the shipping runtime reach the collecto
 describe("MCP gateway: an agent reaches the granted apps as its person, and stops with them", () => {
   const host = new URL(ORIGIN).host, MCP_HOST = "mcp.localhost", RES = `https://${MCP_HOST}/mcp`, REDIRECT = "http://127.0.0.1:43111/callback"
   const hex = randomBytes(4).toString("hex"), A = `gwa${hex}`, B = `gwb${hex}`, SECRET = `never-stored-${hex}`, email = `gw-${hex}@noov.test`
+  const other = `gw-other-${hex}@noov.test` // a person of its own: a sign-in by email in another proof takes the shared ones' password away
   const [aView, aEdit, bView] = [`${A}:ticket:view`, `${A}:ticket:edit`, `${B}:report:view`], TEMPLATE = `gw_${hex}`
   let srv: Child, base = "", pin = "", me = "", jar: Jar, steps: Awaited<ReturnType<typeof enrollStepUp>>, client = "", keys: ReturnType<typeof createLocalJWKSet>
   let extra: Record<string, string> = {}, savedCeiling: Record<string, string[]> = {}
@@ -17329,6 +17330,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     }
     for (const p of [aView, aEdit, bView]) await qa(`insert into acl_permission(app,resource,action) values($1,$2,$3)`, [p.split(":")[0], p.slice(0, p.lastIndexOf(":")), p.split(":")[2]])
     me = await cli("user", email, "Gateway Person")
+    await cli("user", other, "Gateway Other")
     const member = randomUUID()
     await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'member',now())`, [member, pin, me])
     await qa(`insert into acl_template(org_id,id,name,permissions,version) values($1,$2,'Gateway',$3,1)`, [pin, TEMPLATE, JSON.stringify([aView, aEdit, bView])])
@@ -17546,7 +17548,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect(await decide(p.proposal, { ...yes, digest: "0".repeat(64) })).toEqual([409, "proposal_changed"])
     expect((await decide(p.proposal, yes, { headers: { authorization: `Bearer ${t.access_token}` } }))[0]).toBe(401)
     expect((await decide(p.proposal, yes, { jar, headers: { origin: "https://evil.test" } }))[0]).toBe(403)
-    expect((await decide(p.proposal, yes, { jar: await signIn(host, "nobody@cendana.test") }))[0]).toBe(404)
+    expect((await decide(p.proposal, yes, { jar: await signIn(host, other) }))[0]).toBe(404)
     expect(deleted()).toEqual([])
     const both = await Promise.all([decide(p.proposal, yes), decide(p.proposal, yes)])
     expect([both.filter((b) => b[0] === 200), deleted().map((s) => JSON.stringify(s.args))]).toEqual([[[200, "done"]], [JSON.stringify(args)]]) // in the order they came
@@ -17766,8 +17768,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect(await rename(1)).toBe("denied_recently") // the no to this one call still counts
 
     // Another person's choice changes nothing here, and a saved choice cannot unlock a tool that always asks.
-    await signIn(host, "nobody@cendana.test")
-    await qa(`insert into mcp_ask(user_id,app,tool,ask) select id,$1,'',true from "user" where email='nobody@cendana.test'`, [A])
+    await qa(`insert into mcp_ask(user_id,app,tool,ask) select id,$1,'',true from "user" where email=$2`, [A, other])
     await qa(`insert into mcp_ask(user_id,app,tool,ask) values($1,$2,'ticket_delete',false),($1,$2,'ticket_unclear',false)`, [me, A])
     expect([await rename(3), await tried(t, "ticket_delete", { n: 30 })]).toEqual(["ran", expect.stringMatching(WAITS)])
 
