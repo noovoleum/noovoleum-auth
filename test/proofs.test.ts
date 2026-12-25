@@ -18178,7 +18178,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
   const sidOf = async (who: Jar) => (await (await req(host, "/api/auth/get-session", { jar: who })).json()).session.id as string
   const own = (path: string, body: object, more: { jar?: Jar; headers?: Record<string, string> } = { jar }) =>
     req(host, `/api/auth${path}`, { method: "POST", ...more, headers: { ...json(0), origin: ORIGIN, ...more.headers }, body: JSON.stringify(body) })
-  const agents = async () => (await (await req(host, "/v1/mcp/connections", { jar })).json()) as { id: string; used: string | null; browser: string | null }[]
+  const agents = async () => (await (await req(host, "/v1/mcp/connections", { jar })).json()) as { id: string; created_at: string; used: string | null; browser: string | null }[]
   const leftover = async () => (await q(`select 1 from "oauthRefreshToken" where "userId"=$1 and "clientId"=$2`, [me, client])).length
   /** Signs in with the emailed link, from a request that is waiting for it when there is one. */
   const byLink = async (who: Jar, oauth_query?: string) => {
@@ -18228,6 +18228,12 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await qa(`update mcp_connection set session_id=approved_in,approved_in=null where user_id=$1`, [me])
     const after = await agentIn(jar)
     expect([await goesOn(before), await goesOn(after), (await agents()).length]).toEqual([ENDED, GOES_ON, 1])
+    // Approved once more in that sign-in, from another browser: Devices shows that one and its time, not the earlier ones.
+    await qa(`update mcp_connection set approved_on='the earlier browser',created_at=now()-interval '1 day' where user_id=$1`, [me])
+    expect((await agents()).map((a) => a.browser)).toEqual(["the earlier browser"])
+    Object.assign(after, await agentIn(jar))
+    const [shown, ...others] = await agents()
+    expect([shown!.browser?.includes("Bun"), Date.now() - Date.parse(shown!.created_at) < 60_000, others.length]).toEqual([true, true, 0])
     // A spent refresh token ends its own connection only.
     const beside = await agentIn(spare[0]!), spent = beside.refresh_token
     expect(await goesOn(beside)).toEqual(GOES_ON)
