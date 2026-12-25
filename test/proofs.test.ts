@@ -1,9 +1,9 @@
 // Contract §15 spike proofs P1..P7 against a real server + Postgres. Run: `bun run proofs`.
 // Starts PROOFS_PG_IMAGE (default postgres:18) on a unique port and the built server; removes both afterwards.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test"
-import { createHash, createHmac, generateKeyPairSync, randomBytes, randomUUID, sign as signDer } from "node:crypto"
+import { createHash, createHmac, generateKeyPairSync, privateDecrypt, randomBytes, randomUUID, sign as signDer } from "node:crypto"
 import { PNG } from "pngjs"
-import { connect, createServer } from "node:net"
+import { connect, connect as connectTcp, createServer } from "node:net"
 import { createLocalJWKSet, decodeJwt, decodeProtectedHeader, importJWK, jwtVerify, SignJWT } from "jose"
 import pg from "pg"
 import { tmpdir } from "node:os"
@@ -7331,6 +7331,7 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
 
   beforeAll(async () => {
     const pin = await ORG("noovoleum"), agr = await ORG("cendana")
+    await ensureUsableOwner(pin)
     await qa(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=$2`, [pin, ids["owner@noov.test"]])
     await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
     admin = await signIn(host, "owner@noov.test")
@@ -11776,6 +11777,7 @@ describe("app audience edit", () => {
 
     let su: Awaited<ReturnType<typeof enrollStepUp>> | undefined
     try {
+      await ensureUsableOwner(pin)
       await qa(`update member set role='platform_owner' where id=$1`, [ownerMember!.id])
       await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
 
@@ -12379,6 +12381,7 @@ describe("f7 one row per write: every audited write yields exactly one audit-cla
     pin = await ORG("noovoleum")
     ownerMember = (await q(`select m.id, m.role from member m where m."organizationId"=$1 and m."userId"=$2`, [pin, ids["owner@noov.test"]]))[0]
     savedCeiling = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    await ensureUsableOwner(pin) // an earlier describe may have left none
     if (ownerMember) await qa(`update member set role='platform_owner' where id=$1`, [ownerMember.id])
     await cli("ceiling", "noovoleum", JSON.stringify({ "auth:org": ["read", "manage"], "auth:user": ["read", "manage"], "auth:session": ["read", "revoke"] }))
     operator = await signIn(host(), "owner@noov.test")
@@ -16377,6 +16380,438 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
       await cli("ceiling", "noovoleum", JSON.stringify(savedCeiling))
     }
   }, 120_000)
+})
+
+// ---- MCP: Auth's admin actions for a client that acts as the person (contract/designs/auth-mcp.md) ---------------------
+describe("MCP admin tools act as the person who confirmed the client, and stop with them", () => {
+  const host = new URL(ORIGIN).host, MCP_HOST = "mcp.localhost", RES = `https://${MCP_HOST}/mcp`, REDIRECT = "http://127.0.0.1:43110/callback", REDIRECT_2 = "http://127.0.0.1:43110/other"
+  const ALL = ["auth:app:read", "auth:app:manage", "auth:org:read", "auth:org:manage", "auth:org.ceiling:manage"]
+  const extra = { MCP_RESOURCE: RES, COOKIE_DOMAIN: "", TRUSTED_ORIGINS: ORIGIN, ALLOWED_HOSTS: host, DB_POOL_MAX: "4" }
+  const hex = randomBytes(4).toString("hex")
+  let srv: Child, base = "", pin = "", me = "", jar: Jar, second: Jar, steps: Awaited<ReturnType<typeof enrollStepUp>>, client = "", ceilingBefore: { resource: string; action: string }[] = []
+  const at = <T,>(f: () => Promise<T>) => { reqBase = base; return f().finally(() => { reqBase = BASE }) }
+  const bootServer = async (more: Record<string, string>) => {
+    const port = await freePort()
+    return { url: `http://127.0.0.1:${port}`, child: spawnServer([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { ...env, ...extra, ...more, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port) }) }
+  }
+  type Offer = { verifier: string; query: string; url: URL }
+  /** The direct request, up to the approval page (or wherever it went instead). */
+  const offer = async (over: Record<string, string> = {}, who: Jar = jar): Promise<Offer> => {
+    const { verifier, challenge } = pkce()
+    const qs = new URLSearchParams({ response_type: "code", client_id: client, redirect_uri: REDIRECT, scope: "mcp offline_access", state: "s", code_challenge: challenge, code_challenge_method: "S256", resource: RES, ...over })
+    const r = await req(host, `/api/auth/oauth2/authorize?${qs}`, { jar: who, headers: { accept: "application/json" } })
+    const url = new URL(r.headers.get("location") ?? (await r.json()).url, ORIGIN)
+    return { verifier, url, query: url.search.slice(1) }
+  }
+  const confirm = async (o: Offer, proof: unknown, who: Jar = jar, user = me) => req(host, "/v1/mcp/connections", { method: "POST", jar: who,
+    headers: { ...json(0), origin: ORIGIN, "x-noov-consent-user": user }, body: JSON.stringify({ oauth_query: o.query, permissions: ALL, ...(proof as object) }) })
+  const allow = async (o: Offer, who: Jar = jar, body: Record<string, unknown> = {}) => {
+    const r = await req(host, "/api/auth/oauth2/consent", { method: "POST", jar: who, headers: { ...json(0), origin: ORIGIN, accept: "application/json" }, body: JSON.stringify({ accept: true, oauth_query: o.query, ...body }) })
+    return new URL((await r.json()).url, ORIGIN)
+  }
+  const post = async (body: Record<string, string>) => {
+    const r = await req(host, "/api/auth/oauth2/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: client, resource: RES, ...body }) })
+    return { status: r.status, body: await r.json() as Record<string, any> }
+  }
+  const exchange = (o: Offer, code: string) => post({ grant_type: "authorization_code", code, redirect_uri: REDIRECT, code_verifier: o.verifier })
+  const connect = async (permissions = ALL, who: Jar = jar) => {
+    const o = await offer({}, who)
+    expect(o.url.pathname).toBe("/consent")
+    const c = await confirm(o, { permissions, ...await steps.next() }, who)
+    expect([c.status, await c.text()]).toEqual([200, JSON.stringify({ ok: true })])
+    const back = await allow(o, who), t = await exchange(o, back.searchParams.get("code")!)
+    expect([back.origin, t.status]).toEqual(["http://127.0.0.1:43110", 200])
+    return t.body as { access_token: string; refresh_token: string }
+  }
+  const META = { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}, "io.modelcontextprotocol/clientInfo": { name: "proof", version: "1" } }
+  const raw = (token: string | undefined, message: any, headers: Record<string, string> = {}, h = MCP_HOST) => req(h, "/mcp", { method: "POST",
+    headers: { ...json(0), accept: "application/json, text/event-stream", "mcp-protocol-version": "2026-07-28", ...(message.method && { "mcp-method": message.method }), ...(message.params?.name && { "mcp-name": message.params.name }),
+      ...(token && { authorization: `Bearer ${token}` }), ...headers }, body: JSON.stringify(message.method ? { ...message, params: { ...message.params, _meta: META } } : message) })
+  /** Effect may answer as JSON or as one server-sent event; clients must take both. */
+  const answer = async (r: Response) => { const t = await r.text(); return JSON.parse(r.headers.get("content-type")?.includes("event-stream") ? t.trim().split("\n").findLast((l) => l.startsWith("data:"))!.slice(5) : t) }
+  const tool = async (token: string, name: string, args: unknown = {}) => {
+    const r = await raw(token, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })
+    const b = await answer(r)
+    return { status: r.status, error: !!b.result?.isError, value: b.result ? JSON.parse(b.result.content[0].text) : b }
+  }
+  const alive = async (token: string) => (await raw(token, { jsonrpc: "2.0", id: 1, method: "server/discover" })).status
+  const noCode = async () => Number((await q(`select count(*)::int n from verification where value like '%"authorization_code"%' and value like $1`, [`%${client}%`]))[0].n)
+  const fresh = () => q(`delete from verification where identifier like 'noov:mcp:%' or identifier like 'noov:step-up-attempt:%'`)
+  /** Until this many queries on `table` wait for a lock. */
+  const waitingFor = async (table: string, n: number) => {
+    const count = async () => (await q<{ n: number }>(`select count(*)::int n from pg_stat_activity where wait_event_type='Lock' and query like $1`, [`%${table}%`]))[0]!.n
+    for (let i = 0; i < 1500 && await count() < n; i++) await Bun.sleep(20)
+    expect([table, await count() >= n]).toEqual([table, true])
+  }
+  /** A path as it is on the wire; fetch would clean it up first. */
+  const wire = (h: string, path: string) => new Promise<number>((done, fail) => {
+    const s = connectTcp(Number(new URL(base).port), "127.0.0.1", () => s.write(`POST ${path} HTTP/1.1\r\nHost: ${h}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`))
+    s.once("data", (d) => { done(Number(String(d).split(" ")[1])); s.destroy() }); s.once("error", fail)
+  })
+  const forged = () => `${Buffer.from(JSON.stringify({ alg: "ES256", typ: "at+jwt", kid: randomBytes(6).toString("hex") })).toString("base64url")}.e30.AA`
+  const setCeilingRows = (rows: { resource: string; action: string }[]) => cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(rows, (r) => r.resource)).map(([k, v]) => [k, v!.map((r) => r.action)]))))
+
+  beforeAll(async () => {
+    pin = await ORG("noovoleum")
+    ceilingBefore = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    await ensureUsableOwner(pin)
+    await setCeilingRows([...["app:read", "app:manage", "org:read", "org:manage", "org.ceiling:manage", "audit:read"].map((p) => ({ resource: `auth:${p.split(":")[0]}`, action: p.split(":")[1]! })), { resource: "nexus:box", action: "read" }])
+    me = await cli("user", `mcp-${hex}@noov.test`, "Mcp Admin")
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), pin, me])
+    await sh([NODE, "dist/server/server/cli.js", "migrate"], extra)
+    client = JSON.parse(await sh([NODE, "dist/server/server/cli.js", "mcp-client", "create", "Hermes", "--redirect", REDIRECT, "--redirect", REDIRECT_2, "--admin"], extra)).client_id
+    const s = await bootServer({}); srv = s.child; base = s.url
+    await waitHealthy(base, "mcp server", srv)
+    await at(async () => { second = await signIn(host, `mcp-${hex}@noov.test`); jar = await signIn(host, `mcp-${hex}@noov.test`); steps = await enrollStepUp(host, jar, me) })
+  }, 120_000)
+  afterAll(async () => { await stopServer(srv); await steps?.cleanup(); await setCeilingRows(ceilingBefore) })
+
+  test("off without its address, and refuses to start with one that mixes with sign-in", async () => {
+    expect((await req(MCP_HOST, "/mcp", { method: "POST", headers: json(0), body: "{}" })).status).toBe(404) // the main proofs server has no MCP_RESOURCE
+    expect((await req(MCP_HOST, "/.well-known/oauth-protected-resource/mcp")).status).toBe(404)
+    for (const more of <Record<string, string>[]>[{ MCP_RESOURCE: `${ORIGIN}/mcp` }, { MCP_RESOURCE: "https://mcp.localhost/other" }, { MCP_RESOURCE: `${RES}#a` }, { MCP_RESOURCE: `${RES}?a` }, { COOKIE_DOMAIN: "localhost" }, { TRUSTED_ORIGINS: `${ORIGIN},https://MCP.localhost.` }, { ALLOWED_HOSTS: `${host},mcp.localhost:8443` }]) {
+      const { child } = await bootServer(more)
+      expect([JSON.stringify(more), await Promise.race([child.exited.then((c) => c !== 0), Bun.sleep(30_000).then(() => "still running")])]).toEqual([JSON.stringify(more), true])
+      await stopServer(child)
+    }
+    await qa(`insert into acl_app(app,audience) values($1,'https://mcp.localhost/app')`, [`boot${hex}`])
+    try {
+      const { child } = await bootServer({})
+      expect(await Promise.race([child.exited.then((c) => c !== 0), Bun.sleep(30_000).then(() => "still running")])).toBe(true)
+      await stopServer(child)
+    } finally { await qa(`delete from acl_app where app=$1`, [`boot${hex}`]) }
+  }, 120_000)
+
+  test("each host answers only its own routes, however the host is written", () => at(async () => {
+    for (const h of [MCP_HOST, "MCP.localhost", "mcp.localhost:443", "mcp.localhost."]) {
+      for (const p of ["/", "/sign-in", "/v1/meta", "/api/auth/get-session", "/healthz", "/mcp/", "/%6dcp"]) expect([h, p, (await req(h, p)).status]).toEqual([h, p, 404])
+      expect((await req(h, "/mcp")).status).toBe(405)
+      const meta = await req(h, "/.well-known/oauth-protected-resource/mcp")
+      expect([meta.status, await meta.json()]).toEqual([200, expect.objectContaining({ resource: RES, authorization_servers: [ISSUER], scopes_supported: ["mcp", "offline_access"] })])
+    }
+    for (const p of ["/mcp", "/.well-known/oauth-protected-resource/mcp"]) expect((await req(host, p, { method: p === "/mcp" ? "POST" : "GET" })).status).toBe(404)
+    // The router ignores case and a trailing slash, and stops at `;`; none of that opens the other host.
+    for (const p of ["/.well-known/oauth-protected-resource/mcp/", "/.well-known/oauth-protected-resource/MCP"]) expect([p, (await req(host, p)).status]).toEqual([p, 404])
+    expect([await wire(host, "/v1/decisions"), await wire(MCP_HOST, "//v1/decisions;/../../mcp"), await wire(MCP_HOST, "/mcp")]).toEqual([401, 404, 401])
+    const bare = await raw(undefined, { jsonrpc: "2.0", id: 1, method: "server/discover" }, { cookie: cookie(jar) })
+    expect([bare.status, bare.headers.get("www-authenticate")]).toEqual([401, expect.stringContaining(`resource_metadata="https://${MCP_HOST}/.well-known/oauth-protected-resource/mcp"`)])
+  }))
+
+  test("no code without a confirmation for this exact request", () => at(async () => {
+    const refusedBy = async (o: Offer, body = {}, who = jar) => { const u = await allow(o, who, body); return [u.searchParams.get("error"), u.searchParams.get("code"), await noCode()] }
+    expect(await refusedBy(await offer())).toEqual(["access_denied", null, 0]) // Allow alone
+    expect(await refusedBy(await offer())).toEqual(["access_denied", null, 0]) // the consent that Allow stored gives nothing
+    const again = await offer()
+    expect(again.url.pathname).toBe("/consent") // a remembered consent never skips the page
+    expect((await offer({ prompt: "none" })).url.searchParams.get("error")).toBe("consent_required")
+    for (const proof of [{}, { method: "totp", code: wrongTotp(steps.secret) }, { method: "password", code: PW }]) expect((await confirm(again, proof)).status).toBe(403)
+    expect((await confirm(again, await steps.peek(), jar, "someone-else")).status).toBe(409)
+    expect((await confirm({ ...again, query: again.query.replace("state=s", "state=t") }, await steps.peek())).status).toBe(400)
+    expect(await refusedBy(again)).toEqual(["access_denied", null, 0])
+    await fresh()
+    // A confirmation belongs to one PKCE challenge: another request cannot use it, and it works once.
+    const a = await offer(), b = await offer()
+    expect((await confirm(a, await steps.next())).status).toBe(200)
+    expect(await refusedBy(b)).toEqual(["access_denied", null, 0])
+    expect(await refusedBy(a, { scope: "mcp" })).toEqual(["invalid_scope", null, 0]) // narrowed: no refresh token to watch
+    await qa(`update verification set "expiresAt"=now()-interval '1 second' where identifier like 'noov:mcp-confirm:%'`)
+    expect(await refusedBy(a)).toEqual(["access_denied", null, 0]) // expired
+    // It belongs to one session: another person cannot confirm for this one, and this person's other session cannot use it.
+    const email = `mcp-else-${hex}@noov.test`
+    const else_ = await cli("user", email, "Someone Else")
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), pin, else_])
+    expect((await confirm(a, await steps.peek(), await signIn(host, email))).status).toBe(409)
+    // Every other way back into authorize ends at the page, without a code: a form post, signing in on the way, and continue.
+    const form = await req(host, "/api/auth/oauth2/authorize", { method: "POST", jar, headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json", origin: ORIGIN },
+      body: new URLSearchParams({ response_type: "code", client_id: client, redirect_uri: REDIRECT, scope: "mcp offline_access", state: "s", code_challenge: pkce().challenge, code_challenge_method: "S256", resource: RES }) })
+    const posted = new URL(form.headers.get("location") ?? (await form.json() as any).url, ORIGIN)
+    const signedOut = await offer({}, {})
+    expect([posted.pathname, signedOut.url.pathname]).toEqual(["/consent", "/sign-in"])
+    const go = async (path: string, body: object, who: Jar) => new URL((await (await req(host, path, { method: "POST", jar: who, headers: { ...json(0), origin: ORIGIN, accept: "application/json" }, body: JSON.stringify(body) })).json() as any).url, ORIGIN)
+    expect((await go("/api/auth/sign-in/email", { email, password: PW, oauth_query: signedOut.query }, {})).pathname).toBe("/consent")
+    expect((await go("/api/auth/oauth2/continue", { postLogin: true, oauth_query: (await offer()).query }, jar)).searchParams.get("code")).toBeNull()
+    expect(await noCode()).toBe(0)
+    const c = await offer()
+    expect((await confirm(c, await steps.next())).status).toBe(200)
+    expect(await refusedBy(c, {}, second)).toEqual(["access_denied", null, 0])
+    const moved = await offer({ redirect_uri: REDIRECT_2, code_challenge: new URLSearchParams(c.query).get("code_challenge")! })
+    expect([moved.url.pathname, await refusedBy(moved)]).toEqual(["/consent", ["access_denied", null, 0]]) // the same request to another address
+    expect((await allow(c)).searchParams.get("code")).toBeTruthy() // exactly what was confirmed works, once
+    expect((await allow(c)).searchParams.get("error")).toBe("access_denied")
+  }), 200_000)
+
+  test("a code written past the check cannot be exchanged", () => at(async () => {
+    await fresh()
+    const o = await offer(), code = randomBytes(24).toString("hex")
+    const session = (await q<{ id: string }>(`select id from session where "userId"=$1 order by "createdAt" desc limit 1`, [me]))[0]!.id
+    const query = Object.fromEntries(new URLSearchParams(o.query))
+    await qa(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,$3,now()+interval '5 minutes',now(),now())`, [randomUUID(), createHash("sha256").update(code).digest("base64url"),
+      JSON.stringify({ type: "authorization_code", query, userId: me, sessionId: session, authTime: Date.now(), resource: [RES] })])
+    expect(await exchange(o, code)).toEqual({ status: 400, body: expect.objectContaining({ error: "invalid_grant", error_description: "not_confirmed" }) })
+  }))
+
+  test("the tools do what the console does, under the person's name, and never return a secret", () => at(async () => {
+    await fresh()
+    const t = await connect(), claims = decodeJwt(t.access_token)
+    expect([claims.aud, claims.orgs, "email" in claims, "name" in claims]).toEqual([[RES], [], false, false])
+    const found = await answer(await raw(t.access_token, { jsonrpc: "2.0", id: 1, method: "server/discover" }))
+    expect([found.result.supportedVersions, !!found.result.capabilities.tools]).toEqual([["2026-07-28"], true])
+    expect((await raw(t.access_token, { jsonrpc: "2.0", id: 1, method: "initialize" }, { "mcp-protocol-version": "2025-11-25" })).status).toBe(400) // sessionless only
+    expect((await raw(t.access_token, [{ jsonrpc: "2.0", id: 2, method: "server/discover" }])).status).toBe(400)
+    expect((await raw(t.access_token, { jsonrpc: "2.0", id: 2, method: "server/discover" }, { origin: ORIGIN })).status).toBe(403)
+    expect((await raw(t.access_token, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "app_register", arguments: {} } }, { "mcp-name": "apps_list" })).status).toBe(400) // the label cannot lie
+    expect((await raw(t.access_token, { jsonrpc: "2.0", id: 2, method: "server/discover", params: { pad: "x".repeat(65 * 1024) } })).status).toBe(413)
+    const names = (await answer(await raw(t.access_token, { jsonrpc: "2.0", id: 3, method: "tools/list" }))).result.tools.map((x: any) => x.name)
+    expect(names).toEqual(["apps_list", "app_get", "app_register", "org_get", "allowed_permissions_get", "allowed_permissions_change", "app_roles_list", "app_role_save", "member_add", "member_app_roles_change"])
+
+    // The token opens nothing else.
+    const elsewhere = (p: string) => req(host, p, { headers: { authorization: `Bearer ${t.access_token}` } })
+    for (const p of ["/v1/me/orgs", `/v1/orgs/${pin}`]) expect([p, (await elsewhere(p)).status]).toEqual([p, 401])
+    expect((await req(host, "/v1/decisions", { method: "POST", headers: { ...json(0), authorization: `Bearer ${t.access_token}` }, body: "{}" })).status).toBe(401)
+    const info = await elsewhere("/api/auth/oauth2/userinfo") // the provider knows the token, but it was never given `openid`
+    expect([info.status, await info.json()]).toEqual([400, { error: "invalid_scope", error_description: "Missing required scope" }])
+
+    const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 3072, publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" } })
+    const small = generateKeyPairSync("rsa", { modulusLength: 2048, publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" } }).publicKey
+    const app = `mcp${hex}`, body = { app, audience: `https://${app}.test`, redirects: [`https://${app}.test/cb`] }
+    for (const secret_key of [privateKey, small, "x"]) expect(await tool(t.access_token, "app_register", { ...body, secret_key })).toEqual({ status: 200, error: true, value: { error: "invalid_secret_key" } })
+    expect((await tool(t.access_token, "app_register", { ...body, audience: "https://MCP.localhost/x", secret_key: publicKey })).value).toEqual({ error: "invalid_audience" })
+    expect(await q(`select 1 from acl_app where app=$1`, [app])).toEqual([])
+    const made = await tool(t.access_token, "app_register", { ...body, secret_key: publicKey })
+    expect(Object.keys(made.value).sort()).toEqual(["app", "audience", "client_id", "client_secret_encrypted"])
+    const secret = privateDecrypt({ key: privateKey, oaepHash: "sha256" }, Buffer.from(made.value.client_secret_encrypted, "base64")).toString()
+    const { tail } = serverTail.get(srv)!
+    expect((tail.out + tail.err).includes(secret)).toBe(false)
+    const appToken = await token({ id: made.value.client_id, secret }, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` }, host)
+    expect([appToken.status, await alive(appToken.body.access_token)]).toEqual([200, 401]) // the secret works, and an app's token opens nothing here
+    const move = await req(host, `/v1/engine/apps/${app}`, { method: "PATCH", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ audience: "https://MCP.localhost./x", ...await steps.peek() }) })
+    expect([move.status, (await move.json() as any).code]).toEqual([400, "invalid_audience"])
+    expect((await q(`select 1 from acl_audit where detail::text like '%'||$1||'%' union all select 1 from event_outbox where data::text like '%'||$1||'%'`, [secret])).length).toBe(0)
+    expect((await tool(t.access_token, "app_get", { app })).value.client_id).toBe(made.value.client_id)
+    expect((await tool(t.access_token, "app_get", { app: "nosuchapp" })).value).toEqual({ error: "not_found" })
+
+    // Allowed permissions: exact app permissions only, and everything not named stays.
+    for (const add of [["auth:app:manage"], ["platform:x:y"], ["sso:connection:manage"], ["*:*"], ["nexus:*"]]) expect((await tool(t.access_token, "allowed_permissions_change", { add })).value).toEqual({ error: "invalid_permission" })
+    expect((await tool(t.access_token, "allowed_permissions_change", { remove: ["auth:app:manage"] })).value).toEqual({ error: "invalid_permission" })
+    const before = (await tool(t.access_token, "allowed_permissions_get")).value.permissions as string[]
+    expect((await tool(t.access_token, "allowed_permissions_change", { add: ["nexus:box:command"] })).value.changed).toBe(true)
+    expect((await tool(t.access_token, "allowed_permissions_get")).value.permissions).toEqual([...before, "nexus:box:command"].sort())
+
+    // An app role, given to a new member; the console refuses the same things for the same reasons.
+    const role = `mcp-${hex}`
+    expect((await tool(t.access_token, "app_role_save", { role, name: "Box", permissions: ["nexus:box:read"], version: 1 })).value).toEqual({ id: role, version: 1 })
+    expect((await tool(t.access_token, "app_role_save", { role: "bad", name: "Bad", permissions: ["auth:app:manage"], version: 1 })).value).toEqual({ error: "invalid_template" })
+    const console_ = await req(host, `/v1/engine/orgs/${pin}/templates/bad`, { method: "PUT", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ name: "Bad", permissions: ["auth:app:manage"], version: 1 }) })
+    expect([console_.status, (await console_.json() as any).code]).toEqual([400, "invalid_template"])
+    const email = `mcp-new-${hex}@noov.test`, newbie = await cli("user", email, "New Person")
+    const member = (await tool(t.access_token, "member_add", { email })).value.id as string
+    expect(await q(`select role from member where id=$1`, [member])).toEqual([{ role: "member" }])
+    expect((await tool(t.access_token, "member_add", { email, role: "platform_owner" })).value.error).toBe("invalid_arguments")
+    expect((await tool(t.access_token, "member_app_roles_change", { member, add: ["platform_owner"] })).value).toEqual({ error: "invalid_role" })
+    expect((await tool(t.access_token, "member_app_roles_change", { member, add: [role] })).value).toEqual({ ok: true })
+    expect(await q(`select role from member where id=$1`, [member])).toEqual([{ role: "member" }])
+    expect((await tool(t.access_token, "app_delete")).value.error.code).toBe(-32602)
+
+    // Every change and refusal names the person, the client and the tool.
+    const rows = await q<{ what: string; actor: string; tool: string; client: string; name: string }>(`select what,actor,detail->>'mcpTool' tool,detail->>'mcpClient' client,detail->>'mcpClientName' name from acl_audit where detail ? 'mcpTool' and actor=$1 order by id`, [`user:${me}`])
+    const by = (what: string) => rows.filter((r) => r.what === what).map((r) => r.tool)
+    expect([by("app.created"), by("ceiling"), by("role.create"), by("member.add"), by("member.app_roles")]).toEqual([["app_register"], ["allowed_permissions_change"], ["app_role_save"], ["member_add"], ["member_app_roles_change"]])
+    expect(by("mcp.refused")).toContain("unknown_tool")
+    expect(rows.filter((r) => r.what !== "mcp.refused" || r.name !== null).every((r) => r.client === client && r.name === "Hermes")).toBe(true)
+    expect((await q(`select 1 from acl_audit where what='member.add' and detail->>'userId'=$1`, [newbie])).length).toBe(1)
+  }), 120_000)
+
+  test("a connection can do only what it was granted, and its person can end it", () => at(async () => {
+    await fresh()
+    // Refused before the code is spent: nothing, twice the same, more than the page offers, and what the person does not hold.
+    const o = await offer(), context = await (await req(host, `/v1/consent-context?${o.query}`, { jar })).json() as any
+    const offered = context.grants.flatMap((g: any) => g.resources.flatMap((r: any) => r.actions.map((a: any) => a.permission)))
+    expect([context.kind, offered.sort()]).toEqual(["admin", [...ALL].sort()])
+    for (const permissions of [undefined, [], ["auth:app:read", "auth:app:read"], ["auth:user:read"], ["auth:app:read", "nexus:box:read"], ["*"], "auth:app:read"]) {
+      const r = await confirm(o, { permissions, ...await steps.peek() })
+      expect([permissions, r.status, (await r.json() as any).code]).toEqual([permissions, 400, "invalid_permissions"])
+    }
+    const t = await connect(["auth:app:read"])
+    expect((await answer(await raw(t.access_token, { jsonrpc: "2.0", id: 1, method: "tools/list" }))).result.tools.map((x: any) => x.name)).toEqual(["apps_list", "app_get"])
+    expect((await tool(t.access_token, "apps_list")).error).toBe(false)
+    expect((await tool(t.access_token, "app_role_save", { role: `no-${hex}`, name: "No", permissions: [], version: 1 })).value).toEqual({ error: "forbidden" })
+    expect((await tool(t.access_token, "org_get")).value).toEqual({ error: "forbidden" })
+    expect(await q(`select 1 from acl_template where id=$1`, [`no-${hex}`])).toEqual([])
+    expect((await q(`select detail->'permissions' p from acl_audit where what='mcp.connected' and actor=$1 order by id desc limit 1`, [`user:${me}`]))[0].p).toEqual({ "auth:app": ["read"] })
+
+    // A granted permission the person loses is gone, although the connection stays.
+    await fresh()
+    const both = await connect(["auth:app:read", "auth:org.ceiling:manage"])
+    const limit = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    await setCeilingRows(limit.filter((r: any) => r.resource !== "auth:org.ceiling"))
+    try {
+      const left = await answer(await raw(both.access_token, { jsonrpc: "2.0", id: 1, method: "tools/list" }))
+      expect(left.result.tools.map((x: any) => x.name)).toEqual(["apps_list", "app_get"])
+      expect((await tool(both.access_token, "allowed_permissions_change", { add: ["nexus:box:read"] })).value).toEqual({ error: "forbidden" })
+    } finally { await setCeilingRows(limit) }
+    const mine = async (who = jar) => { const r = await req(host, "/v1/mcp/connections", { jar: who }); return [r.status, r.status === 200 ? await r.json() : null] as [number, any] }
+    const [status, list] = await mine()
+    expect([status, list.length, list[0].name, list[0].grants[0].resources.map((r: any) => r.actions.map((a: any) => a.permission))]).toEqual([200, 1, "Hermes", [["auth:app:read"], ["auth:org.ceiling:manage"]]])
+
+    // Only its own person ends it, from the console, and then nothing of it works.
+    const end = (who: Jar, origin = ORIGIN) => req(host, `/v1/mcp/connections/${list[0].id}`, { method: "DELETE", jar: who, headers: { origin } }).then((r) => r.status)
+    const other = `mcp-other-${hex}@noov.test`
+    await cli("user", other, "Other")
+    const stranger = await signIn(host, other)
+    expect([await end(stranger), (await mine(stranger))[1], await end(jar, "https://evil.test"), await alive(both.access_token)]).toEqual([404, [], 403, 200])
+    expect([await end(jar), await alive(both.access_token), await end(jar)]).toEqual([200, 401, 404])
+    expect((await post({ grant_type: "refresh_token", refresh_token: both.refresh_token })).status).toBe(400)
+    expect(await q(`select detail->>'mcpClient' client,detail->>'mcpClientName' name from acl_audit where what='mcp.disconnected' and actor=$1`, [`user:${me}`])).toEqual([{ client, name: "Hermes" }])
+  }), 200_000)
+
+  test("an organization that allows everything is left alone", () => at(async () => {
+    await fresh()
+    const t = await connect(), rows = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
+    try {
+      expect((await tool(t.access_token, "allowed_permissions_change", { add: ["nexus:box:command"] })).value).toEqual(expect.objectContaining({ changed: false, everything: true }))
+      expect(await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])).toEqual([{ resource: "*", action: "*" }])
+    } finally { await setCeilingRows(rows) }
+  }), 90_000)
+
+  test("one person's burst waits in a queue with an end, and gets 60 calls a minute", () => at(async () => {
+    await fresh()
+    const t = await connect(), call = () => raw(t.access_token, { jsonrpc: "2.0", id: 1, method: "server/discover" }).then((r) => [r.status, r.headers.get("retry-after")] as const)
+    const c = await db.connect()
+    let done = 0, burst: ReturnType<typeof call>[] = []
+    try {
+      await c.query("begin"); await c.query(`select revision from acl_revision where one for update`)
+      burst = Array.from({ length: 40 }, () => call().then((r) => { done++; return r }))
+      for (let i = 0; i < 600 && done < 6; i++) await Bun.sleep(50)
+      expect(done).toBe(6) // two at work and 32 waiting; the rest hear so at once
+      await c.query("commit")
+      const all = await Promise.all(burst)
+      expect([all.filter(([s]) => s === 200).length, all.filter(([s, after]) => s === 503 && after === "1").length]).toEqual([34, 6])
+    } finally { await c.query("rollback").catch(() => {}); c.release(); await Promise.allSettled(burst) } // none may count against the next test
+    for (let i = 0; i < 26; i++) expect((await call())[0]).toBe(200)
+    expect(await call()).toEqual([429, "60"])
+    await fresh()
+  }), 120_000)
+
+  test("every way of ending it stops a token that has not expired", () => at(async () => {
+    await fresh()
+    let t = await connect()
+    const cut = async (what: string, down: () => Promise<unknown>, up: () => Promise<unknown>) => {
+      expect([what, await alive(t.access_token)]).toEqual([what, 200])
+      await down()
+      expect([what, await alive(t.access_token), (await tool(t.access_token, "apps_list")).status]).toEqual([what, 401, 401])
+      await up()
+    }
+    const roleIs = (role: string) => qa(`update member set role=$3 where "organizationId"=$1 and "userId"=$2`, [pin, me, role])
+    await cut("role", () => roleIs("platform_auditor"), () => roleIs("platform_admin"))
+    await cut("suspended", () => qa(`update "user" set banned=true where id=$1`, [me]), () => qa(`update "user" set banned=false where id=$1`, [me]))
+    await cut("client", () => qa(`update "oauthClient" set disabled=true where "clientId"=$1`, [client]), () => qa(`update "oauthClient" set disabled=false where "clientId"=$1`, [client]))
+    await cut("kind", () => qa(`update "oauthClient" set metadata='{"noovMcpClient":"app"}' where "clientId"=$1`, [client]), () => qa(`update "oauthClient" set metadata='{"noovMcpClient":"admin"}' where "clientId"=$1`, [client]))
+    await cut("resource", () => qa(`update "oauthResource" set disabled=true where identifier=$1`, [RES]), () => qa(`update "oauthResource" set disabled=false where identifier=$1`, [RES]))
+    await cut("link", () => qa(`update "oauthClientResource" set "resourceId"=$2 where "clientId"=$1`, [client, AUD]), () => qa(`update "oauthClientResource" set "resourceId"=$2 where "clientId"=$1`, [client, RES]))
+    await cut("session expiry", () => qa(`update session set "expiresAt"=now()-interval '1 second' where "userId"=$1`, [me]), () => qa(`update session set "expiresAt"=now()+interval '1 day' where "userId"=$1`, [me]))
+
+    // A role lost after the call was let in, while its write waits for the lock, stops the write. PostgreSQL serves the lock
+    // in order: the check in front of the call, then `taker`, then the write.
+    const holder = await db.connect(), taker = await db.connect(), lock = `select revision from acl_revision where one for update`
+    try {
+      await holder.query("begin"); await holder.query(lock)
+      const call = tool(t.access_token, "app_role_save", { role: `late-${hex}`, name: "Late", permissions: [], version: 1 })
+      await waitingFor("acl_revision", 1)
+      await taker.query("begin"); await taker.query(`select set_config('noov.actor','test',true),set_config('noov.op','test',true)`)
+      const taken = taker.query(lock)
+      await waitingFor("acl_revision", 2)
+      await holder.query("commit"); await taken
+      await waitingFor("acl_revision", 1) // the write, so the check in front has passed
+      await taker.query(`update member set role='platform_auditor' where "organizationId"=$1 and "userId"=$2`, [pin, me])
+      await taker.query("commit")
+      expect((await call).status).toBe(401)
+      expect(await q(`select 1 from acl_template where id=$1`, [`late-${hex}`])).toEqual([])
+    } finally { for (const c of [holder, taker]) { await c.query("rollback").catch(() => {}); c.release() } await roleIs("platform_admin") }
+
+    // So does the token running out during that wait. A server with short-lived tokens issues it.
+    const brief = await bootServer({ ACCESS_TOKEN_TTL: "15" })
+    try {
+      await waitHealthy(brief.url, "short token server", brief.child)
+      reqBase = brief.url
+      t = (await post({ grant_type: "refresh_token", refresh_token: t.refresh_token })).body as typeof t
+    } finally { reqBase = base; await stopServer(brief.child) }
+    const wait = await db.connect()
+    try {
+      await wait.query("begin"); await wait.query(lock)
+      const call = tool(t.access_token, "apps_list")
+      await waitingFor("acl_revision", 1) // so the token was still good when it was read
+      await Bun.sleep(JSON.parse(Buffer.from(t.access_token.split(".")[1]!, "base64url").toString()).exp * 1000 + 500 - Date.now())
+      await wait.query("commit")
+      expect((await call).status).toBe(401)
+    } finally { await wait.query("rollback").catch(() => {}); wait.release() }
+
+    // Refresh keeps the connection; scope narrowing is refused; connecting again kills the old refresh token.
+    const next = await post({ grant_type: "refresh_token", refresh_token: t.refresh_token })
+    expect([next.status, await alive(next.body.access_token)]).toEqual([200, 200])
+    expect((await post({ grant_type: "refresh_token", refresh_token: next.body.refresh_token, scope: "mcp" })).status).toBe(400)
+    await fresh()
+    t = await connect()
+    expect((await post({ grant_type: "refresh_token", refresh_token: next.body.refresh_token })).status).toBe(400)
+    expect(await alive(t.access_token)).toBe(200)
+    // Two sessions of one person hold two connections: revoking or signing out of one leaves the other.
+    const both = async (other: string) => [await alive(t.access_token), await alive(other)]
+    let beside = await connect(ALL, second)
+    expect(await both(beside.access_token)).toEqual([200, 200])
+    expect((await req(host, "/api/auth/oauth2/revoke", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: client, token: beside.refresh_token, token_type_hint: "refresh_token" }) })).status).toBe(200)
+    expect(await both(beside.access_token)).toEqual([200, 401])
+    await fresh()
+    beside = await connect(ALL, second)
+    expect(await both(beside.access_token)).toEqual([200, 200])
+    expect((await req(host, "/api/auth/sign-out", { method: "POST", jar: second, headers: { ...json(0), origin: ORIGIN }, body: "{}" })).status).toBe(200)
+    expect(await both(beside.access_token)).toEqual([200, 401])
+    expect((await post({ grant_type: "refresh_token", refresh_token: beside.refresh_token })).status).toBe(400)
+    expect((await q(`select 1 from mcp_connection where user_id=$1`, [me])).length).toBe(1)
+    await qa(`update "user" set deleted_at=now() where id=$1`, [me]) // the last thing this describe does as this person
+    expect(await alive(t.access_token)).toBe(401)
+  }), 400_000)
+
+  test("a person without app or organization management cannot connect", () => at(async () => {
+    const email = `mcp-plain-${hex}@noov.test`, id = await cli("user", email, "Plain")
+    await cli("member", "noovoleum", email, "member")
+    const who = await signIn(host, email), o = await offer({}, who)
+    expect([o.url.searchParams.get("error"), o.url.searchParams.get("error_description")]).toEqual(["access_denied", "no_app_access"])
+    expect(id).toBeTruthy()
+  }))
+
+  test("forged tokens reach the database once in ten seconds, however long that read takes, and sign-in goes on", () => at(async () => {
+    expect(new Set(await Promise.all(Array.from({ length: 40 }, () => raw("not.a.token", {}).then((r) => r.status))))).toEqual(new Set([401]))
+    const email = `mcp-calm-${hex}@noov.test`
+    await cli("user", email, "Calm")
+    const holder = await db.connect(), taker = await db.connect(), lock = "lock table signing_key in access exclusive mode"
+    try {
+      await Bun.sleep(10_100) // from here an unknown key ID may load the keys again
+      await holder.query("begin"); await holder.query(lock)
+      const slow = raw(forged(), {}).then((r) => r.status)
+      await waitingFor("signing_key", 1)
+      await taker.query("begin"); const taken = taker.query(lock)
+      await waitingFor("signing_key", 2)
+      await Bun.sleep(10_100)
+      const flood = Array.from({ length: 30 }, () => raw(forged(), {}).then((r) => r.status)) // all wait for that one load
+      await Bun.sleep(500)
+      await holder.query("commit"); await taken
+      await waitingFor("signing_key", 1)
+      await Bun.sleep(300)
+      expect((await q(`select count(*)::int n from pg_stat_activity where wait_event_type='Lock' and query like '%signing_key%'`))[0].n).toBe(1) // of a pool of four
+      expect(await Promise.race([signIn(host, email).then(() => "signed in"), Bun.sleep(30_000).then(() => "stuck")])).toBe("signed in")
+      await taker.query("commit")
+      expect(new Set([await slow, ...await Promise.all(flood)])).toEqual(new Set([401]))
+    } finally { for (const c of [holder, taker]) { await c.query("rollback").catch(() => {}); c.release() } }
+  }), 120_000)
+
+  test("signing keys that cannot be read are the server's fault, not the token's", () => at(async () => {
+    await Bun.sleep(10_100) // from here an unknown key ID loads the keys again
+    await qa(`revoke select on signing_key from ${APP_ROLE}`)
+    try {
+      const r = await raw(forged(), {})
+      expect([r.status, r.headers.get("retry-after"), await r.json()]).toEqual([503, "10", { error: "unavailable" }]) // a 401 would make clients drop good tokens
+    } finally { await qa(`grant select on signing_key to ${APP_ROLE}`) }
+  }), 60_000)
 })
 
 describe("maple wiring: OTLP traces from the shipping runtime reach the collector as Maple reads them", () => {

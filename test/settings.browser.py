@@ -106,6 +106,7 @@ def run(browser, origin, width, theme):
     fixture("**/api/auth/get-session", {"session": {"id": "s1"}})
     fixture("**/api/auth/list-accounts", [])
     fixture("**/api/auth/passkey/list-user-passkeys", [])
+    fixture("**/v1/mcp/connections", [])
     page.route("**/v1/engine/orgs/*", directory)
     page.route("**/v1/engine/me", own)
     page.route("**/api/auth/update-user", own_name)

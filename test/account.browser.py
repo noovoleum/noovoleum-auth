@@ -84,6 +84,19 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                                                                    "social": ["google", "microsoft"], "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000}))
                 page.route("**/v1/setup", lambda r: r.fulfill(status=404, json={"code": "not_found"}))
                 page.route("**/v1/me/apps", lambda r: r.fulfill(json=[]))
+                state["agents"] = [{"id": "agent-1", "name": "Hermes", "created_at": "2026-12-24T07:00:00.000Z", "grants": [{"app": "auth", "name": "Noovoleum Auth", "resources": [
+                    {"name": "Apps", "actions": [{"permission": "auth:app:read", "label": "See", "view": True}, {"permission": "auth:app:manage", "label": "Register", "view": False}]},
+                    {"name": "Members and app roles", "actions": [{"permission": "auth:org:read", "label": "See", "view": True}]}]}]}]
+                ended = []
+
+                def agents(r):
+                    if r.request.method == "DELETE":
+                        ended.append(r.request.url)
+                        state["agents"] = []
+                        return r.fulfill(json={"ok": True})
+                    r.fulfill(json=state["agents"])
+                page.route("**/v1/mcp/connections", agents)
+                page.route("**/v1/mcp/connections/*", agents)
                 page.route("**/v1/me/apps/overview", lambda r: r.fulfill(json=[]))
 
                 def auth(r):
@@ -272,6 +285,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_text("Chrome on macOS")).to_be_visible()
                 expect(page.get_by_role("button", name="Sign out other devices", exact=True)).to_have_count(0)  # nothing else to sign out
                 shot("account-others-signed-out")
+
+                # Connected agents: what each may do, and ending one.
+                expect(page.get_by_role("heading", name="Connected agents", exact=True)).to_be_visible()
+                expect(page.get_by_text("Apps: see, register", exact=True)).to_be_visible()
+                shot("account-agents")
+                twice(page.get_by_role("button", name="Disconnect Hermes"))
+                expect(page.get_by_role("status").filter(has_text="Hermes disconnected.")).to_be_visible()
+                assert ended == [origin + "/v1/mcp/connections/agent-1"], ended
+                expect(page.get_by_role("button", name="Disconnect Hermes")).to_have_count(0)
 
                 # 7. Name: trimmed and saved; empty is stopped on the page.
                 state.update(sessions=fresh_state()["sessions"])

@@ -6,11 +6,13 @@ import { APIError } from "better-auth/api"
 /** Who is writing (CONSOLE §4.2). Set per request / CLI run; written into each mutation's own transaction.
  *  `enrollmentSession`: the one read-only session decision of an enrolment request (enrollment.ts); null = sign-in MFA.
  *  `confirmPasskey`: spends the confirmation that adding a passkey needs (guards.ts calls it); absent = no session. */
-export type Actor = { actor: string; op: string; userId?: string; system?: boolean; enrollmentSession?: AuthContext["session"] | null; databaseConflict?: string; confirmPasskey?: (proof: string | null) => Promise<void> }
+export type Actor = { actor: string; op: string; userId?: string; system?: boolean; enrollmentSession?: AuthContext["session"] | null; databaseConflict?: string; confirmPasskey?: (proof: string | null) => Promise<void>
+  /** Set only by server/mcp.ts: the client and tool acting for this person. writeAudit adds them to every event. */
+  mcp?: { client: string; name: string | null; tool: string } }
 export const actorCtx = new AsyncLocalStorage<Actor>()
 export const asActor = <A>(a: Actor, f: () => Promise<A>) => actorCtx.run(a, f)
 
-const poolMax = process.env.DB_POOL_MAX === undefined ? 10 : Number(process.env.DB_POOL_MAX)
+export const poolMax = process.env.DB_POOL_MAX === undefined ? 10 : Number(process.env.DB_POOL_MAX)
 if (!Number.isInteger(poolMax) || poolMax < 1 || poolMax > 100) throw new Error("DB_POOL_MAX must be an integer in [1, 100]")
 export const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: poolMax })
 /** Unauthenticated discovery reads (/v1/meta) get their own two-connection pool with a server-side statement timeout

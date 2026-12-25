@@ -92,6 +92,10 @@ const OURS: Record<string, Class> = {
   "GET /v1/sign-in/cancel": "public-canonical",
   "GET /v1/consent-context": "public-v1", // the consent page's facts: session + signed offer, canonical host only
   "GET /v1/setup": "public-canonical", "POST /v1/setup": "public-canonical", "POST /v1/setup/check": "public-canonical", // first-time setup, canonical host only
+  // The MCP host only; 404 on every other host, and off without MCP_RESOURCE (contract/designs/auth-mcp.md rule 2).
+  "POST /mcp": "public-canonical", "GET /.well-known/oauth-protected-resource/mcp": "public-canonical",
+  "POST /v1/mcp/connections": "public-v1", // the consent page's one confirmation: session + step-up proof
+  "GET /v1/mcp/connections": "public-v1", "DELETE /v1/mcp/connections/:id": "public-v1", // the caller's own connections: session
   "GET /docs": "public-canonical", // 302 to the developer docs
   "GET /healthz": "server-only", // kubelet probe
   // Cookie-session console routes.

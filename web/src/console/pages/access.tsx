@@ -256,10 +256,11 @@ export type Proof = { method: "passkey" | "totp" | "email"; code: unknown }
 const INSTEAD = { passkey: "Use passkey instead", totp: "Use authenticator OTP instead", email: "Use email OTP instead" } as const
 /** "Confirm it’s you" (CONSOLE §3), the one form behind every critical action: a passkey first where the account has one,
  *  then an authenticator code, then a code mailed to the account's own address. There is no password. The proof goes to
- *  `onProof`, which sends it inside the action's own request. `attempt` empties the code boxes when it changes. */
-export function ConfirmIdentity({ busy, blocked = false, error, setError, attempt, onProof, onCancel, submit = "Verify and confirm", purpose = "confirm", back }: {
-  busy: boolean; blocked?: boolean; error: string; setError: (error: string) => void; attempt: number; onProof: (proof: Proof) => void; onCancel: () => void
-  submit?: string; purpose?: "confirm" | "passkey"; back?: ReactNode
+ *  `onProof`, which sends it inside the action's own request. `attempt` empties the code boxes when it changes.
+ *  `onSignedOut` takes over when asking for a passkey or a code finds no session. */
+export function ConfirmIdentity({ busy, blocked = false, error, setError, attempt, onProof, onCancel, onSignedOut, submit = "Verify and confirm", purpose = "confirm", back, cancel = "Cancel" }: {
+  busy: boolean; blocked?: boolean; error: string; setError: (error: string) => void; attempt: number; onProof: (proof: Proof) => void; onCancel: () => void; onSignedOut?: () => void
+  submit?: string; purpose?: "confirm" | "passkey"; back?: ReactNode; cancel?: string
 }) {
   const me = useMe()
   const meta = useAtomValue(metaAtom)
@@ -276,6 +277,7 @@ export function ConfirmIdentity({ busy, blocked = false, error, setError, attemp
   const prompt = useRef<AbortController | undefined>(undefined), now = useRef({ onProof, blocked })
   now.current = { onProof, blocked }
   useEffect(() => () => prompt.current?.abort(), [])
+  const failed = (e: unknown, otherwise: string) => onSignedOut && e instanceof ApiError && e.status === 401 ? onSignedOut() : setError(e instanceof Error ? e.message : otherwise)
   const askPasskey = async () => {
     const mine = prompt.current = new AbortController()
     setWorking(true); setError("")
@@ -287,18 +289,18 @@ export function ConfirmIdentity({ busy, blocked = false, error, setError, attemp
       if (mine.signal.aborted) return
       if (now.current.blocked) throw new Error("This page is still refreshing. Try again in a moment.")
       now.current.onProof({ method: "passkey", code })
-    } catch (e) { if (!mine.signal.aborted) setError(e instanceof Error ? e.message : "Could not use your passkey.") }
+    } catch (e) { if (!mine.signal.aborted) failed(e, "Could not use your passkey.") }
     finally { if (prompt.current === mine) setWorking(false) }
   }
   const send = async () => {
     const mine = prompt.current = new AbortController() // the send itself is not cancelled; its late answer changes nothing here
     setWorking(true); setError("")
-    try { await mail.send() } catch (e) { if (!mine.signal.aborted) setError(e instanceof Error ? e.message : "Could not send the code.") }
+    try { await mail.send() } catch (e) { if (!mine.signal.aborted) failed(e, "Could not send the code.") }
     finally { if (prompt.current === mine) setWorking(false) }
   }
   if (!way) return <div className="space-y-4">
     <p className="text-sm">This needs a passkey, an authenticator code or an emailed code, and none is available for your account.</p>
-    <DialogFooter>{back}<Button variant="outline" type="button" onClick={onCancel}>Cancel</Button></DialogFooter>
+    <DialogFooter>{back}<Button variant="outline" type="button" onClick={onCancel}>{cancel}</Button></DialogFooter>
   </div>
   return <form onSubmit={(event) => {
     event.preventDefault()
@@ -315,7 +317,7 @@ export function ConfirmIdentity({ busy, blocked = false, error, setError, attemp
       <Code key={`${way}-${attempt}`} label={way === "email" ? "Email code" : "Authenticator code"} busy={busy || blocked || working} onCommit={(code) => onProof({ method: way, code })} />
     </>}
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-    <DialogFooter>{back}<Button variant="outline" type="button" onClick={onCancel}>Cancel</Button>{way !== "passkey" && <Button disabled={blocked}>{busy ? "Verifying…" : submit}</Button>}</DialogFooter>
+    <DialogFooter>{back}<Button variant="outline" type="button" onClick={onCancel}>{cancel}</Button>{way !== "passkey" && <Button disabled={blocked}>{busy ? "Verifying…" : submit}</Button>}</DialogFooter>
     {ways.length > 1 && <div className="flex flex-col items-center border-t pt-2">{ways.filter((w) => w !== way).map((w) =>
       <Button key={w} type="button" variant="link" size="sm" onClick={() => { prompt.current?.abort(); setWorking(false); setError(""); setChosen(w) }}>{INSTEAD[w]}</Button>)}</div>}
   </fieldset></form>

@@ -25,7 +25,7 @@ const AUDIT_KEYS = new Set([
   "affects_descendants", "session_id", "parent_id", "previous_parent_id", "apps", "from", "to", "action_set", "actor_set", "q_set",
   "sink", "epoch", "first_seq", "last_seq", "url", "expires_at", "change_id", "detection", "detection_key", "lag_seconds",
   "type_set", "class_set", "subject_set", "provider_id", "domain", "issuer", "previous_domain", "domain_verified", "secret_rotated", "certificate_rotated", "links", "account_subject",
-  "protocol", "idp_entity_id", "decision_deadline", "slug", "previous_slug",
+  "protocol", "idp_entity_id", "decision_deadline", "slug", "previous_slug", "mcp_client", "mcp_client_name", "mcp_tool",
 ])
 const CONTRACT_KEYS = new Set([
   "org_id", "user_id", "role", "permission", "permissions", "status", "previous_status", "affects_descendants", "session_id",
@@ -139,6 +139,9 @@ const valueRules: Record<string, ValueRule> = {
   type_set: bool,
   class_set: bool,
   subject_set: bool,
+  mcp_client: text,
+  mcp_client_name: text,
+  mcp_tool: text,
 }
 
 type EventRule = { required?: string[]; values?: Record<string, ValueRule> }
@@ -170,6 +173,10 @@ const auditEventRules: Record<string, EventRule> = {
   "session.end_failed": { required: ["session_id", "user_id"] },
   "settings.updated": { required: ["key"], values: { before: textList, after: textList } },
   "app.registered": { required: ["app"] },
+  "app.created": { required: ["app"] },
+  "mcp.connected": { required: ["user_id", "permissions"] },
+  "mcp.disconnected": { required: ["user_id"] },
+  "mcp.refused": { required: ["user_id", "error"] },
   "app.audience": { required: ["app"], values: { before: url, after: url } },
   "app.custom_permissions_updated": { required: ["app"], values: { custom_permissions: customPermissionMap } },
   "registry.pulled": { required: ["app", "hash"] },
@@ -286,6 +293,7 @@ const topLevelKey: Record<string, string> = {
   typeSet: "type_set", classSet: "class_set", subjectSet: "subject_set",
   providerId: "provider_id", organizationId: "org_id", previousDomain: "previous_domain", domainVerified: "domain_verified", secretRotated: "secret_rotated",
   certificateRotated: "certificate_rotated", accountSubject: "account_subject", idpEntityId: "idp_entity_id", decisionDeadline: "decision_deadline",
+  mcpClient: "mcp_client", mcpClientName: "mcp_client_name", mcpTool: "mcp_tool",
 }
 const snakeData = (detail: Record<string, unknown>) => Object.fromEntries(Object.entries(detail).map(([key, value]) => [topLevelKey[key] ?? key, value]))
 

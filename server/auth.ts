@@ -13,6 +13,7 @@ import { domainToASCII, domainToUnicode } from "node:url"
 import { activeUser, pool } from "./db.ts"
 import { ac, roles, orgAccess, providerCapability } from "./acl.ts"
 import { ID_TOKEN_ALG, issuer, origin, sign as signWithKeyTable } from "./keys.ts"
+import { MCP_RESOURCE } from "./mcp-resource.ts"
 import { afterHook, beforeHook, codeIssuance, hashSecret, organizationHooks, sessionAuthMethod, verifySecret } from "./guards.ts"
 import { authenticator } from "./enrollment.ts"
 import { signInLock } from "./signin-lock.ts"
@@ -23,7 +24,7 @@ import { emailMagicLinks } from "./magic-link.ts"
 const env = process.env
 const list = (v?: string) => (v ? v.split(",").map((s) => s.trim()).filter(Boolean) : [])
 /** App audiences + the two machine audiences (§8.1, §7.4). */
-export const configuredResources = [...list(env.RESOURCES), `${origin}/v1/apps`, `${origin}/v1/decisions`]
+export const configuredResources = [...list(env.RESOURCES), `${origin}/v1/apps`, `${origin}/v1/decisions`, ...(MCP_RESOURCE ? [MCP_RESOURCE] : [])]
 /** oauthResource is a privileged (audited) table. The provider seeds it from plugin init, outside any actor, which the
  *  trigger refuses; so migration seeds it attributed and the provider's insertOnly seed finds the rows and writes nothing. */
 export async function seedResources() {
@@ -47,7 +48,9 @@ if (ssoEnabled && (!ssoClientId || !ssoClientSecret)) throw new Error("Federated
 // §4.3 / §4.3a access-token claims. Machine tokens (no user) get only `nv`. Org entries are for the token's application
 // audience; the §4.5 size budget is enforced in the signer (keys.ts), which sees the final compact JWT.
 const claims = async ({ user, resources }: { user?: { id: string; email: string; name: string; emailVerified?: boolean } | null; resources?: string[] }) =>
-  user ? { nv: "1", email: user.email, email_verified: !!user.emailVerified, name: user.name, orgs: await orgAccess(user.id, resources ?? []) } : { nv: "1" }
+  // The MCP endpoint reads permissions from the database on each call: its token names nobody and grants nothing by itself.
+  user && MCP_RESOURCE && resources?.includes(MCP_RESOURCE) ? { nv: "1", orgs: [] }
+  : user ? { nv: "1", email: user.email, email_verified: !!user.emailVerified, name: user.name, orgs: await orgAccess(user.id, resources ?? []) } : { nv: "1" }
 
 /** M3: server-only endpoint (no HTTP route, better-call router.mjs:22) so session deletion runs inside an endpoint
  *  context and the oauth-provider's session.delete hooks fire (token revocation + back-channel logout, OP:7144-7170). */
@@ -329,7 +332,7 @@ export const auth = betterAuth({
     oauthProvider({
       loginPage: "/sign-in",
       consentPage: "/consent",
-      scopes: ["openid", "profile", "email", "offline_access", "apps:register", "decisions"],
+      scopes: ["openid", "profile", "email", "offline_access", "apps:register", "decisions", ...(MCP_RESOURCE ? ["mcp"] : [])],
       // App audiences + the two machine audiences (§8.1, §7.4).
       resources: configuredResources,
       accessTokenExpiresIn: accessTokenTtl,
