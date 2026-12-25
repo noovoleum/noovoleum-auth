@@ -13,7 +13,7 @@ import { auth } from "./auth.ts"
 import { activeUser, asActor, pool, poolMax, readSnapshot, type Actor, type Reader } from "./db.ts"
 import { addMember, boundedBody, changeMemberRoles, listApps, listAppRoles, PERM, provisionApp, provisionCheck, readApp, readOrg, saveAppRole, stepUp, transaction } from "./engine.ts"
 import { callGateway, gatewayTools, runApproved, type GatewayApp } from "./gateway.ts"
-import { assertOffer, byResource, mayUseMcp, mcpConfirmation, mcpConnection, mcpHeld, mcpKind, mcpSignedIn, mcpTick, verifyMcpToken, type McpKind, type McpToken } from "./guards.ts"
+import { assertOffer, byResource, mayUseMcp, mcpConfirmation, mcpConnection, mcpHeld, mcpKind, mcpReach, mcpSignedIn, mcpTick, verifyMcpToken, type McpConfirmed, type McpKind, type McpToken } from "./guards.ts"
 import { origin } from "./keys.ts"
 import { appGrants, appsOf, openApp } from "./mcp-apps.ts"
 import { asks, askTools, changeAsk, listAsks, settled } from "./mcp-ask.ts"
@@ -40,6 +40,14 @@ export const adminGrants = (held: readonly string[]): Grant[] => {
 /** What a client of this kind can be granted of `held`, as the page shows it. */
 export const grantsFor = (kind: McpKind | null, held: readonly string[], c: Reader): Promise<Grant[]> => kind === "app" ? appGrants(c, held) : Promise.resolve(kind ? adminGrants(held) : [])
 const permissionsIn = (grants: Grant[]) => grants.flatMap((g) => g.resources.flatMap((x) => x.actions.map((a) => a.permission)))
+/** Rule 17: what the page shows beside the grants, never what it may grant. `lacking`: what the person does not hold, without
+ *  pictures, which only someone in the app may load. `asked`: what the agent named, as far as it is on the page. `others`: how
+ *  many names are not; for the log alone, because the page would tell the person that they exist. */
+export async function besideGrants(userId: string, kind: McpKind | null, held: readonly string[], asked: string | null, c: Reader) {
+  const shown = await grantsFor(kind, await mcpReach(userId, kind, c), c), known = new Set(permissionsIn(shown)), names = (asked ?? "").split(" ").filter(Boolean)
+  const lacking = (await grantsFor(kind, [...known].filter((p) => !held.includes(p)), c)).map(({ icon: _, ...g }) => g)
+  return { lacking, asked: names.filter((p) => known.has(p)), others: names.filter((p) => !known.has(p)).length }
+}
 
 /** The console's own requests: same origin, live session, one error shape. */
 async function consoleRequest(r: Request, f: (s: { user: { id: string }; session: { id: string } }) => Promise<Response>): Promise<Response> {
@@ -99,18 +107,18 @@ export const changeMcpAsk = (r: Request, app: string) => consoleRequest(r, (s) =
 export const confirmMcpConnection = (r: Request) => consoleRequest(r, async (s) => {
   if (r.headers.get("x-noov-consent-user") !== s.user.id) return refuse(409, "account_changed")
   let b: Record<string, unknown> | null = null
-  try { b = JSON.parse((await boundedBody(r, 16 * 1024)).toString("utf8")) } catch (e) { if (e instanceof ManifestError) throw e }
+  try { b = JSON.parse((await boundedBody(r, 32 * 1024)).toString("utf8")) } catch (e) { if (e instanceof ManifestError) throw e }
   if (!b || typeof b !== "object" || Object.keys(b).some((k) => !["oauth_query", "permissions", "method", "code"].includes(k)) || typeof b.oauth_query !== "string") return refuse(400, "invalid_request")
   if (!await verifyOAuthQueryParams(b.oauth_query, (await auth.$context).secret)) return refuse(400, "invalid_signature")
   const p = new URLSearchParams(b.oauth_query), once = (k: string) => p.getAll(k).length === 1 ? p.get(k)! : refuse(400, "invalid_request")
-  const q = { client_id: once("client_id"), redirect_uri: once("redirect_uri"), code_challenge: once("code_challenge"), resource: once("resource") }
+  const q = { client_id: once("client_id"), redirect_uri: once("redirect_uri"), code_challenge: once("code_challenge"), resource: once("resource"), noov_asked: p.get("noov_asked") ?? undefined }
   if (q.resource !== MCP_RESOURCE) return refuse(400, "invalid_request")
   await assertOffer(q)
   const userId = s.user.id, sid = s.session.id
   // Checked before the proof is spent. Losing one of these later is covered by mcpConnection, on every call.
-  const { kind, offered } = await readSnapshot(async (c) => {
-    const kind = await mcpKind(q.client_id, c)
-    return { kind, offered: permissionsIn(await grantsFor(kind, await mcpHeld(userId, kind, c), c)) }
+  const { kind, offered, asked, others } = await readSnapshot(async (c) => {
+    const kind = await mcpKind(q.client_id, c), held = await mcpHeld(userId, kind, c)
+    return { kind, offered: permissionsIn(await grantsFor(kind, held, c)), ...await besideGrants(userId, kind, held, p.get("noov_asked"), c) }
   }), granted = b.permissions
   if (!Array.isArray(granted) || !granted.length || new Set(granted).size !== granted.length || !granted.every((p) => offered.includes(p))) return refuse(400, "invalid_permissions")
   return await asActor({ actor: `user:${userId}`, userId, op: "mcp.confirm" }, async () => {
@@ -119,7 +127,7 @@ export const confirmMcpConnection = (r: Request) => consoleRequest(r, async (s) 
     await transaction(async (c) => {
       await verify(c)
       await c.query(`delete from verification where identifier=$1`, [identifier])
-      await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,$3,clock_timestamp()+interval '2 minutes',now(),now())`, [randomUUID(), identifier, JSON.stringify(granted)])
+      await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,$3,clock_timestamp()+interval '2 minutes',now(),now())`, [randomUUID(), identifier, JSON.stringify({ granted, asked, others } satisfies McpConfirmed)])
     })
     return Response.json({ ok: true }, { headers: noStore })
   })

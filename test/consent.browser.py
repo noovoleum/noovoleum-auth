@@ -64,6 +64,29 @@ APP_FACTS = {
     ],
 }
 
+# The agent asked for something: part of it is held, part is not, and there is an app of which nothing is held.
+ASKED_FACTS = {
+    **APP_FACTS, "client": "Executor", "redirectHost": "agents.example.com",
+    "grants": [
+        {"app": "warden", "name": "Warden", "resources": [
+            resource("Alerts", ("warden:alerts:view", "View")),
+            resource("Boxes", ("warden:box:edit", "Edit"), ("warden:box:view", "View")),
+            resource("Tickets", ("warden:tickets:assign", "Assign"), ("warden:tickets:create", "Create"), ("warden:tickets:view", "View")),
+        ]},
+        {"app": "example", "name": "Example app", "resources": [resource("Reports", ("example:reports:view", "View"))]},
+    ],
+    "lacking": [
+        {"app": "field", "name": "Field work", "resources": [resource("Routes", ("field:routes:edit", "Edit"), ("field:routes:view", "View"))]},
+        {"app": "warden", "name": "Warden", "resources": [
+            resource("Alerts", ("warden:alerts:manage", "Manage")),
+            resource("Inventory", ("warden:inventory:transfer", "Transfer"), ("warden:inventory:view", "View")),
+            resource("Tickets", ("warden:tickets:approve", "Approve transfers"), ("warden:tickets:delete", "Delete"), ("warden:tickets:restore", "Restore archived")),
+        ]},
+    ],
+    "asked": ["warden:tickets:view", "warden:tickets:create", "warden:box:view", "warden:alerts:manage"],
+}
+LACKS = "You don’t have this permission in Warden"
+
 
 def png(size, colour):
     chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
@@ -312,6 +335,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 access = page.get_by_role("group", name="Access to Noovoleum Auth")
                 level = lambda name: access.get_by_role("radio", name=name, exact=True)
                 box = lambda name: page.get_by_role("checkbox", name=name, exact=True)
+                def hinted(x, hint):  # said once: in the description, not in the name too
+                    expect(x).to_have_accessible_description(hint)
+                    return x
                 allow = page.get_by_role("button", name="Allow", exact=True)
                 expect(level("No access")).to_be_checked()
                 expect(allow).to_be_disabled()
@@ -441,14 +467,119 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert len(set(before)) == 1 and edges() == before, (before, edges())  # the rows line up, in every state
                 exact = page.get_by_role("list", name="Exact permissions in Warden")
                 assert exact.evaluate("e => e.scrollWidth <= e.clientWidth")
-                for x in exact.locator("label").all():
+                for x in exact.get_by_role("checkbox").all():  # compact, as the owner chose for this list alone
                     size = x.bounding_box()
-                    assert width > 768 or min(size["width"], size["height"]) >= 44, size
+                    assert size["height"] >= (24 if width > 768 else 32) and size["width"] >= 44, size
                 page.mouse.move(0, 0)
                 page.wait_for_timeout(300)
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 if shots:
                     page.screenshot(path=f"{shots}/mcp-4-apps-custom-{tag}.png", full_page=True)
+                # Nothing asked for: no mark, no key.
+                expect(page.get_by_text("Requested by agents")).to_have_count(0)
+
+                # The agent said what it needs: open, ticked and marked where the person holds it, greyed where they do not.
+                page.unroute("**/v1/consent-context?*")
+                page.route("**/v1/consent-context?*", lambda route: route.fulfill(json=ASKED_FACTS))
+                page.goto(url)
+                expect(page.get_by_role("heading", level=1, name="Allow Executor to use your apps?")).to_be_focused()
+                expect(allow).to_be_enabled()
+                expect(warden.get_by_role("radio", name="Custom")).to_be_checked()
+                assert exact.get_by_role("listitem").evaluate_all("l => l.map((x) => x.firstElementChild.textContent)") == ["Alerts", "Boxes", "Tickets", "Inventory"]
+                tickets = exact.get_by_role("listitem").filter(has_text="Tickets").get_by_role("checkbox")
+                assert tickets.evaluate_all("l => l.map((x) => x.textContent)") == ["View", "Assign", "Create", "Approve transfers", "Delete", "Restore archived"]
+                asked = "Requested by agents"
+                for name in ("Tickets: View", "Tickets: Create", "Boxes: View"):
+                    expect(hinted(box(name), asked)).to_be_checked()
+                for name in ("Tickets: Assign", "Boxes: Edit", "Alerts: View"):
+                    expect(box(name)).not_to_be_checked()
+                missing, both = hinted(box("Tickets: Delete"), LACKS), hinted(box("Alerts: Manage"), f"{asked}. {LACKS}")
+                for x in (missing, both):
+                    expect(x).not_to_be_checked()
+                    expect(x).to_have_attribute("aria-disabled", "true")
+                expect(page.get_by_role("paragraph").filter(has_text=asked)).to_have_count(1 if width <= 768 else 0)  # the key, where there is no hover
+                expect(page.get_by_role("list", name="Exact permissions in Example app")).to_have_count(0)  # only the app that was asked for is open
+                if width > 768:  # Allow stays below who is asking, however long the list gets
+                    returns = page.get_by_text("Returns to").bounding_box()
+                    assert allow.bounding_box()["y"] - returns["y"] - returns["height"] < 60
+                # The columns are the same in every row, and no name is cut or lies over another.
+                left = "l => [...new Set(l.map((x) => Math.round(x.getBoundingClientRect().left)))].length"
+                assert exact.get_by_role("checkbox").evaluate_all(left) == (3 if width > 768 else 2)
+                assert exact.get_by_role("checkbox").evaluate_all("l => l.every((x) => x.scrollWidth <= x.clientWidth)")
+                page.mouse.move(0, 0)
+                page.wait_for_timeout(300)
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                if shots:
+                    page.screenshot(path=f"{shots}/mcp-7-apps-asked-{tag}.png", full_page=True)
+                # The hint: on hover, on focus and on a press of what cannot be chosen, which stays unchosen.
+                tip = page.get_by_role("tooltip")
+                both.hover()
+                expect(tip).to_contain_text(f"{asked}. {LACKS}")
+                page.wait_for_timeout(300)
+                if shots:
+                    page.screenshot(path=f"{shots}/mcp-8-apps-hint-{tag}.png", full_page=True)
+                page.mouse.move(0, 0)
+                expect(tip).to_have_count(0)
+                missing.focus()
+                page.keyboard.press("Tab")
+                expect(box("Tickets: Restore archived")).to_be_focused()
+                expect(tip).to_contain_text(LACKS)
+                page.keyboard.press("Space")
+                expect(box("Tickets: Restore archived")).not_to_be_checked()
+                page.keyboard.press("Escape")
+                # An app of which nothing is held: every level but "No access" is greyed, with the same reason.
+                for name in ("View", "Full", "Custom"):
+                    greyed = hinted(field.get_by_role("radio", name=name, exact=True), "You don’t have this permission in Field work")
+                    expect(greyed).to_have_attribute("aria-disabled", "true")
+                    greyed.click(force=True)
+                    expect(field.get_by_role("radio", name="No access")).to_be_checked()
+                page.keyboard.press("Escape")
+                # Full is everything held, never what is greyed; two levels that give the same can both be chosen.
+                warden.get_by_role("radio", name="Full").click()
+                for name in ("Tickets: Assign", "Boxes: Edit", "Alerts: View"):
+                    expect(box(name)).to_be_checked()
+                expect(missing).not_to_be_checked()
+                example.get_by_role("radio", name="Full").click()
+                expect(example.get_by_role("radio", name="Full")).to_be_checked()
+                example.get_by_role("radio", name="View").click()
+                expect(example.get_by_role("radio", name="View")).to_be_checked()
+                example.get_by_role("radio", name="No access").click()
+                # What was asked can be unticked, keeps its mark, and is then not granted.
+                box("Tickets: Create").click()
+                box("Boxes: Edit").click()
+                expect(warden.get_by_role("radio", name="Custom")).to_be_checked()
+                sent = []
+                page.unroute("**/v1/step-up/passkey")
+                page.route("**/v1/step-up/passkey", lambda route: route.fulfill(json={"challenge": "challenge-1", "allowCredentials": []}))
+                page.route("**/v1/mcp/connections", lambda route: (sent.append(route.request.post_data_json["permissions"]), route.fulfill(status=503, json={"code": "unavailable"})))
+                allow.click()
+                with page.expect_response("**/v1/mcp/connections"):
+                    passkey.click()
+                assert [sorted(x) for x in sent] == [["warden:alerts:view", "warden:box:view", "warden:tickets:assign", "warden:tickets:view"]], sent
+                if width <= 768:  # a real tap, on a screen without hover
+                    with browser.new_context(viewport={"width": width, "height": height}, color_scheme=theme, has_touch=True, is_mobile=True) as phone:
+                        tp = phone.new_page()
+                        tp.set_default_timeout(3500)
+                        tp.route("**/v1/consent-context?*", lambda route: route.fulfill(json=ASKED_FACTS))
+                        tp.goto(url)
+                        greyed = tp.get_by_role("checkbox", name="Tickets: Delete", exact=True)
+                        greyed.tap(force=True)
+                        expect(tp.get_by_role("tooltip")).to_contain_text(LACKS)
+                        expect(greyed).not_to_be_checked()
+                        if shots:
+                            tp.wait_for_timeout(300)
+                            tp.screenshot(path=f"{shots}/mcp-9-apps-tap-{tag}.png", full_page=True)
+                        held = tp.get_by_role("checkbox", name="Tickets: View", exact=True)
+                        held.tap()  # what is held is only ticked and unticked
+                        expect(held).not_to_be_checked()
+                # Nothing held of what was asked: nothing is ticked, and Allow waits for a choice.
+                page.unroute("**/v1/consent-context?*")
+                page.route("**/v1/consent-context?*", lambda route: route.fulfill(json={**ASKED_FACTS, "asked": ["warden:alerts:manage"]}))
+                page.goto(url)
+                expect(both).to_be_visible()
+                expect(allow).to_be_disabled()
+                expect(warden.get_by_role("radio", name="No access")).to_be_checked()
+
                 # Where the person chose that an action runs without asking, the page says so by the app's name.
                 expect(page.get_by_text("Changes that can’t be undone always ask you first.")).to_be_visible()
                 expect(page.get_by_text("run without asking")).to_have_count(0)

@@ -1,13 +1,14 @@
-// What a connected agent may do: per app, a level or an exact choice of that app's permissions. Only what the person holds is offered.
-import { useId, useState } from "react"
-import { ChevronDown } from "lucide-react"
+// What a connected agent may do: per app, a level or an exact choice of that app's permissions. Only what the person holds can be chosen;
+// what they lack is shown greyed, and what the agent asked for is marked (mcp-gateway.md rule 17).
+import { useId, useState, type ReactNode } from "react"
+import { Check, ChevronDown } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { Checkbox } from "@/components/ui/checkbox"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
 import { AccessIcon } from "../pages/access"
 
-type Action = { permission: string; label: string; view: boolean }
+type Action = { permission: string; label: string; view: boolean; lacking?: true }
 export type Grant = { app: string; name: string; icon?: string; resources: { name: string; actions: Action[] }[] }
 
 /** An app chooses its own display name, so its ID is shown too, unless the name is simply that ID. Any other character counts as a
@@ -27,34 +28,60 @@ const levelOf = (actions: Action[], selected: ReadonlySet<string>): Level => {
   return !on.length ? "none" : on.every((a) => a.view) && on.length === actions.filter((a) => a.view).length ? "view" : on.length === actions.length ? "all" : "custom"
 }
 
-function AppGrant({ grant, selected, onChange }: { grant: Grant; selected: ReadonlySet<string>; onChange: (next: Set<string>) => void }) {
-  // `exact`: the person picked Custom, which stays shown while the boxes happen to match another level.
-  const [open, setOpen] = useState(false), [exact, setExact] = useState(false), id = useId()
-  const actions = grant.resources.flatMap((r) => r.actions), views = actions.filter((a) => a.view), level = exact ? "custom" : levelOf(actions, selected)
+const area = (permission: string) => permission.slice(0, permission.lastIndexOf(":"))
+/** One list of both: apps and areas with something held come first, and in each area what is held, then what only reads. */
+const joined = (grants: readonly Grant[], lacking: readonly Grant[]): Grant[] => [...new Set([...grants, ...lacking].map((g) => g.app))].map((app) => {
+  const have = grants.find((g) => g.app === app), miss = lacking.find((g) => g.app === app), areas = new Map<string, Grant["resources"][number]>()
+  for (const g of [have, miss]) for (const r of g?.resources ?? []) {
+    const key = area(r.actions[0]!.permission), actions = [...r.actions].sort((a, b) => Number(b.view) - Number(a.view)).map((a) => g === miss ? { ...a, lacking: true as const } : a)
+    areas.set(key, { name: r.name, actions: [...areas.get(key)?.actions ?? [], ...actions] })
+  }
+  return { ...(have ?? miss)!, resources: [...areas.values()] }
+})
+
+/** A button that says more on hover, on focus and, when it cannot be used, on a press or tap. It is never `disabled`, which would
+ *  keep all three from it. The tooltip describes it to a screen reader, open or not, so the hint is not in its name too. */
+function Hinted({ name, hint, off, className, children, ...props }: { name: string; hint: string; off: boolean; className: string; children: ReactNode; role: "radio" | "checkbox"; "aria-checked": boolean; onClick?: () => void }) {
+  return <Tooltip toggleable={off} disabled={!hint}>
+    <TooltipTrigger {...props} aria-label={name} aria-disabled={off || undefined} className={cn("outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50", off && "cursor-not-allowed", className)}>{children}</TooltipTrigger>
+    <TooltipContent className="max-w-64">{hint}</TooltipContent>
+  </Tooltip>
+}
+
+const LEVEL = "relative inline-flex h-7 items-center justify-center rounded-md border border-transparent text-[13px] whitespace-nowrap text-muted-foreground max-sm:text-xs touch:h-11"
+export const REQUESTED = "Requested by agents"
+
+function AppGrant({ grant, asked, selected, onChange }: { grant: Grant; asked: ReadonlySet<string>; selected: ReadonlySet<string>; onChange: (next: Set<string>) => void }) {
+  const actions = grant.resources.flatMap((r) => r.actions), held = actions.filter((a) => !a.lacking), views = held.filter((a) => a.view)
+  // `picked`: the level the person chose, or Custom where something was asked for. It stays shown while the boxes match it, and Custom always.
+  const [open, setOpen] = useState(actions.some((a) => asked.has(a.permission)))
+  const [picked, setPicked] = useState<Level | null>(held.some((a) => asked.has(a.permission)) ? "custom" : null), id = useId()
+  const gives = (l: Level, a: Action) => l === "all" || (l === "view" && a.view)
+  const level = picked && (picked === "custom" || held.every((a) => selected.has(a.permission) === gives(picked, a))) ? picked : levelOf(held, selected)
   const set = (changed: Action[], on: (a: Action) => boolean) => {
     const next = new Set(selected)
     for (const a of changed) if (on(a)) next.add(a.permission); else next.delete(a.permission)
     onChange(next)
   }
   const pick = (l: Level) => {
-    setExact(l === "custom")
-    if (l === "custom") setOpen(true); else set(actions, (a) => l === "all" || (l === "view" && a.view))
+    setPicked(l)
+    if (l === "custom") setOpen(true); else set(held, (a) => gives(l, a))
   }
-  // Every app shows all four levels, so the rows line up; one that would mean the same as another is off.
-  const off = { none: false, view: !views.length, all: views.length === actions.length, custom: actions.length < 2 }
+  // Every app shows all four levels, so the rows line up; one that could give nothing is off.
+  const off = { none: false, view: !views.length, all: !held.length, custom: !held.length }, missing = `You don’t have this permission in ${grant.name}`
   return (
     <Collapsible open={open} onOpenChange={setOpen}>
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 p-3">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2">
         <AccessIcon app={{ id: grant.app, icon: grant.icon ?? null }} className="size-6" />
         <p className="min-w-0 flex-1 text-sm font-medium [overflow-wrap:anywhere]">{grant.name}{idUnlessSame(grant.app, grant.name) && <>{" "}<span className="ml-1 font-mono text-xs font-normal text-muted-foreground">{grant.app}</span></>}</p>
         <fieldset className="order-last grid w-full grid-cols-[1.25fr_1fr_1fr_1fr] rounded-lg border bg-muted/50 p-0.5 @lg:order-none @lg:w-72">
           <legend className="sr-only">Access to {grant.name}</legend>
-          {LEVELS.map(({ level: l, label, on }) => (
-            <label key={l} className={cn("relative inline-flex h-7 cursor-pointer items-center justify-center rounded-md border border-transparent text-[13px] whitespace-nowrap text-muted-foreground hover:text-foreground has-checked:font-semibold has-disabled:cursor-not-allowed has-disabled:opacity-40 has-focus-visible:ring-[3px] has-focus-visible:ring-ring/50 max-sm:text-xs touch:h-11", on)}>
-              <input type="radio" name={id} value={l} checked={level === l} disabled={off[l]} className="absolute inset-0 cursor-pointer opacity-0 disabled:cursor-not-allowed" onChange={() => pick(l)} />
+          {LEVELS.map(({ level: l, label, on }) => off[l]
+            ? <Hinted key={l} role="radio" aria-checked={false} name={label} hint={missing} off className={LEVEL}><span className="opacity-50">{label}</span></Hinted>
+            : <label key={l} className={cn(LEVEL, "cursor-pointer hover:text-foreground has-checked:font-semibold has-focus-visible:ring-[3px] has-focus-visible:ring-ring/50", on)}>
+              <input type="radio" name={id} value={l} checked={level === l} className="absolute inset-0 cursor-pointer opacity-0" onChange={() => pick(l)} />
               {label}
-            </label>
-          ))}
+            </label>)}
         </fieldset>
         <CollapsibleTrigger asChild>
           <Button type="button" variant="ghost" size="icon" className="size-8 shrink-0 touch:size-11" aria-label={`Exact permissions in ${grant.name}`}>
@@ -63,17 +90,22 @@ function AppGrant({ grant, selected, onChange }: { grant: Grant; selected: Reado
         </CollapsibleTrigger>
       </div>
       <CollapsibleContent>
-        <ul aria-label={`Exact permissions in ${grant.name}`} className="divide-y border-t px-3 text-[13px]">
+        <ul aria-label={`Exact permissions in ${grant.name}`} className="divide-y border-t px-3 text-[12.5px]">
           {grant.resources.map((r) => (
-            <li key={r.name} className="flex flex-wrap items-center gap-x-5 py-1.5">
-              <span className="w-full font-medium @lg:w-40">{r.name}</span>
-              {/* What only reads comes first, as in the levels. */}
-              {[...r.actions].sort((a, b) => Number(b.view) - Number(a.view)).map((a) => (
-                <label key={a.permission} className="inline-flex min-h-8 cursor-pointer items-center gap-2 touch:min-h-11 touch:min-w-11">
-                  <Checkbox aria-label={`${r.name}: ${a.label}`} className="border-muted-foreground dark:border-muted-foreground" checked={selected.has(a.permission)} onCheckedChange={(on) => set([a], () => on === true)} />
-                  {a.label}
-                </label>
-              ))}
+            <li key={area(r.actions[0]!.permission)} className="py-1 @lg:grid @lg:grid-cols-[9rem_minmax(0,1fr)] @lg:gap-x-3 @lg:py-0.5">
+              <span className="font-medium @lg:py-0.5">{r.name}</span>
+              {/* The same columns in every row, wide enough for the longest names; a longer one breaks. */}
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(8rem,1fr))]">
+                {r.actions.map((a) => {
+                  const on = selected.has(a.permission), wanted = asked.has(a.permission)
+                  return <Hinted key={a.permission} role="checkbox" aria-checked={on} name={`${r.name}: ${a.label}`} hint={[wanted && REQUESTED, a.lacking && missing].filter(Boolean).join(". ")} off={!!a.lacking}
+                    onClick={a.lacking ? undefined : () => set([a], () => !on)} className="flex min-h-6 items-center gap-1.5 rounded text-left touch:min-h-8">
+                    <span aria-hidden className={cn("grid size-3.5 shrink-0 place-content-center rounded-[4px] border border-muted-foreground", a.lacking && "opacity-50",
+                      wanted ? "border-tone-info text-tone-info" : on && "border-primary bg-primary text-primary-foreground")}>{on && <Check className="size-2.5" strokeWidth={3} />}</span>
+                    <span className={cn("min-w-0 [overflow-wrap:anywhere]", a.lacking && "text-muted-foreground opacity-50")}>{a.label}</span>
+                  </Hinted>
+                })}
+              </div>
             </li>
           ))}
         </ul>
@@ -82,8 +114,8 @@ function AppGrant({ grant, selected, onChange }: { grant: Grant; selected: Reado
   )
 }
 
-export function GrantPicker({ grants, selected, onChange }: { grants: readonly Grant[]; selected: ReadonlySet<string>; onChange: (next: Set<string>) => void }) {
+export function GrantPicker({ grants, lacking, asked, selected, onChange }: { grants: readonly Grant[]; lacking: readonly Grant[]; asked: ReadonlySet<string>; selected: ReadonlySet<string>; onChange: (next: Set<string>) => void }) {
   return <div className="@container divide-y rounded-lg border bg-card">
-    {grants.map((g) => <AppGrant key={g.app} grant={g} selected={selected} onChange={onChange} />)}
+    {joined(grants, lacking).map((g) => <AppGrant key={g.app} grant={g} asked={asked} selected={selected} onChange={onChange} />)}
   </div>
 }
