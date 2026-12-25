@@ -94,9 +94,16 @@ const sh = async (cmd: string[], extra: Record<string, string | undefined> = {})
 // The deployed runtime is node 24 (Dockerfile); NODE_BIN pins it where the PATH node differs.
 const NODE = process.env.NODE_BIN ?? "node"
 let cliMigrated = false // the first command migrates; later ones skip it, because proofs leave owner states that a migration refuses
+/** A migration that is not about owners, run after proofs that left no usable one: it counts as not enrolled yet, so it is not refused.
+ *  The proof of that refusal ("the last usable owner cannot leave the list") runs the CLI itself. */
+const withoutOwnerCheck = async <T>(run: () => Promise<T>) => {
+  const lifted = await qaRepair(`update noov_platform p set owner_enrolled=false where p.owner_enrolled and (select usable from noov_count_platform_owners(p.org_id)) < 1 returning 1`)
+  try { return await run() } finally { if (lifted.length) await qaRepair(`update noov_platform set owner_enrolled=true`) }
+}
 /** Fixture people on an INSTANCE_ADMIN_DOMAINS address count as verified, as if they had signed in with an email code (CONSOLE §0.4). */
 const cli = async (...args: string[]) => {
-  const out = await sh([NODE, "dist/server/server/cli.js", ...args], cliMigrated && args[0] !== "migrate" ? { RUN_MIGRATIONS: "0" } : {})
+  const run = () => sh([NODE, "dist/server/server/cli.js", ...args], cliMigrated && args[0] !== "migrate" ? { RUN_MIGRATIONS: "0" } : {})
+  const out = await (args[0] === "migrate" ? withoutOwnerCheck(run) : run())
   cliMigrated = true
   if (args[0] === "user") await qa(`update "user" set "emailVerified"=true where id=$1 and split_part(email,'@',2)=any($2)`, [out, env.INSTANCE_ADMIN_DOMAINS!.split(",")])
   return out
@@ -2091,8 +2098,10 @@ describe("P9 delta closures (R-proofs-delta)", () => {
   test("resource seed is attributed: rows exist, no unattributed-write errors from provider init", async () => {
     const ids = (await q<{ identifier: string }>(`select identifier from "oauthResource"`)).map((r) => r.identifier)
     expect(ids).toEqual(expect.arrayContaining([AUD, AUD_B, `${ORIGIN}/v1/apps`, `${ORIGIN}/v1/decisions`]))
-    const c = Bun.spawn([NODE, "dist/server/server/cli.js", "migrate"], { env, stdout: "pipe", stderr: "pipe" })
-    const [o, e, code] = await Promise.all([new Response(c.stdout).text(), new Response(c.stderr).text(), c.exited])
+    const [o, e, code] = await withoutOwnerCheck(() => {
+      const c = Bun.spawn([NODE, "dist/server/server/cli.js", "migrate"], { env, stdout: "pipe", stderr: "pipe" })
+      return Promise.all([new Response(c.stdout).text(), new Response(c.stderr).text(), c.exited])
+    })
     expect(code).toBe(0)
     expect(o + e).not.toMatch(/unattributed write/)
   })
@@ -7203,7 +7212,7 @@ describe("F2A owner invariant", () => {
       expect((await memberOf(mixed.id))[0]?.role).toBe("admin")
       expect((await memberOf(whitespace.id))[0]?.role).toBe("member")
       const eventsAfter = (await q<{ n: number }>(`select count(*)::int n from audit_event`))[0]!.n
-      await expect(cli("role-scope", "noovoleum", "missing", "org")).rejects.toThrow()
+      await cli("migrate")
       expect((await q<{ n: number }>(`select count(*)::int n from audit_event`))[0]!.n).toBe(eventsAfter)
       expect(eventsAfter).toBeGreaterThan(eventsBefore)
     } finally {
@@ -7215,7 +7224,7 @@ describe("F2A owner invariant", () => {
   test("migration refuses an existing over-cap platform owner set", async () => {
     const owners = [await user("cap-owner-a"), await user("cap-owner-b"), await user("cap-owner-c"), await user("cap-owner-d")]
     for (const u of owners) await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, u.id])
-    await expect(cli("role-scope", "noovoleum", "missing", "org")).rejects.toThrow("over-cap")
+    await expect(cli("migrate")).rejects.toThrow("over-cap")
   }, 90_000)
 
   test("an empty credential password does not count as usable evidence", async () => {
@@ -7235,7 +7244,7 @@ describe("F2A owner invariant", () => {
     try {
       for (const legacy of [" owner ", "\towner", "owner\n", "Owner"]) {
         await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`, [randomUUID(), tenantId, u.id, legacy])
-        await expect(cli("role-scope", "noovoleum", "missing", "org")).rejects.toThrow(tenantId)
+        await expect(cli("migrate")).rejects.toThrow(tenantId)
         expect((await q<{ role: string }>(`select role from member where "organizationId"=$1 and "userId"=$2`, [tenantId, u.id]))[0]!.role).toBe(legacy)
         await qaRepair(`delete from member where "organizationId"=$1`, [tenantId])
       }
@@ -7284,7 +7293,7 @@ describe("F2A owner invariant", () => {
     const [latchBefore] = await q<{ owner_enrolled: boolean }>(`select owner_enrolled from noov_platform where one`)
     await qaRepair(`update noov_platform set owner_enrolled=false where one`)
     try {
-      await expect(cli("role-scope", "noovoleum", "missing", "org")).rejects.toThrow()
+      await cli("migrate")
       expect((await q<{ owner_enrolled: boolean }>(`select owner_enrolled from noov_platform where one`))[0]!.owner_enrolled).toBe(true)
     } finally {
       await qaRepair(`update noov_platform set owner_enrolled=$1 where one`, [latchBefore!.owner_enrolled])
