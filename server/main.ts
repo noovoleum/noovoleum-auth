@@ -2,7 +2,7 @@
 import { NodeHttpServerRequest } from "@effect/platform-node"
 import { NodeHttpServer, NodeRuntime } from "@effect/platform-node"
 import { ByteSize, Effect, Layer, Redacted, Stream } from "effect"
-import { HttpIncomingMessage, HttpRouter, HttpServerRequest, HttpServerResponse, HttpStaticServer } from "effect/http"
+import { HttpIncomingMessage, HttpRouter, HttpServerRequest, HttpServerRespondable, HttpServerResponse, HttpStaticServer } from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
 import { createServer } from "node:http"
 import { fileURLToPath } from "node:url"
@@ -16,7 +16,7 @@ import { ManifestError, getManifest, ceiling, loadCatalog, migrate, orgAccess, r
 import { instanceAdmin, requireInstanceAdminDomains } from "./instance-admin.ts"
 import { activeUser, asActor, discoveryPool, pool, readSnapshot, type Actor } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
-import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, MAX_AUTH_AGE_MS, mcpHeld, mcpKind, offerRedirect, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
+import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, MAX_AUTH_AGE_MS, mcpHeld, mcpKind, nullIfRefused, offerRedirect, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { besideGrants, changeMcpAsk, confirmMcpConnection, decideMcpProposal, endMcpConnection, grantsFor, listMcpAsks, listMcpConnections, listMcpProposals, mcp, mcpAskTools, mcpMetadata } from "./mcp.ts"
 import { appsUnasked } from "./mcp-ask.ts"
 import { MCP_RESOURCE, mcpHostRefusal, onMcpHost, requireMcpConfig } from "./mcp-resource.ts"
@@ -395,6 +395,10 @@ const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
             if (actor.databaseConflict === "last_owner" || /only owner|without an owner|last_owner|NO002/i.test(text))
               return Response.json({ message: "last_owner", code: "last_owner" }, { status: 409, headers: { "cache-control": "no-store" } })
           }
+          // An error of ours, such as a failed read, says nothing about the token: the client keeps it and tries again. Soon: a renewal
+          // that failed halfway has spent its token, and after refreshTokenReuseInterval (auth.ts) showing it again counts as misuse.
+          if (/^\/api\/auth\/oauth2\/(token|revoke|introspect|userinfo)$/.test(url.pathname) && response.status === 500)
+            return Response.json({ error: "temporarily_unavailable", error_description: "try again" }, { status: 503, headers: { "cache-control": "no-store", "retry-after": "2" } })
           return response
         })
       } catch (e) {
@@ -574,7 +578,7 @@ const consentContext = (req: HttpServerRequest.HttpServerRequest) => db(async ()
     .then(async ({ requested }) => {
       const live = await pool.query(`select 1 from "oauthResource" where identifier = any($1) and not coalesce(disabled, false)`, [requested])
       return live.rowCount === requested.length && await hasAppAccess(s.user.id, requested, offer.get("client_id")) ? requested : null
-    }, () => null)
+    }, nullIfRefused)
   if (!eligible) return expired()
   const redirect = offer.get("redirect_uri")!
   const app = (await pool.query<{ name: string }>(
@@ -612,7 +616,7 @@ const signInCancel = (req: HttpServerRequest.HttpServerRequest) => db(async () =
   const signed = url(req).search.slice(1)
   const offer = new URLSearchParams(signed)
   const redirect = await verifyOAuthQueryParams(signed, (await auth.$context).secret)
-    ? await offerRedirect({ client_id: offer.get("client_id"), redirect_uri: offer.get("redirect_uri") }).catch(() => null) : null
+    ? await offerRedirect({ client_id: offer.get("client_id"), redirect_uri: offer.get("redirect_uri") }).catch(nullIfRefused) : null
   if (!redirect) return problem(400, "invalid_request", "This request expired or is not valid.")
   const to = new URL(redirect)
   to.searchParams.set("error", "login_required")
@@ -840,14 +844,20 @@ const TITLES: Record<number, string> = { 400: "Bad Request", 401: "Unauthorized"
 export const problem = (status: number, code = CODES[status] ?? (status >= 500 ? "unavailable" : "invalid_request"), detail = code, extra: Record<string, unknown> = {}) =>
   HttpServerResponse.text(JSON.stringify({ type: "about:blank", title: TITLES[status] ?? "Error", status, code, detail, ...extra }), {
     status, contentType: "application/problem+json",
-    headers: { "cache-control": "no-store", ...(status === 401 && { "www-authenticate": `Bearer realm="noovoleum-auth", error="invalid_token"` }) },
+    headers: { "cache-control": "no-store", ...(status === 503 && { "retry-after": "10" }), ...(status === 401 && { "www-authenticate": `Bearer realm="noovoleum-auth", error="invalid_token"` }) },
   })
 const Problems = HttpRouter.middleware(
   (app) => Effect.gen(function*() {
     const req = yield* HttpServerRequest.HttpServerRequest
-    const res = yield* app
-    if (res.status < 400 || !new URL(req.url, origin).pathname.startsWith("/v1/")) return res
-    if (res.headers["content-type"]?.startsWith("application/problem+json")) return res
+    const path = new URL(req.url, origin).pathname, v1 = path.startsWith("/v1/")
+    // What a handler did not expect, such as a failed read, is a 503 as in engine.ts. Its message can carry data, so it is not logged.
+    const res = yield* !v1 ? app : Effect.catchDefect(app, (e) => {
+      if (HttpServerResponse.isHttpServerResponse(e) || HttpServerRespondable.isRespondable(e)) return Effect.die(e)
+      console.error("request failed", req.method, path, e instanceof Error ? e.name : "unknown", (e as { code?: unknown } | null)?.code ?? "", e instanceof Error ? e.stack?.split("\n").filter((l) => /^\s+at /.test(l)).slice(0, 6).join("\n") : "")
+      return Effect.succeed(problem(503))
+    })
+    if (res.status < 400 || !v1) return res
+    if (res.headers["content-type"]?.startsWith("application/problem+json")) return res.status === 503 && !res.headers["retry-after"] ? HttpServerResponse.setHeader(res, "retry-after", "10") : res
     const text = yield* Effect.promise(() => HttpServerResponse.toWeb(res).text().catch(() => ""))
     let body: Record<string, unknown> = {}
     try { body = JSON.parse(text) ?? {} } catch { /* not JSON */ }

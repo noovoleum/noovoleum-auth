@@ -7688,6 +7688,75 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
     expect((await q(`select op,operation from audit_event where tbl='oauthClient' and row_id=$1 and operation='oauth.client.agent.disabled' order by id desc limit 1`, [made.client_id]))).toEqual([{ op: "UPDATE", operation: "oauth.client.agent.disabled" }])
   })
 
+  test("a read that fails is a 503, and never a bad token, an expired request or the end of a sign-in", async () => {
+    const unreadable = async <T>(table: string, f: () => Promise<T>) => {
+      await q(`revoke select on ${table} from ${APP_ROLE}`)
+      try { return await f() } finally { await q(`grant select on ${table} to ${APP_ROLE}`) }
+    }
+    const jar = await signIn(A_HOST, "staff@cendana.test"), user = (await login(jar, nexus)).access_token
+    const machine = (await token(nexus, { grant_type: "client_credentials", scope: "decisions", resource: `${ORIGIN}/v1/decisions` })).body.access_token
+    const answer = async (r: Response) => [r.status, ((await r.json().catch(() => ({}))) as { code?: string }).code, r.headers.get("retry-after")]
+    const orgs = () => req(host, "/v1/me/orgs", { headers: { authorization: `Bearer ${user}` } })
+    const decide = () => req(host, "/v1/decisions", { method: "POST", headers: { ...json(0), authorization: `Bearer ${machine}` }, body: JSON.stringify({ token: user, org: "x", permission: "nexus:box:read" }) })
+    const changes = () => req(host, "/v1/engine/changes", { headers: { authorization: `Bearer ${machine}` } })
+    const down = [503, "unavailable", "10"]
+    expect(await unreadable("acl_app_uri", async () => [await answer(await orgs()), await answer(await decide())])).toEqual([down, down])
+    expect(await unreadable("signing_key", async () => answer(await orgs()))).toEqual(down)
+    expect(await unreadable(`"oauthClient"`, async () => [await answer(await decide()), await answer(await changes())])).toEqual([down, down])
+    expect([(await orgs()).status, (await decide()).status, (await changes()).status]).toEqual([200, 200, 200])
+    const introspect = () => req(host, "/api/auth/oauth2/introspect", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", authorization: `Basic ${Buffer.from(`${nexus.id}:${nexus.secret}`).toString("base64")}` }, body: new URLSearchParams({ token: "unknown", token_type_hint: "refresh_token" }) })
+    expect(await unreadable(`"oauthRefreshToken"`, async () => (await introspect()).status)).toBe(503)
+    expect((await introspect()).status).toBeLessThan(500)
+    // A bad token is still a bad token.
+    expect((await req(host, "/v1/me/orgs", { headers: { authorization: `Bearer ${user.slice(0, -4)}AAAA` } })).status).toBe(401)
+
+    // The sign-in page's way back to the app, and the approval page.
+    const asked = authorizeQs(nexus, pkce().challenge); asked.set("prompt", "login")
+    const to = new URL((await (await req(A_HOST, `/api/auth/oauth2/authorize?${asked}`, { headers: { accept: "application/json" } })).json() as { url: string }).url, ORIGIN).search
+    const here = await signIn(host, "staff@cendana.test")
+    const cancel = () => req(host, `/v1/sign-in/cancel${to}`), page = () => req(host, `/v1/consent-context${to}`, { jar: here })
+    expect(await unreadable(`"oauthClient"`, async () => answer(await cancel()))).toEqual(down)
+    expect(await unreadable(`"oauthClientResource"`, async () => answer(await page()))).toEqual(down)
+    expect([(await cancel()).status, (await page()).status]).toEqual([303, 200])
+
+    // A spent refresh token ends its own sign-in only. When the read that decides this fails, nothing ends.
+    const c = agentClient((await createAgent("nexus", "Failing Agent", ["http://127.0.0.1/cb"]))!.client_id, "http://127.0.0.1:50124/cb")
+    const spent = (await agentLogin(jar, c)).refresh_token, now = (await refresh(c, spent)).body.refresh_token as string
+    const beside = (await agentLogin(await signIn(A_HOST, "staff@cendana.test"), c)).refresh_token
+    await qa(`update "oauthRefreshToken" set "rotatedAt"=now()-interval '11 seconds', "rotationReplayExpiresAt"=now()-interval '1 second' where token=$1`, [createHash("sha256").update(spent).digest("base64url")])
+    const tokens = () => q(`select token,revoked from "oauthRefreshToken" where "clientId"=$1 order by token`, [c.id]), before = await tokens()
+    const form = (path: string, body: Record<string, string>) => req(host, `/api/auth/oauth2/${path}`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: c.id, ...body }) })
+    // Only this one read fails: the client itself has to be found. `after`: how many times it works first.
+    const failing = (after: number) => q(`create or replace function noov_read_fails() returns boolean language plpgsql security definer as $$ begin
+      if position($m$"tokenEndpointAuthMethod"='none'$m$ in current_query()) > 0 then
+        insert into noov_reads values (txid_current()) on conflict do nothing;
+        if (select count(*) from noov_reads) > ${after} then raise exception 'fixture: the read failed'; end if;
+      end if; return true; end $$`)
+    let next = now, other = beside
+    try {
+      await q(`create table noov_reads (tx bigint primary key)`)
+      await failing(0)
+      await q(`create policy noov_read_fails on "oauthClient" using (noov_read_fails()) with check (true)`)
+      await q(`alter table "oauthClient" enable row level security`)
+      for (const r of [await form("token", { grant_type: "refresh_token", refresh_token: spent, resource: c.aud! }), await form("revoke", { token: spent })])
+        expect([r.status, r.headers.get("retry-after"), (await r.json()).error]).toEqual([503, "2", "temporarily_unavailable"])
+      expect(await tokens()).toEqual(before)
+      const [a, b] = [await refresh(c, next), await refresh(c, other)]
+      expect([a.status, b.status]).toEqual([200, 200])
+      next = a.body.refresh_token; other = b.body.refresh_token
+      // Read once for all the deletes of a request, so it cannot fail between two of them.
+      await failing(1)
+      const r = await form("token", { grant_type: "refresh_token", refresh_token: spent, resource: c.aud! })
+      expect([r.status, (await r.json()).error]).toEqual([400, "invalid_grant"])
+    } finally {
+      await q(`alter table "oauthClient" disable row level security`)
+      await q(`drop policy if exists noov_read_fails on "oauthClient"`)
+      await q(`drop function if exists noov_read_fails()`)
+      await q(`drop table if exists noov_reads`)
+    }
+    expect([(await refresh(c, next)).status, (await refresh(c, other)).status]).toEqual([400, 200])
+  }, 90_000)
+
   test("P2 tokens are ordinary v1 user tokens for both SDKs; /v1/decisions refuses agents; pathful MCP metadata is exact", async () => {
     const made = (await createAgent("mcpagent", "Pre-registered MCP Agent", ["http://[::1]/mcp/callback"]))!
     const c = agentClient(made.client_id, "http://[::1]:48765/mcp/callback", MCP_AUD)
@@ -17487,6 +17556,12 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect([page.kind, offered.sort()]).toEqual(["app", [[A, aEdit, false], [A, aView, true], [B, bView, true]]])
     const refused = async (permissions: string[]) => { const r = await confirm(o.query, permissions, await steps.peek()); return [r.status, (await r.json()).code] }
     for (const permissions of [[], [aView, aView], [`${A}:ticket:delete`], ["nexus:box:read"], ["auth:app:manage"]]) expect([permissions, await refused(permissions)]).toEqual([permissions, [400, "invalid_permissions"]])
+    // A read that fails does not make the request a bad one.
+    await q(`revoke select on "oauthClientResource" from ${APP_ROLE}`)
+    try {
+      const r = await mailCode({ purpose: "connect", oauth_query: o.query })
+      expect([r.status, (await r.json() as any).code]).toEqual([503, "unavailable"])
+    } finally { await q(`grant select on "oauthClientResource" to ${APP_ROLE}`) }
   }))
 
   // Rule 17: the agent says what it needs.

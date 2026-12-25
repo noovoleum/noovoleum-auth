@@ -7,7 +7,7 @@
 //   password stays
 import { createHash, createHmac, hkdfSync, randomUUID, timingSafeEqual } from "node:crypto"
 import { isIP } from "node:net"
-import { createLocalJWKSet, decodeProtectedHeader, jwtVerify } from "jose"
+import { createLocalJWKSet, decodeProtectedHeader, jwtVerify, type JWTVerifyOptions } from "jose"
 import { symmetricDecrypt, type SecretConfig } from "better-auth/crypto"
 import { createOTP } from "@better-auth/utils/otp"
 import { base32 } from "@better-auth/utils/base32"
@@ -285,6 +285,8 @@ export async function mcpConnection(c: Reader, t: McpToken) {
 const invalidGrant = (why: string) => new APIError("BAD_REQUEST", { error: "invalid_grant", error_description: why })
 const invalidTarget = (why: string) => new APIError("BAD_REQUEST", { error: "invalid_target", error_description: why })
 const badRequest = (why: string) => new APIError("BAD_REQUEST", { error: "invalid_request", error_description: why })
+/** For `.catch` around a check: a refusal gives null, and any other error, such as a failed read, stays an error. */
+export const nullIfRefused = (e: unknown) => { if (e instanceof APIError) return null; throw e }
 
 /** OIDC-PARITY §2.4 / C9: v1 is bearer-only for every client (the provider would bind and emit `cnf`, which both v1 SDKs
  *  reject). One standalone attempt row per refusal; actor = the session the guard validated, else anonymous. */
@@ -629,11 +631,15 @@ async function authorizeGuard(ctx: Ctx) {
 
 /** CONTRACT §7.2: the provider answers a spent refresh token by deleting everything this person has with the client. A client
  *  without a secret is one program on many computers, so there only the sign-in the token came from ends: all its tokens
- *  carry the code it began with. `row` is the token the provider looked up in this request; whatever does not fit keeps the wide delete. */
+ *  carry the code it began with. `row` is the token the provider looked up in this request; whatever does not fit keeps the wide delete.
+ *  A failed read is an error and never the wide delete: it would end sign-ins that did nothing wrong. Read once for the
+ *  provider's three deletes, so it can only fail before the first. */
+const publicClient = new WeakMap<object, boolean>()
 export async function oneSignIn(where: { field: string; value: unknown; operator?: string }[], row: Record<string, unknown> | undefined) {
   const is = (field: string) => where.some((w) => w.field === field && (w.operator ?? "eq") === "eq" && w.value === row?.[field])
   if (!row?.authorizationCodeId || !is("clientId") || !is("userId")) return where
-  if (!await one(`select 1 from "oauthClient" where "clientId"=$1 and "tokenEndpointAuthMethod"='none' and "clientSecret" is null`, [row.clientId]).catch(() => undefined)) return where
+  if (!publicClient.has(row)) publicClient.set(row, !!await one(`select 1 from "oauthClient" where "clientId"=$1 and "tokenEndpointAuthMethod"='none' and "clientSecret" is null`, [row.clientId]))
+  if (!publicClient.get(row)) return where
   return [...where, { field: "authorizationCodeId", value: row.authorizationCodeId }]
 }
 
@@ -838,20 +844,23 @@ const unsupportedCritical = (p: Record<string, unknown>) => "act" in p || "cnf" 
   (p.nv_crit !== undefined && !(Array.isArray(p.nv_crit) && p.nv_crit.length === 0))
 
 // ---- machine tokens (§5, §8.1) ---------------------------------------------------------------------------------------
+/** The payload of an access token we signed, or null. Only the token check is caught: a failed read must not look like a bad
+ *  token, because a client drops a token it is told is bad. */
+async function signedByUs(token: string, options: JWTVerifyOptions) {
+  const keys = createLocalJWKSet(await jwks())
+  return jwtVerify(token, keys, { issuer, algorithms: ["ES256"], typ: "at+jwt", ...options }).then((r) => r.payload, () => null)
+}
 /** Verify a machine access token for one of our own /v1 audiences. Returns its client id, or null. */
 export async function verifyMachineToken(token: string, audience: string, scope: string) {
-  try {
-    const { payload } = await jwtVerify(token, createLocalJWKSet(await jwks()), { issuer, audience, algorithms: ["ES256"], typ: "at+jwt" })
-    const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud]
-    const scopes = String(payload.scope ?? "").split(" ")
-    if (unsupportedCritical(payload) || aud.length !== 1 || aud[0] !== audience) return null // R1.7: exactly this audience (m6)
-    if (!scopes.includes(scope) || "orgs" in payload || "sid" in payload || !payload.azp || payload.sub !== payload.azp) return null
-    const c = await one<{ disabled: boolean | null }>(`select disabled from "oauthClient" where "clientId" = $1`, [payload.azp])
-    if (!c || c.disabled) return null
-    return String(payload.azp)
-  } catch {
-    return null
-  }
+  const payload = await signedByUs(token, { audience })
+  if (!payload) return null
+  const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud]
+  const scopes = String(payload.scope ?? "").split(" ")
+  if (unsupportedCritical(payload) || aud.length !== 1 || aud[0] !== audience) return null // R1.7: exactly this audience (m6)
+  if (!scopes.includes(scope) || "orgs" in payload || "sid" in payload || !payload.azp || payload.sub !== payload.azp) return null
+  const c = await one<{ disabled: boolean | null }>(`select disabled from "oauthClient" where "clientId" = $1`, [payload.azp])
+  if (!c || c.disabled) return null
+  return String(payload.azp)
 }
 
 /** Client authentication for server-to-server routes (client_secret_basic). Returns the client id, or null. */
@@ -870,16 +879,13 @@ export async function verifyClientBasic(authorization: string | undefined) {
 /** A user access token we issued (§4.1, §4.3a): signature, issuer, typ, nv, org claim present, exactly one application
  *  audience, no critical claim we do not implement. Returns its payload + application audience, or null. */
 export async function verifyUserToken(token: string) {
-  try {
-    const { payload } = await jwtVerify(token, createLocalJWKSet(await jwks()), { issuer, algorithms: ["ES256"], typ: "at+jwt", clockTolerance: 30 })
-    const auds = (Array.isArray(payload.aud) ? payload.aud : [payload.aud]).filter((a): a is string => typeof a === "string" && a !== USERINFO)
-    if (payload.nv !== "1" || !Array.isArray(payload.orgs) || auds.length !== 1 || !payload.sub || !payload.azp || unsupportedCritical(payload) || forMcp(auds)) return null
-    // A token the MCP gateway made for an app is good at that app's MCP address only, never here.
-    if (await one(`select 1 from acl_app_uri where uri=$1 and kind='mcp'`, [auds[0]])) return null
-    return { payload: payload as typeof payload & { sub: string; azp: string; sid?: string }, audience: auds[0]! }
-  } catch {
-    return null
-  }
+  const payload = await signedByUs(token, { clockTolerance: 30 })
+  if (!payload) return null
+  const auds = (Array.isArray(payload.aud) ? payload.aud : [payload.aud]).filter((a): a is string => typeof a === "string" && a !== USERINFO)
+  if (payload.nv !== "1" || !Array.isArray(payload.orgs) || auds.length !== 1 || !payload.sub || !payload.azp || unsupportedCritical(payload) || forMcp(auds)) return null
+  // A token the MCP gateway made for an app is good at that app's MCP address only, never here.
+  if (await one(`select 1 from acl_app_uri where uri=$1 and kind='mcp'`, [auds[0]])) return null
+  return { payload: payload as typeof payload & { sub: string; azp: string; sid?: string }, audience: auds[0]! }
 }
 
 /** §4.4 / §7.4 server-side evaluation of "permission P on org X" for a user and one application audience, on current data:

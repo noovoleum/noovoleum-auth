@@ -406,8 +406,9 @@ if (adapter?.create) {
   }
   adapter.deleteMany = async (input: { model: string; where: { field: string; value: unknown; operator?: string }[] }) => {
     const ctx = input.model === "oauthRefreshToken" || input.model === "oauthAccessToken" ? tryGetCurrentAuthEndpointContext() : undefined
+    const where = ctx ? await oneSignIn(input.where, shown.get(ctx)) : input.where // first: if this read fails, nothing has ended yet
     if (ctx && input.model === "oauthRefreshToken") await endSpent(shown.get(ctx))
-    return deleteMany(ctx ? { ...input, where: await oneSignIn(input.where, shown.get(ctx)) } : input)
+    return deleteMany({ ...input, where })
   }
 }
 // Rule 18: whoever ends every session of a person ends their app agents.
