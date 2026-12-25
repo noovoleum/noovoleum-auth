@@ -141,7 +141,7 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
 - **Step-up actions:** owner changes, adding/removing staff and staff role changes, ban/unban, session
   end and bulk revoke, delete/restore org or user, re-parent, ceilings on pool orgs,
   ceilings on partner orgs, setting or clearing `pending_review`, registration-policy changes,
-  security settings, signing-key rotation requests, sink changes, audit export, client creation and secret rotation, redirect-URI
+  security settings, signing-key rotation requests, sink changes, audit export, client creation (agent clients included) and secret rotation, redirect-URI
   and API-audience edits, impersonation start, recovery.
 - **What step-up means:** a passkey, an authenticator code or an emailed code, given in the action itself and bound to
   the session. No password, and no step-up token that outlives the request. The console offers a passkey first where the
