@@ -207,6 +207,15 @@ def run(browser, origin, width, theme):
         expect(page).to_have_url(origin + end)
         if title:
             heading(title)
+    # While the organization behind an address is read, the page says so.
+    held, reads = [], f"**/v1/engine/orgs/{OUTSIDE}"
+    page.route(reads, lambda r: held.append(r))
+    page.goto(origin + f"/system/organizations/{OUTSIDE}/apps")
+    expect(page.get_by_text("Loading organization…", exact=True)).to_be_visible()
+    page.unroute(reads)
+    for r in held:
+        directory(r)
+    heading("Apps and features")
     page.goto(origin + "/orgs/nobody/overview")
     expect(page).to_have_url(origin + "/orgs/nobody/overview")
     assert not errors, errors

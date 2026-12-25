@@ -87,7 +87,8 @@ function OrganizationApps() {
   const me = useMe(), { id: ref } = organizationApps.useParams()
   const org = useQuery({ ...directoryDetailQuery("orgs", me.user.id, ref), enabled: !!me.orgRead })
   const moved = useAddress(ref, org.data?.slug)
-  if (moved || (me.orgRead && !org.isFetched)) return // see OrgScope <p role="status" className="text-sm text-muted-foreground">Loading organization…</p>
+  // Not `isPending`: see OrgScope.
+  if (moved || (me.orgRead && !org.isFetched)) return <p role="status" className="text-sm text-muted-foreground">Loading organization…</p>
   const orgId = org.data?.id ?? ref
   return <OrgAppsPage key={orgId} orgId={orgId} />
 }
