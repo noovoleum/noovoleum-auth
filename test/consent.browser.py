@@ -108,7 +108,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
              "&ba_param=ba_iat&ba_param=exp&sig=fixture-signature")
     try:
         with sync_playwright() as pw, pw.chromium.launch() as browser:
-            for width, height, theme in [(1440, 900, "light"), (1440, 900, "dark"), (390, 844, "light"), (390, 844, "dark")]:
+            for width, height, theme in [(1440, 900, "light"), (1440, 900, "dark"), (390, 844, "light"), (390, 844, "dark"), (375, 667, "light"), (375, 667, "dark")]:
                 tag = f"{width}-{theme}"
                 page = browser.new_page(viewport={"width": width, "height": height}, color_scheme=theme)
                 page.set_default_timeout(3500)
@@ -497,7 +497,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 for x in (missing, both):
                     expect(x).not_to_be_checked()
                     expect(x).to_have_attribute("aria-disabled", "true")
-                expect(page.get_by_role("paragraph").filter(has_text=asked)).to_have_count(1 if width <= 768 else 0)  # the key, where there is no hover
+                expect(page.get_by_text(asked)).to_be_hidden()  # no key and no tooltip: the words are the hint alone
                 expect(page.get_by_role("list", name="Exact permissions in Example app")).to_have_count(0)  # only the app that was asked for is open
                 if width > 768:  # Allow stays below who is asking, however long the list gets
                     returns = page.get_by_text("Returns to").bounding_box()
@@ -511,12 +511,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 if shots:
                     page.screenshot(path=f"{shots}/mcp-7-apps-asked-{tag}.png", full_page=True)
-                if width <= 768:  # a narrower phone: the longest name still fits on one line
-                    page.set_viewport_size({"width": 375, "height": 667})
+                if width <= 768:  # on every phone width the longest name still fits on one line
                     assert box("Tickets: Approve transfers").bounding_box()["height"] == 32
-                    if shots:
-                        page.screenshot(path=f"{shots}/mcp-11-apps-asked-375-{theme}.png", full_page=True)
-                    page.set_viewport_size({"width": width, "height": height})
                 # The hint: on hover, on focus and on a press of what cannot be chosen, which stays unchosen.
                 tip = page.get_by_role("tooltip")
                 square = lambda x: x.locator("[aria-hidden] > span")
@@ -531,7 +527,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(tip).to_have_count(0)
                 # A box looks the same whoever asked for it; what was asked has an outline around it, also unticked and greyed.
                 look = lambda x: square(x).evaluate("e => [getComputedStyle(e.firstElementChild).backgroundColor, getComputedStyle(e.firstElementChild).borderColor, e.querySelectorAll('svg').length]")
-                outlined = lambda x: square(x).evaluate("e => { const s = getComputedStyle(e); return s.outlineStyle === 'solid' && s.outlineOffset === '2px' && s.outlineColor !== getComputedStyle(e.firstElementChild).borderColor }")
+                outlined = lambda x: square(x).evaluate("e => { const s = getComputedStyle(e); return s.outlineStyle === 'dashed' && s.outlineOffset === '2px' && s.outlineColor !== getComputedStyle(e.firstElementChild).borderColor }")
                 ticked = look(box("Tickets: View"))
                 box("Tickets: Assign").click()
                 box("Tickets: Create").click()

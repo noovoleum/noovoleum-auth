@@ -52,13 +52,11 @@ function Hinted({ name, hint, off, box, className, children, ...props }: { name:
 
 const LEVEL = "relative inline-flex h-7 items-center justify-center rounded-md border border-transparent text-[13px] whitespace-nowrap text-muted-foreground max-sm:text-xs touch:h-11"
 const REQUESTED = "Requested by agents"
-/** The outline says only that it was asked for. Ticked, unticked and greyed look the same with and without it. */
+/** The dashed outline says only that it was asked for. Ticked, unticked and greyed look the same with and without it. */
 const Box = ({ on, wanted, off }: { on?: boolean; wanted: boolean; off?: boolean }) =>
-  <span className={cn("block size-3.5 rounded-[4px]", wanted && "outline-2 outline-offset-2 outline-tone-info")}>
+  <span className={cn("block size-3.5 rounded-[4px]", wanted && "outline-[1.5px] outline-dashed outline-offset-2 outline-tone-info")}>
     <span className={cn("grid size-full place-content-center rounded-[4px] border border-muted-foreground", on && "border-primary bg-primary text-primary-foreground", off && "opacity-50")}>{on && <Check className="size-2.5" strokeWidth={3} />}</span>
   </span>
-/** A phone has no hover, so there a key says what the outline means. */
-export const RequestedKey = () => <p className="ml-1 hidden items-center gap-2.5 text-xs text-muted-foreground touch:flex"><span aria-hidden><Box wanted /></span>{REQUESTED}</p>
 
 function AppGrant({ grant, asked, selected, onChange }: { grant: Grant; asked: ReadonlySet<string>; selected: ReadonlySet<string>; onChange: (next: Set<string>) => void }) {
   const actions = grant.resources.flatMap((r) => r.actions), held = actions.filter((a) => !a.lacking), views = held.filter((a) => a.view)
