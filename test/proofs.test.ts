@@ -17911,12 +17911,6 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await forget(hidden); await forget(`${refused}-1`)
     expect(await rename(7)).toBe("ran")
 
-    // The app says meanwhile that the action destroys nothing: the one that got lost still asks.
-    await fresh(); garbled = true
-    try { expect(await rename(8)).toBe("app_response_invalid") } finally { garbled = false }
-    destroys = false
-    try { expect([await rename(8), await rename(9)]).toEqual([expect.stringMatching(WAITS), "ran"]) } finally { destroys = true }
-
     // Two of the same at one moment: while the first is on its way, the second asks.
     let go = () => {}, there = () => {}
     const gone = new Promise<void>((r) => { go = r }), arrived = new Promise<void>((r) => { there = r })
@@ -17954,6 +17948,15 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       both = await Promise.all(sent)
     } finally { await gate.query("rollback").catch(() => {}); gate.release() }
     expect(both.sort((a, b) => a[0] - b[0])).toEqual([[200, "ok"], [409, "setting_changed"]])
+
+    // The app says meanwhile that the action destroys nothing: the one that got lost still asks. On a connection with a list of its own,
+    // because the one from here counts for 30 seconds.
+    await fresh()
+    const u = (await connect([aView, aEdit])).access_token, renameThere = (n: number) => tried(u, "ticket_rename", { n })
+    garbled = true
+    try { expect(await renameThere(8)).toBe("app_response_invalid") } finally { garbled = false }
+    destroys = false
+    try { expect([await renameThere(8), await renameThere(9)]).toEqual([expect.stringMatching(WAITS), "ran"]) } finally { destroys = true }
 
     // Above the rate no app is asked, so nothing is recorded. A name the audit log would take for an address is refused.
     await q(`delete from verification where identifier=$1`, [`noov:mcp:${me}:${client}`])
