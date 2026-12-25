@@ -2,11 +2,9 @@
 // /v1/engine/sso/connections routes. The route bodies live in engine.ts's dispatcher so capability, step-up,
 // the connection lock and the audit row stay in one visible order with every other engine action.
 import { AsyncLocalStorage } from "node:async_hooks"
-import dns, { Resolver, resolveTxt } from "node:dns/promises"
+import dns, { resolveTxt } from "node:dns/promises"
 import { syncBuiltinESMExports } from "node:module"
-import { isIP } from "node:net"
 import { X509Certificate, createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto"
-import { setTimeout as sleep } from "node:timers/promises"
 import { domainToASCII } from "node:url"
 import { createRemoteJWKSet, customFetch, decodeJwt } from "jose"
 import { Agent, fetch as undiciFetch } from "undici"
@@ -15,6 +13,7 @@ import { isLoopbackHost, isPublicRoutableHost } from "@better-auth/core/utils/ho
 import { DEFAULT_MAX_SAML_METADATA_SIZE, deriveSAMLServiceProviderPolicy, validateSAMLTimestamp, type SAMLConfig } from "@better-auth/sso"
 import * as samlifyNs from "samlify"
 import { DOMParser } from "@xmldom/xmldom"
+import { allowedAddresses, localServer } from "./addresses.ts"
 import { writeAudit } from "./audit-write.ts"
 import { chains, orgAccess, platformCapability } from "./acl.ts"
 import { issuer, origin } from "./keys.ts"
@@ -65,27 +64,9 @@ export const RESERVED_PROVIDER_IDS = (configured: string[]) => [
   "credential", "passkey", "google", "microsoft", "authentik", "zitadel", ...configured,
 ]
 
-/** Loopback targets are for a local stub IdP, so only a server that is itself on a loopback name may use them. Told from
- *  our own address, not NODE_ENV: `bun build` replaces that with a constant, which left loopback open in every image. */
-const localServer = /^(localhost|.+\.localhost|127\.0\.0\.1|\[::1\])$/.test(new URL(origin).hostname)
-const isLoopbackIp = (addr: string) => addr.startsWith("127.") || addr === "::1"
 /** What the address itself says, before any lookup: safe to tell the administrator who typed it. */
-const publicName = (url: string) => { const host = new URL(url).hostname; return isPublicRoutableHost(host) || localServer && isLoopbackHost(host) }
+const publicName = (url: string) => { const host = new URL(url).hostname; return isPublicRoutableHost(host) || localServer() && isLoopbackHost(host) }
 const nodeLookup = dns.lookup
-/** The addresses of a host, or none when this server may not connect to one of them. A name is asked from DNS directly, for at most
- *  five seconds: Node's `lookup` runs on a few shared threads, where one organization's silent DNS would hold up the others. */
-async function allowedAddresses(host: string): Promise<{ address: string; family: number }[]> {
-  let found: { address: string; family: number }[]
-  if (isIP(host) || isLoopbackHost(host)) found = await Promise.race([nodeLookup(host, { all: true }).catch(() => []), sleep(5_000, [], { ref: false })])
-  else {
-    // Short enough to ask again within the five seconds, or to ask a second name server, when an answer is lost.
-    const resolver = new Resolver({ timeout: 1_000, tries: 2 }), stop = setTimeout(() => resolver.cancel(), 5_000)
-    const [v4, v6] = await Promise.all([resolver.resolve4(host).catch(() => []), resolver.resolve6(host).catch(() => [])])
-    clearTimeout(stop)
-    found = [...v4.map((address) => ({ address, family: 4 })), ...v6.map((address) => ({ address, family: 6 }))]
-  }
-  return found.every(({ address }) => isLoopbackIp(address) ? localServer : isPublicRoutableHost(address)) ? found : []
-}
 /** Whether this server may call an address that an organization's administrator, or their identity provider, gave us. A name
  *  that does not resolve, one that takes over five seconds and one that resolves inside our network get the same answer. */
 async function mayContact(url: unknown): Promise<boolean> {
@@ -382,7 +363,7 @@ export const entryPointUrl = (v: unknown): v is string => {
   try { u = new URL(v) } catch { return false }
   if (u.username || u.password) return false
   if (u.protocol === "https:") return true
-  return localServer && u.protocol === "http:"
+  return localServer() && u.protocol === "http:"
     && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname)
 }
 const spAcsUrl = (cfg: SAMLConfig) => spTuple(cfg).acsUrls[0] ?? null

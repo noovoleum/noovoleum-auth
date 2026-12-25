@@ -85,9 +85,12 @@ const fields = {
   register: catalog,
   "app.created": { app: id },
   "app.audience": { app: id, before: url, after: url },
+  "app.mcp_url": { app: id, before: url, after: url },
   "mcp.connected": { userId: id, permissions },
   "mcp.disconnected": { userId: id },
   "mcp.refused": { userId: id, error: identifier },
+  // The tool name is the app's own; gateway.ts only calls names of a fixed pattern. Arguments and results are never stored.
+  "mcp.call": { userId: id, app: id, operation: verbatim, status: identifier },
   "app.custom_permissions": { ...catalog, custom_permissions: custom },
   "registry.pull": registry,
   "registry.pull_error": { app: id, error: identifier },

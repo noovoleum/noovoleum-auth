@@ -7,6 +7,8 @@ navigation sink follows only http(s) callbacks or same-origin continuations.
 """
 import json
 import os
+import struct
+import zlib
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -34,34 +36,40 @@ FACTS = {
         {"scope": "resource", "title": "Act as you in ucollect AppAdmin", "detail": "Only what your organisation roles already allow there"},
     ],
 }
-def resource(name, detail, *actions):
-    return {"name": name, **({"detail": detail} if detail else {}),
-            "actions": [{"permission": p, "label": label, "view": p.split(":")[-1] in ("read", "view")} for p, label in actions]}
+def resource(name, *actions):
+    return {"name": name, "actions": [{"permission": p, "label": label, "view": p.split(":")[-1] in ("read", "view")} for p, label in actions]}
 
 
-STAY = [{"scope": "offline_access", "title": "Stay connected while you’re signed in here", "detail": "Sign out of this browser to stop it"}]
 MCP_FACTS = {
-    "client": "Hermes", "redirectHost": "127.0.0.1:43110", "user": FACTS["user"], "binding": "user-sari", "kind": "admin", "permissions": STAY,
+    "client": "Hermes", "redirectHost": "127.0.0.1:43110", "user": FACTS["user"], "binding": "user-sari", "kind": "admin", "permissions": [],
     "grants": [{"app": "auth", "name": "Noovoleum Auth", "resources": [
-        resource("Apps", "The apps registered in Noovoleum Auth", ("auth:app:read", "See"), ("auth:app:manage", "Register")),
-        resource("Members and app roles", "In the Noovoleum organization only", ("auth:org:read", "See"), ("auth:org:manage", "Change")),
-        resource("Apps and features", "Which app permissions the Noovoleum organization can give out", ("auth:org.ceiling:manage", "Change")),
+        resource("Apps", ("auth:app:read", "See"), ("auth:app:manage", "Register")),
+        resource("Members and app roles", ("auth:org:read", "See"), ("auth:org:manage", "Change")),
+        resource("Apps and features", ("auth:org.ceiling:manage", "Change")),
     ]}],
 }
-MCP_ME = {"user": {"id": "user-sari", **FACTS["user"], "platformAdmin": True}, "orgs": [], "mfaEnabled": True, "authenticator": True, "passkey": False}
-# What an app connection will look like: the server offers this kind once apps can be connected.
+MCP_ME = {"user": {"id": "user-sari", **FACTS["user"], "platformAdmin": True}, "orgs": [], "mfaEnabled": True, "authenticator": True, "passkey": True}
+# An MCP client for the person's apps.
 APP_FACTS = {
     **MCP_FACTS, "kind": "app",
     "grants": [
-        {"app": "warden-erp", "name": "Warden", "resources": [
-            resource("Tickets", None, ("warden-erp:tickets:view", "View"), ("warden-erp:tickets:create", "Create"), ("warden-erp:tickets:assign", "Assign")),
-            resource("Boxes", None, ("warden-erp:box:view", "View")),
-            resource("Alerts", None, ("warden-erp:alerts:view", "View"), ("warden-erp:alerts:manage", "Manage")),
-            resource("Inventory", None, ("warden-erp:inventory:view", "View"), ("warden-erp:inventory:transfer", "Transfer")),
+        {"app": "warden", "name": "Warden", "resources": [
+            resource("Tickets", ("warden:tickets:view", "View"), ("warden:tickets:create", "Create"), ("warden:tickets:assign", "Assign")),
+            resource("Boxes", ("warden:box:view", "View")),
+            resource("Alerts", ("warden:alerts:view", "View"), ("warden:alerts:manage", "Manage")),
+            resource("Inventory", ("warden:inventory:view", "View"), ("warden:inventory:transfer", "Transfer")),
         ]},
-        {"app": "example", "name": "Example app", "resources": [resource("Reports", None, ("example:reports:view", "View"), ("example:reports:export", "Export"))]},
+        {"app": "field", "name": "Field work", "icon": "/v1/engine/apps/field/icon", "resources": [resource("Routes", ("field:routes:view", "View"), ("field:routes:edit", "Edit"))]},
+        {"app": "example", "name": "Example app", "resources": [resource("Reports", ("example:reports:view", "View"), ("example:reports:export", "Export"))]},
     ],
 }
+
+
+def png(size, colour):
+    chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress((b"\0" + bytes(colour) * size) * size)) + chunk(b"IEND", b"")
+
+
 shots = os.environ.get("AUTH_SCREENSHOTS")
 if shots:
     Path(shots).mkdir(parents=True, exist_ok=True)
@@ -82,11 +90,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page = browser.new_page(viewport={"width": width, "height": height}, color_scheme=theme)
                 page.set_default_timeout(3500)
                 page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
+                # The browser's passkey prompt, answered by the test (as in step-up.browser.py; e2e/journeys.spec.ts runs the real one).
+                page.add_init_script("""PublicKeyCredential.parseRequestOptionsFromJSON = (o) => o
+                    navigator.credentials.get = async ({ publicKey }) => ({ toJSON: () => ({ id: 'key-1', challenge: publicKey.challenge }) })""")
                 errors = []
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 context_requests = []
                 page.route("**/v1/meta", lambda route: route.fulfill(json={
-                    "issuer": origin + "/api/auth", "sso": False, "ssoProvider": "authentik",
+                    "issuer": origin + "/api/auth", "sso": False, "ssoProvider": "authentik", "emailCode": True,
                     "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 3600}))
                 page.route("**/v1/setup", lambda route: route.fulfill(status=404, json={}))
                 page.route("**/v1/consent-context?*", lambda route: (context_requests.append(route.request.url), route.fulfill(json=FACTS)))
@@ -273,7 +284,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.route("**/v1/consent-context?*", lambda route: route.fulfill(json=MCP_FACTS))
                 page.route("**/v1/me", lambda route: route.fulfill(json=MCP_ME))
                 page.unroute("**/api/auth/oauth2/consent")
-                order = []
+                order, mails = [], []
+                page.route("**/v1/step-up/passkey", lambda route: route.fulfill(json={"challenge": "challenge-1", "allowCredentials": []}))
+                page.route("**/v1/step-up/email-code", lambda route: (mails.append(route.request.post_data_json), route.fulfill(json={"ok": True})))
 
                 def confirmed(route):
                     order.append(("confirm", json.loads(route.request.post_data), route.request.headers.get("x-noov-consent-user")))
@@ -285,27 +298,50 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                                                                         route.fulfill(json={"redirect": True, "url": "https://rp.test/cb?code=mcp"})))
                 page.goto(url)
                 expect(page.get_by_role("heading", level=1, name="Allow Hermes to manage Noovoleum Auth?")).to_be_focused()
-                expect(page.get_by_text("Delete apps or remove people, or change owners, instance admins, sign-in security or signing keys.", exact=True)).to_be_visible()
+                expect(page.get_by_text("Returns to this computer")).to_be_visible()
+                expect(page.get_by_text("127.0.0.1:43110")).to_be_visible()
+                lines = "e => { const r = document.createRange(); r.selectNodeContents(e); return new Set([...r.getClientRects()].map((x) => Math.round(x.top))).size }"
+                assert page.get_by_text(MCP_FACTS["user"]["email"], exact=True).evaluate(lines) == 1  # the address is not broken
+                expect(page.get_by_role("link", name="API and integration guide")).to_have_count(0)
                 # an app's name is never broken inside a word, also on a phone
                 assert page.get_by_text("Noovoleum Auth", exact=True).evaluate("e => { const r = document.createRange(); r.setStart(e.firstChild, 0); r.setEnd(e.firstChild, 9); return r.getClientRects().length }") == 1
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 if shots:
                     page.screenshot(path=f"{shots}/mcp-1-allow-{tag}.png", full_page=True)
-                # it starts with what only reads; a level sets every box, a box makes the level Custom, nothing at all cannot be allowed
-                level = page.get_by_label("Access to Noovoleum Auth")
-                box = lambda group, name: page.get_by_role("group", name=group).get_by_role("checkbox", name=name)
-                expect(level).to_have_value("view")
-                expect(box("Apps", "Register")).not_to_be_checked()
-                level.select_option("none")
-                expect(page.get_by_role("button", name="Allow", exact=True)).to_be_disabled()
-                level.select_option("all")
-                expect(page.get_by_text("5 of 5 permissions")).to_be_visible()
-                box("Members and app roles", "Change").click()
-                box("Apps and features", "Change").click()
-                expect(level).to_have_value("custom")
+                # it starts with nothing, which cannot be allowed; a level sets every box, a box makes the level Custom
+                access = page.get_by_role("group", name="Access to Noovoleum Auth")
+                level = lambda name: access.get_by_role("radio", name=name, exact=True)
+                box = lambda name: page.get_by_role("checkbox", name=name, exact=True)
+                allow = page.get_by_role("button", name="Allow", exact=True)
+                expect(level("No access")).to_be_checked()
+                expect(allow).to_be_disabled()
+                expect(allow).to_have_accessible_description("Choose access for at least one app")
+                for name in ("No access", "View", "Full", "Custom"):
+                    size = access.locator("label", has_text=name).bounding_box()
+                    assert width > 768 or min(size["width"], size["height"]) >= 44, (name, size)
+                level("No access").focus()
+                page.keyboard.press("ArrowRight")  # the keyboard moves through the levels
+                expect(level("View")).to_be_checked()
+                expect(allow).to_be_enabled()
+                expect(allow).to_have_accessible_description("")
+                page.keyboard.press("ArrowRight")
+                page.keyboard.press("ArrowRight")  # Custom changes nothing by itself: it opens the exact permissions
+                expect(level("Custom")).to_be_checked()
+                expect(box("Members and app roles: Change")).to_be_checked()
+                level("View").click()
+                expect(box("Apps: See")).to_be_checked()
+                expect(box("Apps: Register")).not_to_be_checked()
+                level("Full").click()
+                for name in ("Apps: See", "Apps: Register", "Members and app roles: See", "Members and app roles: Change", "Apps and features: Change"):
+                    expect(box(name)).to_be_checked()
+                box("Members and app roles: Change").click()
+                box("Apps and features: Change").click()
+                expect(level("Custom")).to_be_checked()
                 given = ["auth:app:read", "auth:app:manage", "auth:org:read"]
                 page.get_by_role("button", name="Allow", exact=True).click()
                 expect(page.get_by_role("heading", name="Confirm it’s you")).to_be_visible()
+                passkey = page.get_by_role("button", name="Use passkey", exact=True)
+                expect(passkey).to_be_visible()  # the first choice for an account that has one
                 assert order == [], order  # nothing is allowed before the confirmation
                 if shots:
                     page.wait_for_timeout(200)
@@ -313,6 +349,18 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.get_by_role("button", name="Back", exact=True).click()
                 expect(page.get_by_role("heading", level=1, name="Allow Hermes to manage Noovoleum Auth?")).to_be_focused()
                 page.get_by_role("button", name="Allow", exact=True).click()
+                with page.expect_navigation(url="https://rp.test/cb?code=mcp"):
+                    passkey.click()
+                order[0][1]["permissions"].sort()
+                assert order == [("confirm", {"oauth_query": query, "permissions": sorted(given), "method": "passkey", "code": {"id": "key-1", "challenge": "challenge-1"}}, "user-sari"),
+                                 ("consent", {"accept": True, "oauth_query": query}, None)], order
+
+                # the same with an authenticator code, when the person asks for that instead
+                order.clear()
+                page.goto(url)
+                level("View").click()
+                page.get_by_role("button", name="Allow", exact=True).click()
+                page.get_by_role("button", name="Use authenticator OTP instead", exact=True).click()
                 page.get_by_label("Authenticator code").first.click()
                 page.keyboard.type("000000")
                 expect(page.get_by_role("alert").filter(has_text="That code isn’t right")).to_be_visible()
@@ -321,32 +369,34 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 with page.expect_navigation(url="https://rp.test/cb?code=mcp"):
                     page.keyboard.type("123456")
                 order[1][1]["permissions"].sort()
-                assert order[1:] == [("confirm", {"oauth_query": query, "permissions": sorted(given), "method": "totp", "code": "123456"}, "user-sari"),
+                assert order[1:] == [("confirm", {"oauth_query": query, "permissions": ["auth:app:read", "auth:org:read"], "method": "totp", "code": "123456"}, "user-sari"),
                                      ("consent", {"accept": True, "oauth_query": query}, None)], order
 
                 # who is signed in cannot be read: the step says so, and offers another try and a way back
                 page.unroute("**/v1/me")
                 page.route("**/v1/me", lambda route: route.fulfill(status=500, json={}))
                 page.goto(url)
+                level("View").click()
                 page.get_by_role("button", name="Allow", exact=True).click()
                 expect(page.get_by_role("alert").filter(has_text="Could not load your account.")).to_be_visible()
                 if shots:
                     page.screenshot(path=f"{shots}/mcp-5-no-account-{tag}.png", full_page=True)
                 page.get_by_role("button", name="Back", exact=True).click()
+                expect(level("No access")).to_be_checked()  # the account may be another one now, so nothing stays chosen
+                level("View").click()
                 page.get_by_role("button", name="Allow", exact=True).click()
                 expect(page.get_by_role("alert").filter(has_text="Could not load your account.")).to_be_visible()
                 page.unroute("**/v1/me")
                 page.route("**/v1/me", lambda route: route.fulfill(json=MCP_ME))
                 page.get_by_role("button", name="Try again", exact=True).click()
-                expect(page.get_by_label("Authenticator code").first).to_be_visible()
+                expect(passkey).to_be_visible()
 
                 # another tab switched the account: the confirmation is refused and the page asks again for the new account
                 page.unroute("**/v1/mcp/connections")
                 page.route("**/v1/mcp/connections", lambda route: route.fulfill(status=409, json={"code": "account_changed"}))
                 page.unroute("**/v1/consent-context?*")
                 page.route("**/v1/consent-context?*", lambda route: route.fulfill(json={**MCP_FACTS, "user": switched["user"], "binding": "user-devi"}))
-                page.get_by_label("Authenticator code").first.click()
-                page.keyboard.type("123456")
+                passkey.click()
                 expect(page.get_by_text("Devi Lestari", exact=True)).to_be_visible()
                 expect(page.get_by_role("heading", level=1, name="Allow Hermes to manage Noovoleum Auth?")).to_be_focused()
 
@@ -355,6 +405,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.route("**/v1/me", lambda route: route.fulfill(json={**MCP_ME, "passkey": True}))
                 page.route("**/v1/step-up/passkey", lambda route: route.fulfill(status=401, json={"code": "unauthorized"}))
                 page.goto(url)
+                level("View").click()
                 page.get_by_role("button", name="Allow", exact=True).click()
                 expect(page.get_by_role("button", name="Use passkey", exact=True)).to_be_visible()
                 page.unroute("**/v1/consent-context?*")
@@ -365,21 +416,46 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # an MCP client for apps: each app is chosen on its own
                 page.unroute("**/v1/consent-context?*")
                 page.route("**/v1/consent-context?*", lambda route: route.fulfill(json=APP_FACTS))
+                page.route("**/v1/engine/apps/field/icon", lambda route: route.fulfill(body=png(32, (22, 120, 140)), content_type="image/png"))
                 page.goto(url)
                 expect(page.get_by_role("heading", level=1, name="Allow Hermes to use your apps?")).to_be_focused()
-                expect(page.get_by_text("4 of 8 permissions")).to_be_visible()
+                expect(allow).to_be_disabled()
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                page.wait_for_function("document.querySelector('img[src$=\"/field/icon\"]')?.naturalWidth === 32")  # its own picture
                 if shots:
                     page.screenshot(path=f"{shots}/mcp-3-apps-{tag}.png", full_page=True)
-                page.get_by_label("Access to Example app").select_option("none")
-                page.get_by_role("button", name="Permissions in Warden").click()
-                page.get_by_role("group", name="Tickets").get_by_role("checkbox", name="Create").click()
-                expect(page.get_by_label("Access to Warden")).to_have_value("custom")
-                page.get_by_text("Tickets", exact=True).click()  # rest the pointer
+                warden, field, example = (page.get_by_role("group", name=f"Access to {x}") for x in ("Warden", "Field work", "Example app"))
+                edges = lambda: [(b["x"], b["width"]) for b in (x.bounding_box() for x in (warden, field, example))]
+                before = edges()
+                field.get_by_role("radio", name="View").click()
+                example.get_by_role("radio", name="Full").click()
+                warden.get_by_role("radio", name="View").click()
+                page.get_by_role("button", name="Exact permissions in Warden").click()
+                box("Tickets: Create").click()
+                expect(warden.get_by_role("radio", name="Custom")).to_be_checked()
+                expect(field.get_by_role("radio", name="View")).to_be_checked()
+                expect(example.get_by_role("radio", name="Full")).to_be_checked()
+                assert len(set(before)) == 1 and edges() == before, (before, edges())  # the rows line up, in every state
+                exact = page.get_by_role("list", name="Exact permissions in Warden")
+                assert exact.evaluate("e => e.scrollWidth <= e.clientWidth")
+                for x in exact.locator("label").all():
+                    size = x.bounding_box()
+                    assert width > 768 or min(size["width"], size["height"]) >= 44, size
+                page.mouse.move(0, 0)
                 page.wait_for_timeout(300)
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 if shots:
                     page.screenshot(path=f"{shots}/mcp-4-apps-custom-{tag}.png", full_page=True)
+                # no code is ever mailed until the person asks for one, and then for this request only
+                allow.click()
+                page.get_by_role("button", name="Use email OTP instead", exact=True).click()
+                send = page.get_by_role("button", name="Send code", exact=True)
+                expect(send).to_be_visible()
+                page.wait_for_timeout(200)
+                assert mails == [], mails
+                send.click()
+                expect(page.get_by_text("We emailed a 6-digit code to")).to_be_visible()
+                assert mails == [{"purpose": "connect", "oauth_query": query}], mails
 
                 # no session: back to sign-in with the same signed query
                 page.unroute("**/v1/consent-context?*")

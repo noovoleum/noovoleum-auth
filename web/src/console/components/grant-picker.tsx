@@ -1,73 +1,75 @@
 // What a connected agent may do: per app, a level or an exact choice of that app's permissions. Only what the person holds is offered.
-import { useState } from "react"
-import { Boxes, ChevronDown } from "lucide-react"
+import { useId, useState } from "react"
+import { ChevronDown } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
-import { NativeSelect } from "@/components/ui/native-select"
 import { cn } from "@/lib/utils"
-import { APP_ICON } from "../pages/overview"
+import { AccessIcon } from "../pages/access"
 
 type Action = { permission: string; label: string; view: boolean }
-export type Grant = { app: string; name: string; resources: { name: string; detail?: string; actions: Action[] }[] }
-
-const actionsOf = (g: Grant) => g.resources.flatMap((r) => r.actions)
-/** Where the page starts: nothing that changes anything is given unless the person picks it. */
-export const viewOnly = (grants: readonly Grant[]) => new Set(grants.flatMap(actionsOf).filter((a) => a.view).map((a) => a.permission))
+export type Grant = { app: string; name: string; icon?: string; resources: { name: string; actions: Action[] }[] }
 
 type Level = "none" | "view" | "all" | "custom"
+/** The colour only repeats what the word says. */
+const LEVELS: { level: Level; label: string; on: string }[] = [
+  { level: "none", label: "No access", on: "has-checked:border-tone-neutral has-checked:bg-tone-neutral/15 has-checked:text-foreground" },
+  { level: "view", label: "View", on: "has-checked:border-tone-info has-checked:bg-tone-info/15 has-checked:text-tone-info" },
+  { level: "all", label: "Full", on: "has-checked:border-tone-warning has-checked:bg-tone-warning/15 has-checked:text-tone-warning" },
+  { level: "custom", label: "Custom", on: "has-checked:border-violet-500 has-checked:bg-violet-500/15 has-checked:text-violet-700 dark:has-checked:text-violet-300" },
+]
 const levelOf = (actions: Action[], selected: ReadonlySet<string>): Level => {
   const on = actions.filter((a) => selected.has(a.permission))
-  return !on.length ? "none" : on.length === actions.length ? "all" : on.every((a) => a.view) && actions.every((a) => !a.view || selected.has(a.permission)) ? "view" : "custom"
+  return !on.length ? "none" : on.every((a) => a.view) && on.length === actions.filter((a) => a.view).length ? "view" : on.length === actions.length ? "all" : "custom"
 }
 
-function AppGrant({ grant, selected, onChange, open: initial }: { grant: Grant; selected: ReadonlySet<string>; onChange: (next: Set<string>) => void; open: boolean }) {
-  const [open, setOpen] = useState(initial)
-  const actions = actionsOf(grant), level = levelOf(actions, selected), Icon = APP_ICON[grant.app] ?? Boxes
-  const set = (on: (a: Action) => boolean) => {
+function AppGrant({ grant, selected, onChange }: { grant: Grant; selected: ReadonlySet<string>; onChange: (next: Set<string>) => void }) {
+  // `exact`: the person picked Custom, which stays shown while the boxes happen to match another level.
+  const [open, setOpen] = useState(false), [exact, setExact] = useState(false), id = useId()
+  const actions = grant.resources.flatMap((r) => r.actions), views = actions.filter((a) => a.view), level = exact ? "custom" : levelOf(actions, selected)
+  const set = (changed: Action[], on: (a: Action) => boolean) => {
     const next = new Set(selected)
-    for (const a of actions) if (on(a)) next.add(a.permission); else next.delete(a.permission)
+    for (const a of changed) if (on(a)) next.add(a.permission); else next.delete(a.permission)
     onChange(next)
   }
+  const pick = (l: Level) => {
+    setExact(l === "custom")
+    if (l === "custom") setOpen(true); else set(actions, (a) => l === "all" || (l === "view" && a.view))
+  }
+  // Every app shows all four levels, so the rows line up; one that would mean the same as another is off.
+  const off = { none: false, view: !views.length, all: views.length === actions.length, custom: actions.length < 2 }
   return (
     <Collapsible open={open} onOpenChange={setOpen}>
-      <div className="flex items-center gap-3 p-3">
-        <Icon aria-hidden className="size-4 shrink-0 text-muted-foreground max-sm:hidden" />
-        <div className="min-w-0 flex-1">
-          <p className="text-sm font-medium [overflow-wrap:anywhere]">{grant.name}</p>
-          <p className="text-xs text-muted-foreground tabular-nums">{actions.filter((a) => selected.has(a.permission)).length} of {actions.length}<span className="max-sm:sr-only"> permissions</span></p>
-        </div>
-        <NativeSelect aria-label={`Access to ${grant.name}`} className="w-32 shrink-0" value={level}
-          onChange={(e) => { const to = e.target.value; if (to === "custom") setOpen(true); else set((a) => to === "all" || (to === "view" && a.view)) }}>
-          <option value="none">No access</option>
-          {actions.some((a) => a.view) && !actions.every((a) => a.view) && <option value="view">View only</option>}
-          <option value="all">Full access</option>
-          {level === "custom" && <option value="custom">Custom</option>}
-        </NativeSelect>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 p-3">
+        <AccessIcon app={{ id: grant.app, icon: grant.icon ?? null }} className="size-6" />
+        <p className="min-w-0 flex-1 text-sm font-medium [overflow-wrap:anywhere]">{grant.name}</p>
+        <fieldset className="order-last grid w-full grid-cols-[1.25fr_1fr_1fr_1fr] rounded-lg border bg-muted/50 p-0.5 @lg:order-none @lg:w-72">
+          <legend className="sr-only">Access to {grant.name}</legend>
+          {LEVELS.map(({ level: l, label, on }) => (
+            <label key={l} className={cn("relative inline-flex h-7 cursor-pointer items-center justify-center rounded-md border border-transparent text-[13px] whitespace-nowrap text-muted-foreground hover:text-foreground has-checked:font-semibold has-disabled:cursor-not-allowed has-disabled:opacity-40 has-focus-visible:ring-[3px] has-focus-visible:ring-ring/50 max-sm:text-xs touch:h-11", on)}>
+              <input type="radio" name={id} value={l} checked={level === l} disabled={off[l]} className="absolute inset-0 cursor-pointer opacity-0 disabled:cursor-not-allowed" onChange={() => pick(l)} />
+              {label}
+            </label>
+          ))}
+        </fieldset>
         <CollapsibleTrigger asChild>
-          <Button type="button" variant="ghost" size="icon" className="size-9 shrink-0 touch:size-11" aria-label={`Permissions in ${grant.name}`}>
+          <Button type="button" variant="ghost" size="icon" className="size-8 shrink-0 touch:size-11" aria-label={`Exact permissions in ${grant.name}`}>
             <ChevronDown className={cn("transition-transform", open && "rotate-180")} />
           </Button>
         </CollapsibleTrigger>
       </div>
       <CollapsibleContent>
-        <ul className="divide-y border-t">
+        <ul aria-label={`Exact permissions in ${grant.name}`} className="divide-y border-t px-3 text-[13px]">
           {grant.resources.map((r) => (
-            <li key={r.name} role="group" aria-label={r.name} className="px-3 py-2.5">
-              <p className="text-sm">{r.name}</p>
-              {r.detail && <p className="text-xs text-pretty text-muted-foreground">{r.detail}</p>}
-              <div className="mt-1 flex flex-wrap gap-x-5">
-                {r.actions.map((a) => (
-                  <label key={a.permission} className="inline-flex min-h-8 items-center gap-2 text-sm touch:min-h-11">
-                    <Checkbox checked={selected.has(a.permission)} onCheckedChange={(on) => {
-                      const next = new Set(selected)
-                      if (on === true) next.add(a.permission); else next.delete(a.permission)
-                      onChange(next)
-                    }} />
-                    {a.label}
-                  </label>
-                ))}
-              </div>
+            <li key={r.name} className="flex flex-wrap items-center gap-x-5 py-1.5">
+              <span className="w-full font-medium @lg:w-40">{r.name}</span>
+              {/* What only reads comes first, as in the levels. */}
+              {[...r.actions].sort((a, b) => Number(b.view) - Number(a.view)).map((a) => (
+                <label key={a.permission} className="inline-flex min-h-8 cursor-pointer items-center gap-2 touch:min-h-11 touch:min-w-11">
+                  <Checkbox aria-label={`${r.name}: ${a.label}`} className="border-muted-foreground dark:border-muted-foreground" checked={selected.has(a.permission)} onCheckedChange={(on) => set([a], () => on === true)} />
+                  {a.label}
+                </label>
+              ))}
             </li>
           ))}
         </ul>
@@ -77,7 +79,7 @@ function AppGrant({ grant, selected, onChange, open: initial }: { grant: Grant; 
 }
 
 export function GrantPicker({ grants, selected, onChange }: { grants: readonly Grant[]; selected: ReadonlySet<string>; onChange: (next: Set<string>) => void }) {
-  return <div className="divide-y rounded-lg border">
-    {grants.map((g) => <AppGrant key={g.app} grant={g} selected={selected} onChange={onChange} open={grants.length === 1} />)}
+  return <div className="@container divide-y rounded-lg border bg-card">
+    {grants.map((g) => <AppGrant key={g.app} grant={g} selected={selected} onChange={onChange} />)}
   </div>
 }

@@ -815,6 +815,9 @@ measured first on real PostgreSQL 18):
 - no pool waits at 10 sign-ins per second with the sequencer running.
 
 ## 9. MCP approvals on the same store
+**Changed by the owner on 2026-12-25:** for a call an agent makes on behalf of a person, that person approves it alone. The
+rules are in `designs/mcp-gateway.md`, "Proposals"; the votes below and in §6 apply only to agents with an identity of their own.
+
 An MCP approval is an `approval_request` with `kind = 'agent'` and `mcp_call_id` set. Its digest is
 MCP's full-call digest. The rules split as follows:
 | Topic | Which rule wins for MCP rows |

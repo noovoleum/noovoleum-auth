@@ -16,7 +16,7 @@ import { approvalOwnedWrite, platformOrgGrantable } from "../shared/grants.ts"
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
-export const MIGRATION_VERSION = 7
+export const MIGRATION_VERSION = 8
 
 // Better Auth checks role writes against ac.statements and authorizes builtin roles via role.statements.
 // Both are plain objects held by reference, so we mutate them in place when the catalog changes (no redeploy).
@@ -104,6 +104,12 @@ export async function requirePlatformOrg() {
   if (!rows.length) throw new Error("platform org not pinned (or pinned org missing): run `cli platform <slug>` as the migration role")
 }
 
+/** Server start: new code on an older schema would fail one query at a time, and some checks answer a failed query with "no". */
+export async function requireSchema() {
+  const { rows: [row] } = await pool.query<{ version: number }>(`select version from noov_schema_version where one`)
+  if (!row || row.version < MIGRATION_VERSION) throw new Error(`database schema ${row?.version ?? "unknown"} is older than ${MIGRATION_VERSION}: run \`cli migrate\` as the migration role first`)
+}
+
 export async function migrate(backfillAudit = false) {
   const client = await pool.connect()
   try {
@@ -127,6 +133,44 @@ export async function migrate(backfillAudit = false) {
     create table if not exists mcp_connection (id text primary key, user_id text not null references "user"(id) on delete cascade,
       session_id text not null references session(id) on delete cascade, client_id text not null references "oauthClient"("clientId") on delete cascade,
       code_identifier text not null, permissions text[] not null, created_at timestamptz not null default clock_timestamp(), unique (session_id, client_id));
+    -- Where an app client's permissions were held when they were granted: [{id, scope, permissions}] (mcp-gateway.md rule 5).
+    alter table mcp_connection add column if not exists orgs jsonb not null default '[]';
+    -- contract/designs/mcp-gateway.md rule 1: a token for an app's MCP address must never be good for another app, so every
+    -- audience and MCP address shares one primary key, which also holds between two writes at the same moment.
+    alter table acl_app add column if not exists mcp_url text;
+    create table if not exists acl_app_uri (uri text primary key, app text not null references acl_app(app) on delete cascade, kind text not null check (kind in ('audience','mcp')));
+    create or replace function noov_app_uri() returns trigger language plpgsql as $$
+    begin
+      if NEW.mcp_url is not null and exists(select 1 from "oauthResource" where identifier=NEW.mcp_url) then
+        raise exception 'mcp_url is a registered resource' using errcode='unique_violation';
+      end if;
+      delete from acl_app_uri where app=NEW.app;
+      insert into acl_app_uri(uri,app,kind) values(NEW.audience,NEW.app,'audience');
+      if NEW.mcp_url is not null then insert into acl_app_uri(uri,app,kind) values(NEW.mcp_url,NEW.app,'mcp'); end if;
+      return null;
+    end $$;
+    drop trigger if exists noov_app_uri on acl_app;
+    create trigger noov_app_uri after insert or update of audience,mcp_url on acl_app for each row execute function noov_app_uri();
+    insert into acl_app_uri(uri,app,kind) select audience,app,'audience' from acl_app on conflict do nothing;
+    create or replace function noov_resource_uri() returns trigger language plpgsql as $$
+    begin
+      if exists(select 1 from acl_app_uri where uri=NEW.identifier and kind='mcp') then
+        raise exception 'the resource is the MCP address of an app' using errcode='unique_violation';
+      end if;
+      return NEW;
+    end $$;
+    drop trigger if exists noov_resource_uri on "oauthResource";
+    create trigger noov_resource_uri before insert or update of identifier on "oauthResource" for each row execute function noov_resource_uri();
+    -- An MCP client reaches Auth's own tools or the person's apps, never both: its kind is fixed when it is registered.
+    create or replace function noov_mcp_client_kind() returns trigger language plpgsql as $$
+    begin
+      if NEW.metadata->>'noovMcpClient' is distinct from OLD.metadata->>'noovMcpClient' then
+        raise exception 'the kind of an MCP client is fixed' using errcode='check_violation';
+      end if;
+      return NEW;
+    end $$;
+    drop trigger if exists noov_mcp_client_kind on "oauthClient";
+    create trigger noov_mcp_client_kind before update on "oauthClient" for each row execute function noov_mcp_client_kind();
     create table if not exists acl_tombstone (app text not null references acl_app, permission text not null, primary key (app, permission));
     -- SSO §2: the connection table itself is Better Auth's (runMigrations creates it from the mounted sso plugin,
     -- before this block, with providerId unique). These are the house constraints: one connection per organization,

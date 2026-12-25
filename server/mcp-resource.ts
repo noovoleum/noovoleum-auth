@@ -4,6 +4,8 @@ import type { Reader } from "./db.ts"
 
 const env = process.env
 export const MCP_RESOURCE = env.MCP_RESOURCE || undefined
+/** Auth's own admin tools have a switch of their own: reaching apps works without them (contract/designs/mcp-gateway.md). */
+export const MCP_ADMIN_TOOLS = env.MCP_ADMIN_TOOLS === "1"
 export const MCP_SCOPES = ["mcp", "offline_access"]
 const METADATA_PATH = "/.well-known/oauth-protected-resource/mcp"
 
@@ -28,6 +30,7 @@ export function mcpHostRefusal(host: string | undefined, method: string, path: s
 
 /** Boot check: a configuration that would mix this host with sign-in stops the server. */
 export async function requireMcpConfig(c: Reader) {
+  if (env.MCP_ADMIN_TOOLS && !(MCP_ADMIN_TOOLS && MCP_RESOURCE)) throw new Error("MCP_ADMIN_TOOLS: must be 1, together with MCP_RESOURCE, or unset")
   if (!MCP_RESOURCE) return
   const bad = (why: string): never => { throw new Error(`MCP_RESOURCE: ${why}`) }
   if (!URL.canParse(MCP_RESOURCE) || MCP_RESOURCE !== `https://${new URL(MCP_RESOURCE).host}/mcp`) bad("must be exactly https://<host>/mcp")
@@ -35,6 +38,6 @@ export async function requireMcpConfig(c: Reader) {
   const list = (v: string | undefined) => (v ?? "").split(",").map((x) => x.trim()).filter(Boolean)
   const others = [issuer, ...list(env.ALLOWED_HOSTS), ...list(env.TRUSTED_ORIGINS)]
   if (others.some((o) => o.includes("*") || isMcpAudience(o))) bad("its host is also a sign-in host or trusted origin")
-  const { rows } = await c.query<{ audience: string }>(`select audience from acl_app`)
-  if (rows.some((r) => isMcpAudience(r.audience))) bad("an app already has an audience on this host")
+  const { rows } = await c.query<{ uri: string }>(`select uri from acl_app_uri`)
+  if (rows.some((r) => isMcpAudience(r.uri))) bad("an app already has an address on this host")
 }

@@ -24,10 +24,10 @@ import type { PersonalApp } from "../../../../shared/api.ts"
 
 type App = typeof PersonalApp.Type
 
-function AccessIcon({ app }: { app: App }) {
+export function AccessIcon({ app, className = "size-9" }: { app: Pick<App, "id" | "icon">; className?: string }) {
   const [failed, setFailed] = useState(false)
-  return app.icon && !failed ? <img src={app.icon} alt="" className="size-9 shrink-0 rounded-md object-contain" onError={() => setFailed(true)} />
-    : <AppIcon appId={app.id} className="size-9 shrink-0" />
+  return app.icon && !failed ? <img src={app.icon} alt="" className={cn("shrink-0 rounded-md object-contain", className)} onError={() => setFailed(true)} />
+    : <AppIcon appId={app.id} className={className} />
 }
 
 export function AppAccessList({ apps }: { apps: readonly App[] }) {
@@ -225,8 +225,9 @@ export type UserAction = { title: string; url: string; method: "PATCH" | "POST";
   back?: (error: Error & { code?: string }) => boolean }
 const FIELD_ERRORS = ["invalid_email", "invalid_name", "email_taken"]
 /** The code that POST /v1/step-up/email-code mails to the signed-in user: to confirm one critical action, (`enroll`) to
- *  add an authenticator on an account with no password, or (`passkey`) to add a passkey. Send, then a 30 s countdown before Resend. */
-export function useMailedCode(purpose: "confirm" | "enroll" | "passkey") {
+ *  add an authenticator on an account with no password, (`passkey`) to add a passkey, or (`connect`, with the approval page's
+ *  signed request) to connect an agent to the person's apps. Send, then a 30 s countdown before Resend. */
+export function useMailedCode(purpose: "confirm" | "enroll" | "passkey" | { connect: string }) {
   const [sent, setSent] = useState(false), [wait, setWait] = useState(0), [pending, setPending] = useState(false)
   useEffect(() => {
     if (wait <= 0) return
@@ -236,7 +237,7 @@ export function useMailedCode(purpose: "confirm" | "enroll" | "passkey") {
   const send = async () => {
     setPending(true)
     try {
-      await json("/v1/step-up/email-code", { method: "POST", ...(purpose !== "confirm" && { body: JSON.stringify({ purpose }) }) })
+      await json("/v1/step-up/email-code", { method: "POST", ...(purpose !== "confirm" && { body: JSON.stringify(typeof purpose === "string" ? { purpose } : { purpose: "connect", oauth_query: purpose.connect }) }) })
       setSent(true); setWait(30)
     } finally { setPending(false) }
   }
@@ -260,7 +261,7 @@ const INSTEAD = { passkey: "Use passkey instead", totp: "Use authenticator OTP i
  *  `onSignedOut` takes over when asking for a passkey or a code finds no session. */
 export function ConfirmIdentity({ busy, blocked = false, error, setError, attempt, onProof, onCancel, onSignedOut, submit = "Verify and confirm", purpose = "confirm", back, cancel = "Cancel" }: {
   busy: boolean; blocked?: boolean; error: string; setError: (error: string) => void; attempt: number; onProof: (proof: Proof) => void; onCancel: () => void; onSignedOut?: () => void
-  submit?: string; purpose?: "confirm" | "passkey"; back?: ReactNode; cancel?: string
+  submit?: string; purpose?: "confirm" | "passkey" | { connect: string }; back?: ReactNode; cancel?: string
 }) {
   const me = useMe()
   const meta = useAtomValue(metaAtom)

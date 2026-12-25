@@ -19,10 +19,10 @@ import { restoreMagicOffer } from "./magic-link.ts"
 import { parseCookies } from "better-call"
 import { activeUser, asActor, pool, actorCtx, readSnapshot, type Reader } from "./db.ts"
 import { instanceAdmin } from "./instance-admin.ts"
-import { chains, ManifestError, orgAccess, pathCeiling, PLATFORM_ROLES, roleGuard, platformOrgId, platformPermissions, roleTokens, tenantAdmin } from "./acl.ts"
+import { chains, ManifestError, orgAccess, pathCeiling, PLATFORM_ROLES, roleGuard, type OrgEntry, platformOrgId, platformPermissions, roleTokens, tenantAdmin } from "./acl.ts"
 import { writeAudit, type AuditEvent } from "./audit-write.ts"
 import { issuer, jwks, origin } from "./keys.ts"
-import { MCP_RESOURCE } from "./mcp-resource.ts"
+import { MCP_ADMIN_TOOLS, MCP_RESOURCE } from "./mcp-resource.ts"
 
 const sha = (v: string) => createHash("sha256").update(v).digest("base64url") // = provider defaultHasher (utils:451)
 const one = async <T>(sql: string, args: unknown[]) => (await pool.query(sql, args)).rows[0] as T | undefined
@@ -99,15 +99,50 @@ export const verifySecret = (secret: string, stored: string) => {
 
 // ---- §11.2 app access -----------------------------------------------------------------------------------------------
 /** True when the user has >= 1 effective permission for the app behind one of these audiences. */
-export const hasAppAccess = async (userId: string, audiences: string[]) => forMcp(audiences)
-  ? audiences.length === 1 && readSnapshot((c) => mayUseMcp(userId, c))
+export const hasAppAccess = async (userId: string, audiences: string[], clientId: unknown) => forMcp(audiences)
+  ? audiences.length === 1 && readSnapshot(async (c) => mayUseMcp(userId, await mcpKind(clientId, c), c))
   : audiences.length > 0 && (await orgAccess(userId, audiences)).some((o) => o.permissions.length > 0)
 
 // ---- the MCP endpoint (contract/designs/auth-mcp.md) ----------------------------------------------------------------
 export const forMcp = (audiences: string[]) => MCP_RESOURCE !== undefined && audiences.includes(MCP_RESOURCE)
-/** Rule 5: only someone who manages apps or organizations for the platform may connect a client, or keep using one. */
-export const mayUseMcp = async (userId: string, c: Reader) =>
-  (await platformPermissions(userId, c)).some((p) => p === "auth:app:manage" || p === "auth:org:manage")
+/** "admin" reaches Auth's own tools, "app" the person's apps (contract/designs/mcp-gateway.md). Null for any other client, a
+ *  disabled one, and an admin client while the admin tools are off: every check below then refuses it. */
+export type McpKind = "admin" | "app"
+export const mcpKind = async (clientId: unknown, c: Reader): Promise<McpKind | null> => {
+  const { rows: [row] } = await c.query<{ kind: string | null }>(`select metadata->>'noovMcpClient' kind from "oauthClient" where "clientId"=$1 and not coalesce(disabled,false)`, [String(clientId)])
+  return row?.kind === "app" || (row?.kind === "admin" && MCP_ADMIN_TOOLS) ? row.kind : null
+}
+/** The person's organization entries in the apps that have an MCP address. Nothing for an inactive person. */
+async function appEntries(userId: string, c: Reader): Promise<OrgEntry[]> {
+  if (!await activeUser(userId, c)) return []
+  const { rows } = await c.query<{ audience: string }>(`select a.audience from acl_app a join "oauthClient" cl on cl."clientId"=a.client_id and not coalesce(cl.disabled,false)
+    where a.mcp_url is not null`)
+  return rows.length ? orgAccess(userId, rows.map((r) => r.audience), c) : []
+}
+/** Rule 5: `entries` without what was not granted in that organization. Access the person gets later, in another organization or
+ *  for the organizations below, is not part of the grant; an entry that reaches further than granted is cut back. */
+export type OrgGrant = Pick<OrgEntry, "id" | "scope" | "permissions">
+export const grantedEntries = (entries: OrgEntry[], granted: readonly OrgGrant[]): OrgEntry[] => {
+  const out = new Map<string, OrgEntry>()
+  for (const e of entries) for (const g of granted) {
+    const permissions = g.id === e.id ? e.permissions.filter((p) => g.permissions.includes(p)) : []
+    if (!permissions.length) continue
+    const scope = e.scope === "subtree" && g.scope === "subtree" ? "subtree" : "org", key = `${e.id} ${scope}`
+    out.set(key, { ...e, scope, permissions: [...new Set([...out.get(key)?.permissions ?? [], ...permissions])].sort() })
+  }
+  return [...out.values()]
+}
+/** Everything the person holds that a client of this kind could be granted. */
+export const mcpHeld = async (userId: string, kind: McpKind | null, c: Reader): Promise<string[]> => kind === "admin" ? platformPermissions(userId, c)
+  : kind === "app" ? [...new Set((await appEntries(userId, c)).flatMap((e) => e.permissions))] : []
+/** Rule 5: an admin client is for someone who manages apps or organizations for the platform, an app client for anyone who can
+ *  open at least one app with an MCP address. Asked when connecting and on every use. */
+export const mayUseMcp = async (userId: string, kind: McpKind | null, c: Reader) => {
+  const held = await mcpHeld(userId, kind, c)
+  return kind === "admin" ? held.some((p) => p === "auth:app:manage" || p === "auth:org:manage") : held.length > 0
+}
+/** Rule 11: 60 calls a minute for one person and client. Under the ACL lock. */
+export const mcpTick = (c: Reader, t: { userId: string; clientId: string }) => tick(c, `noov:mcp:${t.userId}:${t.clientId}`, 60, "1 minute")
 /** Permissions as the audit log and the ceiling store them: {"auth:app": ["read"]}. */
 export const byResource = (permissions: Iterable<string>) => {
   const out: Record<string, string[]> = {}
@@ -121,15 +156,17 @@ export const mcpConfirmation = (userId: string, sessionId: string, q: Record<str
  *  connection in this session. The ACL lock orders it against running MCP calls. */
 async function useMcpConfirmation(c: Reader, v: any, codeIdentifier: string) {
   await c.query(`select revision from acl_revision where one for update`)
-  // The kind is fixed at registration (contract/designs/auth-mcp.md rule 4): only an admin client reaches Auth's own tools.
-  if (!(await c.query(`select 1 from "oauthClient" where "clientId"=$1 and metadata->>'noovMcpClient'='admin'`, [v.query.client_id])).rowCount) return false
+  const kind = await mcpKind(v.query.client_id, c)
+  if (!kind) return false
   const { rows: [confirmed] } = await c.query<{ value: string }>(`delete from verification where identifier=$1 and "expiresAt">clock_timestamp() returning value`, [mcpConfirmation(v.userId, v.sessionId, v.query)])
   if (!confirmed) return false
   const granted = JSON.parse(confirmed.value) as string[]
+  // Read here, seconds after the person confirmed and under the lock: what they lost meanwhile does not come back later.
+  const orgs: OrgGrant[] = kind === "app" ? (await appEntries(v.userId, c)).map((e) => ({ id: e.id, scope: e.scope, permissions: e.permissions.filter((p) => granted.includes(p)) })).filter((e) => e.permissions.length) : []
   await c.query(`delete from "oauthRefreshToken" where "userId"=$1 and "sessionId"=$2 and "clientId"=$3`, [v.userId, v.sessionId, v.query.client_id])
-  const { rows: [client] } = await c.query<{ name: string | null }>(`insert into mcp_connection(id,user_id,session_id,client_id,code_identifier,permissions) values($1,$2,$3,$4,$5,$6)
-    on conflict(session_id,client_id) do update set user_id=excluded.user_id,code_identifier=excluded.code_identifier,permissions=excluded.permissions,created_at=clock_timestamp()
-    returning (select name from "oauthClient" where "clientId"=client_id) name`, [randomUUID(), v.userId, v.sessionId, v.query.client_id, codeIdentifier, granted])
+  const { rows: [client] } = await c.query<{ name: string | null }>(`insert into mcp_connection(id,user_id,session_id,client_id,code_identifier,permissions,orgs) values($1,$2,$3,$4,$5,$6,$7)
+    on conflict(session_id,client_id) do update set user_id=excluded.user_id,code_identifier=excluded.code_identifier,permissions=excluded.permissions,orgs=excluded.orgs,created_at=clock_timestamp()
+    returning (select name from "oauthClient" where "clientId"=client_id) name`, [randomUUID(), v.userId, v.sessionId, v.query.client_id, codeIdentifier, granted, JSON.stringify(orgs)])
   await asActor({ actor: `user:${v.userId}`, userId: v.userId, op: "mcp.connect", mcp: { client: String(v.query.client_id), name: client?.name ?? null, tool: "connect" } },
     () => writeAudit(c, `user:${v.userId}`, "mcp.connected", { userId: v.userId, permissions: byResource(granted) }))
   return true
@@ -163,22 +200,27 @@ export async function verifyMcpToken(token: string) {
   } catch { return null }
 }
 export type McpToken = NonNullable<Awaited<ReturnType<typeof verifyMcpToken>>>
+/** Whether connection `m` still has a refresh token that works. Without one it is over for good: its code is spent. */
+export const mcpSignedIn = `exists (select 1 from "oauthRefreshToken" t where t."authorizationCodeId"=m.code_identifier and t."userId"=m.user_id and t."sessionId"=m.session_id
+        and t."clientId"=m.client_id and t.revoked is null and (t."expiresAt" is null or t."expiresAt">clock_timestamp()))`
 /** Rule 7, live state, read in the caller's transaction after the ACL lock: null when anything ended the connection.
  *  The token may also have expired while the call waited for that lock.
- *  `permissions` is what was granted to it and the person still holds; nothing else may decide what a call can do. */
+ *  `permissions` is what was granted to it and the person still holds, `entries` the same for an app client by organization;
+ *  nothing else may decide what a call can do. */
 export async function mcpConnection(c: Reader, t: McpToken) {
-  const { rows: [row] } = await c.query<{ name: string | null; permissions: string[] }>(`select cl.name,m.permissions from mcp_connection m
+  const { rows: [row] } = await c.query<{ name: string | null; permissions: string[]; orgs: OrgGrant[] }>(`select cl.name,m.permissions,m.orgs from mcp_connection m
     join session s on s.id=m.session_id and s."userId"=m.user_id and s."expiresAt">clock_timestamp()
-    join "oauthClient" cl on cl."clientId"=m.client_id and not coalesce(cl.disabled,false) and cl.metadata->>'noovMcpClient'='admin'
+    join "oauthClient" cl on cl."clientId"=m.client_id and not coalesce(cl.disabled,false)
     join "oauthClientResource" l on l."clientId"=m.client_id and l."resourceId"=$4
     join "oauthResource" r on r.identifier=l."resourceId" and not coalesce(r.disabled,false)
     where m.user_id=$1 and m.session_id=$2 and m.client_id=$3 and to_timestamp($5)>clock_timestamp()
-      and exists (select 1 from "oauthRefreshToken" t where t."authorizationCodeId"=m.code_identifier and t."userId"=m.user_id and t."sessionId"=m.session_id
-        and t."clientId"=m.client_id and t.revoked is null and (t."expiresAt" is null or t."expiresAt">clock_timestamp()))`,
+      and ${mcpSignedIn}`,
   [t.userId, t.sessionId, t.clientId, MCP_RESOURCE, t.exp])
-  if (!row || !await mayUseMcp(t.userId, c)) return null // also for a suspended or deleted person
-  const held = await platformPermissions(t.userId, c)
-  return { name: row.name, permissions: row.permissions.filter((p) => held.includes(p)) }
+  const kind = row ? await mcpKind(t.clientId, c) : null
+  if (!row || !kind || !await mayUseMcp(t.userId, kind, c)) return null // also for a suspended or deleted person
+  const entries = kind === "app" ? grantedEntries(await appEntries(t.userId, c), row.orgs) : []
+  const held = kind === "app" ? entries.flatMap((e) => e.permissions) : await mcpHeld(t.userId, kind, c)
+  return { name: row.name, kind, entries, permissions: row.permissions.filter((p) => held.includes(p)) }
 }
 
 const invalidGrant = (why: string) => new APIError("BAD_REQUEST", { error: "invalid_grant", error_description: why })
@@ -507,7 +549,7 @@ async function authorizeGuard(ctx: Ctx) {
   // A positive max_age is held again at the code insert (codeIssuance), after everything the provider still awaits.
   if (!direct && !await freshEnough(q, ctx.context.secret, session.session.id)) return loginRequired(ctx, redirect, q, session.user.id)
   const requested = await offerResources(q)
-  if (await hasAppAccess(session.user.id, requested)) return
+  if (await hasAppAccess(session.user.id, requested, q.client_id)) return
   // CONSOLE §4.1 oauth.denied.no_app_access (unsampled).
   await pool.query(`insert into audit_event (tbl, op, actor, operation, row_id) values ('oauth', 'denied.no_app_access', $1, 'authorize', $2)`,
     [`user:${session.user.id}`, String(q.client_id)])
@@ -547,7 +589,7 @@ async function tokenGuard(ctx: Ctx) {
     const aud = target(col(val.resource).length ? col(val.resource) : input(val.query.resource))
     if (!await activeUser(val.userId)) throw invalidGrant("user_banned")
     if (!val.sessionId || !await one(`select 1 from session where id=$1 and "userId"=$2 and "expiresAt">now()`,[val.sessionId,val.userId])) throw invalidGrant("session_ended")
-    if (!(await hasAppAccess(val.userId, aud))) throw invalidGrant("no_app_access")
+    if (!(await hasAppAccess(val.userId, aud, val.query.client_id))) throw invalidGrant("no_app_access")
     if (forMcp(aud) && !await mcpGrant({ ...val, clientId: val.query.client_id }, sha(String(b.code)))) throw invalidGrant("not_confirmed")
   }
   if (b.grant_type === "refresh_token") {
@@ -560,7 +602,7 @@ async function tokenGuard(ctx: Ctx) {
     if (!s || s.expiresAt <= new Date()) throw invalidGrant("session_ended")
     if (!rt.authTime || Date.now() - new Date(rt.authTime).getTime() > MAX_AUTH_AGE_MS) throw invalidGrant("max_auth_age")
     const aud = target(col(rt.resources))
-    if (!(await hasAppAccess(rt.userId, aud))) throw invalidGrant("no_app_access")
+    if (!(await hasAppAccess(rt.userId, aud, rt.clientId))) throw invalidGrant("no_app_access")
     if (forMcp(aud)) {
       if (!await mcpGrant(rt, rt.authorizationCodeId)) throw invalidGrant("not_confirmed")
       // Without offline_access the provider would stop rotating, and reuse would go unnoticed.
@@ -744,6 +786,8 @@ export async function verifyUserToken(token: string) {
     const { payload } = await jwtVerify(token, createLocalJWKSet(await jwks()), { issuer, algorithms: ["ES256"], typ: "at+jwt", clockTolerance: 30 })
     const auds = (Array.isArray(payload.aud) ? payload.aud : [payload.aud]).filter((a): a is string => typeof a === "string" && a !== USERINFO)
     if (payload.nv !== "1" || !Array.isArray(payload.orgs) || auds.length !== 1 || !payload.sub || !payload.azp || unsupportedCritical(payload) || forMcp(auds)) return null
+    // A token the MCP gateway made for an app is good at that app's MCP address only, never here.
+    if (await one(`select 1 from acl_app_uri where uri=$1 and kind='mcp'`, [auds[0]])) return null
     return { payload: payload as typeof payload & { sub: string; azp: string; sid?: string }, audience: auds[0]! }
   } catch {
     return null

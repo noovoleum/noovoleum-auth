@@ -131,6 +131,13 @@ export async function sign(payload: JWTPayload, header?: { typ?: string; cty?: s
   throw new Error("server_error: token exceeds the size budget")
 }
 
+/** A token for one app's MCP address (contract/designs/mcp-gateway.md rule 3). Null when it is too large: it is never
+ *  shortened, because the app could not look up what is missing. */
+export async function signForApp(payload: JWTPayload) {
+  const jwt = await signRaw(payload, { typ: "at+jwt" })
+  return jwt.length <= MAX_TOKEN_BYTES ? jwt : null
+}
+
 /** jwt.jwt.sign: payload and typ unchanged; newest key with not_before <= now; none eligible -> throw. */
 export const signNotification = (payload: JWTPayload) => signRaw(payload, { typ: "noov-invalidation+jwt" })
 

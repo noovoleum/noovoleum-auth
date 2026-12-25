@@ -72,7 +72,7 @@ export async function prepareInstallation() {
       ) is not true)`,
       [origin, ownerPermissions, ssoAudience, ssoPermissions])).rowCount) throw populated()
     const { rows: tables } = await c.query<{ relation: string }>(`select format('%I.%I',schemaname,tablename) as relation
-      from pg_tables where schemaname='public' and tablename not in ('acl_revision','noov_schema_version','instance_admin_domain','acl_app','acl_permission','audit_event','event_outbox')`)
+      from pg_tables where schemaname='public' and tablename not in ('acl_revision','noov_schema_version','instance_admin_domain','acl_app','acl_app_uri','acl_permission','audit_event','event_outbox')`)
     for (const { relation } of tables) {
       if ((await c.query(`select 1 from ${relation} limit 1`)).rowCount) throw populated()
     }

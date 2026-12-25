@@ -142,7 +142,7 @@ jobs:
         run: |
           set -euo pipefail
           pids=()
-          for file in test/db-config.test.ts test/federation.test.ts test/registry.test.ts test/routes-method.test.ts test/wakeup.test.ts test/ui-app-icon.test.tsx test/audit-log.test.ts test/approvals-docs.test.ts test/changelog.test.ts; do
+          for file in test/db-config.test.ts test/federation.test.ts test/registry.test.ts test/routes-method.test.ts test/wakeup.test.ts test/ui-app-icon.test.tsx test/audit-log.test.ts test/approvals-docs.test.ts test/changelog.test.ts test/outbound.test.ts test/gateway.test.ts; do
             timeout 120 bun test "$file" &
             pids+=($!)
           done
