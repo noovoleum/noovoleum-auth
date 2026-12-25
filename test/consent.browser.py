@@ -345,6 +345,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if shots:
                     page.screenshot(path=f"{shots}/mcp-5-no-account-{tag}.png", full_page=True)
                 page.get_by_role("button", name="Back", exact=True).click()
+                expect(level("No access")).to_be_checked()  # the account may be another one now, so nothing stays chosen
+                level("View").click()
                 page.get_by_role("button", name="Allow", exact=True).click()
                 expect(page.get_by_role("alert").filter(has_text="Could not load your account.")).to_be_visible()
                 page.unroute("**/v1/me")
