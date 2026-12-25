@@ -23,7 +23,7 @@ def check_workflows(ci, dev, prod):
     for text in (ci, dev, prod):
         assert 'continue-on-error' not in text
         actions = re.findall(r'uses: (\S+)', text)
-        assert all(a == './.github/workflows/ci.yml' or re.fullmatch(r'actions/(checkout|upload-artifact|cache)@[0-9a-f]{40}', a) for a in actions)
+        assert all(a == './.github/workflows/ci.yml' or re.fullmatch(r'actions/(checkout|upload-artifact|download-artifact|cache)@[0-9a-f]{40}', a) for a in actions)
         assert text.count('uses: actions/checkout@') == text.count('persist-credentials: false')
         assert text.count('uses: actions/checkout@') == text.count('ref: ${{ github.sha }}')
     assert ci.startswith('name: CI')
@@ -33,9 +33,9 @@ def check_workflows(ci, dev, prod):
     assert on_keys(ci) == ['pull_request:', 'workflow_call:', 'workflow_dispatch:'] and on_keys(dev) == ['push:', 'workflow_dispatch:'] and on_keys(prod) == ['workflow_dispatch:']
     assert 'id-token' not in ci and 'write-all' not in ci and 'secrets' not in ci.lower()  # any spelling: secrets.X, SECRETS.X, secrets['X']
     assert ci.count('\npermissions:\n  contents: read\n') == 1 and ci.count('permissions:') == 1  # no job-level grants
-    assert job_ids(ci) == ['consumers:', 'server-web:', 'server-proofs:', 'e2e:', 'container:', 'hygiene:']
+    assert job_ids(ci) == ['consumers:', 'server-web:', 'server-proofs:', 'e2e:', 'browser:', 'container:', 'hygiene:']
     # The journeys gate only if the job runs on every event CI does and really runs them.
-    e2e = ci[ci.index('\n  e2e:\n'):ci.index('\n  container:\n')]
+    e2e = ci[ci.index('\n  e2e:\n'):ci.index('\n  browser:\n')]
     assert "\n    if: github.event_name != 'pull_request' || !github.event.pull_request.draft\n" in e2e and e2e.count('\n    if: ') == 1
     # The whole step, up to the next one (a comment does not end it): a condition above or below `run` would switch it off.
     assert re.search(r'\n      - name: Owner journeys\n        run: timeout 480 bun run e2e\n(?: *#.*\n)*      - ', e2e) and 'continue-on-error' not in e2e
@@ -57,17 +57,39 @@ def check_workflows(ci, dev, prod):
     assert ("    needs: [hygiene]\n    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && "
             "needs.hygiene.outputs.proofs != 'false')\n") in proofs_job, 'every run outside a pull request must run the proofs'
     scope = re.search(r"""          proofs=true
+          suites=\$\(cd test && printf '%s\\n' \*\.browser\.py \| jq -Rnc '\[inputs \| rtrimstr\("\.browser\.py"\)\]'\)
           if \[ "\$GITHUB_EVENT_NAME" = pull_request \]; then
             changed=\$\(git diff --name-only --no-renames HEAD\^1 HEAD\)
             if \[ -n "\$changed" \] && \[ "\$\(grep -cvE '([^']+)' <<< "\$changed"\)" = 0 \]; then proofs=false; fi
+            if \[ -n "\$changed" \] && \[ "\$\(grep -cvE '([^']+)' <<< "\$changed"\)" = 0 \]; then suites='\[\]'; fi
           fi
 """, ci)
-    assert scope and ci.count('proofs=false') == 1, 'the proofs may be skipped in one place only'
+    assert scope and ci.count('proofs=false') == 1 and ci.count("suites='[]'") == 1 and ci.count('suites=') == 3, 'the proofs and the browser suites may be skipped in one place only'
     for path in ('web/src/console/main.tsx', 'packages/ui/src/index.tsx', 'test/members.browser.py'):
         assert re.search(scope.group(1), path), path + ' cannot affect the proofs'
     for path in ('server/main.ts', 'server/web/x.ts', 'shared/api.ts', 'clients/ts/src/index.ts', 'test/proofs.test.ts', 'test/saml-idp.fixture.ts',
                  'contract/build/run-proofs-parallel.ts', '.github/workflows/ci.yml', 'package.json', 'bun.lock', 'Dockerfile', 'contract/CONSOLE.md'):
         assert not re.search(scope.group(1), path), path + ' must run the proofs'
+    # Browser suites: the list comes from the folder, so a new suite cannot be left out, and each one really runs.
+    browser = ci[ci.index('\n  browser:\n'):ci.index('\n  container:\n')]
+    assert ("    needs: [hygiene, server-web]\n    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && "
+            "needs.hygiene.outputs.suites != '[]')\n") in browser, 'every run outside a pull request must run the browser suites'
+    # Exact blocks: an include, an exclude, a fixed suite name or an early exit would pass without running a suite.
+    assert '\n      matrix:\n        suite: ${{ fromJSON(needs.hygiene.outputs.suites) }}\n    steps:\n' in browser and """
+      - name: Browser suite
+        env:
+          SUITE: ${{ matrix.suite }}
+          AUTH_SCREENSHOTS: ${{ runner.temp }}/screenshots
+        run: |
+          mkdir -p "$AUTH_SCREENSHOTS"
+          timeout -k 5 420 "$RUNNER_TEMP/venv/bin/python" -u "test/$SUITE.browser.py"
+      # Anyone can download these. Every person, organization and address in the suites is made up; keep it that way.
+      - uses: actions/upload-artifact@""" in browser
+    for path in ('server/main.ts', 'clients/ts/src/index.ts', 'test/proofs.test.ts', 'e2e/stack.ts', 'Dockerfile', 'contract/routes.json'):
+        assert re.search(scope.group(2), path), path + ' cannot affect the browser suites'
+    for path in ('web/src/console/main.tsx', 'web/public/x.svg', 'packages/ui/src/index.tsx', 'shared/api.ts', 'test/members.browser.py', 'test/browser-requirements.txt', 'contract/build/ci-tools.sh',
+                 '.github/workflows/ci.yml', 'package.json', 'bun.lock', 'vite.config.ts', 'contract/CONTRACT.md', 'contract/INTRODUCTION.md', 'clients/README.md'):
+        assert not re.search(scope.group(2), path), path + ' must run the browser suites'
     assert "${{ github.workflow }}-gate-${{ github.event.pull_request.number || github.sha }}" in ci
     assert "cancel-in-progress: ${{ github.event_name == 'pull_request' }}" in ci
     assert ci.index('generated.py snapshot') < ci.index('bun install')
@@ -81,7 +103,7 @@ def check_workflows(ci, dev, prod):
     step = step[:step.index('\n      - ', 1) + 1]
     assert step + '      - name: Typecheck full server and web\n' == routes_gate, 'route inventory step must be exactly the pinned block'
     assert ci.count(routes_gate) == 1 and ci.count('contract/build/routes.ts') == 1 and ci.index('Install full repository') < ci.index(routes_gate)
-    for name in ('consumers', 'server-web', 'server-proofs (${{ matrix.postgres }}, ${{ matrix.shard }})', 'e2e', 'container (${{ matrix.arch }})', 'hygiene'):
+    for name in ('consumers', 'server-web', 'server-proofs (${{ matrix.postgres }}, ${{ matrix.shard }})', 'e2e', 'browser (${{ matrix.suite }})', 'container (${{ matrix.arch }})', 'hygiene'):
         assert 'name: ' + name in ci
     assert re.search(r'(?m)^        include:\n          - arch: arm64\n            runner: ubuntu-24.04-arm\n', ci)
     assert 'name: Deploy dev' in dev and 'branches: [main]' in dev and 'workflow_dispatch:' in dev
@@ -168,6 +190,15 @@ def check_settle_waits(suites):
                         assert SETTLED in s and s.index(SETTLED) < s.index('document.getAnimations()'), f'{name}: settle wait ignores ui-sdk enter/exit frames'
 
 
+def check_bundle_imports(file, text, skip):
+    """No relative import of the web bundle names a file on the browser suites' skip list, with or without its extension."""
+    for path in re.findall(r'''["'](\.\.?/[^"'?]+)''', text):
+        target = Path(os.path.normpath(file.parent / path))
+        if target.is_relative_to(root):
+            name = target.relative_to(root).as_posix()
+            assert not any(re.search(skip, name + ext) for ext in ('', '.ts', '.tsx', '/index.ts', '/index.tsx')), f'{file.name} imports {path}: take it off the browser skip list'
+
+
 def main():
     ci = (root / '.github/workflows/ci.yml').read_text()
     dev = (root / '.github/workflows/deploy-dev.yml').read_text()
@@ -203,6 +234,17 @@ def main():
     reject(check_workflows, ci.replace("    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && needs", "    if: (!github.event.pull_request.draft && needs", 1), dev, prod)
     reject(check_workflows, ci.replace("grep -cvE '^(web|", "grep -cvE '^(web|server|", 1), dev, prod)
     reject(check_workflows, ci.replace('          proofs=true\n', '          proofs=false\n', 1), dev, prod)
+    # Browser suites: never skipped outside a pull request or for a web file, listed from the folder, really run.
+    reject(check_workflows, ci.replace("(!github.event.pull_request.draft && needs.hygiene.outputs.suites", "(false && needs.hygiene.outputs.suites", 1), dev, prod)
+    reject(check_workflows, ci.replace("grep -cvE '^(server|", "grep -cvE '^(server|web|", 1), dev, prod)
+    reject(check_workflows, ci.replace("printf '%s\\n' *.browser.py", "printf '%s\\n' account.browser.py", 1), dev, prod)
+    reject(check_workflows, ci.replace('-u "test/$SUITE.browser.py"\n', '-u "test/$SUITE.browser.py" || true\n', 1), dev, prod)
+    reject(check_workflows, ci.replace('          echo "server proofs:', '          suites=account\n          echo "server proofs:', 1), dev, prod)
+    reject(check_workflows, ci.replace('is made up; keep it that way.\n', 'is made up; keep it that way.\n        if: false\n', 1), dev, prod)
+    reject(check_workflows, ci.replace('SUITE: ${{ matrix.suite }}', 'SUITE: account', 1), dev, prod)
+    reject(check_workflows, ci.replace('          timeout -k 5 420', '          exit 0\n          timeout -k 5 420', 1), dev, prod)
+    reject(check_workflows, ci.replace('outputs.suites) }}\n', 'outputs.suites) }}\n        exclude: [{ suite: members }]\n', 1), dev, prod)
+    reject(check_workflows, ci.replace('      - name: Browser suite\n', '      - name: Browser suite\n        if: false\n', 1), dev, prod)
     reject(check_workflows, ci.replace('run: timeout 480 bun run e2e\n', 'run: "true"\n', 1), dev, prod)
     for condition in ('if: false', 'if: failure()'):
         reject(check_workflows, ci.replace('      - name: Owner journeys\n', f'      - name: Owner journeys\n        {condition}\n', 1), dev, prod)
@@ -222,6 +264,13 @@ def main():
         assert not re.search(skip, path), f'the proofs read {path}: take it off the skip list'
     for p in [*(root / 'server').rglob('*.ts'), *(root / 'shared').rglob('*.ts'), *(root / 'test').glob('*.fixture.ts'), root / 'test/proofs.test.ts']:
         assert not re.search(r"""(?:from|import\()\s*["'][^"']*(?:/web/|packages/ui|@noovoleum/ui|@/)""", p.read_text()), f'{p.name} imports UI code the proofs may skip'
+    # The browser suites' skip list holds only while the web bundle imports nothing on it.
+    skip = re.search(r"grep -cvE '([^']+)' <<< \"\$changed\"\)\" = 0 \]; then suites=", ci).group(1)
+    for p in [*(root / 'web').rglob('*.ts*'), *(root / 'web').rglob('*.css'), *(root / 'packages/ui/src').rglob('*.ts*'), *(root / 'shared').rglob('*.ts')]:
+        check_bundle_imports(p, p.read_text(), skip)
+    reject(check_bundle_imports, root / 'web/src/x.ts', 'import { a } from "../../server/acl"', skip)
+    reject(check_bundle_imports, root / 'web/src/x.ts', 'import { a } from "../../test/saml-idp.fixture"', skip)  # no extension
+    reject(check_bundle_imports, root / 'web/src/x.ts', 'import { a } from "../../test"', skip)  # a folder's index
     launch = next(l for l in proofs.splitlines() if 'await sh(["docker", "run"' in l)
     assert launch.count('PG_IMAGE') == 2 and 'postgres:16' not in launch
     assert 'DB_POOL_MAX: "2"' in proofs and 'listener replacement missing' in proofs
@@ -234,7 +283,7 @@ def main():
         assert len(pin) == 64
     for p in (root / 'contract/build').glob('*.py'):
         ast.parse(p.read_text())
-    # Browser suites run on a workstation, not in CI. ui-sdk keeps `data-starting-style` on a popup for one frame plus a
+    # ui-sdk keeps `data-starting-style` on a popup for one frame plus a
     # task before its transition exists, so a settle wait on getAnimations() alone passes mid-entry (44 px reads 41.8).
     suites = {p.name: p.read_text() for p in sorted((root / 'test').glob('*.browser.py'))}
     check_settle_waits(suites)  # valid-input control

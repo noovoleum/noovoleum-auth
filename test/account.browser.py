@@ -29,7 +29,7 @@ screenshots = os.environ.get("AUTH_SCREENSHOTS")
 if screenshots:
     Path(screenshots).mkdir(parents=True, exist_ok=True)
 
-EMAIL = "raisal@noovoleum.example"
+EMAIL = "ratna@noovoleum.example"
 ISSUER = "https://auth.noovoleum.example/api/auth"
 ORG = {"id": "nusantara", "slug": "nusantara", "name": "Nusantara Energi", "role": "owner", "permissions": []}
 MAC = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -44,7 +44,7 @@ def problem(code, message, status):
 
 def fresh_state():
     return {
-        "name": "Raisal Wardana",
+        "name": "Ratna Wibowo",
         "email": True,
         "accounts": [{"id": "acc-google", "providerId": "google"}],
         "passkeys": [{"id": "pk-mac", "name": "MacBook Touch ID", "createdAt": "2026-10-04T08:00:00Z"},
@@ -78,7 +78,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 state = fresh_state()
                 posts, confirms = [], []  # every write the page made: (path, body); the proof each "add passkey" request carried
 
-                page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "raisal", "name": state["name"], "email": EMAIL, "platformAdmin": False}, "orgs": [ORG],
+                page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "ratna", "name": state["name"], "email": EMAIL, "platformAdmin": False}, "orgs": [ORG],
                                                                   "mfaEnabled": True, "authenticator": True}))
                 page.route("**/v1/meta", lambda r: r.fulfill(json={"issuer": ISSUER, "sso": state["sso"], "ssoProvider": "authentik", "emailCode": state["email"],
                                                                    "social": ["google", "microsoft"], "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000}))
@@ -114,7 +114,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     if path == "/list-sessions":
                         return r.fulfill(json=state["sessions"])
                     if path == "/get-session":
-                        return r.fulfill(json={"session": {"id": "s-here"}, "user": {"id": "raisal"}})
+                        return r.fulfill(json={"session": {"id": "s-here"}, "user": {"id": "ratna"}})
                     if path == "/passkey/delete-passkey":
                         state["passkeys"] = [p for p in state["passkeys"] if p["id"] != body["id"]]
                         return r.fulfill(json={"status": True})
@@ -163,7 +163,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 # 1. The page: profile, methods with their passkeys, sessions. No IP address anywhere.
                 load()
-                expect(page.get_by_label("Display name", exact=True)).to_have_value("Raisal Wardana")
+                expect(page.get_by_label("Display name", exact=True)).to_have_value("Ratna Wibowo")
                 expect(page.get_by_text(EMAIL, exact=True)).to_be_visible()
                 expect(page.get_by_text("can't be changed here", exact=False)).to_be_visible()
                 expect(page.get_by_text("Your email code always works.", exact=False)).to_be_visible()
@@ -277,11 +277,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.get_by_role("button", name="Save name", exact=True).click()
                 expect(page.get_by_role("alert").filter(has_text="Use 1 to 120 characters for the name.")).to_be_visible()
                 assert len(posts) == before, "an empty name must send nothing"
-                field.fill("  Raisal Wardana-Putri  ")
+                field.fill("  Ratna Wibowo-Putri  ")
                 page.get_by_role("button", name="Save name", exact=True).click()
                 expect(page.get_by_role("status").filter(has_text="Name saved.")).to_be_visible()
-                assert last_post() == ("/update-user", {"name": "Raisal Wardana-Putri"}), posts
-                expect(field).to_have_value("Raisal Wardana-Putri")
+                assert last_post() == ("/update-user", {"name": "Ratna Wibowo-Putri"}), posts
+                expect(field).to_have_value("Ratna Wibowo-Putri")
                 shot("account-name-saved")
 
                 # 8. A sign-in older than 24 hours: the two routes that need a fresh one (unlink, list sessions) say so.

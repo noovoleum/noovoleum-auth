@@ -608,7 +608,7 @@ export function ToastRecipesPage() {
     {
       title: "Sticky / dismissible", when: "Needs acknowledgement, no timeout",
       run: () => toast.warning("Signing key expires in 7 days", {
-        description: "Raisal must run the owner rotation.",
+        description: "Ratna must run the owner rotation.",
         duration: Infinity,
         cancel: { label: "Dismiss", onCancel: () => undefined },
       }),

@@ -27,6 +27,7 @@ class Site(SimpleHTTPRequestHandler):
 
 web = Path(os.environ.get("AUTH_WEB", "dist/web")).resolve()
 assert (web / "index.html").is_file(), "Build the Auth web bundle first"
+shots = os.environ.get("AUTH_SCREENSHOTS")
 with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) as server:
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -62,8 +63,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(password).to_have_count(0)
                 expect(page.get_by_text("Email codes are unavailable right now.", exact=True)).to_be_visible()
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-                if os.environ.get("AUTH_SCREENSHOTS"):
-                    page.screenshot(path=f"sign-in-{width}-{theme}.png")
+                if shots:
+                    page.screenshot(path=f"{shots}/sign-in-{width}-{theme}.png")
                 with page.expect_request("**/api/auth/sign-in/social") as request:
                     sso.click()
                 assert request.value.post_data_json == {
@@ -79,8 +80,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.goto(origin + "/")
                 expect(page).to_have_url(origin + "/setup")
                 expect(page.get_by_role("button", name="Create instance owner", exact=True)).to_be_visible()
-                if os.environ.get("AUTH_SCREENSHOTS"):
-                    page.screenshot(path=f"private-setup-{width}-{theme}.png", full_page=True)
+                if shots:
+                    page.screenshot(path=f"{shots}/private-setup-{width}-{theme}.png", full_page=True)
                 page.unroute("**/v1/setup")
                 page.route("**/v1/setup", lambda route: route.fulfill(json={"platform": "Noovoleum", "installer": "http://127.0.0.1:3997"}))
                 page.goto(origin + "/")
@@ -99,8 +100,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.goto(origin + "/setup")
                 expect(page.get_by_text("Open the setup link sent to the configured email address.", exact=False)).to_be_visible()
                 expect(page.locator("form input")).to_have_count(0)
-                if os.environ.get("AUTH_SCREENSHOTS"):
-                    page.screenshot(path=f"email-landing-{width}-{theme}.png")
+                if shots:
+                    page.screenshot(path=f"{shots}/email-landing-{width}-{theme}.png")
                 token = "x" * 43
                 page.route("**/v1/setup/check", lambda route: route.fulfill(status=503, json={}))
                 invite_url = origin + "/setup#token=" + token
@@ -108,8 +109,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_text("Could not verify the setup link. Reopen the link from your email to try again.", exact=True)).to_be_visible()
                 expect(page).to_have_url(origin + "/setup")
                 expect(page.locator("form input")).to_have_count(0)
-                if os.environ.get("AUTH_SCREENSHOTS"):
-                    page.screenshot(path=f"email-retry-{width}-{theme}.png")
+                if shots:
+                    page.screenshot(path=f"{shots}/email-retry-{width}-{theme}.png")
                 page.unroute("**/v1/setup/check")
                 page.route("**/v1/setup/check", lambda route: route.fulfill(json={"email": "owner@example.test"}))
                 # Following a new invite must also work when setup is already open.
@@ -121,8 +122,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(address).to_have_value("owner@example.test")
                 expect(address).not_to_be_editable()
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-                if os.environ.get("AUTH_SCREENSHOTS"):
-                    page.screenshot(path=f"email-form-{width}-{theme}.png")
+                if shots:
+                    page.screenshot(path=f"{shots}/email-form-{width}-{theme}.png")
                 page.get_by_label("Full name", exact=True).fill("Fixture Owner")
                 page.get_by_label("Password", exact=True).fill("fixture-password")
                 page.get_by_label("Confirm password", exact=True).fill("fixture-password")
@@ -146,8 +147,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(password).to_have_count(0)
                 expect(page.get_by_text("Email codes are unavailable right now.", exact=True)).to_be_visible()
                 expect(setup).to_have_count(0)
-                if os.environ.get("AUTH_SCREENSHOTS") and (width, theme) in [(1440, "light"), (390, "dark")]:
-                    page.screenshot(path=f"sign-in-setup-closed-{width}-{theme}.png")
+                if shots and (width, theme) in [(1440, "light"), (390, "dark")]:
+                    page.screenshot(path=f"{shots}/sign-in-setup-closed-{width}-{theme}.png")
                 with page.expect_response(re.compile(r"/v1/setup$")) as status:
                     page.goto(url)
                 assert status.value.status == 404

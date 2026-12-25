@@ -237,7 +237,7 @@ export function KbdTooltipsPage() {
                     <Button disabled className="pointer-events-none">Rotate signing key</Button>
                   </span>
                 </TooltipTrigger>
-                <TooltipContent>Owner role required — ask Raisal</TooltipContent>
+                <TooltipContent>Owner role required — ask Ratna</TooltipContent>
               </Tooltip>
               <span className="text-xs text-muted-foreground">Disabled buttons swallow pointer events; the span carries the hover.</span>
             </div>
