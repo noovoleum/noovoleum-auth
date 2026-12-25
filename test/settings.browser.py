@@ -1,4 +1,4 @@
-"""Account settings, an organization's General page, and readable addresses. OUT=<dir> also saves a picture of each page."""
+"""Account settings, an organization's General page, and readable addresses. AUTH_SCREENSHOTS=<dir> also saves a picture of each page."""
 import base64
 import json
 import os
@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from playwright.sync_api import expect, sync_playwright
 
 DIST = Path(__file__).resolve().parents[1] / "dist" / "web"
-OUT = os.environ.get("OUT")
+OUT = os.environ.get("AUTH_SCREENSHOTS")
 UID, OID, OUTSIDE = "0193e8a2-6c1f-7d44-9b0e-3f5a1c2277b0", "0193f2c4-5b7e-7a10-8d26-91be04d3a41c", "0193f2c4-0000-7a10-8d26-91be04d3a41d"
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
 

@@ -33,7 +33,7 @@ type Elevation = {
 type Elevations = { can_request: boolean; items: Elevation[] }
 
 const STATUS_LABEL: Record<Elevation["status"], string> = { pending: "Pending", approved: "Approved", denied: "Denied", cancelled: "Cancelled", expired: "Expired" }
-const REQUEST_REFUSALS = ["invalid_request", "invalid_roles", "request_pending", "no_change", "inactive_user", "no_approval_needed",
+const REQUEST_REFUSALS = ["invalid_request", "invalid_roles", "request_pending", "no_change", "inactive_user", "instance_admin_domain", "no_approval_needed",
   "requester_ineligible", "separation_of_duties", "forbidden", "request_closed", "request_expired", "second_owner_required", "owner_invariant"]
 const timeFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" })
 const formatTime = (at: string) => timeFormat.format(new Date(at))

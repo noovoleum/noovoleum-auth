@@ -19,6 +19,7 @@ import { writeAudit } from "./audit-write.ts"
 import { chains, orgAccess, platformCapability } from "./acl.ts"
 import { issuer, origin } from "./keys.ts"
 import { activeUser, asActor, pool, type Reader } from "./db.ts"
+import { instanceAdminEmail } from "./instance-admin.ts"
 import { effectiveSsoDomains } from "./settings.ts"
 
 // samlify ships CommonJS; the plugin's own dist resolves its namespace/default pair the same way.
@@ -34,9 +35,10 @@ export function normalizeDomain(raw: unknown): string | null {
   return ascii && /^[a-z0-9.-]+\.[a-z]{2,}$/.test(ascii) && !ascii.includes("..") ? ascii : null
 }
 
-/** §2: a domain in SSO_EMAIL_DOMAINS is the staff IdP's; it cannot be claimed by a connection. */
+/** §2: a domain in SSO_EMAIL_DOMAINS is the staff IdP's; it cannot be claimed by a connection. Nor can one of instance admins
+ *  (CONSOLE §0.4): a connection signs people in and verifies their addresses. */
 export async function domainClaimable(c: Reader, domain: string): Promise<boolean> {
-  return !(await effectiveSsoDomains(c)).includes(domain)
+  return !(await effectiveSsoDomains(c)).includes(domain) && !await instanceAdminEmail(`x@${domain}`, c)
 }
 
 /** §5: an organization member holds the capability through a role whose ceiling allows it, on the org itself or

@@ -1,4 +1,5 @@
 import { pool, type Reader } from "./db.ts"
+import { migrateInstanceAdminDomains, requireListedOwner } from "./instance-admin.ts"
 
 /** Dense commit-ordered invalidation revision: the row lock is held until commit, not a sequence. */
 export async function migrateEngine(c: Reader = pool) {
@@ -45,6 +46,7 @@ export async function migrateEngine(c: Reader = pool) {
   // Flush deferred owner/tenant trigger events from the role backfill before ALTER TABLE; PostgreSQL refuses DDL
   // on a table with pending trigger events even though the whole migration is one transaction.
   await c.query("set constraints all immediate")
+  await migrateInstanceAdminDomains(c)
   await c.query(`
     select set_config('noov.actor','system:migration',true), set_config('noov.op','db.migrate',true);
     alter table organization add column if not exists deleted_at timestamptz;
@@ -141,7 +143,8 @@ export async function migrateEngine(c: Reader = pool) {
     -- F2b/§6 step 3: the usability predicate for one user. Used here and by the elevation request checks.
     create or replace function noov_user_usable(uid text) returns boolean language sql stable
       set search_path = pg_catalog, public, pg_temp as $$
-      select exists(select 1 from public."user" u where u.id=uid and u.deleted_at is null
+      -- An owner whose address is off the list, or not verified, has no owner powers, so never counts as the last one.
+      select public.noov_instance_admin(uid) and exists(select 1 from public."user" u where u.id=uid and u.deleted_at is null
         and (not coalesce(u.banned,false) or u."banExpires"<=clock_timestamp())
         and (exists(select 1 from public.passkey p where p."userId"=u.id) or
           (u."twoFactorEnabled" is true
@@ -194,7 +197,7 @@ export async function migrateEngine(c: Reader = pool) {
     drop trigger if exists noov_owner_invariant on member;
     create constraint trigger noov_owner_invariant after insert or delete or update of "organizationId","userId",role on member deferrable initially deferred for each row execute function noov_assert_platform_owners();
     drop trigger if exists noov_owner_invariant on "user";
-    create constraint trigger noov_owner_invariant after insert or delete or update of id,banned,"banExpires","twoFactorEnabled",deleted_at on "user" deferrable initially deferred for each row execute function noov_assert_platform_owners();
+    create constraint trigger noov_owner_invariant after insert or delete or update of id,email,"emailVerified",banned,"banExpires","twoFactorEnabled",deleted_at on "user" deferrable initially deferred for each row execute function noov_assert_platform_owners();
     drop trigger if exists noov_owner_invariant on passkey;
     create constraint trigger noov_owner_invariant after insert or delete or update of "userId" on passkey deferrable initially deferred for each row execute function noov_assert_platform_owners();
     drop trigger if exists noov_owner_invariant on "twoFactor";
@@ -251,4 +254,5 @@ export async function migrateEngine(c: Reader = pool) {
     drop trigger if exists noov_invalidation_lock on elevation_request;
     create trigger noov_invalidation_lock before insert or update or delete on elevation_request for each statement execute function noov_invalidation_lock();
   `)
+  await requireListedOwner(c)
 }

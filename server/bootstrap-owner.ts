@@ -6,6 +6,7 @@ import { asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { issuer, origin } from "./keys.ts"
 import { writeAudit } from "./audit-write.ts"
 import { hashSecret } from "./guards.ts"
+import { instanceAdminEmail, storedInstanceAdminDomains } from "./instance-admin.ts"
 
 const ownerPermissions = PLATFORM_ROLES.platform_owner!
 // The connection catalog rides its own 'sso' acl_app row (orgAccess resolves by app prefix); prepareInstallation's
@@ -71,7 +72,7 @@ export async function prepareInstallation() {
       ) is not true)`,
       [origin, ownerPermissions, ssoAudience, ssoPermissions])).rowCount) throw populated()
     const { rows: tables } = await c.query<{ relation: string }>(`select format('%I.%I',schemaname,tablename) as relation
-      from pg_tables where schemaname='public' and tablename not in ('acl_revision','noov_schema_version','acl_app','acl_permission','audit_event','event_outbox')`)
+      from pg_tables where schemaname='public' and tablename not in ('acl_revision','noov_schema_version','instance_admin_domain','acl_app','acl_permission','audit_event','event_outbox')`)
     for (const { relation } of tables) {
       if ((await c.query(`select 1 from ${relation} limit 1`)).rowCount) throw populated()
     }
@@ -109,6 +110,10 @@ export const publicSetupStatus = () => readSnapshot(async (c) => {
   return pin && await hasOwnerCeiling(pin.id, c) ? pin : null
 })
 
+/** The first owner is an instance admin like any other (CONSOLE §0.4). */
+async function requireListedEmail(c: Reader, email: string) {
+  if (!await instanceAdminEmail(email, c)) throw new SetupError(400, `Use an address on ${(await storedInstanceAdminDomains(c)).join(" or ")}. Only those can be instance admins.`)
+}
 async function findInvite(c: Reader, token: string, email: string) {
   return (await c.query<{ id: string }>(`select id from verification where identifier=$1 and value=$2 and "expiresAt">clock_timestamp()`,
     [inviteIdentifier, inviteHash(token, email)])).rows[0]
@@ -133,6 +138,7 @@ export async function sendOwnerInvite(send: (email: string, link: string) => Pro
     const pin = await setupPlatform(c)
     if (!pin) throw new SetupError(404, "First-time setup is not available.")
     if (!await hasOwnerCeiling(pin.id, c)) throw new SetupError(409, "The platform permission ceiling must allow every required setup capability.")
+    await requireListedEmail(c, email)
     if ((await c.query(`select 1 from "user" where lower(email)=$1`, [email])).rowCount)
       throw new SetupError(409, "BOOTSTRAP_EMAIL must be unused in Auth.")
     const token = randomBytes(32).toString("base64url")
@@ -160,6 +166,7 @@ export async function createFirstOwner(body: unknown, invited = false) {
     const pin = await setupPlatform(c)
     if (!pin) throw new SetupError(404, "First-time setup is not available.")
     if (!await hasOwnerCeiling(pin.id, c)) throw new SetupError(409, "The platform permission ceiling must allow every required setup capability.")
+    await requireListedEmail(c, email)
     if ((await c.query(`select 1 from "user" where lower(email)=$1`, [email])).rowCount)
       throw new SetupError(409, "That email is already in use. Use a separate local account.")
     if ("token" in parsed.data) {
@@ -168,7 +175,8 @@ export async function createFirstOwner(body: unknown, invited = false) {
         throw new SetupError(404, "This setup link is invalid or expired.")
     }
     const userId = randomUUID(), hash = await credential.hash(password)
-    await c.query(`insert into "user"(id,name,email,"emailVerified","createdAt","updatedAt",role) values($1,$2,$3,$4,now(),now(),'user')`, [userId,name,email,invited])
+    // Verified by the emailed link, or vouched for by the operator: the other form is only on the host's loopback listener.
+    await c.query(`insert into "user"(id,name,email,"emailVerified","createdAt","updatedAt",role) values($1,$2,$3,true,now(),now(),'user')`, [userId,name,email])
     await c.query(`insert into account(id,"accountId","providerId","userId",password,"createdAt","updatedAt") values($1,$2,'credential',$2,$3,now(),now())`, [randomUUID(),userId,hash])
     await c.query(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(),pin.id,userId])
     await writeAudit(c, "system:installation", "bootstrap-owner", { orgId: pin.id, userId, email, name })

@@ -10,6 +10,7 @@ import { assertPlatformOwners, chains, ELEVATION_DECIDE, ELEVATION_REQUEST, Mani
 import { approvalOwnedWrite, platformOrgGrantable, TEMPLATE_MAX } from "../shared/grants.ts"
 import { cleanRedirect, hashSecret, hasPassword, mailedCode, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { changelog } from "./changelog.ts"
+import { instanceAdmin, storedInstanceAdminDomains } from "./instance-admin.ts"
 import { issuer, listKeys, origin, signNotification } from "./keys.ts"
 import { isMcpAudience, MCP_RESOURCE, MCP_SCOPES } from "./mcp-resource.ts"
 import { insertKeyRotationRequest, listKeyRotationRequests } from "./key-rotation-requests.ts"
@@ -424,7 +425,7 @@ const isPlatformRole = (role: string) => Object.hasOwn(PLATFORM_ROLES, role)
 /** Staff roles this page assigns. Developer access keeps its own toggle and ceiling check (CONSOLE §3). */
 const STAFF_ROLES = Object.keys(PLATFORM_ROLES).filter((role) => role !== "platform_developer")
 /** CONSOLE §0.3 for a staff role change, read in the caller's snapshot or transaction: the change's capability, an active
- *  target for any grant, nobody adding a role to themselves (removing one's own is allowed, so a sole owner who also holds
+ *  target on an allowed domain (§0.4) for any grant, nobody adding a role to themselves (removing one's own is allowed, so a sole owner who also holds
  *  security can drop it and add a second owner), at most three owners, and owner and security never on one person while
  *  two or more owners remain. An owner adds another owner directly; every owner is told by email (CONSOLE §1).
  *  Returns the member row to write. */
@@ -446,6 +447,7 @@ async function staffChange(c: Reader, actor: string, id: string, roles: string[]
   const added = roles.filter((r) => !current.includes(r)), removed = current.filter((r) => !roles.includes(r))
   if (!options.approvedRequest && id===actor && (added.length || !removed.length)) return err(403,"self_grant")
   if (added.length && !await activeUser(id,c)) return err(409,"inactive_user")
+  if (added.length && !await instanceAdmin(id,c)) return err(409,"instance_admin_domain")
   const role = staffProjectedRole(target?.role, roles)
   const n = await staffOwnerCounts(c, pin, id, role)
   if (added.includes("platform_owner") && n.after > 3) return err(409,"owner_invariant") // the database's own rule, before a code is spent
@@ -459,7 +461,7 @@ async function staffChange(c: Reader, actor: string, id: string, roles: string[]
 async function ownerAlert(c: Reader, pin: string, addedId: string, actor: string) {
   if (!emailFrom) return () => console.error("Owner alert skipped: no email sender configured")
   const { rows: owners } = await c.query<{email: string; name: string; added: boolean; actor: boolean}>(`select u.email,u.name,u.id=$2 added,u.id=$3 actor
-      from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and 'platform_owner'=any(string_to_array(m.role,','))`,[pin,addedId,actor])
+      from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and 'platform_owner'=any(string_to_array(m.role,',')) and noov_instance_admin(u.id)`,[pin,addedId,actor])
   const added = owners.find((o) => o.added), by = owners.find((o) => o.actor)
   return () => { for (const o of owners) void sendMail(o.email, () => ownerAddedEmail(added?.name ?? "", added?.email ?? "", by?.name ?? "")) }
 }
@@ -483,6 +485,7 @@ async function elevationRequestCheck(c: Reader, actor: string, subjectId: string
   const target = await pinnedRole(c, subjectId)
   const current = roleTokens(target?.role ?? "").filter((r) => STAFF_ROLES.includes(r))
   if (!await activeUser(subjectId, c)) return err(409, "inactive_user")
+  if (!await instanceAdmin(subjectId, c)) return err(409, "instance_admin_domain")
   if (roles.some((r) => current.includes(r))) return err(409, "no_change")
   if ((await c.query(`select 1 from elevation_request where subject_id=$1 and status='pending' limit 1`, [subjectId])).rowCount) return err(409, "request_pending")
   if (roles.includes("platform_owner")) {
@@ -507,6 +510,7 @@ async function elevationDecideCheck(c: Reader, actor: string, row: ElevationRequ
     if (actor === row.requester_id || !await isUsableOwner(c, actor)) return err(409, "second_owner_required")
     if (!await isUsableOwner(c, row.requester_id)) return err(409, "requester_ineligible")
   } else if (!await platformCapability(row.requester_id, ELEVATION_REQUEST, c)) return err(409, "requester_ineligible")
+  if (!await instanceAdmin(row.subject_id, c)) return err(409, "instance_admin_domain")
 }
 async function elevationList(c: Reader, actor: string) {
   if (!await platformCapability(actor, "auth:platform:read", c)) return err(403, "forbidden")
@@ -889,18 +893,6 @@ async function checkReparent(c: Reader, id: string, parentId: string | null): Pr
 const platformManage = async (actor: string, permission: string, c: Reader) => {
   if (!await platformCapability(actor, permission, c)) return err(403, "forbidden")
 }
-const ownerInvariantTarget = async (c: Reader, id: string) => {
-  const pin = await platformOrgId(c)
-  if (!pin) return false
-  return !!(await c.query(`select 1 from member m join "user" u on u.id=m."userId"
-    where m."organizationId"=$1 and m."userId"=$2 and 'platform_owner'=any(string_to_array(m.role,','))
-      and u.deleted_at is null and (not coalesce(u.banned,false) or u."banExpires"<=clock_timestamp())
-      and (exists(select 1 from passkey p where p."userId"=u.id) or
-        (u."twoFactorEnabled" is true and (select count(*) from "twoFactor" t where t."userId"=u.id)=1
-          and (select t.verified from "twoFactor" t where t."userId"=u.id limit 1) is true
-          and exists(select 1 from account a where a."userId"=u.id and a."providerId"='credential' and a."accountId"=u.id and a.password is not null and a.password<>'')))
-    limit 1`, [pin, id])).rowCount
-}
 const checkUserLifecycle = async (c: Reader, actor: string, id: string, deleting: boolean) => {
   await platformManage(actor, "auth:user:manage", c)
   const target = (await c.query<{ deleted_at: Date | null }>(`select deleted_at from "user" where id=$1`, [id])).rows[0]
@@ -909,7 +901,7 @@ const checkUserLifecycle = async (c: Reader, actor: string, id: string, deleting
   if (!deleting && !target.deleted_at) return err(409, "not_deleted")
   if (deleting) {
     const staffRole = (await pinnedRole(c,id))?.role ?? ""
-    if (await ownerInvariantTarget(c, id)) return err(409, "owner_invariant")
+    if (await isUsableOwner(c, id)) return err(409, "owner_invariant")
     if (actor === id || hasStaffRole(staffRole)) return err(403, "protected_user")
   }
 }
@@ -1686,6 +1678,7 @@ export async function engine(r: Request) {
           if (roles.some((role) => role==="platform_owner")) return err(403,"protected_user")
           const next = roles.filter((role) => role!=="platform_developer")
           if (b.enabled) {
+            if (!await instanceAdmin(id,c)) return err(409,"instance_admin_domain")
             if (!(await pathCeiling([pin],"auth",c)).some((p)=>PLATFORM_ROLES.platform_developer!.includes(p))) return err(409,"developer_ceiling_missing")
             next.push("platform_developer")
           }
@@ -1702,12 +1695,12 @@ export async function engine(r: Request) {
         const pin = await platformOrgId(c)
         if (!pin) return err(409,"pinned_org_missing")
         // ponytail: one page of 200; platform staff is a handful of people. Page it if that ever stops being true.
-        const {rows} = await c.query<{id: string; name: string; email: string; role: string; suspended: boolean}>(`select u.id,u.name,u.email,m.role,
+        const {rows} = await c.query<{id: string; name: string; email: string; role: string; suspended: boolean; eligible: boolean}>(`select u.id,u.name,u.email,m.role,noov_instance_admin(u.id) eligible,
           (coalesce(u.banned,false) and (u."banExpires" is null or u."banExpires">now())) suspended
           from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and m.role ~ '(^|,)platform_' order by u.name,u.id limit 201`,[pin])
         const {rows:[count]} = await c.query<{owners: number; usable: number}>(`select owners,usable from noov_count_platform_owners($1)`,[pin])
         return reply({ items: rows.slice(0,200).map(({role,...row}) => ({ ...row, roles: roleTokens(role).filter(isPlatformRole) })),
-          more: rows.length>200, owners: count?.owners ?? 0, usable_owners: count?.usable ?? 0 })
+          more: rows.length>200, owners: count?.owners ?? 0, usable_owners: count?.usable ?? 0, domains: await storedInstanceAdminDomains(c) })
       })
       if (p[0] === "staff" && p.length === 2 && r.method === "PATCH") {
         const id = p[1], actor = s.userId, roles: unknown = b.roles
@@ -1899,7 +1892,7 @@ export async function engine(r: Request) {
           if (!await platformCapability(actor,isUser ? "auth:user:read" : "auth:org:read",c)) return err(403,"forbidden")
           const q = (u.searchParams.get("q") ?? "").trim().slice(0,100), after = u.searchParams.get("after") ?? ""
           if (after && !ID.test(after)) return err(400,"invalid_cursor")
-          const fields = isUser ? `id,name,email,${usernameOf('"user".id')} username,deleted_at,(coalesce(banned,false) and ("banExpires" is null or "banExpires">now())) suspended`
+          const fields = isUser ? `id,name,email,${usernameOf('"user".id')} username,deleted_at,(coalesce(banned,false) and ("banExpires" is null or "banExpires">now())) suspended,noov_instance_admin(id) instance_admin_allowed`
             : ORG_FIELDS
           const table = isUser ? `"user"` : `organization`
           const deleted = u.searchParams.get("deleted")
@@ -2065,6 +2058,7 @@ export const stepUpPasskey = (r: Request) => passkeyChallenge(r).catch(failure)
 function failure(e: unknown) {
   if (e instanceof ManifestError) return Response.json({ type:"about:blank",title:e.code,status:e.status,code:e.code,detail:e.message,...e.extra },{ status:e.status,headers:{ "content-type":"application/problem+json","cache-control":"no-store",...(e.status===401?{"www-authenticate":"Bearer"}:{}) } })
   if ((e as {code?:string})?.code==="NO001") return reply({code:"owner_invariant"},409)
+  if ((e as {code?:string})?.code==="NO004") return reply({code:"instance_admin_domain"},409)
   if ((e as {code?:string})?.code==="NO002") return Response.json({ type:"about:blank",title:"last_owner",status:409,code:"last_owner",detail:"last_owner" },{ status:409,headers:{ "content-type":"application/problem+json","cache-control":"no-store" } })
   if ((e as {code?:string})?.code==="23505") return reply({code:"conflict"},409)
   // Do not serialize DB/provider errors: they may include credential-bearing queries.

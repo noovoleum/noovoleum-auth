@@ -82,6 +82,7 @@ const env: Record<string, string> = {
   ALLOWED_HOSTS: `auth.localhost:${PORT},a.localhost:${PORT},b.localhost:${PORT}`, BASE_PROTOCOL: "https", AUDIT_SINKS: "", OUTBOX_WORKER: "off", OUTBOX_DETECTIONS: "off",
   // The main server has no mail sender, whatever the shell exports; lanes that need one set it.
   SETUP_PORT: "0", BOOTSTRAP_EMAIL: "", AUTH_EMAIL_FROM: "", COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE, ALLOW_DB_OWNER: "0", REGISTRY_REFRESH: "off",
+  INSTANCE_ADMIN_DOMAINS: "noov.test,noovoleum.test,noovoleum.example",
 }
 const appUrl = () => env.DATABASE_URL!.replace(/\/\/[^@]+@/, `//${APP_ROLE}:${APP_ROLE}-pw@`)
 const sh = async (cmd: string[], extra: Record<string, string | undefined> = {}) => {
@@ -92,7 +93,21 @@ const sh = async (cmd: string[], extra: Record<string, string | undefined> = {})
 }
 // The deployed runtime is node 24 (Dockerfile); NODE_BIN pins it where the PATH node differs.
 const NODE = process.env.NODE_BIN ?? "node"
-const cli = (...args: string[]) => sh([NODE, "dist/server/server/cli.js", ...args])
+let cliMigrated = false // the first command migrates; later ones skip it, because proofs leave owner states that a migration refuses
+/** A migration that is not about owners, run after proofs that left no usable one: it counts as not enrolled yet, so it is not refused.
+ *  The proof of that refusal ("the last usable owner cannot leave the list") runs the CLI itself. */
+const withoutOwnerCheck = async <T>(run: () => Promise<T>) => {
+  const lifted = await qaRepair(`update noov_platform p set owner_enrolled=false where p.owner_enrolled and (select usable from noov_count_platform_owners(p.org_id)) < 1 returning 1`)
+  try { return await run() } finally { if (lifted.length) await qaRepair(`update noov_platform set owner_enrolled=true`) }
+}
+/** Fixture people on an INSTANCE_ADMIN_DOMAINS address count as verified, as if they had signed in with an email code (CONSOLE §0.4). */
+const cli = async (...args: string[]) => {
+  const run = () => sh([NODE, "dist/server/server/cli.js", ...args], cliMigrated && args[0] !== "migrate" ? { RUN_MIGRATIONS: "0" } : {})
+  const out = await (args[0] === "migrate" ? withoutOwnerCheck(run) : run())
+  cliMigrated = true
+  if (args[0] === "user") await qa(`update "user" set "emailVerified"=true where id=$1 and split_part(email,'@',2)=any($2)`, [out, env.INSTANCE_ADMIN_DOMAINS!.split(",")])
+  return out
+}
 type Child = ReturnType<typeof Bun.spawn>
 const serverTail = new WeakMap<Child, { tail: { out: string; err: string }; stdoutFile?: string }>(), serverDrained = new WeakMap<Child, Promise<void>>()
 /** Every proof that runs a server spawns it here: stderr stays visible in the run log, and the last 4 KB of stdout and of stderr are
@@ -432,6 +447,10 @@ test("first-owner bootstrap in the browser is atomic and grants real platform ac
     await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
     const configured = await platformConfig()
     expect((await bootstrap("owner@noov.test")).status).toBe(409)
+    // The operator vouches for the address, not for its domain (CONSOLE §0.4).
+    const offList = await bootstrap("setup-owner@elsewhere.test")
+    expect([offList.status, await offList.text()]).toEqual([400, expect.stringContaining("Only those can be instance admins")])
+    expect(await q(`select 1 from "user" where email='setup-owner@elsewhere.test'`)).toEqual([])
     const tenantOwner = ids["owner@noov.test"]
     await qaRepair(`update member set role=$3 where "organizationId"=$1 and "userId"=$2`, [platform,tenantOwner,"owner,platform_owner"])
     try {
@@ -446,7 +465,7 @@ test("first-owner bootstrap in the browser is atomic and grants real platform ac
     const [winner] = await users()
     expect(await users()).toHaveLength(1)
     expect(await platformConfig()).toEqual(configured)
-    expect(winner).toMatchObject({ role: "user", emailVerified: false })
+    expect(winner).toMatchObject({ role: "user", emailVerified: true }) // the operator on the loopback listener vouches for it
     const [membership] = await q(`select id,role from member where "organizationId"=$1 and "userId"=$2`, [platform,winner!.id])
     expect(membership.role).toBe("platform_owner")
     const jar = await signIn(host, winner!.email)
@@ -581,6 +600,7 @@ test("first-owner bootstrap pins a fresh platform and seeds only system permissi
     await start()
     expect((await request("/", { redirect: "manual" })).headers.get("location")).toBe("/setup")
     expect(await (await setup()).json()).toEqual({ platform: "Noovoleum", emailInvite: true })
+    await expect(send({ BOOTSTRAP_EMAIL: "setup@elsewhere.test" })).rejects.toThrow("Only those can be instance admins")
     expect(messages).toHaveLength(0)
     expect((await postSetup("/v1/setup", fields)).status).toBe(404)
     expect((await bootstrap(randomBytes(32).toString("base64url"))).status).toBe(404)
@@ -913,6 +933,9 @@ test("v3 privileged user changes require fresh passwordless authenticator codes 
   const ceiling = await q<{resource:string;action:string}>(`select resource,action from acl_org_ceiling where org_id=$1`,[pin])
   const write = (path: string, body: unknown, jar = actor, method = "PATCH", origin = ORIGIN, signal?: AbortSignal) => req(host,path,{jar,method,signal,headers:{...json(0),origin},body:JSON.stringify(body)})
   const user = `/v1/engine/users/${id}`
+  // Developer access is an instance role, so it needs an address on a listed domain (CONSOLE §0.4); the rest signs in with the usual one.
+  const [address] = await q<{email:string;verified:boolean}>(`select email,"emailVerified" verified from "user" where id=$1`,[id])
+  const addressIs = (email: string, verified: boolean) => qa(`update "user" set email=$2,"emailVerified"=$3 where id=$1`,[id,email,verified])
   await ensureUsableOwner(pin)
   try {
     await qa(`update member set role='platform_owner' where id=$1`,[member.id])
@@ -1043,6 +1066,7 @@ test("v3 privileged user changes require fresh passwordless authenticator codes 
     // A wrong code is refused and is not the fresh one: it is none of the codes the verifier accepts for the periods around it.
     const wrongCode = await write(`${user}/developer`,{enabled:true,method:"totp",code:["000000","111111","222222"].find((c) => ![period-1,period,period+1].some((p) => otp(p) === c))!})
     expect([wrongCode.status, (await wrongCode.json()).code]).toEqual([403,"step_up_failed"])
+    await addressIs("v3-developer@noov.test",true)
     expect((await write(`${user}/developer`,{enabled:true,...credentials})).status).toBe(200)
     expect((await req(host,"/v1/developer/docs",{jar:target})).status).toBe(200)
     expect((await write(`${user}/developer`,{enabled:false,...credentials})).status).toBe(409)
@@ -1051,6 +1075,7 @@ test("v3 privileged user changes require fresh passwordless authenticator codes 
     expect((await write(user,{suspended:true,...removal})).status).toBe(403)
     expect((await write(`${user}/developer`,{enabled:false,...removal})).status).toBe(200)
     expect((await req(host,"/v1/developer/docs",{jar:target})).status).toBe(403)
+    await addressIs(address!.email,address!.verified)
     expect((await write(`${user}/sessions/${sid}`,(await fresh()).proof,actor,"POST")).status).toBe(200)
     expect((await req(host,"/v1/me",{jar:target})).status).toBe(401)
 
@@ -1134,6 +1159,7 @@ test("v3 privileged user changes require fresh passwordless authenticator codes 
   } finally {
     await q(`delete from verification where identifier=$1 or starts_with(identifier,$2)`,[`noov:step-up-attempt:${actorId}`,`noov:step-up-used:${actorId}:`])
     await qa(`delete from member where "organizationId"=$1 and "userId"=$2`,[pin,id])
+    await addressIs(address!.email,address!.verified)
     await qa(`update member set role=$1 where id=$2`,[member.role,member.id])
     await qa(`update "user" set "twoFactorEnabled"=false where id=$1`,[actorId])
     await qa(`update "user" set banned=false,"banExpires"=null where id=$1`,[id])
@@ -1427,7 +1453,7 @@ describe("P2 pre-code app-access guard (§11.2)", () => {
     expect(await codeRows()).toBe(before)
   })
   test("consent path: access lost between consent page and consent POST; the re-entry is gated, no code row", async () => {
-    const c = JSON.parse(await sh([NODE, "dist/server/server/cli.js", "client", "consenting", "https://consenting.test/cb"], { RESOURCE: AUD, SKIP_CONSENT: "0" }))
+    const c = JSON.parse(await sh([NODE, "dist/server/server/cli.js", "client", "consenting", "https://consenting.test/cb"], { RESOURCE: AUD, SKIP_CONSENT: "0", RUN_MIGRATIONS: "0" }))
     const client: Client = { id: c.client_id, secret: c.client_secret, redirect: "https://consenting.test/cb", aud: AUD }
     const jar = await signIn(A_HOST, "staff@cendana.test") // has nexus access now
     const consentUrl = await authorize(A_HOST, jar, client, pkce().challenge)
@@ -2072,8 +2098,10 @@ describe("P9 delta closures (R-proofs-delta)", () => {
   test("resource seed is attributed: rows exist, no unattributed-write errors from provider init", async () => {
     const ids = (await q<{ identifier: string }>(`select identifier from "oauthResource"`)).map((r) => r.identifier)
     expect(ids).toEqual(expect.arrayContaining([AUD, AUD_B, `${ORIGIN}/v1/apps`, `${ORIGIN}/v1/decisions`]))
-    const c = Bun.spawn([NODE, "dist/server/server/cli.js", "migrate"], { env, stdout: "pipe", stderr: "pipe" })
-    const [o, e, code] = await Promise.all([new Response(c.stdout).text(), new Response(c.stderr).text(), c.exited])
+    const [o, e, code] = await withoutOwnerCheck(() => {
+      const c = Bun.spawn([NODE, "dist/server/server/cli.js", "migrate"], { env, stdout: "pipe", stderr: "pipe" })
+      return Promise.all([new Response(c.stdout).text(), new Response(c.stderr).text(), c.exited])
+    })
     expect(code).toBe(0)
     expect(o + e).not.toMatch(/unattributed write/)
   })
@@ -5524,7 +5552,7 @@ describe("P23 OIDC P1-A consent: consent-context facts, deny audit, stored conse
     return { email: e, uid: (await q(`select id from "user" where email=$1`, [e]))[0].id as string, jar: await signIn(A_HOST, e) }
   }
   const mkClient = async (name: string, redirect: string) => {
-    const c = JSON.parse(await sh([NODE, "dist/server/server/cli.js", "client", name, redirect], { RESOURCE: AUD, SKIP_CONSENT: "0" }))
+    const c = JSON.parse(await sh([NODE, "dist/server/server/cli.js", "client", name, redirect], { RESOURCE: AUD, SKIP_CONSENT: "0", RUN_MIGRATIONS: "0" }))
     return { id: c.client_id, secret: c.client_secret, redirect, aud: AUD } as Client
   }
 
@@ -5838,7 +5866,7 @@ describe("P24 OIDC P1-A freshness: prompt/max_age, noov_mark, session authMethod
   let consenting: Client
   let migrated: unknown
   beforeAll(async () => {
-    const c = JSON.parse(await sh([NODE, "dist/server/server/cli.js", "client", "p24-consent", "https://p24-consent.test/cb"], { RESOURCE: AUD, SKIP_CONSENT: "0" }))
+    const c = JSON.parse(await sh([NODE, "dist/server/server/cli.js", "client", "p24-consent", "https://p24-consent.test/cb"], { RESOURCE: AUD, SKIP_CONSENT: "0", RUN_MIGRATIONS: "0" }))
     consenting = { id: c.client_id, secret: c.client_secret, redirect: "https://p24-consent.test/cb", aud: AUD }
     migrated = (await q(`select is_nullable, data_type from information_schema.columns where table_name='session' and column_name='authMethod'`))[0]
     // review r1 M4: a pre-release server has no authMethod column. Provide the nullable column (a no-op once migrated) so
@@ -7184,7 +7212,7 @@ describe("F2A owner invariant", () => {
       expect((await memberOf(mixed.id))[0]?.role).toBe("admin")
       expect((await memberOf(whitespace.id))[0]?.role).toBe("member")
       const eventsAfter = (await q<{ n: number }>(`select count(*)::int n from audit_event`))[0]!.n
-      await expect(cli("role-scope", "noovoleum", "missing", "org")).rejects.toThrow()
+      await cli("migrate")
       expect((await q<{ n: number }>(`select count(*)::int n from audit_event`))[0]!.n).toBe(eventsAfter)
       expect(eventsAfter).toBeGreaterThan(eventsBefore)
     } finally {
@@ -7196,7 +7224,7 @@ describe("F2A owner invariant", () => {
   test("migration refuses an existing over-cap platform owner set", async () => {
     const owners = [await user("cap-owner-a"), await user("cap-owner-b"), await user("cap-owner-c"), await user("cap-owner-d")]
     for (const u of owners) await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, u.id])
-    await expect(cli("role-scope", "noovoleum", "missing", "org")).rejects.toThrow("over-cap")
+    await expect(cli("migrate")).rejects.toThrow("over-cap")
   }, 90_000)
 
   test("an empty credential password does not count as usable evidence", async () => {
@@ -7216,7 +7244,7 @@ describe("F2A owner invariant", () => {
     try {
       for (const legacy of [" owner ", "\towner", "owner\n", "Owner"]) {
         await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`, [randomUUID(), tenantId, u.id, legacy])
-        await expect(cli("role-scope", "noovoleum", "missing", "org")).rejects.toThrow(tenantId)
+        await expect(cli("migrate")).rejects.toThrow(tenantId)
         expect((await q<{ role: string }>(`select role from member where "organizationId"=$1 and "userId"=$2`, [tenantId, u.id]))[0]!.role).toBe(legacy)
         await qaRepair(`delete from member where "organizationId"=$1`, [tenantId])
       }
@@ -7265,7 +7293,7 @@ describe("F2A owner invariant", () => {
     const [latchBefore] = await q<{ owner_enrolled: boolean }>(`select owner_enrolled from noov_platform where one`)
     await qaRepair(`update noov_platform set owner_enrolled=false where one`)
     try {
-      await expect(cli("role-scope", "noovoleum", "missing", "org")).rejects.toThrow()
+      await cli("migrate")
       expect((await q<{ owner_enrolled: boolean }>(`select owner_enrolled from noov_platform where one`))[0]!.owner_enrolled).toBe(true)
     } finally {
       await qaRepair(`update noov_platform set owner_enrolled=$1 where one`, [latchBefore!.owner_enrolled])
@@ -9720,6 +9748,126 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
     const body = await list.json()
     expect(body.items.find((i: { id: string }) => i.id === target.id)).toMatchObject({ roles: ["platform_admin", "platform_support"], suspended: false })
     expect([body.owners, body.usable_owners]).toEqual([2, 2])
+  }, 120_000)
+
+  test("instance roles go only to verified addresses on an allowed domain, and only work while that holds", async () => {
+    const make = async (address: string, verified: boolean) => {
+      const id = await cli("user", address, "F3B domain")
+      createdUsers.add(id)
+      await qa(`update "user" set "emailVerified"=$2 where id=$1`, [id, verified])
+      return id
+    }
+    const refused: Record<string, string> = {
+      unverified: await make(`f3b-${hex}-unverified@noov.test`, false),
+      outside: await make(`f3b-${hex}-outside@elsewhere.test`, true),
+      subdomain: await make(`f3b-${hex}-sub@mail.noov.test`, true),
+      suffix: await make(`f3b-${hex}-suffix@notnoov.test`, true),
+      longer: await make(`f3b-${hex}-longer@noov.test.elsewhere.test`, true),
+    }
+    const before = await receipts()
+    for (const [why, id] of Object.entries(refused)) {
+      // Refused before a code is asked for, and by the database whichever way the role is written.
+      expect([why, ...await outcome(await staff(operatorJar, id, { roles: ["platform_support"] }))]).toEqual([why, 409, "instance_admin_domain"])
+      await expect(qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_support',now())`, [randomUUID(), pin, id])).rejects.toThrow("instance_admin_domain")
+    }
+    await expect(cli("member", "noovoleum", `f3b-${hex}-outside@elsewhere.test`, "platform_support")).rejects.toThrow("instance_admin_domain")
+    expect([await roleOf(refused.outside!), await receipts()]).toEqual([null, before])
+
+    const read = await q<{ a: string; ok: boolean }>(`select a, noov_instance_admin_email(a) ok from unnest($1::text[]) a`,
+      [["a@noov.test", "A@NOOV.TEST", "x@elsewhere.test@noov.test", "@noov.test", "noov.test", "a@noov.test.", "a@noov.test ", "a@n\u043eov.test"]])
+    expect(read.filter((r) => r.ok).map((r) => r.a)).toEqual(["a@noov.test", "A@NOOV.TEST"])
+
+    // The same person, session and row: the role works, stops with the verified flag, and comes back with it.
+    const admin = await user("on-list")
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_support,platform_developer',now())`, [randomUUID(), pin, admin.id])
+    await qaRepair(`insert into acl_org_ceiling(org_id,resource,action) values($1,'auth:user','read') on conflict do nothing`, [pin])
+    const jar = await signIn(host, admin.email)
+    const powers = async () => { const me = await (await req(host, "/v1/me", { jar })).json(); return [me.userRead, me.platformDeveloper, (await req(host, "/v1/engine/users", { jar })).status, (await req(host, `/api/auth/organization/list-members?organizationId=${pin}`, { jar })).status] }
+    const listed = async () => (await (await req(host, `/v1/engine/users?q=${encodeURIComponent(admin.email)}`, { jar: operatorJar })).json()).items.map((u: { instance_admin_allowed: boolean }) => u.instance_admin_allowed)
+    try {
+      expect([await powers(), await listed()]).toEqual([[true, true, 200, 200], [true]])
+      await qa(`update "user" set "emailVerified"=false where id=$1`, [admin.id])
+      expect([await powers(), await listed()]).toEqual([[false, false, 403, 403], [false]])
+      const items = (await (await req(host, "/v1/engine/staff", { jar: operatorJar })).json()).items as { id: string; eligible: boolean }[]
+      expect([items.find((i) => i.id === admin.id)?.eligible, items.find((i) => i.id === operatorId)?.eligible]).toEqual([false, true])
+      await qa(`update "user" set "emailVerified"=true,email=$2 where id=$1`, [admin.id, `f3b-${hex}-moved@elsewhere.test`])
+      expect(await powers()).toEqual([false, false, 403, 403])
+      // Taking a role away always works; adding one to the same person does not.
+      expect(await outcome(await staff(operatorJar, admin.id, { roles: ["platform_support", "platform_auditor"] }))).toEqual([409, "instance_admin_domain"])
+      expect((await staff(operatorJar, admin.id, { roles: [], ...await fresh() })).status).toBe(200)
+      expect(await roleOf(admin.id)).toBe("platform_developer")
+    } finally { await qaRepair(`delete from acl_org_ceiling where org_id=$1 and resource='auth:user' and action='read'`, [pin]) }
+  }, 120_000)
+
+  test("the last usable owner cannot leave the list, and only a deploy changes the list", async () => {
+    const keeperEmail = (await q<{ email: string }>(`select email from "user" where id=$1`, [keeperId]))[0]!.email
+    const both = [keeperId, operatorId]
+    await expect(qa(`update "user" set "emailVerified"=false where id=any($1)`, [both])).rejects.toThrow("owner_invariant")
+    await expect(qa(`update "user" set email=split_part(email,'@',1)||'@elsewhere.test' where id=any($1)`, [both])).rejects.toThrow("owner_invariant")
+    // One of two may: the other still counts, and the one off the list no longer does.
+    await qa(`update "user" set email=$2 where id=$1`, [keeperId, `f3b-${hex}-keeper@elsewhere.test`])
+    try { expect(await q(`select owners,usable from noov_count_platform_owners($1)`, [pin])).toEqual([{ owners: 2, usable: 1 }]) }
+    finally { await qa(`update "user" set email=$2 where id=$1`, [keeperId, keeperEmail]) }
+
+    const list = async () => (await q<{ domain: string }>(`select domain from instance_admin_domain`)).map((r) => r.domain).sort()
+    const configured = env.INSTANCE_ADMIN_DOMAINS!.split(",").sort()
+    expect(await list()).toEqual(configured)
+    const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
+    try { await expect(app.query(`insert into instance_admin_domain values('elsewhere.test')`)).rejects.toThrow("permission denied") } finally { await app.end() }
+    const migrate = (INSTANCE_ADMIN_DOMAINS: string | undefined) => sh([NODE, "dist/server/server/cli.js", "migrate"], { INSTANCE_ADMIN_DOMAINS })
+    // A refused migration rolls back (Better Auth's own additive runMigrations comes before it and is not covered): every function it replaces, the list, the version and the roles are the same rows as before.
+    const stored = () => q(`select 'function' kind, proname::text id, xmin::text v from pg_proc where pronamespace='public'::regnamespace
+      union all select 'domain', domain, xmin::text from instance_admin_domain union all select 'version', to_jsonb(v)::text, xmin::text from noov_schema_version v
+      union all select 'member', id, xmin::text from member where "organizationId"=$1 order by 1,2,3`, [pin])
+    const refused = async (domains: string | undefined, message: string) => {
+      const before = await stored()
+      await expect(migrate(domains)).rejects.toThrow(message)
+      expect(await stored()).toEqual(before)
+    }
+    // The same list, but no owner is verified: a first owner from an older version, enrolled or not, or a time on that version.
+    const [{ owner_enrolled }] = await q(`select owner_enrolled from noov_platform`)
+    const state = (verified: boolean, enrolled: boolean) => Promise.all([qaRepair(`update "user" set "emailVerified"=$2 where id=any($1)`, [both, verified]), qaRepair(`update noov_platform set owner_enrolled=$1`, [enrolled])])
+    try {
+      for (const bad of [undefined, "", "Noov.test", "noov.test,", "@noov.test", "*.noov.test", "noov"]) await refused(bad, "INSTANCE_ADMIN_DOMAINS must list")
+      await refused("elsewhere.test", "No instance owner would keep access")
+      for (const enrolled of [true, false]) {
+        await state(false, enrolled)
+        await refused(env.INSTANCE_ADMIN_DOMAINS, "No instance owner would keep access")
+      }
+      // One owner off the list stops nothing while the other passes, unless that one is suspended (here without an end date).
+      await state(true, true)
+      await qaRepair(`update "user" set email=$2 where id=$1`, [keeperId, `f3b-${hex}-keeper@elsewhere.test`])
+      const unmigrated = await stored()
+      await migrate(env.INSTANCE_ADMIN_DOMAINS)
+      expect(await stored()).not.toEqual(unmigrated) // the comparison sees a migration that does finish
+      await qaRepair(`update "user" set banned=true,"banExpires"=null where id=$1`, [operatorId])
+      await refused(env.INSTANCE_ADMIN_DOMAINS, "No instance owner would keep access")
+      await qaRepair(`update "user" set banned=false where id=$1`, [operatorId])
+      await qaRepair(`update "user" set deleted_at=now() where id=$1`, [operatorId])
+      await refused(env.INSTANCE_ADMIN_DOMAINS, "No instance owner would keep access")
+      await qaRepair(`update "user" set deleted_at=null where id=$1`, [operatorId])
+      // The one who passes has no second factor: refused under the same list too, except before the first enrolment.
+      await qaRepair(`update "user" set "twoFactorEnabled"=false where id=$1`, [operatorId])
+      expect(await q(`select owners,usable from noov_count_platform_owners($1)`, [pin])).toEqual([{ owners: 2, usable: 0 }])
+      await refused(env.INSTANCE_ADMIN_DOMAINS, "has a second factor")
+      await qaRepair(`update noov_platform set owner_enrolled=false`)
+      await migrate(env.INSTANCE_ADMIN_DOMAINS)
+      // A listed domain that a connection already has.
+      await qaRepair(`insert into "ssoProvider" (id,issuer,"providerId",domain) values($1,'https://idp.example',$1,'noovoleum.test')`, [`f3b-${hex}-sso`])
+      await refused(env.INSTANCE_ADMIN_DOMAINS, `noovoleum.test (f3b-${hex}-sso, organization none)`)
+    } finally {
+      await qaRepair(`delete from "ssoProvider" where id=$1`, [`f3b-${hex}-sso`])
+      await qaRepair(`update "user" set banned=false,deleted_at=null,"twoFactorEnabled"=true where id=$1`, [operatorId])
+      await qaRepair(`update "user" set email=$2 where id=$1`, [keeperId, keeperEmail])
+      await state(true, owner_enrolled)
+      await migrate(env.INSTANCE_ADMIN_DOMAINS) // also puts the list back if a refusal above did not happen
+    }
+    expect(await q(`select owners,usable from noov_count_platform_owners($1)`, [pin])).toEqual([{ owners: 2, usable: 2 }])
+    expect(await list()).toEqual(configured)
+    // A server whose own list is not the stored one does not start.
+    const port = await freePort()
+    const drifted = spawnServer([NODE, "dist/server/server/main.js"], { ...env, PORT: String(port), DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", INSTANCE_ADMIN_DOMAINS: "noov.test" })
+    try { await expect(waitHealthy(`http://127.0.0.1:${port}`, "drifted list", drifted)).rejects.toThrow("differs from the list the migration stored") } finally { await stopServer(drifted) }
   }, 120_000)
 
   test("a role change without step-up is refused and changes nothing", async () => {
@@ -14021,6 +14169,9 @@ void (await import("node:dns/promises")).lookup("control.invalid", { all: true }
       expect(await snapshot()).toEqual(before)
       r = await engineCall(mgr.jar, "POST", "sso/connections", body(orgD, `sso-${hex()}`, staffDomain))
       expect([r.status, r.body.code]).toEqual([409, "domain_unclaimable"])
+      await qa(`delete from verification where identifier=$1`, [`noov:step-up-attempt:${mgr.uid}`]) // five attempts in five minutes; the used code stays recorded
+      r = await engineCall(mgr.jar, "POST", "sso/connections", body(orgD, `sso-${hex()}`, "Noovoleum.Test")) // an instance admin domain (CONSOLE §0.4)
+      expect([r.status, r.body.code]).toEqual([409, "domain_unclaimable"])
       expect(await snapshot()).toEqual(before)
       const finalPid = `sso-${hex()}`
       const finalDomain = `e-${hex()}.example`
@@ -15746,9 +15897,20 @@ describe("f elevation: owner and platform-role elevation requests (AUTH-47, Deci
       await dropMember(z)
       expect((await cancelReq(ownerA, rz)).status).toBe(200)
 
+      // A subject whose address does not qualify, at request and at apply: both before a code is asked for.
+      const verified = (is: boolean) => qa(`update "user" set "emailVerified"=$2 where id=$1`, [w, is])
+      await verified(false)
+      const unlisted = await createReq(ownerA, w, ["platform_support"])
+      expect([unlisted.status, unlisted.code]).toEqual([409, "instance_admin_domain"])
+      await verified(true)
+
       // An inactive subject at apply.
       const cw = await createReq(ownerA, w, ["platform_support"], await ownerA.next!())
       expect(cw.status).toBe(201); rw = cw.body.id
+      await verified(false)
+      const unlistedApply = await approveReq(ownerB, rw)
+      expect([unlistedApply.status, unlistedApply.code, await roleOf(w)]).toEqual([409, "instance_admin_domain", null])
+      await verified(true)
       await qa(`update "user" set banned=true,"banExpires"=null where id=$1`, [w])
       const inactive = await approveReq(ownerB, rw, await ownerB.next!())
       expect([inactive.status, inactive.code]).toEqual([409, "inactive_user"])
@@ -16704,6 +16866,8 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     }
     const roleIs = (role: string) => qa(`update member set role=$3 where "organizationId"=$1 and "userId"=$2`, [pin, me, role])
     await cut("role", () => roleIs("platform_auditor"), () => roleIs("platform_admin"))
+    const verified = (is: boolean) => qa(`update "user" set "emailVerified"=$2 where id=$1`, [me, is])
+    await cut("instance admin address", () => verified(false), () => verified(true)) // CONSOLE §0.4
     await cut("suspended", () => qa(`update "user" set banned=true where id=$1`, [me]), () => qa(`update "user" set banned=false where id=$1`, [me]))
     await cut("client", () => qa(`update "oauthClient" set disabled=true where "clientId"=$1`, [client]), () => qa(`update "oauthClient" set disabled=false where "clientId"=$1`, [client]))
     await cut("kind", () => qa(`update "oauthClient" set metadata='{"noovMcpClient":"app"}' where "clientId"=$1`, [client]), () => qa(`update "oauthClient" set metadata='{"noovMcpClient":"admin"}' where "clientId"=$1`, [client]))
