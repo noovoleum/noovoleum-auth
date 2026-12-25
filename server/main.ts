@@ -17,7 +17,7 @@ import { activeUser, asActor, discoveryPool, pool, readSnapshot, type Actor } fr
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
 import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, offerRedirect, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { adminGrants, confirmMcpConnection, endMcpConnection, listMcpConnections, mcp, mcpMetadata } from "./mcp.ts"
-import { MCP_RESOURCE, mcpHostRefusal, requireMcpConfig } from "./mcp-resource.ts"
+import { MCP_RESOURCE, mcpHostRefusal, onMcpHost, requireMcpConfig } from "./mcp-resource.ts"
 import { ENROLMENT_ROUTES } from "./enrollment.ts"
 import { chains, pathCeiling } from "./acl.ts"
 import { confirmPasskeyEnrolment, engine, stepUp, stepUpEmailCode, stepUpPasskey } from "./engine.ts"
@@ -745,12 +745,25 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
   yield* router.add("GET", "/docs", HttpServerResponse.redirect("/dev/api", { status: 302 }))
 }))
 
+/** The scheme the visitor used, when Cloudflare says so. It overwrites a visitor's own CF-Visitor, and unlike X-Forwarded-Proto no
+ *  proxy inside the cluster adds one: a health check or an internal call has none and is never redirected. */
+const visitorScheme = (cfVisitor: string | undefined) => origin.startsWith("https:") ? /"scheme"\s*:\s*"(https?)"/.exec(cfVisitor ?? "")?.[1] : undefined
+
 const Security = HttpRouter.middleware(
   (app) => Effect.gen(function*() {
     const req = yield* HttpServerRequest.HttpServerRequest
-    const path = new URL(req.url, origin).pathname
+    const { pathname: path, search } = new URL(req.url, origin)
+    const scheme = visitorScheme(req.headers["cf-visitor"])
+    if (scheme === "http") {
+      if (req.method !== "GET" && req.method !== "HEAD") return problem(403, "https_required", "Use https.")
+      // The host comes from configuration: the request only picks which of the two. no-store: a shared cache must not answer https with this.
+      const to = MCP_RESOURCE && onMcpHost(req.headers.host) ? new URL(MCP_RESOURCE).origin : origin
+      return HttpServerResponse.redirect(to + path + search, { status: 301, headers: { "cache-control": "no-store" } })
+    }
+    // One day and this host only: other apps share the domain. Raise it once this has run for a while.
+    const hsts = scheme === "https" && { "strict-transport-security": "max-age=86400" }
     const refused = mcpHostRefusal(req.headers.host, req.method, req.url.split("?")[0]!)
-    if (refused) return HttpServerResponse.empty({ status: refused, headers: { "cache-control": "no-store", ...(refused === 405 && { allow: path === "/mcp" ? "POST" : "GET" }) } })
+    if (refused) return HttpServerResponse.empty({ status: refused, headers: { "cache-control": "no-store", ...hsts, ...(refused === 405 && { allow: path === "/mcp" ? "POST" : "GET" }) } })
     const setupLanding = !!(bootstrapEmail || setupPort) && req.method === "GET" && path === "/" && req.headers.host === setupHost
     const openSetup = setupLanding && (yield* db(async () => {
       try {
@@ -768,6 +781,7 @@ const Security = HttpRouter.middleware(
       : /^\/apps(?:\/|$)/.test(path) ? HttpServerResponse.empty({ status: 404 }) : yield* app
     const sensitivePage = /^\/(setup|sign-in)\/?$/.test(path)
     return HttpServerResponse.setHeaders(res, {
+      ...hsts,
       ...((setupLanding || sensitivePage || /\/(?:send-)?magic-link\/?$/.test(path)) && { "cache-control": "no-store" }),
       "x-content-type-options": "nosniff",
       "referrer-policy": sensitivePage ? "no-referrer" : "strict-origin-when-cross-origin",

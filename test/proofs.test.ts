@@ -1947,6 +1947,44 @@ describe("P8 review closures (R-proofs)", () => {
       await qa(`update "oauthClient" set "backchannelLogoutUri" = null where "clientId" = $1`, [nexus.id])
     }
   })
+  describe("HTTPS is enforced where Cloudflare names the visitor's scheme", () => {
+    const from = (scheme: string, path: string, init: RequestInit = {}, host = new URL(ORIGIN).host) =>
+      req(host, path, { ...init, headers: { ...init.headers as Record<string, string>, "cf-visitor": JSON.stringify({ scheme }) } })
+    test("http is redirected to the same path on https; https is served with a short, host-only HSTS", async () => {
+      for (const method of ["GET", "HEAD"]) {
+        const r = await from("http", "/sign-in?a=1&b=%2F", { method })
+        expect([method, r.status, r.headers.get("location"), r.headers.get("cache-control"), r.headers.get("strict-transport-security")]).toEqual([method, 301, `${ORIGIN}/sign-in?a=1&b=%2F`, "no-store", null])
+      }
+      for (const path of ["/sign-in", "/v1/me", "/healthz"]) expect([path, (await from("https", path)).headers.get("strict-transport-security")]).toEqual([path, "max-age=86400"])
+    })
+    test("a forged host or path does not change the target", async () => {
+      for (const host of ["evil.test", `evil.test:${PORT}`, A_HOST]) {
+        const r = await from("http", "/sign-in", { headers: { "x-forwarded-host": "evil.test", forwarded: "host=evil.test" } }, host)
+        expect([host, r.status, r.headers.get("location")]).toEqual([host, 301, `${ORIGIN}/sign-in`])
+      }
+      // fetch would tidy these up, so they go over a socket.
+      for (const target of ["//evil.test/x", "http://evil.test/x"]) {
+        const answer = await new Promise<string>((done, fail) => {
+          const s = connect(PORT, "127.0.0.1", () => s.end(`GET ${target} HTTP/1.1\r\nHost: evil.test\r\nCF-Visitor: {"scheme":"http"}\r\nConnection: close\r\n\r\n`))
+          let text = ""
+          s.on("data", (d) => { text += d }).on("end", () => done(text)).on("error", fail)
+        })
+        expect([target, /^HTTP\/1\.1 (\d+)/.exec(answer)?.[1], /^location: (.*)\r$/im.exec(answer)?.[1]]).toEqual([target, "301", `${ORIGIN}/x`])
+      }
+    })
+    test("no header passes: not redirected, no HSTS", async () => {
+      for (const headers of [{}, { "x-forwarded-proto": "http" }] as Record<string, string>[]) {
+        const r = await req(new URL(ORIGIN).host, "/healthz", { headers })
+        expect([r.status, await r.text(), r.headers.get("strict-transport-security")]).toEqual([200, "ok", null])
+      }
+    })
+    test("other methods over http are refused, not redirected", async () => {
+      for (const method of ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"]) {
+        const r = await from("http", "/api/auth/sign-in/email", { method, ...(method !== "OPTIONS" && { headers: json(0), body: JSON.stringify({ email: "owner@noov.test", password: PW }) }) })
+        expect([method, r.status, (await r.json()).code, r.headers.get("location"), r.headers.get("set-cookie")]).toEqual([method, 403, "https_required", null, null])
+      }
+    })
+  })
   test("m7: the /auth alias serves public-alias paths only", async () => {
     for (const path of ["/auth/oauth2/token", "/auth/oauth2/userinfo", "/auth/admin/list-users", "/auth/jwks"]) {
       const r = await req(A_HOST, path, { method: path.endsWith("token") ? "POST" : "GET" })
@@ -16485,6 +16523,8 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
   test("each host answers only its own routes, however the host is written", () => at(async () => {
     for (const h of [MCP_HOST, "MCP.localhost", "mcp.localhost:443", "mcp.localhost."]) {
       for (const p of ["/", "/sign-in", "/v1/meta", "/api/auth/get-session", "/healthz", "/mcp/", "/%6dcp"]) expect([h, p, (await req(h, p)).status]).toEqual([h, p, 404])
+      const http = await req(h, "/mcp", { headers: { "cf-visitor": '{"scheme":"http"}' } }), https = await req(h, "/mcp", { headers: { "cf-visitor": '{"scheme":"https"}' } })
+      expect([h, http.status, http.headers.get("location"), https.status, https.headers.get("strict-transport-security")]).toEqual([h, 301, RES, 405, "max-age=86400"])
       expect((await req(h, "/mcp")).status).toBe(405)
       const meta = await req(h, "/.well-known/oauth-protected-resource/mcp")
       expect([meta.status, await meta.json()]).toEqual([200, expect.objectContaining({ resource: RES, authorization_servers: [ISSUER], scopes_supported: ["mcp", "offline_access"] })])
