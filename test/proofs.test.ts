@@ -11651,7 +11651,7 @@ describe("f7 otlp sink: collector acknowledgements, holds, leases and replay", (
       await runOtlp(sink, collector.url, fixture.leaseToken)
       expect(collector.requests).toHaveLength(2)
       const receiptSeq = Number((await q<{ seq: string }>(
-        `select seq::text from event_outbox where type='sink.reconciled' and data->>'sink'=$1 order by seq desc limit 1`, [sink]))[0]!.seq)
+        `select seq::text from event_outbox where type='sink.reconciled' and data->>'sink'=$1 order by event_outbox.seq desc limit 1`, [sink]))[0]!.seq)
       const replayed = recordsOf(collector.requests[1]!).map((record) => Number(attributesOf(record).seq.intValue))
       expect(replayed).toEqual([receiptSeq, Number(added[0]!.seq)])
     } finally { collector.stop() }
@@ -13250,6 +13250,22 @@ describe("f7 detections: sign-in bursts, privilege widening and sink lag", () =>
     expect(lag.evidence[0]!.detail.lagSeconds).toBeGreaterThanOrEqual(20 * 60)
     expect(lag.outbox).toHaveLength(1)
     expect(lag.outbox[0]).toMatchObject({ class: "audit", type: "security.alert", subject: `detection:sink_lag:${stopped}`, data: { sink: stopped, epoch: "1", first_seq: oldest, last_seq: last } })
+  }, 60_000)
+
+  test("the oldest unacknowledged row is the lowest seq as a number: an old row 9 is not hidden by a fresh row 10", async () => {
+    const sink = `f7digits${tag}`
+    await flush()
+    expect(await head()).toBeGreaterThanOrEqual(10)
+    // Rows are append-only, so only a replica-role session can age one that is already sequenced.
+    await db.query(`begin; set local session_replication_role = replica;
+      update event_outbox set at = clock_timestamp() - interval '20 minutes' where seq = 9;
+      update event_outbox set at = clock_timestamp() where seq = 10; commit`)
+    await cursor(sink, 8)
+    expect(await runDetections({ sinks: [sink] })).toMatchObject({ sinkLag: 1 })
+    const lag = await alerts("sink_lag", sink)
+    expect(lag.evidence).toHaveLength(1)
+    expect(lag.evidence[0]!.detail.firstSeq).toBe(9)
+    expect(lag.evidence[0]!.detail.lagSeconds).toBeGreaterThanOrEqual(20 * 60)
   }, 60_000)
 
   test("the watchdog also alerts once a sink's unacknowledged range reaches half the hot-spool byte budget, whatever its lag", async () => {

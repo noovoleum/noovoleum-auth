@@ -847,7 +847,7 @@ async function consumer(r: Request, parts: string[], u: URL) {
     let result: {app:string;revision:string;reset:boolean;events:any[]}
     const read = () => readSnapshot(async (c) => {
       const current = await appRevision(c, app.app)
-      const events = (await c.query(`select revision::text revision,kind from acl_change where app=$1 and revision > $2 order by revision limit 201`, [app.app, after])).rows
+      const events = (await c.query(`select revision::text revision,kind from acl_change where app=$1 and revision > $2 order by acl_change.revision limit 201`, [app.app, after])).rows
       const reset = BigInt(after) > BigInt(current) || events.length > 200
       return { app: app.app, revision: current, reset, events: reset ? [] : events }
     })
