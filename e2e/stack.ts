@@ -103,7 +103,7 @@ try {
     BETTER_AUTH_URL: ORIGIN, ISSUER: `${ORIGIN}/api/auth`, BETTER_AUTH_SECRET: randomBytes(32).toString("base64"), RESOURCES: `${NEXUS},https://dispatch.example`,
     AUTHENTIK_ISSUER: IDP, AUTHENTIK_CLIENT_ID: "e2e", AUTHENTIK_CLIENT_SECRET: randomBytes(16).toString("hex"), ZITADEL_ISSUER: "", SSO_EMAIL_DOMAINS: "",
     ALLOWED_HOSTS: "", COOKIE_DOMAIN: "", AUTH_EMAIL_FROM: "", BOOTSTRAP_EMAIL: "", SETUP_PORT: "0", REGISTRY_REFRESH: "off", OUTBOX_WORKER: "off", AUDIT_SINKS: "",
-    ADMIN_EMAIL: PEOPLE.raisal.email, WEB_ROOT: pathToFileURL(resolve(process.env.WEB_ROOT ?? "dist/web")).href }
+    ADMIN_EMAIL: PEOPLE.ratna.email, WEB_ROOT: pathToFileURL(resolve(process.env.WEB_ROOT ?? "dist/web")).href }
   const cli = (...args: string[]) => run([NODE, "dist/server/server/cli.js", ...args], env)
 
   const db = new pg.Pool({ connectionString: env.DATABASE_URL, max: 1 })
@@ -112,7 +112,7 @@ try {
 
   // People, their organizations and roles through the operator CLI, exactly as an operator would.
   for (const p of Object.values<Person>(PEOPLE)) {
-    const id = await cli("user", p.email, p.name, ...(p === PEOPLE.raisal ? ["admin"] : []))
+    const id = await cli("user", p.email, p.name, ...(p === PEOPLE.ratna ? ["admin"] : []))
     // The staff IdP link that Account security writes (implicit linking is off); it also verifies the address.
     await db.query("begin")
     await db.query("select set_config('noov.actor', 'test:e2e', true)")

@@ -113,7 +113,7 @@ export function SettingsPatternPage() {
                   <FieldGroup className="gap-0 divide-y rounded-lg border">
                     {[
                       { id: "mfa", t: "Require MFA for admins", d: "Budi and Sari must enrol before their next session.", on: true },
-                      { id: "sso", t: "Allow Noovoleum staff SSO", d: "Raisal and Devi can sign in to Nusantara via staff SSO.", on: true },
+                      { id: "sso", t: "Allow Noovoleum staff SSO", d: "Ratna and Devi can sign in to Nusantara via staff SSO.", on: true },
                       { id: "pw", t: "Password sign-in", d: "Partner accounts only. Minimum 12 characters.", on: true },
                       { id: "ip", t: "Restrict to Indonesian IPs", d: "Blocks sign-in from outside ID. Station tablets unaffected.", on: false },
                     ].map((r) => (
@@ -160,11 +160,11 @@ export function SettingsPatternPage() {
                   <Alert variant="destructive">
                     <ShieldAlert className="size-4" />
                     <AlertTitle>Everything here is audited and irreversible</AlertTitle>
-                    <AlertDescription>Owner role required. Raisal is the only owner of Nusantara.</AlertDescription>
+                    <AlertDescription>Owner role required. Ratna is the only owner of Nusantara.</AlertDescription>
                   </Alert>
                   {[
                     { t: "Rotate all member sessions", d: "Signs out 2 members and 3 station tablets.", b: "Rotate", v: "outline" as const },
-                    { t: "Transfer ownership", d: "Move owner role from Raisal to another admin.", b: "Transfer", v: "outline" as const },
+                    { t: "Transfer ownership", d: "Move owner role from Ratna to another admin.", b: "Transfer", v: "outline" as const },
                     { t: "Delete organization", d: "Removes members, stations and OAuth clients.", b: "Delete org", v: "destructive" as const },
                   ].map((r) => (
                     <div key={r.t} className="flex items-center justify-between gap-4 rounded-lg border border-destructive/30 p-3">
@@ -487,13 +487,13 @@ export function SignInSpecimenPage() {
                 <p className="text-center text-sm text-muted-foreground">Didn't get it? Resend code in 0:42</p>
               </> : variant === "saved" ? <>
                 <Title>Sign in to Noovoleum</Title>
-                <button type="button" className={row}><Mail className="size-4 text-muted-foreground" /><span className="flex-1 truncate">raisal.wardana@noovoleum.com</span>
+                <button type="button" className={row}><Mail className="size-4 text-muted-foreground" /><span className="flex-1 truncate">ratna.wibowo@noovoleum.example</span>
                   <span className="inline-flex h-[22px] items-center rounded-full bg-primary/15 px-2.5 text-xs text-primary">Last used</span><ArrowRight className="size-4" /></button>
                 <Or />
                 <p className="text-center text-sm font-semibold">Sign in with another profile</p>
               </> : <>
                 <Title>Sign in to Noovoleum</Title>
-                <Input type="email" aria-label="Email" placeholder="you@company.com" className="h-[42px]" defaultValue={variant === "sso" ? "raisal.wardana@noovoleum.com" : ""} key={variant} />
+                <Input type="email" aria-label="Email" placeholder="you@company.com" className="h-[42px]" defaultValue={variant === "sso" ? "ratna.wibowo@noovoleum.example" : ""} key={variant} />
                 <label className="flex items-start gap-2 text-sm"><Checkbox defaultChecked={variant === "sso"} className="mt-0.5" />Save my sign-in method on this device</label>
                 <Button className="h-[42px] font-semibold">Continue with email</Button>
                 {variant === "sso" && <Button variant="outline" className="h-[42px] border-primary/55"><Building2 /> Continue with SSO</Button>}

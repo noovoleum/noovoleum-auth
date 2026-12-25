@@ -26,7 +26,7 @@ class Site(SimpleHTTPRequestHandler):
 
 
 FACTS = {
-    "client": "ucollect AppAdmin", "redirectHost": "appadmin.ucollect.noovoleum.com",
+    "client": "ucollect AppAdmin", "redirectHost": "appadmin.ucollect.example",
     "user": {"name": "Sari Wijaya", "email": "sari.wijaya@noovoleum.example"}, "binding": "user-sari",
     "permissions": [
         {"scope": "profile", "title": "See your name and profile", "detail": "profile"},
@@ -72,7 +72,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
     thread.start()
     origin = f"http://127.0.0.1:{server.server_port}"
     # Repeated keys, an encoded value and an order the client must not normalise: the body must carry it byte for byte.
-    query = ("response_type=code&client_id=appadmin&redirect_uri=https%3A%2F%2Fappadmin.ucollect.noovoleum.com%2Fcb"
+    query = ("response_type=code&client_id=appadmin&redirect_uri=https%3A%2F%2Fappadmin.ucollect.example%2Fcb"
              "&scope=openid+profile+email&state=s%2Bt&resource=https%3A%2F%2Fappadmin.test&exp=1999999999&ba_iat=1"
              "&ba_param=ba_iat&ba_param=exp&sig=fixture-signature")
     try:
@@ -100,7 +100,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(heading).to_be_focused()
                 assert context_requests[-1] == origin + "/v1/consent-context?" + query, context_requests
                 for line in ["See your name and profile", "See your email address", "Act as you in ucollect AppAdmin",
-                             "appadmin.ucollect.noovoleum.com", "Sari Wijaya", "sari.wijaya@noovoleum.example"]:
+                             "appadmin.ucollect.example", "Sari Wijaya", "sari.wijaya@noovoleum.example"]:
                     expect(page.get_by_text(line, exact=True)).to_be_visible()
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 assert page.locator("img").count() == 0  # no remote logos
@@ -175,7 +175,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     expect(page.get_by_role("button", name="Allow", exact=True)).to_be_enabled()
 
                 # another tab switched the account: the decision is refused and the page reloads the facts for the new account
-                switched = {**FACTS, "user": {"name": "Devi Lestari", "email": "devi@noovoleum.com"}, "binding": "user-devi"}
+                switched = {**FACTS, "user": {"name": "Devi Lestari", "email": "devi@noovoleum.example"}, "binding": "user-devi"}
                 page.unroute("**/v1/consent-context?*")
                 served = [FACTS, switched]
                 page.route("**/v1/consent-context?*", lambda route: route.fulfill(json=served.pop(0) if served else switched))

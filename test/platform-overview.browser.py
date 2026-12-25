@@ -40,7 +40,7 @@ ORGS = [
 
 
 def me(platform_read=True):
-    base = {"user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example", "platformAdmin": True}, "orgs": ORGS,
+    base = {"user": {"id": "ratna", "name": "Ratna Wibowo", "email": "ratna@noovoleum.example", "platformAdmin": True}, "orgs": ORGS,
             "platformOwner": True, "appRead": True, "appManage": True, "settingsRead": True, "auditRead": True, "orgRead": True,
             "orgManage": True, "userRead": True, "sessionRead": True}
     return {**base, "platformRead": platform_read} if platform_read else base
