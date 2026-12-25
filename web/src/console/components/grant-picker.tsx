@@ -18,6 +18,8 @@ const LEVELS: Record<Level, { label: string; on: string }> = {
   all: { label: "Full", on: "has-checked:border-tone-warning has-checked:bg-tone-warning/15 has-checked:text-tone-warning" },
   custom: { label: "Custom", on: "has-checked:border-tone-success has-checked:bg-tone-success/15 has-checked:text-tone-success" },
 }
+/** Opaque, so the names stay readable when a phone scrolls the actions under them. */
+const TINT = "bg-[color-mix(in_oklab,var(--muted)_40%,var(--card))]"
 const levelOf = (actions: Action[], selected: ReadonlySet<string>): Level => {
   const on = actions.filter((a) => selected.has(a.permission))
   return !on.length ? "none" : on.every((a) => a.view) && on.length === actions.filter((a) => a.view).length ? "view" : on.length === actions.length ? "all" : "custom"
@@ -43,7 +45,7 @@ function AppGrant({ grant, selected, onChange }: { grant: Grant; selected: Reado
         <fieldset className="flex shrink-0 max-sm:order-last max-sm:w-full">
           <legend className="sr-only">Access to {grant.name}</legend>
           {levels.map((l) => (
-            <label key={l} className={cn("relative -ml-px inline-flex h-8 cursor-pointer items-center justify-center border px-3 text-[13px] text-muted-foreground first-of-type:ml-0 first-of-type:rounded-l-md last-of-type:rounded-r-md hover:bg-muted has-checked:z-[1] has-checked:font-semibold has-focus-visible:z-[2] has-focus-visible:ring-[3px] has-focus-visible:ring-ring/50 max-sm:flex-1 max-sm:px-1 touch:h-11", LEVELS[l].on)}>
+            <label key={l} className={cn("relative -ml-px inline-flex h-8 cursor-pointer items-center justify-center border px-3 text-[13px] text-muted-foreground first-of-type:ml-0 first-of-type:rounded-l-md last-of-type:rounded-r-md hover:bg-muted has-checked:z-[1] has-checked:font-semibold has-focus-visible:z-[2] has-focus-visible:ring-[3px] has-focus-visible:ring-ring/50 whitespace-nowrap max-sm:flex-auto max-sm:px-1 touch:h-11", LEVELS[l].on)}>
               <input type="radio" name={group} value={l} checked={level === l} className="absolute inset-0 cursor-pointer opacity-0"
                 onChange={() => set(actions, (a) => l === "all" || (l === "view" && a.view))} />
               {LEVELS[l].label}
@@ -57,13 +59,13 @@ function AppGrant({ grant, selected, onChange }: { grant: Grant; selected: Reado
         </CollapsibleTrigger>
       </div>
       <CollapsibleContent>
-        <div className="overflow-x-auto border-t bg-muted/40 px-3 pb-1">
-          <table aria-label={`Exact permissions in ${grant.name}`} className="w-full text-[13px]">
-            <thead><tr><td />{columns.map((c) => <th key={c} scope="col" className="px-1 py-2 text-center text-xs font-medium text-muted-foreground">{c}</th>)}</tr></thead>
+        <div className={cn("overflow-x-auto border-t pb-1", TINT)}>
+          <table aria-label={`Exact permissions in ${grant.name}`} className="w-full border-separate border-spacing-0 text-[13px]">
+            <thead><tr><td className={cn("sticky left-0", TINT)} />{columns.map((c) => <th key={c} scope="col" className="px-1 py-2 text-center text-xs font-medium text-muted-foreground">{c}</th>)}</tr></thead>
             <tbody>{grant.resources.map((r) => (
-              <tr key={r.name} className="border-t">
-                <th scope="row" className="py-1 pr-2 text-left font-normal">{r.name}</th>
-                {columns.map((c) => <td key={c} className="text-center">{r.actions.filter((a) => a.label === c).map((a) => (
+              <tr key={r.name}>
+                <th scope="row" className={cn("sticky left-0 border-t py-1 pr-2 pl-3 text-left font-normal", TINT)}>{r.name}</th>
+                {columns.map((c) => <td key={c} className="border-t text-center">{r.actions.filter((a) => a.label === c).map((a) => (
                   <label key={a.permission} className="inline-flex size-8 cursor-pointer items-center justify-center align-middle touch:size-11">
                     <Checkbox aria-label={`${r.name}: ${c}`} checked={selected.has(a.permission)} onCheckedChange={(on) => set([a], () => on === true)} />
                   </label>
