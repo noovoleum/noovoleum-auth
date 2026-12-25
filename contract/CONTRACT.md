@@ -513,6 +513,7 @@ Clients act on the HTTP status plus `code`, never on the text.
 | 404 | `not_found` | |
 | 409 | `conflict` | |
 | 412 | `precondition_failed` | |
+| 413 | `too_large` | requests have a size limit: 256 KiB, and 1 MiB for a SAML answer; some routes take less |
 | 428 | `precondition_required` | |
 | 429 | `rate_limited` | with `Retry-After` |
 | 503 | `unavailable` | with `Retry-After` |

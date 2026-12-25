@@ -2253,6 +2253,56 @@ describe("P11 /v1 problem+json (§10)", () => {
     const r = await req(H(), "/v1/audit", { jar })
     expect([r.status, r.headers.get("content-type")?.split(";")[0], (await r.json()).code]).toEqual([403, "application/problem+json", "forbidden"])
   })
+
+  describe("requests have a size limit", () => {
+    const LIMIT = 256 * 1024, path = "/api/auth/sign-in/email"
+    /** A right sign-in, filled up with spaces to `size` bytes. */
+    const filled = (size: number) => JSON.stringify({ email: "staff@cendana.test", password: PW }).padEnd(size)
+    const post = (to: string, body: string, headers: Record<string, string> = {}, host = A_HOST, method = "POST") =>
+      req(host, to, { method, headers: { ...json(0), origin: `http://${host}`, ...headers }, body })
+    /** Over a socket, because fetch writes a right Content-Length itself. Resolves with the first answer; the request may be unfinished. */
+    const wire = (headers: string, body: string) => new Promise<string>((done, fail) => {
+      const s = connect(PORT, "127.0.0.1", () => s.write(`POST ${path} HTTP/1.1\r\nHost: ${A_HOST}\r\nOrigin: http://${A_HOST}\r\nContent-Type: application/json\r\n${headers}\r\n\r\n${body}`))
+      s.setTimeout(15_000, () => { s.destroy(); fail(new Error("no answer")) })
+      s.once("data", (d) => { s.destroy(); done(/^HTTP\/1\.1 (\d+)/.exec(String(d))?.[1] ?? String(d)) }).on("error", fail)
+    })
+    const chunk = (text: string) => `${text.length.toString(16)}\r\n${text}\r\n`
+
+    test("a request of exactly the limit is served, one byte more is refused", async () => {
+      expect((await post(path, filled(LIMIT))).status).toBe(200)
+      const r = await post(path, filled(LIMIT + 1))
+      expect([r.status, r.headers.get("content-type")?.split(";")[0], r.headers.get("set-cookie"), (await r.json()).code]).toEqual([413, "application/problem+json", null, "too_large"])
+    })
+    test("the bytes count, not Content-Length", async () => {
+      // None: served up to the limit, and refused over it before the request has ended.
+      expect(await wire("Transfer-Encoding: chunked", `${chunk(filled(LIMIT))}0\r\n\r\n`)).toBe("200")
+      expect(await wire("Transfer-Encoding: chunked", chunk(filled(LIMIT + 1)))).toBe("413")
+      // Too large: refused at the limit, without waiting for the rest.
+      expect(await wire(`Content-Length: ${LIMIT * 20}`, filled(LIMIT + 1))).toBe("413")
+      // Too small: only what it names is read, and that is not a sign-in.
+      expect(await wire("Content-Length: 10", filled(LIMIT + 1))).toBe("400")
+      expect((await req(A_HOST, "/healthz")).status).toBe(200)
+    })
+    test("a request that is cut off halfway leaves nothing behind: the server stops at once", async () => {
+      const port = await freePort(), srv = spawnServer([NODE, "dist/server/server/main.js"], { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port) })
+      try {
+        await waitHealthy(`http://127.0.0.1:${port}`, "server", srv)
+        // Reset, not closed: a closed connection ends the read by itself. A connection that asks for an upgrade is the one Node does not end.
+        await sh([NODE, "-e", `const s = require("node:net").connect(${port}, "127.0.0.1", () => s.write("POST /nowhere HTTP/1.1\\r\\nHost: x\\r\\nConnection: Upgrade\\r\\nUpgrade: x\\r\\nContent-Length: 1000\\r\\n\\r\\nhalf", () => setTimeout(() => s.resetAndDestroy(), 300)))`])
+        await Bun.sleep(300)
+        srv.kill()
+        expect(await Promise.race([srv.exited.then(() => "stopped"), Bun.sleep(4000).then(() => "still running")])).toBe("stopped")
+      } finally { await stopServer(srv) }
+    }, 60_000)
+    test("every route has it, also one that does not exist", async () => {
+      const own = new URL(ORIGIN).host, form = { "content-type": "application/x-www-form-urlencoded" }, big = "a".repeat(LIMIT + 1)
+      for (const [to, method, host, headers] of [
+        ["/api/auth/oauth2/token", "POST", own, form], ["/api/auth/oauth2/authorize", "POST", own, form], ["/api/auth/sign-in/magic-link", "POST", own, {}],
+        ["/auth/sign-in/email", "POST", A_HOST, {}], ["/v1/decisions", "POST", own, {}], ["/v1/apps/nexus", "PUT", own, {}], ["/v1/engine/orgs", "PATCH", own, {}],
+        ["/v1/step-up/passkey", "POST", own, {}], ["/v1/setup", "POST", own, {}], ["/v1/mcp/connections/x", "DELETE", own, {}], ["/nowhere", "POST", own, {}],
+      ] as const) expect([to, (await post(to, big, headers, host, method)).status]).toEqual([to, 413])
+    })
+  })
 })
 
 // ---- P12: consumer endpoints (§4.4 facts, §4.5 /v1/me/orgs, §7.4 decisions) -----------------------------------------
@@ -15236,7 +15286,7 @@ syncBuiltinESMExports();`)
       }
     }, 120_000)
 
-    test("f saml ACS body cap: an oversized assertion POST is refused 400 invalid_request before parsing and writes nothing", async () => {
+    test("f saml ACS size limit: an oversized assertion POST is refused 413 too_large before parsing and writes nothing", async () => {
       const idp = mkIdp()
       const org = await mkOrg("samlacsbig")
       const c = await seedSaml(org.id, idp, { domainVerified: true })
@@ -15245,8 +15295,13 @@ syncBuiltinESMExports();`)
       const r = await readResp(await req(host, `/api/auth/sso/saml2/sp/acs/${c.providerId}`, {
         method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body,
       }))
-      expect([r.status, r.body.code]).toEqual([400, "invalid_request"])
+      expect([r.status, r.body.code]).toEqual([413, "too_large"])
       expect(await snapshot()).toEqual(before)
+      // More than other routes take, and still an answer to look at.
+      const large = new URLSearchParams({ SAMLResponse: "A".repeat(900 * 1024) }).toString()
+      expect((await req(host, `/api/auth/sso/saml2/sp/acs/${c.providerId}`, {
+        method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: large,
+      })).status).not.toBe(413)
     }, 120_000)
 
     test("f saml sign-in: a linked member signs in through a verified connection, non-local and audited; replays, an unlinked address and an unknown one are refused", async () => {
@@ -17448,8 +17503,8 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect(await outcome({ scope: `${FULL} ${names(4097)}`, redirect_uri: "https://elsewhere.test/cb" })).toEqual([400, null])
     expect(await outcome({ scope: `${FULL} ${A}:ticket:${"!".repeat(2000)}` })).toEqual(["/callback", "invalid_scope"]) // three characters each in an address
     expect((await offer({ scope: `${FULL} ${names(4096)}` })).query.length).toBeLessThan(8193) // what sign-in by email takes
-    // Sent by form there is no limit from the address: a huge list is refused at once, not compared name by name.
-    const huge = Array.from({ length: 100_000 }, (_, i) => `a:b:${i} w${i}`).join(" "), started = performance.now()
+    // Sent by form it can be as long as a request may be: a huge list is refused at once, not compared name by name.
+    const huge = Array.from({ length: 10_000 }, (_, i) => `a:b:${i} w${i}`).join(" "), started = performance.now()
     const form = await req(host, "/api/auth/oauth2/authorize", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", origin: ORIGIN, accept: "application/json" },
       body: new URLSearchParams({ response_type: "code", client_id: client, redirect_uri: REDIRECT, scope: huge, state: "s", code_challenge: pkce().challenge, code_challenge_method: "S256", resource: RES }) })
     expect(form.headers.get("location") ?? (await form.json()).url).toContain("error=invalid_scope")

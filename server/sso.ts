@@ -606,12 +606,6 @@ function verifyAssertionSignature(samlContent: string, idp: any): { assertionId:
   return { assertionId, nameIdFormat: nameIdNode?.getAttribute("Format") ?? null }
 }
 
-/** §3 row 2 / §6.3: the SAML ACS accepts unauthenticated POSTs, so its body is capped while streaming. */
-const SAML_ACS_MAX_BODY = 1024 * 1024
-/** The ACS refusal for a body over the cap: a non-null 400 so the unread body is not handed to Better Auth. */
-const acsTooLarge = () => Response.json({ error: "invalid_request", code: "invalid_request" },
-  { status: 400, headers: { "cache-control": "no-store" } })
-
 /**
  * Intercepts an ACS POST only when its InResponseTo names a link-purpose outstanding request (verification row
  * saml-authn-request:<id>). Returns null for sign-in responses so the plugin's own ACS handles them unchanged.
@@ -624,10 +618,7 @@ export async function trySamlLinkAcs(request: Request, secret: string,
   if (!match) return null
   let providerId: string
   try { providerId = decodeURIComponent(match[1]!) } catch { return null }
-  // Cap the body before parsing or handing the request on: sign-in and link ACS posts share this ceiling.
-  const read = await readCapped(request.clone().body, SAML_ACS_MAX_BODY)
-  if (!read.ok) return read.reason === "too_large" ? acsTooLarge() : null
-  const text = read.text
+  const text = await request.clone().text() // its size is limited in front of every route (main.ts)
   let SAMLResponse: unknown, RelayState: unknown
   try {
     if ((request.headers.get("content-type") ?? "").includes("application/json")) {
