@@ -9804,7 +9804,7 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
     const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
     try { await expect(app.query(`insert into instance_admin_domain values('elsewhere.test')`)).rejects.toThrow("permission denied") } finally { await app.end() }
     const migrate = (INSTANCE_ADMIN_DOMAINS: string | undefined) => sh([NODE, "dist/server/server/cli.js", "migrate"], { INSTANCE_ADMIN_DOMAINS })
-    // A refused migration changes nothing: every function it replaces, the list, the version and the roles are the same rows as before.
+    // A refused migration rolls back (Better Auth's own additive runMigrations comes before it and is not covered): every function it replaces, the list, the version and the roles are the same rows as before.
     const stored = () => q(`select 'function' kind, proname::text id, xmin::text v from pg_proc where pronamespace='public'::regnamespace
       union all select 'domain', domain, xmin::text from instance_admin_domain union all select 'version', to_jsonb(v)::text, xmin::text from noov_schema_version v
       union all select 'member', id, xmin::text from member where "organizationId"=$1 order by 1,2,3`, [pin])
@@ -9814,11 +9814,11 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
       expect(await stored()).toEqual(before)
     }
     for (const bad of [undefined, "", "Noov.test", "noov.test,", "@noov.test", "*.noov.test", "noov"]) await refused(bad, "INSTANCE_ADMIN_DOMAINS must list")
-    await refused("elsewhere.test", "No instance owner would keep access")
     // The same list, but no owner is verified: a first owner from an older version, enrolled or not, or a time on that version.
     const [{ owner_enrolled }] = await q(`select owner_enrolled from noov_platform`)
     const state = (verified: boolean, enrolled: boolean) => Promise.all([qaRepair(`update "user" set "emailVerified"=$2 where id=any($1)`, [both, verified]), qaRepair(`update noov_platform set owner_enrolled=$1`, [enrolled])])
     try {
+      await refused("elsewhere.test", "No instance owner would keep access")
       for (const enrolled of [true, false]) {
         await state(false, enrolled)
         await refused(env.INSTANCE_ADMIN_DOMAINS, "No instance owner would keep access")
@@ -9832,22 +9832,26 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
       await qaRepair(`update "user" set banned=true,"banExpires"=null where id=$1`, [operatorId])
       await refused(env.INSTANCE_ADMIN_DOMAINS, "No instance owner would keep access")
       await qaRepair(`update "user" set banned=false where id=$1`, [operatorId])
-      // Without a second factor only a changed list is refused.
+      await qaRepair(`update "user" set deleted_at=now() where id=$1`, [operatorId])
+      await refused(env.INSTANCE_ADMIN_DOMAINS, "No instance owner would keep access")
+      await qaRepair(`update "user" set deleted_at=null where id=$1`, [operatorId])
+      // The one who passes has no second factor: refused under the same list too, except before the first enrolment.
       await qaRepair(`update "user" set "twoFactorEnabled"=false where id=$1`, [operatorId])
       expect(await q(`select owners,usable from noov_count_platform_owners($1)`, [pin])).toEqual([{ owners: 2, usable: 0 }])
+      await refused(env.INSTANCE_ADMIN_DOMAINS, "has a second factor")
+      await qaRepair(`update noov_platform set owner_enrolled=false`)
       await migrate(env.INSTANCE_ADMIN_DOMAINS)
-      await refused(`${env.INSTANCE_ADMIN_DOMAINS},added.test`, "has a second factor")
       // A listed domain that a connection already has.
       await qaRepair(`insert into "ssoProvider" (id,issuer,"providerId",domain) values($1,'https://idp.example',$1,'noovoleum.test')`, [`f3b-${hex}-sso`])
-      await refused(env.INSTANCE_ADMIN_DOMAINS, `noovoleum.test (f3b-${hex}-sso)`)
+      await refused(env.INSTANCE_ADMIN_DOMAINS, `noovoleum.test (f3b-${hex}-sso, organization none)`)
     } finally {
       await qaRepair(`delete from "ssoProvider" where id=$1`, [`f3b-${hex}-sso`])
-      await qaRepair(`update "user" set banned=false,"twoFactorEnabled"=true where id=$1`, [operatorId])
+      await qaRepair(`update "user" set banned=false,deleted_at=null,"twoFactorEnabled"=true where id=$1`, [operatorId])
       await qaRepair(`update "user" set email=$2 where id=$1`, [keeperId, keeperEmail])
       await state(true, owner_enrolled)
+      await migrate(env.INSTANCE_ADMIN_DOMAINS) // also puts the list back if a refusal above did not happen
     }
     expect(await q(`select owners,usable from noov_count_platform_owners($1)`, [pin])).toEqual([{ owners: 2, usable: 2 }])
-    await migrate(env.INSTANCE_ADMIN_DOMAINS)
     expect(await list()).toEqual(configured)
     // A server whose own list is not the stored one does not start.
     const port = await freePort()

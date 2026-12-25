@@ -77,10 +77,10 @@ These roles are shown only in Instance settings, never on an organization's own 
      verification or is written by hand gives nothing. A trigger on `member` asks it for every role being added, however it is
      added: `409 instance_admin_domain`. Taking roles away is always possible.
    - An owner who fails it is not a usable owner (§1), so the last one who passes cannot be removed, suspended or moved to
-     another address. A new list that leaves no usable owner stops
-     the deploy, and so does any migration that finds owners of whom no active one passes. After a time on an older
-     version, an owner who passes but has no second factor adds a passkey first: that needs a mailed code, and nothing
-     else can be changed before it.
+     another address. Every migration that would leave no usable owner
+     stops and rolls back: no active owner passes, or none who passes has a second factor. The way out is on the version that is
+     still running: link staff SSO from a signed-in session, or add a passkey and then sign in with an email code. The code
+     alone is refused for a sole owner with a password and an authenticator, because it removes the password first.
    - No SSO connection can claim a listed domain, and a list naming a domain that a connection already has stops the deploy.
 5. **No flag in tokens.** Platform powers never appear as a token flag (contract §4.3.4, C03). Every
    `/v1/admin/*` request recomputes the caller's current permissions from the database. A missing

@@ -46,7 +46,7 @@ export async function migrateEngine(c: Reader = pool) {
   // Flush deferred owner/tenant trigger events from the role backfill before ALTER TABLE; PostgreSQL refuses DDL
   // on a table with pending trigger events even though the whole migration is one transaction.
   await c.query("set constraints all immediate")
-  const listChanged = await migrateInstanceAdminDomains(c)
+  await migrateInstanceAdminDomains(c)
   await c.query(`
     select set_config('noov.actor','system:migration',true), set_config('noov.op','db.migrate',true);
     alter table organization add column if not exists deleted_at timestamptz;
@@ -254,5 +254,5 @@ export async function migrateEngine(c: Reader = pool) {
     drop trigger if exists noov_invalidation_lock on elevation_request;
     create trigger noov_invalidation_lock before insert or update or delete on elevation_request for each statement execute function noov_invalidation_lock();
   `)
-  await requireListedOwner(c, listChanged)
+  await requireListedOwner(c)
 }
