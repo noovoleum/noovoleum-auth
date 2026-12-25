@@ -1982,6 +1982,9 @@ describe("P8 review closures (R-proofs)", () => {
         expect([method, r.status, r.headers.get("location"), r.headers.get("cache-control"), r.headers.get("strict-transport-security")]).toEqual([method, 301, `${ORIGIN}/sign-in?a=1&b=%2F`, "no-store", null])
       }
       for (const path of ["/sign-in", "/v1/me", "/healthz"]) expect([path, (await from("https", path)).headers.get("strict-transport-security")]).toEqual([path, "max-age=86400"])
+      expect((await from("https", "/sign-in", {}, A_HOST)).headers.get("strict-transport-security")).toBeNull() // a service's own host
+      const post = await from("https", "/api/auth/sign-in/email", { method: "POST", headers: json(0), body: "{}" })
+      expect([post.status, (await post.json()).code]).not.toEqual([403, "https_required"])
     })
     test("a forged host or path does not change the target", async () => {
       for (const host of ["evil.test", `evil.test:${PORT}`, A_HOST]) {
@@ -1991,7 +1994,7 @@ describe("P8 review closures (R-proofs)", () => {
       // fetch would tidy these up, so they go over a socket.
       for (const target of ["//evil.test/x", "http://evil.test/x"]) {
         const answer = await new Promise<string>((done, fail) => {
-          const s = connect(PORT, "127.0.0.1", () => s.end(`GET ${target} HTTP/1.1\r\nHost: evil.test\r\nCF-Visitor: {"scheme":"http"}\r\nConnection: close\r\n\r\n`))
+          const s = connect(PORT, "127.0.0.1", () => s.write(`GET ${target} HTTP/1.1\r\nHost: evil.test\r\nCF-Visitor: {"scheme":"http"}\r\nConnection: close\r\n\r\n`))
           let text = ""
           s.on("data", (d) => { text += d }).on("end", () => done(text)).on("error", fail)
         })

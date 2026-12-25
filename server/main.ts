@@ -755,15 +755,15 @@ const Security = HttpRouter.middleware(
   (app) => Effect.gen(function*() {
     const req = yield* HttpServerRequest.HttpServerRequest
     const { pathname: path, search } = new URL(req.url, origin)
-    const scheme = visitorScheme(req.headers["cf-visitor"])
+    const scheme = visitorScheme(req.headers["cf-visitor"]), onMcp = !!MCP_RESOURCE && onMcpHost(req.headers.host)
     if (scheme === "http") {
       if (req.method !== "GET" && req.method !== "HEAD") return problem(403, "https_required", "Use https.")
       // The host comes from configuration: the request only picks which of the two. no-store: a shared cache must not answer https with this.
-      const to = MCP_RESOURCE && onMcpHost(req.headers.host) ? new URL(MCP_RESOURCE).origin : origin
+      const to = onMcp ? new URL(MCP_RESOURCE!).origin : origin
       return HttpServerResponse.redirect(to + path + search, { status: 301, headers: { "cache-control": "no-store" } })
     }
-    // One day and this host only: other apps share the domain. Raise it once this has run for a while.
-    const hsts = scheme === "https" && { "strict-transport-security": "max-age=86400" }
+    // One day, and only for Auth's own hosts: other apps share the domain, and a service alias is another app's host. Raise it once this has run for a while.
+    const hsts = scheme === "https" && (onMcp || req.headers.host?.toLowerCase() === new URL(origin).host) && { "strict-transport-security": "max-age=86400" }
     const refused = mcpHostRefusal(req.headers.host, req.method, req.url.split("?")[0]!)
     if (refused) return HttpServerResponse.empty({ status: refused, headers: { "cache-control": "no-store", ...hsts, ...(refused === 405 && { allow: path === "/mcp" ? "POST" : "GET" }) } })
     const setupLanding = !!(bootstrapEmail || setupPort) && req.method === "GET" && path === "/" && req.headers.host === setupHost
