@@ -902,7 +902,8 @@ export async function registerApp(app: string, clientId: string, body: unknown, 
     const match = headers["if-match"], none = headers["if-none-match"]
     if (!match && !none) throw new ManifestError(428, "precondition_required")
     if (match && none) throw new ManifestError(400, "invalid_request", "conflicting preconditions")
-    if (previous ? (none !== undefined || !match?.split(",").map((s) => s.trim()).some((s) => s === "*" || s === etag(previous))) : none !== "*") throw new ManifestError(412, "precondition_failed")
+    // Compared without `W/`: a proxy that compresses the answer adds it, and the tag names the content, not the bytes sent.
+    if (previous ? (none !== undefined || !match?.split(",").map((s) => s.trim().replace(/^W\//, "")).some((s) => s === "*" || s === etag(previous))) : none !== "*") throw new ManifestError(412, "precondition_failed")
     const result = await storeManifest(c, app, row, body, body as Confirmations, `client:${clientId}`, "register", { app })
     await c.query("commit")
     if (result.changed) await loadCatalog(c)
