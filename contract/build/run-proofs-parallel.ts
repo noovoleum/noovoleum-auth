@@ -18,9 +18,17 @@ interface Unit {
 // Seconds the slow proofs take, by the start of their title: a top-level unit, or a test inside a split describe().
 // Most of it is waiting for a fresh 30-second authenticator code, which neither line counts nor the number of codes a
 // proof asks for predicts. Anything not listed is weighed by its length. When one worker outlasts the others, update
-// this from the per-target seconds printed at the end of the run. Measured on 2026-12-21.
+// this from the per-target seconds printed at the end of the run. Measured on 2026-12-21, the MCP ones on 2026-12-25.
 const SLOW_SECONDS: Record<string, number> = {
-  "MCP admin tools act as the person": 240,
+  "MCP admin tools act as the person": 379,
+  "a proposal that is denied, changed, cut off": 120,
+  "a yes counts once, for this proposal": 90,
+  "one person has at most ten waiting": 62,
+  "a destructive call waits for its person": 60,
+  "what the person loses, the agent loses": 34,
+  "every request to an app counts": 30,
+  "a grant too large for one token": 26,
+  "an app that was not granted is never reached": 22,
   "f6 soft delete and re-parent": 179,
   "separation_of_duties and an inactive subject are refused": 120,
   "deny and cancel each write one audit row": 90,
@@ -138,7 +146,8 @@ if (targets.length === 0) {
     // Split `f elevation` (20 tests, many waiting on real 30s TOTP windows) across workers so it
     // doesn't pin a single worker for 10+ minutes. Keep the 3 tests that assert across approved
     // rows together in one coupled target so their shared DB state stays intact.
-    if (u.kind === "describe" && u.name.startsWith("f elevation:")) {
+    // `MCP gateway` too: 8 minutes in one piece, and each of its tests makes the connection it needs.
+    if (u.kind === "describe" && /^(f elevation|MCP gateway):/.test(u.name)) {
       const coupled = new Set([
         "owner addition with two owners: request and approve both write one audit-class event and member gains platform_owner",
         "self-approval of a role grant is labelled: self_approved true, self_approved event, runtime tamper refused",
