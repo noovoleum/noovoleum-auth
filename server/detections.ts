@@ -186,9 +186,10 @@ async function laggingSinks(c: pg.PoolClient, sinks: string[], retentionBytes: n
     const { rows: [cursor] } = await c.query<{ epoch: string; seq: string }>(`select epoch, seq::text from outbox_cursor where sink=$1 and epoch='1'`, [sink])
     const cursorSeq = Number(cursor?.seq ?? 0)
     if (cursorSeq >= lastSeq) continue
+    // Order by the table's column: a bare `seq` is the text output column here, where '10' sorts before '9'.
     const { rows: [oldest] } = await c.query<{ seq: string; lag_seconds: number }>(
       `select seq::text, greatest(0, floor(extract(epoch from clock_timestamp() - at)))::int lag_seconds
-       from event_outbox where seq is not null and seq > $1 order by seq limit 1`, [cursorSeq])
+       from event_outbox where seq is not null and seq > $1 order by event_outbox.seq limit 1`, [cursorSeq])
     if (!oldest) continue // nothing left to deliver: the range was purged under a verified archive
     const lagSeconds = Number(oldest.lag_seconds)
     let estimatedBytes = 0
