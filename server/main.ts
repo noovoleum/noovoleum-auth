@@ -17,7 +17,7 @@ import { instanceAdmin, requireInstanceAdminDomains } from "./instance-admin.ts"
 import { activeUser, asActor, discoveryPool, pool, readSnapshot, type Actor } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
 import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, mcpHeld, mcpKind, offerRedirect, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
-import { changeMcpAsk, confirmMcpConnection, decideMcpProposal, endMcpConnection, grantsFor, listMcpAsks, listMcpConnections, listMcpProposals, mcp, mcpAskTools, mcpMetadata } from "./mcp.ts"
+import { besideGrants, changeMcpAsk, confirmMcpConnection, decideMcpProposal, endMcpConnection, grantsFor, listMcpAsks, listMcpConnections, listMcpProposals, mcp, mcpAskTools, mcpMetadata } from "./mcp.ts"
 import { appsUnasked } from "./mcp-ask.ts"
 import { MCP_RESOURCE, mcpHostRefusal, onMcpHost, requireMcpConfig } from "./mcp-resource.ts"
 import { ENROLMENT_ROUTES } from "./enrollment.ts"
@@ -583,7 +583,10 @@ const consentContext = (req: HttpServerRequest.HttpServerRequest) => db(async ()
   // The MCP endpoint: the page offers what the person may grant to this kind of client, and asks for one confirmation after Allow.
   if (eligible[0] === MCP_RESOURCE) return HttpServerResponse.jsonUnsafe({ client: client.name || offer.get("client_id"), redirectHost: new URL(redirect).host,
     user: { name: s.user.name, email: s.user.email }, binding: s.user.id, permissions: [],
-    ...await readSnapshot(async (c) => { const kind = await mcpKind(offer.get("client_id"), c); return { kind, grants: await grantsFor(kind, await mcpHeld(s.user.id, kind, c), c), unasked: kind === "app" ? await appsUnasked(c, s.user.id) : [] } }) }, { headers: { "cache-control": "no-store" } })
+    ...await readSnapshot(async (c) => {
+      const kind = await mcpKind(offer.get("client_id"), c), held = await mcpHeld(s.user.id, kind, c), { lacking, asked } = await besideGrants(s.user.id, kind, held, offer.get("noov_asked"), c)
+      return { kind, grants: await grantsFor(kind, held, c), lacking, asked, unasked: kind === "app" ? await appsUnasked(c, s.user.id) : [] }
+    }) }, { headers: { "cache-control": "no-store" } })
   // r1 M4: signed claims.userinfo names (bounded by claims_supported, as the provider does) disclose the same rows.
   let claimed: string[] = []
   try {

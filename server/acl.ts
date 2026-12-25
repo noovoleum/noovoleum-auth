@@ -1088,6 +1088,23 @@ export async function pathCeiling(path: string[], app: string, c: Reader) {
   return rows.map((r) => `${r.resource}:${r.action}`).filter((p) => cs.every((c) => c.allowed(...split(p)))).sort()
 }
 
+/** What an organization other than the platform one can grant at all: nothing of Auth's own, no deferred write. */
+const tenantGrantable = (p: string) => !/^(auth|platform|system):/.test(p) && !approvalOwnedWrite(p)
+
+/** Every permission of these apps that somebody could hold in one of the user's organizations: orgAccess without the roles. */
+export async function orgReach(userId: string, audiences: string[], c: Reader): Promise<string[]> {
+  const pid = await platformOrgId(c), out = new Set<string>()
+  const { rows: mem } = await c.query<{ id: string }>(`select "organizationId" id from member where "userId" = $1`, [userId])
+  const { rows: cat } = await c.query<{ p: string }>(`select p.resource || ':' || p.action p from acl_permission p join acl_app a on a.app = p.app where a.audience = any($1)`, [audiences])
+  for (const [id, { path, eligible }] of await chains(mem.map((m) => m.id), c)) {
+    if (!eligible) continue
+    const ceilings: Awaited<ReturnType<typeof ceiling>>[] = []
+    for (const x of path) ceilings.push(await ceiling(x, c))
+    for (const { p } of cat) if ((id === pid ? platformOrgGrantable : tenantGrantable)(p) && ceilings.every((l) => l.allowed(...split(p)))) out.add(p)
+  }
+  return [...out].sort()
+}
+
 /** §4.3.2 / §4.4 org entries for one user: one per (org, scope) with >= 1 effective permission for `audiences`' apps
  *  (null = every app), only when the org and every org on its path are `active`; permissions = role grants ∩ catalog ∩
  *  every ceiling on the path. Sorted by (id, scope). One query resolves every membership's ancestor chain (depth cap 8);
@@ -1148,7 +1165,7 @@ export async function orgAccess(userId: string, audiences: string[] | null, c?: 
       for (const t of linked) add("org", `template_${t.id}`, t.permissions.filter((p) => !/^(auth|platform|system):/.test(p)))
     }
     for (const scope of ["org", "subtree"] as const) {
-      const permissions = [...groups[scope].perms].filter((p) => known.has(p) && (m.id === pid || (!/^(auth|platform|system):/.test(p) && !approvalOwnedWrite(p))) && prefixes.some((x) => p.startsWith(x)) && allowed(p)).sort()
+      const permissions = [...groups[scope].perms].filter((p) => known.has(p) && (m.id === pid || tenantGrantable(p)) && prefixes.some((x) => p.startsWith(x)) && allowed(p)).sort()
       if (!permissions.length) continue
       out.push({ id: m.id, slug: m.slug, name: m.name, kind: m.kind ?? "partner", parent_id: m.parent_id, path: ancestry.path, scope, roles: [...new Set(groups[scope].roles)].sort(), permissions })
     }

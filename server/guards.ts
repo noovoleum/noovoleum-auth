@@ -19,10 +19,10 @@ import { restoreMagicOffer } from "./magic-link.ts"
 import { parseCookies } from "better-call"
 import { activeUser, asActor, pool, actorCtx, readSnapshot, type Reader } from "./db.ts"
 import { instanceAdmin } from "./instance-admin.ts"
-import { chains, ManifestError, orgAccess, pathCeiling, PLATFORM_ROLES, roleGuard, type OrgEntry, platformOrgId, platformPermissions, roleTokens, tenantAdmin } from "./acl.ts"
+import { chains, ManifestError, orgAccess, orgReach, pathCeiling, PLATFORM_ROLES, roleGuard, type OrgEntry, platformOrgId, platformPermissions, roleTokens, tenantAdmin } from "./acl.ts"
 import { writeAudit, type AuditEvent } from "./audit-write.ts"
 import { issuer, jwks, origin } from "./keys.ts"
-import { MCP_ADMIN_TOOLS, MCP_RESOURCE } from "./mcp-resource.ts"
+import { MCP_ADMIN_TOOLS, MCP_RESOURCE, MCP_SCOPES } from "./mcp-resource.ts"
 
 const sha = (v: string) => createHash("sha256").update(v).digest("base64url") // = provider defaultHasher (utils:451)
 const one = async <T>(sql: string, args: unknown[]) => (await pool.query(sql, args)).rows[0] as T | undefined
@@ -112,13 +112,28 @@ export const mcpKind = async (clientId: unknown, c: Reader): Promise<McpKind | n
   const { rows: [row] } = await c.query<{ kind: string | null }>(`select metadata->>'noovMcpClient' kind from "oauthClient" where "clientId"=$1 and not coalesce(disabled,false)`, [String(clientId)])
   return row?.kind === "app" || (row?.kind === "admin" && MCP_ADMIN_TOOLS) ? row.kind : null
 }
-/** The person's organization entries in the apps that have an MCP address. Nothing for an inactive person. */
+/** The apps that have an MCP address and a client that is on. */
+const mcpApps = async (c: Reader) => (await c.query<{ audience: string }>(`select a.audience from acl_app a join "oauthClient" cl on cl."clientId"=a.client_id and not coalesce(cl.disabled,false)
+    where a.mcp_url is not null`)).rows.map((r) => r.audience)
+/** The person's organization entries in these apps. Nothing for an inactive person. */
 async function appEntries(userId: string, c: Reader): Promise<OrgEntry[]> {
   if (!await activeUser(userId, c)) return []
-  const { rows } = await c.query<{ audience: string }>(`select a.audience from acl_app a join "oauthClient" cl on cl."clientId"=a.client_id and not coalesce(cl.disabled,false)
-    where a.mcp_url is not null`)
-  return rows.length ? orgAccess(userId, rows.map((r) => r.audience), c) : []
+  const audiences = await mcpApps(c)
+  return audiences.length ? orgAccess(userId, audiences, c) : []
 }
+/** Rule 16: the permissions a page may name to this person, held or not. Only for showing: what can be granted is `mcpHeld`. */
+export const mcpReach = async (userId: string, kind: McpKind | null, c: Reader): Promise<string[]> => {
+  if (kind === "app") return orgReach(userId, await mcpApps(c), c)
+  const pid = kind === "admin" ? await platformOrgId(c) : null
+  return pid ? pathCeiling([pid], "auth", c) : []
+}
+/** Rule 16: a scope with two colons or more names a permission. */
+const askedIn = (scope: unknown) => {
+  const all = typeof scope === "string" ? [...new Set(scope.split(" ").filter(Boolean))] : [], asked = all.filter((s) => s.split(":").length > 2)
+  return { asked: asked.join(" "), rest: all.filter((s) => !asked.includes(s)) }
+}
+/** As they stand in an address. The signed request has to fit through sign-in, the emailed link and the page. */
+const ASKED_MAX = 4096
 /** Rule 5: `entries` without what was not granted in that organization. Access the person gets later, in another organization or
  *  for the organizations below, is not part of the grant; an entry that reaches further than granted is cut back. */
 export type OrgGrant = Pick<OrgEntry, "id" | "scope" | "permissions">
@@ -149,9 +164,11 @@ export const byResource = (permissions: Iterable<string>) => {
   for (const p of permissions) (out[p.slice(0, p.lastIndexOf(":"))] ??= []).push(p.slice(p.lastIndexOf(":") + 1))
   return out
 }
-/** Where a confirmation waits for its code: bound to the person, session, client, redirect and PKCE challenge. */
+/** Where a confirmation waits for its code: bound to the person, session, client, redirect, PKCE challenge and what was asked for. */
 export const mcpConfirmation = (userId: string, sessionId: string, q: Record<string, unknown>) =>
-  `noov:mcp-confirm:${sha(JSON.stringify([userId, sessionId, q.client_id, q.redirect_uri, q.code_challenge]))}`
+  `noov:mcp-confirm:${sha(JSON.stringify([userId, sessionId, q.client_id, q.redirect_uri, q.code_challenge, q.noov_asked]))}`
+/** What the person granted; what the agent asked for, by name as far as the page could show it, and how many other names. */
+export type McpConfirmed = { granted: string[]; asked: string[]; others: number }
 /** Rule 6, in the transaction that stores the code: spends the confirmation and makes this code the client's only
  *  connection in this session. The ACL lock orders it against running MCP calls. */
 async function useMcpConfirmation(c: Reader, v: any, codeIdentifier: string) {
@@ -160,7 +177,7 @@ async function useMcpConfirmation(c: Reader, v: any, codeIdentifier: string) {
   if (!kind) return false
   const { rows: [confirmed] } = await c.query<{ value: string }>(`delete from verification where identifier=$1 and "expiresAt">clock_timestamp() returning value`, [mcpConfirmation(v.userId, v.sessionId, v.query)])
   if (!confirmed) return false
-  const granted = JSON.parse(confirmed.value) as string[]
+  const { granted, asked, others } = JSON.parse(confirmed.value) as McpConfirmed
   // Read here, seconds after the person confirmed and under the lock: what they lost meanwhile does not come back later.
   const orgs: OrgGrant[] = kind === "app" ? (await appEntries(v.userId, c)).map((e) => ({ id: e.id, scope: e.scope, permissions: e.permissions.filter((p) => granted.includes(p)) })).filter((e) => e.permissions.length) : []
   await c.query(`delete from "oauthRefreshToken" where "userId"=$1 and "sessionId"=$2 and "clientId"=$3`, [v.userId, v.sessionId, v.query.client_id])
@@ -168,7 +185,7 @@ async function useMcpConfirmation(c: Reader, v: any, codeIdentifier: string) {
     on conflict(session_id,client_id) do update set user_id=excluded.user_id,code_identifier=excluded.code_identifier,permissions=excluded.permissions,orgs=excluded.orgs,created_at=clock_timestamp()
     returning (select name from "oauthClient" where "clientId"=client_id) name`, [randomUUID(), v.userId, v.sessionId, v.query.client_id, codeIdentifier, granted, JSON.stringify(orgs)])
   await asActor({ actor: `user:${v.userId}`, userId: v.userId, op: "mcp.connect", mcp: { client: String(v.query.client_id), name: client?.name ?? null, tool: "connect" } },
-    () => writeAudit(c, `user:${v.userId}`, "mcp.connected", { userId: v.userId, permissions: byResource(granted) }))
+    () => writeAudit(c, `user:${v.userId}`, "mcp.connected", { userId: v.userId, permissions: byResource(granted), ...(asked.length && { asked: byResource(asked) }), ...(others && { askedOthers: others }) }))
   return true
 }
 /** A code or refresh token for the MCP resource works only for the connection that names the code it came from. */
@@ -539,6 +556,15 @@ async function authorizeGuard(ctx: Ctx) {
   // Allow takes `consent` off before it re-enters here.
   if (direct && q?.client_id && forMcp(input(q.resource))) {
     if (silent(q)) return redirectError(ctx, await offerRedirect(q), q, "consent_required", "approval is required")
+    // Rule 16: the provider refuses a scope the client is not registered for, so the permissions it asks for go on in a
+    // parameter of ours. requireFreshness has just dropped every one a client sent, and the provider signs this one.
+    const { asked, rest } = askedIn(q.scope)
+    if (asked) {
+      if (encodeURIComponent(asked).length > ASKED_MAX) return redirectError(ctx, await offerRedirect(q), q, "invalid_scope", "too many permissions")
+      if (rest.length && !MCP_SCOPES.every((s) => rest.includes(s))) return redirectError(ctx, await offerRedirect(q), q, "invalid_scope", `${MCP_SCOPES.join(" and ")} are required`)
+      if (rest.length) q.scope = rest.join(" "); else delete q.scope // the client's own
+      q.noov_asked = asked
+    }
     if (q.prompt === undefined || promptsOf(q).length) q.prompt = [...new Set([...promptsOf(q), "consent"])].join(" ")
   }
   if (!session || !q?.client_id) return // not signed in: the provider sends the user to sign-in, no code yet
@@ -616,6 +642,9 @@ async function tokenGuard(ctx: Ctx) {
     if (!(await hasAppAccess(rt.userId, aud, rt.clientId))) throw invalidGrant("no_app_access")
     if (forMcp(aud)) {
       if (!await mcpGrant(rt, rt.authorizationCodeId)) throw invalidGrant("not_confirmed")
+      // A client may repeat what it asked for (rule 16); the provider refuses a scope that is not stored with the token.
+      const { asked, rest } = askedIn(b.scope)
+      if (asked && rest.length) b.scope = rest.join(" "); else if (asked) delete b.scope
       // Without offline_access the provider would stop rotating, and reuse would go unnoticed.
       if (b.scope && !String(b.scope).split(" ").includes("offline_access")) throw badRequest("offline_access is required")
     }
