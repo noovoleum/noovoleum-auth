@@ -17979,28 +17979,29 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     } finally { await gate.query("rollback").catch(() => {}); gate.release() }
     expect(both.sort((a, b) => a[0] - b[0])).toEqual([[200, "ok"], [409, "setting_changed"]])
 
-    // Auth cannot sign the token for the call: nothing was sent, so the same call runs when it can again.
+    // From here on a connection with a list of its own, because the one from before counts for 30 seconds.
     await fresh()
+    let u = (await connect([aView, aEdit])).access_token
+    const renameThere = (n: number) => tried(u, "ticket_rename", { n })
+    // Auth cannot sign the token for the call: nothing was sent, so the same call runs when it can again.
     onList = async () => { onList = async () => {}; await qa(`update signing_key set not_before=not_before+interval '1 day'`) }
-    try { expect(await rename(14)).toBe("unavailable") } finally { onList = async () => {}; await qa(`update signing_key set not_before=not_before-interval '1 day' where not_before>now()`) }
-    expect(await rename(14)).toBe("ran")
+    try { expect(await renameThere(14)).toBe("unavailable") } finally { onList = async () => {}; await qa(`update signing_key set not_before=not_before-interval '1 day' where not_before>now()`) }
+    expect(await renameThere(14)).toBe("ran")
 
     // The agent connects again while a call of its old connection is on its way: how that one ends says nothing about the new one's.
     const touch = async () => ({ method: "passkey", code: key.answer((await (await req(host, "/v1/step-up/passkey", { method: "POST", jar, headers: { origin: ORIGIN } })).json() as { challenge: string }).challenge) })
     let anew = "", lostThere: string | undefined
     onCall = async () => {
       onCall = async () => {}
-      anew = (await connect([aEdit], touch)).access_token
+      anew = (await connect([aView, aEdit], touch)).access_token
       garbled = true
       try { lostThere = await tried(anew, "ticket_rename", { n: 13 }) } finally { garbled = false }
     }
-    try { expect([await rename(13), lostThere]).toEqual(["ran", "app_response_invalid"]) } finally { onCall = async () => {} }
-    expect(await tried(anew, "ticket_rename", { n: 13 })).toMatch(WAITS)
+    try { expect([await renameThere(13), lostThere]).toEqual(["ran", "app_response_invalid"]) } finally { onCall = async () => {} }
+    u = anew
+    expect(await renameThere(13)).toMatch(WAITS)
 
-    // The app says meanwhile that the action destroys nothing: the one that got lost still asks. On a connection with a list of its own,
-    // because the one from here counts for 30 seconds.
-    await fresh()
-    const u = (await connect([aView, aEdit])).access_token, renameThere = (n: number) => tried(u, "ticket_rename", { n })
+    // The app says meanwhile that the action destroys nothing: the one that got lost still asks.
     garbled = true
     try { expect(await renameThere(8)).toBe("app_response_invalid") } finally { garbled = false }
     destroys = false
