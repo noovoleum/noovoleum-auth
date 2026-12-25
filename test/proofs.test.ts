@@ -17706,8 +17706,16 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     const renewed = await qa(`update "oauthRefreshToken" set revoked=now(),"rotatedAt"=now()+interval '1 minute' where "authorizationCodeId"=$1 and revoked is null returning id`, [open.code])
     expect(await inServer(`await sweepProposals(); console.log("swept")`)).toBe("swept")
     const key = await softPasskey(me), again = async () => approve(mine[7]!, await withPasskey(key, mine[7]!, await digestOf(mine[7]!)))
+    await qa(`update "oauthRefreshToken" set "rotatedAt"=now()-interval '1 second' where id=any($1)`, [renewed.map((r) => r.id)]) // as the provider writes it
     expect([(await newest(mine[5]!))!.status, await again(), (await newest(mine[7]!))!.status, deleted()]).toEqual(["open", [503, "agent_renewing"], "open", []])
-    await qa(`update "oauthRefreshToken" set revoked=null,"rotatedAt"=null where id=any($1)`, [renewed.map((r) => r.id)])
+    // The new token comes just after the sweep saw none, and before it looks whether the agent is renewing: still nothing to end.
+    expect(await inServer(`const { Client } = (await import("pg")).default, { query } = Client.prototype; let came = 0
+      Client.prototype.query = function (s, ...v) { return !String(s).includes("bool_or(") || came++ ? query.call(this, s, ...v) : (async () => {
+        await query.call(this, "select set_config('noov.actor','test:fixture',true)")
+        await query.call(this, 'update "oauthRefreshToken" set revoked=null,"rotatedAt"=null where id=any($1)', [${JSON.stringify(renewed.map((r) => r.id))}])
+        return query.call(this, s, ...v) })() }
+      await sweepProposals(); console.log(came)`)).toBe("1")
+    expect(await Promise.all([5, 6, 7].map(async (n) => (await newest(mine[n]!))!.status))).toEqual(["open", "open", "open"])
     expect([await again(), deleted().map((s) => s.args)]).toEqual([[200, "done"], [{ n: 3 }]]) // with a new passkey prompt
     // Nor does a server that has MCP switched off end it, as during a rollout. What ran out it still ends.
     await qa(`update mcp_proposal set expires_at=clock_timestamp()-interval '1 second' where id=$1`, [mine[6]])
@@ -17749,7 +17757,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     const waiting = await rename(1)
     expect([waiting, await tried(t, "ticket_close", { n: 1 })]).toEqual([expect.stringMatching(WAITS), "ran"])
     const page = await (await req(host, `/v1/mcp/asks/${A}`, { method: "POST", jar, headers: { origin: ORIGIN } })).json() as { connected: boolean; tools: { tool: string; kind: string }[] }
-    expect([page.connected, page.tools.map((x) => [x.tool, x.kind])]).toEqual([true, [["ticket_close", "runs"], ["ticket_delete", "always"], ["ticket_rename", "asks"], ["ticket_show", "reads"], ["ticket_unclear", "always"]]])
+    expect([page.connected, page.tools.map((x) => [x.tool, x.kind])]).toEqual([true, [["ticket_show", "reads"], ["ticket_close", "runs"], ["ticket_rename", "asks"], ["ticket_delete", "always"], ["ticket_unclear", "always"]]])
 
     // To be asked less takes a yes made for exactly that; a token, another site and a yes to something else are not one.
     expect(await change(less)).toEqual([403, "step_up_required"])

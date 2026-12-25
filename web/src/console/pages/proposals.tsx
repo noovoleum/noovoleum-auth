@@ -3,15 +3,16 @@
 import { useState } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
-import { ChevronLeft, ShieldCheck } from "lucide-react"
+import { ChevronLeft, Lock, ShieldCheck } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
 import { cn } from "@/lib/utils"
 import { EmptyState } from "@/components/ui/empty-state"
 import { idUnlessSame } from "../components/grant-picker"
 import { QueryState } from "../components/query-state"
 import { json } from "../directory-data"
 import { proposalsQuery, waiting, type Proposal, type ProposalStatus as Status } from "../proposals-data"
-import { PageHeader, useMe } from "../shell"
+import { PageHeader, tabLink, useMe } from "../shell"
 import { ConfirmIdentity, type Proof } from "./access"
 
 const ENDED: Record<Exclude<Status, "open">, { label: string; tone: string; note?: (app: string) => string }> = {
@@ -32,6 +33,17 @@ const agentOf = (p: Proposal) => plain(p.agent ?? "An agent")
 const time = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })
 /** Characters that hide, that look like a plain space, or that turn the reading direction around, by their number. The ⟨ itself too, so that nobody can type such a mark. */
 export const plain = (s: string) => s.replace(/(?! )[\p{Cc}\p{Cf}\p{Cs}\p{Z}\p{Default_Ignorable_Code_Point}\u2800⟨]/gu, (c) => c === "\n" || c === "\t" ? c : `⟨U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}⟩`)
+
+/** The title and the two pages below it. On a phone an opened request stands alone. */
+export function ApprovalsHeader({ alone }: { alone?: boolean }) {
+  return <div className={cn("space-y-2", alone && "max-md:hidden")}>
+    <PageHeader title="Approvals" />
+    <nav aria-label="Approvals pages" className="flex gap-[22px] overflow-x-auto border-b">
+      <Link to="/approvals" search={{ id: undefined }} activeOptions={{ exact: true, includeSearch: false }} className={tabLink}>Requests</Link>
+      <Link to="/approvals/settings" search={{ app: undefined }} activeOptions={{ exact: true, includeSearch: false }} className={tabLink}>What needs approval</Link>
+    </nav>
+  </div>
+}
 
 function Items({ title, items, selected }: { title: string; items: Proposal[]; selected?: string }) {
   return <section aria-label={title}>
@@ -68,6 +80,7 @@ function Arguments({ value }: { value: string }) {
 function Detail({ proposal: p }: { proposal: Proposal }) {
   const me = useMe(), cache = useQueryClient()
   const [confirming, setConfirming] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState(""), [attempt, setAttempt] = useState(0)
+  const [checked, setChecked] = useState(false), [unsaved, setUnsaved] = useState(false), remember = checked && !!p.can_remember
   const open = p.status === "open" && Date.parse(p.expires_at) > Date.now(), state = stateOf(p)
   const names = [idUnlessSame(p.app, p.app_name), p.title !== p.tool && plain(p.tool)].filter(Boolean).join(" · ")
   const note = p.status === "open" ? undefined : ENDED[p.status].note?.(appOf(p))
@@ -75,8 +88,9 @@ function Detail({ proposal: p }: { proposal: Proposal }) {
     if (busy) return
     setBusy(true); setError("")
     try {
-      await json(`/v1/mcp/proposals/${encodeURIComponent(p.id)}`, { method: "POST", body: JSON.stringify({ ...body, digest: p.digest }) })
-      setConfirming(false)
+      const r = await json<{ remembered?: boolean }>(`/v1/mcp/proposals/${encodeURIComponent(p.id)}`, { method: "POST", body: JSON.stringify({ ...body, digest: p.digest, ...(remember && body.decision === "approve" && { remember }) }) })
+      setConfirming(false); setUnsaved(r.remembered === false)
+      if (r.remembered) await cache.invalidateQueries({ queryKey: ["mcp-asks", me.user.id], exact: true })
     } catch (e) { setError(e instanceof Error ? e.message : "Could not send your answer. Try again."); setAttempt((n) => n + 1) }
     finally { await cache.invalidateQueries({ queryKey: ["mcp-proposals", me.user.id] }); setBusy(false) }
   }
@@ -89,12 +103,16 @@ function Detail({ proposal: p }: { proposal: Proposal }) {
     </header>
     {note && <p className={cn("rounded-lg border px-3 py-2.5 text-sm", state.tone === "text-tone-warning" && "border-tone-warning/45 bg-tone-warning/10")}>{note}</p>}
     {p.arguments !== undefined && <Arguments value={p.arguments} />}
+    {unsaved && !open && <p role="status" className="text-sm text-muted-foreground">“Don’t ask again” was not saved, so this action still asks.</p>}
+    {open && p.locked && <p className="flex items-center gap-2 text-[13px] text-muted-foreground"><Lock aria-hidden className="size-4 shrink-0" />Always asks: this can’t be undone.</p>}
+    {open && p.can_remember && <label className="flex w-fit cursor-pointer items-center gap-2.5 text-sm font-medium touch:min-h-11"><Checkbox checked={checked} disabled={busy} onCheckedChange={(on) => { setChecked(on === true); setError("") }} />Don’t ask again for this action</label>}
+    {/* The key: a confirmation is for the box as it is ticked now, never as it was. */}
     {open && (confirming
-      ? <div className="border-t pt-4"><ConfirmIdentity busy={busy} error={error} setError={setError} attempt={attempt} submit="Approve" destructive cancel="Back" purpose={{ proposal: p.id, digest: p.digest! }}
+      ? <div className="border-t pt-4"><ConfirmIdentity key={String(remember)} busy={busy} error={error} setError={setError} attempt={attempt} submit="Approve" destructive={p.locked} cancel="Back" purpose={{ proposal: p.id, digest: p.digest!, ...(remember && { remember }) }}
           onProof={(proof) => void decide({ decision: "approve", ...proof })} onCancel={() => { setConfirming(false); setError("") }} /></div>
       : <>{error && <p role="alert" className="text-sm text-destructive">{error}</p>}
         <div className="flex gap-3"><Button variant="outline" className="max-sm:flex-1 touch:h-11" disabled={busy} onClick={() => void decide({ decision: "deny" })}>Deny</Button>
-          <Button variant="destructive" className="max-sm:flex-1 touch:h-11" disabled={busy} onClick={() => setConfirming(true)}>Approve</Button></div></>)}
+          <Button variant={p.locked ? "destructive" : "default"} className="max-sm:flex-1 touch:h-11" disabled={busy} onClick={() => setConfirming(true)}>Approve</Button></div></>)}
   </article>
 }
 
@@ -104,7 +122,7 @@ export function ProposalsPage({ id }: { id?: string }) {
   // On a wide screen the first waiting one is open already; on a phone the list comes first.
   const chosen = all.find((p) => p.id === id), shown = chosen ?? (id ? undefined : open[0])
   return <>
-    <PageHeader title="Approvals" />
+    <ApprovalsHeader alone={!!id} />
     <QueryState pending={query.isPending} pendingLabel="Loading approvals" error={query.error} errorTitle="Could not load approvals" onRetry={() => void query.refetch()} retrying={query.isRefetching}>
       {!all.length ? <EmptyState icon={ShieldCheck} title="Nothing to approve" description="When an agent wants to delete or overwrite something as you, it asks here first." />
         : <div className="grid items-start gap-6 md:grid-cols-[20rem_minmax(0,1fr)]">

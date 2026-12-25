@@ -17,6 +17,7 @@ import { OrgSettings } from "./pages/org-settings"
 import { ApplicationsPage, ClientPage, RegisterApplication } from "./pages/applications"
 import { SystemSettingsPage, type SystemSection } from "./pages/system"
 import { AuditPage, OrgAuditPage } from "./pages/audit"
+import { AsksPage } from "./pages/asks"
 import { ProposalsPage } from "./pages/proposals"
 import { PlatformStaff } from "./pages/staff"
 import { SessionsPage } from "./pages/sessions"
@@ -96,6 +97,8 @@ function OrganizationApps() {
 const staff = createRoute({ getParentRoute: () => shell, path: "/system/staff", component: PlatformStaff })
 const approvals = createRoute({ getParentRoute: () => shell, path: "/approvals", validateSearch: (search: Record<string, unknown>) => ({ id: typeof search.id === "string" ? search.id.slice(0, 64) : undefined }),
   component: () => <ProposalsPage id={approvals.useSearch().id} /> })
+const asks = createRoute({ getParentRoute: () => shell, path: "/approvals/settings", validateSearch: (search: Record<string, unknown>) => ({ app: typeof search.app === "string" ? search.app.slice(0, 32) : undefined }),
+  component: () => <AsksPage app={asks.useSearch().app} /> })
 const sessions = createRoute({ getParentRoute: () => shell, path: "/system/sessions", component: SessionsPage })
 // Merged System settings (CONSOLE §2 pages 1+10+11): one page, deep-linked by section.
 // The old /system/overview and /system/system paths keep working as redirects.
@@ -120,7 +123,7 @@ const publicDocs = createRoute({ getParentRoute: () => devLayout, path: "/integr
 const devApi = createRoute({ getParentRoute: () => devLayout, path: "/api", component: () => <ApiReferencePage className="h-full" heading={false} /> })
 
 export const router = createRouter({
-  routeTree: root.addChildren([signIn, consent, setup, devLayout.addChildren([devIndex, devDesign, devDocs, publicDocs, devApi]), shell.addChildren([index, account, accountSecurity, accountDevices, org.addChildren([orgIndex, overview, members, memberRoles, roles, ceiling, sso, orgSettings, orgAudit]), applications, register, client, oauth, redirects, permissions, agents, users, user, organizations, organization, organizationApps, staff, approvals, sessions, systemOverview, systemSettings, system, apps, audit])]),
+  routeTree: root.addChildren([signIn, consent, setup, devLayout.addChildren([devIndex, devDesign, devDocs, publicDocs, devApi]), shell.addChildren([index, account, accountSecurity, accountDevices, org.addChildren([orgIndex, overview, members, memberRoles, roles, ceiling, sso, orgSettings, orgAudit]), applications, register, client, oauth, redirects, permissions, agents, users, user, organizations, organization, organizationApps, staff, approvals, asks, sessions, systemOverview, systemSettings, system, apps, audit])]),
   defaultPreload: "intent",
 })
 

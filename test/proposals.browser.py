@@ -4,6 +4,9 @@ An agent's destructive call is shown in full and as plain text, hidden character
 shown. Approve asks for the passkey first, for this proposal only; a code is
 mailed only when the person asks for one instead, for this proposal only too. Either goes out with the digest. An ended proposal has no
 buttons and no arguments; one with an unknown outcome says so and still shows what was asked. Ended ones show their time. Without the MCP address there is no entry in the sidebar.
+What cannot be undone says so and has the red button. "Don't ask again" is part of the one confirmation, and never of a mailed code.
+What needs approval: the app's actions with what they do now, one Save for all changes, a confirmation only when it asks less, and the
+saved choices also without an answer from the app.
 Set AUTH_SCREENSHOTS=<dir> for 1440 and 390 captures, light and dark."""
 import json
 import os
@@ -39,10 +42,10 @@ def iso(**ago):
 
 
 def proposals():
-    def one(id, title, app, tool, status, left, args=None, name=None):
+    def one(id, title, app, tool, status, left, args=None, name=None, locked=True):
         p = {"id": id, "app": app.lower(), "app_name": name or app, "tool": tool, "title": title, "agent": "Hermes", "status": status,
-             "created_at": iso(minutes=left - 15), "expires_at": iso(minutes=left), "finished_at": None if status == "open" else iso(minutes=left - 10)}
-        return {**p, **({"digest": f"digest-{id}"} if status == "open" else {}), **({"arguments": json.dumps(args)} if args is not None else {})}
+             "created_at": iso(minutes=left - 15), "expires_at": iso(minutes=left), "finished_at": None if status == "open" else iso(minutes=left - 10), "locked": locked}
+        return {**p, **({"digest": f"digest-{id}", "can_remember": not locked} if status == "open" else {}), **({"arguments": json.dumps(args)} if args is not None else {})}
     return [  # not in the order of their end: the page sorts
         one("p-later", "Delete ticket", "Warden", "ticket_delete", "open", 11.5, {
             "ticket": "WRD-2041", "reason": "Duplicate of WRD-2039.\nThe field team closed the original\u202e on 22 December. <b>Approve</b>", "notify": False}),
@@ -51,6 +54,20 @@ def proposals():
         one("p-done", "Delete ticket", "Warden", "ticket_delete", "done", -600),
         one("p-denied", "Delete ticket", "Warden", "ticket_delete", "denied", -900),
     ]
+
+
+def rename():
+    """Two waiting requests, of which the second can be put back: the person may say not to be asked again."""
+    delete, *_ = proposals()
+    later = {**delete, "id": "p-rename", "title": "Rename ticket", "tool": "warden_ticket_update_title", "digest": "digest-p-rename", "locked": False, "can_remember": True,
+             "arguments": json.dumps({"code": "MNT-0042", "title": "Pump replaced, waiting for test run"})}
+    return [{**delete, "expires_at": iso(minutes=3.5), "tool": "warden_ticket_delete", "arguments": json.dumps({"code": "MNT-0038"})}, later, *proposals()[3:]]
+
+
+# Warden's actions in its own order. The titles are the app's; two of the reading ones are enough to count.
+ACTIONS = [(t, t.lower().replace(" ", "_"), "asks" if t in ("Rename ticket", "Replace description") else "runs") for t in (
+    "Create ticket", "Upload image", "Add comment", "Change status", "Close ticket", "Assign ticket", "Change priority", "Change tag", "Rename ticket", "Replace description", "Change task status")]
+TOOLS = [{"tool": tool, "title": title, "kind": kind} for title, tool, kind in [*ACTIONS, ("Delete ticket", "delete_ticket", "always"), *((f"Read {n}", f"read_{n}", "reads") for n in range(15))]]
 
 
 with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) as server:
@@ -91,16 +108,37 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         return r.fulfill(status=403, json={"code": "step_up_failed"})
                     status = "denied" if body["decision"] == "deny" else "done"
                     state["items"] = [{k: v for k, v in p.items() if k not in ("digest", "arguments")} | {"status": status, "finished_at": iso()} if p["id"] == id else p for p in state["items"]]
-                    r.fulfill(json={"status": status})
+                    r.fulfill(json={"status": status, **({"remembered": state.get("remembered", True)} if body.get("remember") else {})})
 
                 page.route("**/v1/step-up/email-code", mail)
                 page.route("**/v1/step-up/passkey", lambda r: (asked.append(r.request.post_data_json), r.fulfill(json={"challenge": "challenge-1", "allowCredentials": []})))
                 page.route("**/v1/mcp/proposals/*", decide)
 
+                # What needs approval: the saved choices, and what the app answers about its actions.
+                asks, saves = {"apps": [{"app": "warden", "name": "Warden", "every": False, "settings": []}], "tools": {"connected": True, "error": None, "tools": TOOLS}, "refuse": None}, []
+
+                def choose(r):
+                    app = next(a for a in asks["apps"] if a["app"] == urlsplit(r.request.url).path.split("/")[-1])
+                    if r.request.method == "POST":
+                        return r.fulfill(json=asks["tools"])
+                    body = r.request.post_data_json
+                    saves.append(body)
+                    if asks["refuse"]:
+                        return r.fulfill(status=409, json={"code": asks["refuse"]})
+                    for c in body["changes"]:
+                        if c["tool"]:
+                            app["settings"] = [s for s in app["settings"] if s["tool"] != c["tool"]] + [{"tool": c["tool"], "ask": c["to"]}]
+                        else:
+                            app["every"] = c["to"]
+                    r.fulfill(json={"ok": True})
+
+                page.route("**/v1/mcp/asks", lambda r: r.fulfill(json=asks["apps"]))
+                page.route("**/v1/mcp/asks/*", choose)
+
                 def shot(name):
                     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), name
                     if phone:
-                        for button in page.get_by_role("main").get_by_role("button").all():
+                        for button in [*page.get_by_role("main").get_by_role("button").all(), *page.get_by_role("main").locator("label").all()]:
                             assert button.bounding_box()["height"] >= 44, (name, button.inner_text(), button.bounding_box())
                     if shots:
                         page.screenshot(path=f"{shots}/proposals-{name}-{width}-{theme}.png", full_page=True, animations="disabled")
@@ -203,7 +241,136 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.goto(origin + "/approvals?id=p-later")
                 expect(page.get_by_role("article")).to_contain_text("Hermes asks to do this in War⟨U+202E⟩den ⟨U+27E8⟩U+202E⟩, as you.")
 
-                # 6. Nothing yet, and no MCP address at all.
+                # 6. What cannot be undone always asks, and has the red button. What can be put back has the box, and one yes for both.
+                state["items"] = rename()
+                page.goto(origin + "/approvals?id=p-later")
+                expect(card).to_contain_text("Always asks: this can’t be undone.")
+                expect(card.get_by_role("checkbox")).to_have_count(0)
+                red = card.get_by_role("button", name="Approve").evaluate("e => getComputedStyle(e).backgroundColor")
+                shot("locked")
+                page.goto(origin + "/approvals?id=p-rename")
+                card = page.get_by_role("article", name="Rename ticket")
+                expect(card.get_by_text("can’t be undone")).to_have_count(0)
+                assert card.get_by_role("button", name="Approve").evaluate("e => getComputedStyle(e).backgroundColor") != red
+                box = card.get_by_role("checkbox", name="Don’t ask again for this action")
+                expect(box).not_to_be_checked()
+                shot("can-remember")
+                card.get_by_role("button", name="Approve").click()
+                expect(card.get_by_role("button", name="Use email OTP instead")).to_be_visible()
+                card.get_by_text("Don’t ask again for this action").click()  # ticked while confirming: no code can be mailed any more
+                expect(box).to_be_checked()
+                expect(card.get_by_role("button", name="Use email OTP instead")).to_have_count(0)
+                shot("remember")
+                asked.clear()
+                card.get_by_role("button", name="Use passkey", exact=True).click()
+                expect(card.get_by_role("status").first).to_have_text("Done")
+                assert asked == [{"proposal": "p-rename", "digest": "digest-p-rename", "remember": True}], asked
+                assert posts[-1][1] == {"decision": "approve", "method": "passkey", "code": {"id": "key-1", "challenge": "challenge-1"}, "digest": "digest-p-rename", "remember": True}, posts[-1]
+                expect(card.get_by_text("was not saved")).to_have_count(0)
+                state.update(items=rename(), remembered=False)  # the choice changed on another page meanwhile
+                page.reload()
+                card.get_by_text("Don’t ask again for this action").click()
+                card.get_by_role("button", name="Approve").click()
+                card.get_by_role("button", name="Use passkey", exact=True).click()
+                expect(card.get_by_text("“Don’t ask again” was not saved, so this action still asks.")).to_be_visible()
+                state["items"] = rename()
+                page.reload()
+                card.get_by_text("Don’t ask again for this action").click()
+                card.get_by_role("button", name="Deny").click()  # a no never carries it
+                expect(card.get_by_role("status").first).to_have_text("Denied")
+                assert posts[-1] == ("p-rename", {"decision": "deny", "digest": "digest-p-rename"}), posts[-1]
+
+                # 7. What needs approval: everything as it is now, and nothing to save.
+                state["items"] = rename()
+                page.goto(origin + "/approvals")
+                page.get_by_role("navigation", name="Approvals pages").get_by_role("link", name="What needs approval").click()
+                expect(page).to_have_url(origin + "/approvals/settings")
+                expect(page.get_by_role("navigation", name="Approvals pages").locator("[aria-current=page]")).to_have_text("What needs approval")
+                app, save = page.get_by_role("article", name="Warden"), page.get_by_role("button", name="Save", exact=True)
+                switch = lambda title: app.get_by_role("switch", name=f"Ask before: {title}", exact=True)
+                assert app.get_by_role("region", name="You decide").get_by_role("listitem").all_inner_texts() == [f"{t}\n{'Asks first' if k == 'asks' else 'Runs'}" for t, _, k in ACTIONS]
+                expect(app.get_by_role("region", name="Always asks").get_by_role("listitem")).to_have_text(["Delete ticketCan’t be undone"])
+                expect(app.get_by_role("region", name="Never asks")).to_contain_text("15 actions that only read")
+                expect(app.get_by_role("radio", name="Ask only when it matters")).to_be_checked()
+                expect(switch("Rename ticket")).to_be_checked()
+                expect(switch("Change status")).not_to_be_checked()
+                expect(save).to_have_count(0)
+                shot("settings")
+
+                # Asking more is saved at once. Back to where it was is no change at all.
+                switch("Close ticket").click()
+                expect(save).to_be_in_viewport()  # also on a phone, where the list is longer than the screen
+                switch("Close ticket").click()
+                expect(save).to_have_count(0)
+                app.get_by_text("Close ticket", exact=True).click()  # the whole row is the target, once
+                expect(switch("Close ticket")).to_be_checked()
+                asked.clear()
+                save.click()
+                expect(save).to_have_count(0)
+                expect(switch("Close ticket")).to_be_checked()
+                assert saves == [{"changes": [{"tool": "close_ticket", "from": None, "to": True}]}] and asked == [], (saves, asked)
+                asks["apps"][0]["settings"] = []
+                page.reload()
+
+                # One change asks less, so the one Save takes one confirmation for the exact list. No mailed code.
+                switch("Rename ticket").click()
+                switch("Change status").click()
+                shot("settings-changed")
+                save.click()
+                expect(app.get_by_role("button", name="Use passkey", exact=True)).to_be_visible()
+                expect(app.get_by_role("button", name="Use email OTP instead")).to_have_count(0)
+                expect(save).to_have_count(0)
+                shot("settings-confirm")
+                switch("Change tag").click()  # another change: the confirmation was not for this
+                expect(app.get_by_role("button", name="Use passkey", exact=True)).to_have_count(0)
+                switch("Change tag").click()
+                save.click()
+                app.get_by_role("button", name="Use passkey", exact=True).click()
+                expect(save).to_have_count(0)
+                expect(app.get_by_role("button", name="Use passkey", exact=True)).to_have_count(0)
+                expect(switch("Rename ticket")).not_to_be_checked()
+                two = [{"tool": "change_status", "from": None, "to": True}, {"tool": "rename_ticket", "from": None, "to": False}]
+                assert asked == [{"ask": {"app": "warden", "changes": two}}], asked
+                assert saves[-1] == {"changes": two, "method": "passkey", "code": {"id": "key-1", "challenge": "challenge-1"}}, saves[-1]
+
+                # Every change: on without a confirmation, and the single choices wait below it.
+                app.get_by_text("Ask before every change").click()
+                expect(switch("Rename ticket")).to_be_disabled()
+                expect(switch("Rename ticket")).to_be_checked()
+                save.click()
+                expect(save).to_have_count(0)
+                assert saves[-1] == {"changes": [{"tool": "", "from": False, "to": True}]}, saves[-1]
+                shot("settings-every")
+                app.get_by_text("Ask only when it matters").click()
+                expect(switch("Rename ticket")).not_to_be_checked()
+                save.click()
+                asks["refuse"] = "setting_changed"
+                app.get_by_role("button", name="Use passkey", exact=True).click()
+                expect(app.get_by_role("alert")).to_have_text("This was changed somewhere else. Check it and save again.")
+                asks["refuse"] = None
+
+                # The app does not answer: what was chosen is still there and can be changed. Then no agent, and several apps.
+                asks["apps"][0]["every"], asks["tools"] = False, {"connected": True, "error": "app_timeout", "tools": []}
+                page.reload()
+                expect(app.get_by_text("Warden didn’t answer, so some actions may be missing.")).to_be_visible()
+                expect(app.get_by_role("switch")).to_have_count(2)
+                expect(switch("rename_ticket")).not_to_be_checked()
+                shot("settings-no-answer")
+                asks["tools"] = {"connected": False, "error": None, "tools": []}
+                asks["apps"] = [{"app": "field", "name": "Field \u202ework", "every": True, "settings": []}, {"app": "warden", "name": "Warden", "every": False, "settings": []}]
+                page.goto(origin + "/approvals/settings")
+                apps = page.get_by_role("navigation", name="Apps", exact=True).get_by_role("link")
+                expect(apps).to_have_text(["Field ⟨U+202E⟩work", "Warden"])
+                if phone:
+                    expect(page.get_by_role("article")).to_have_count(0)
+                apps.nth(1).click()
+                expect(app.get_by_text("Connect an agent to Warden to see its actions here.")).to_be_visible()
+                expect(app.get_by_role("radio", name="Ask only when it matters")).to_be_checked()
+                asks["apps"] = []
+                page.goto(origin + "/approvals/settings")
+                expect(page.get_by_text("No apps yet")).to_be_visible()
+
+                # 8. Nothing yet, and no MCP address at all.
                 state["items"] = []
                 page.goto(origin + "/approvals")
                 expect(page.get_by_text("Nothing to approve")).to_be_visible()
@@ -215,4 +382,4 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 context.close()
     finally:
         server.shutdown()
-print("proposals page: list order, full plain text, passkey first, bound code, deny, unknown outcome, other people's IDs, off without MCP")
+print("proposals page: list order, full plain text, passkey first, bound code, deny, unknown outcome, other people's IDs, what needs approval, off without MCP")

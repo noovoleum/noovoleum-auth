@@ -141,7 +141,7 @@ export async function askTools(s: Session, app: string) {
     if (reached) await writeAudit(pool, `user:${userId}`, "mcp.actions_read", { userId, app, status: error ?? "ok" })
   })
   if (!reached && error) return refuse(429, error)
-  return Response.json({ connected: reached > 0, error, tools: [...tools.values()].sort((a, b) => a.tool < b.tool ? -1 : 1) }, { headers: noStore })
+  return Response.json({ connected: reached > 0, error, tools: [...tools.values()] }, { headers: noStore })
 }
 
 /** For the page that connects an agent: the apps with an action that runs only because the person said so. */

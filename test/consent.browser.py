@@ -449,6 +449,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 if shots:
                     page.screenshot(path=f"{shots}/mcp-4-apps-custom-{tag}.png", full_page=True)
+                # Where the person chose that an action runs without asking, the page says so by the app's name.
+                expect(page.get_by_text("Changes that can’t be undone always ask you first.")).to_be_visible()
+                expect(page.get_by_text("run without asking")).to_have_count(0)
+                page.unroute("**/v1/consent-context?*")
+                page.route("**/v1/consent-context?*", lambda route: route.fulfill(json={**APP_FACTS, "unasked": ["warden", "gone"]}))
+                page.goto(url)
+                expect(page.get_by_text("Some others in Warden run without asking, because you chose so.")).to_be_visible()
+                if shots:
+                    page.screenshot(path=f"{shots}/mcp-6-apps-unasked-{tag}.png", full_page=True)
+                field.get_by_role("radio", name="View").click()
                 # no code is ever mailed until the person asks for one, and then for this request only
                 allow.click()
                 page.get_by_role("button", name="Use email OTP instead", exact=True).click()
