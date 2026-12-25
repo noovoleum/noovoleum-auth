@@ -17775,7 +17775,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
   }
 
   test("a person chooses what asks them: only with their own yes to be asked less, never for what cannot be undone, and only for themselves", () => at(async () => {
-    await fresh()
+    await fresh(); await none()
     const t = (await connect([aView, aEdit])).access_token, key = await softPasskey(me)
     const rename = (n: number) => tried(t, "ticket_rename", { n }), less: Setting = { tool: "ticket_rename", from: null, to: false }
     const waiting = await rename(1)
@@ -17839,7 +17839,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
   }), 180_000)
 
   test("'don't ask again' is part of the yes to one request, and is not there for what always asks", () => at(async () => {
-    await fresh()
+    await fresh(); await none()
     await qa(`delete from mcp_ask where user_id=$1`, [me])
     const t = (await connect([aEdit])).access_token, key = await softPasskey(me)
     const locked = await tried(t, "ticket_delete", { n: 40 }), one = await tried(t, "ticket_rename", { n: 41 })
@@ -17900,7 +17900,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
   }), 180_000)
 
   test("a choice to run never repeats a call that may have happened, nor trusts what the app said a moment ago", () => at(async () => {
-    await fresh(); await qa(`delete from mcp_ask where user_id=$1`, [me])
+    await fresh(); await none(); await qa(`delete from mcp_ask where user_id=$1`, [me])
     await qa(`insert into mcp_ask(user_id,app,tool,ask) values($1,$2,'ticket_rename',false)`, [me, A])
     const t = (await connect([aEdit])).access_token, key = await softPasskey(me), rename = (n: number) => tried(t, "ticket_rename", { n })
     // A clear answer lets the same call run again. A lost one asks, until the person's yes to it ran.
