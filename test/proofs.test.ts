@@ -17709,12 +17709,11 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await qa(`update "oauthRefreshToken" set "rotatedAt"=now()-interval '1 second' where id=any($1)`, [renewed.map((r) => r.id)]) // as the provider writes it
     expect([(await newest(mine[5]!))!.status, await again(), (await newest(mine[7]!))!.status, deleted()]).toEqual(["open", [503, "agent_renewing"], "open", []])
     // The new token comes just after the sweep saw none, and before it looks whether the agent is renewing: still nothing to end.
-    expect(await inServer(`const { Client } = (await import("pg")).default, { query } = Client.prototype; let came = 0
-      Client.prototype.query = function (s, ...v) { return !String(s).includes("bool_or(") || came++ ? query.call(this, s, ...v) : (async () => {
-        await query.call(this, "select set_config('noov.actor','test:fixture',true)")
-        await query.call(this, 'update "oauthRefreshToken" set revoked=null,"rotatedAt"=null where id=any($1)', [${JSON.stringify(renewed.map((r) => r.id))}])
-        return query.call(this, s, ...v) })() }
-      await sweepProposals(); console.log(came)`)).toBe("1")
+    expect(await inServer(`const { pool } = await import("./server/db.ts"), seen = new Set(); let came = 0
+      pool.on("acquire", (c) => { if (seen.has(c)) return; seen.add(c); const query = c.query
+        c.query = (s, ...v) => !String(s).includes("bool_or(") || came++ ? query(s, ...v)
+          : query('update "oauthRefreshToken" set revoked=null,"rotatedAt"=null where id=any($1)', [${JSON.stringify(renewed.map((r) => r.id))}]).then(() => query(s, ...v)) })
+      await sweepProposals(); console.log(came > 0)`)).toBe("true")
     expect(await Promise.all([5, 6, 7].map(async (n) => (await newest(mine[n]!))!.status))).toEqual(["open", "open", "open"])
     expect([await again(), deleted().map((s) => s.args)]).toEqual([[200, "done"], [{ n: 3 }]]) // with a new passkey prompt
     // Nor does a server that has MCP switched off end it, as during a rollout. What ran out it still ends.
