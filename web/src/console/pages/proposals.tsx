@@ -20,7 +20,7 @@ const ENDED: Record<Exclude<Status, "open">, { label: string; tone: string; note
   failed: { label: "Failed", tone: "text-tone-error", note: (app) => `${app} refused it or reported an error.` },
   unknown: { label: "Outcome unknown", tone: "text-tone-warning", note: (app) => `${app} didn’t answer. It may have happened: check in ${app} before you ask again.` },
   not_sent: { label: "Not sent", tone: "text-tone-warning", note: (app) => `Nothing was sent: ${app} could not be reached, or the agent lost its access.` },
-  tool_changed: { label: "Not sent", tone: "text-tone-warning", note: (app) => `${app} changed this action after it was proposed, so nothing was sent.` },
+  tool_changed: { label: "Not sent", tone: "text-tone-warning", note: (app) => `This action changed in ${app} after it was proposed, so nothing was sent.` },
   denied: { label: "Denied", tone: "text-muted-foreground" },
   expired: { label: "Expired", tone: "text-muted-foreground" },
   cancelled: { label: "Cancelled", tone: "text-muted-foreground", note: () => "The agent was disconnected or lost its access." },

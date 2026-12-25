@@ -1251,6 +1251,21 @@
   },
   {
     "method": "GET",
+    "path": "/v1/mcp/asks",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/mcp/asks/:app",
+    "class": "public-v1"
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/mcp/asks/:app",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
     "path": "/v1/mcp/connections",
     "class": "public-v1"
   },

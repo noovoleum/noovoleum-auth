@@ -15,12 +15,15 @@ export type GatewayCaller = {
   apps: readonly GatewayApp[] // apps with at least one usable permission right now
   /** Rule 6. Called immediately before every request to an app, also a list. Checks the live connection, the grant and the rate,
    *  and returns the address with a fresh token. Throws ManifestError(status, code). */
-  open(app: string, kind: Kind, tool: string | null): Promise<{ url: string; token: string }>
+  /** With `change`, for a tool the person decides about: `needs_approval` when their choice is to be asked, and nothing starts. */
+  open(app: string, kind: Kind, tool: string | null, change?: { asks: boolean; args: string }): Promise<{ url: string; token: string }>
+  /** Rule P12: whether such a tool asks this person right now. */
+  asks(app: string, tool: string, byDefault: boolean): Promise<boolean>
   /** Rule 11. Called once for every list and call, however it ended and also when a list took several open(), one for each page;
    *  and once for a request refused before any open(): "ok" or a fixed code. `app` is null when the input did not even name one. */
   done(app: string | null, kind: Kind, tool: string | null, outcome: string): Promise<void>
   /** Rule 9. Keeps a destructive call for the person to decide, and answers what the agent is told. */
-  propose(call: { app: string; tool: string; title: string; definition: string; args: string }): Promise<Record<string, string>>
+  propose(call: { app: string; tool: string; title: string; definition: string; args: string; locked: boolean }): Promise<Record<string, string>>
   /** Rule P7. How a proposal of this connection ended. */
   outcome(proposal: string): Promise<{ app: GatewayApp; status: string; result: string | null }>
 }
@@ -48,9 +51,9 @@ async function limited<T>(person: string, app: string, f: () => Promise<T>): Pro
 /** Refusals that already have their record. */
 const recorded = new WeakSet<ManifestError>()
 /** One open() with its one done(). A done() that fails leaves the request without a record, so its answer is not given. */
-async function opened<T>(caller: GatewayCaller, app: string, kind: Kind, tool: string | null, f: (to: { url: string; token: string }) => Promise<T>): Promise<T> {
+async function opened<T>(caller: GatewayCaller, app: string, kind: Kind, tool: string | null, f: (to: { url: string; token: string }) => Promise<T>, change?: { asks: boolean; args: string }): Promise<T> {
   let outcome = "ok"
-  try { return await f(await caller.open(app, kind, tool)) }
+  try { return await f(await caller.open(app, kind, tool, change)) }
   catch (e) { const known = refusal(e); recorded.add(known); outcome = known.code; throw known }
   finally { await caller.done(app, kind, tool, outcome) }
 }
@@ -60,9 +63,9 @@ const AppTool = z.object({
   name: z.string().regex(/^[A-Za-z0-9_.-]{1,128}$/), title: z.string().optional(), description: z.string().optional(),
   inputSchema: z.looseObject({ type: z.literal("object") }),
   annotations: z.object({ readOnlyHint: z.boolean().optional(), destructiveHint: z.boolean().optional() }).optional(),
-  _meta: z.object({ ui: z.object({ visibility: z.array(z.string()).optional() }).optional() }).optional(),
+  _meta: z.object({ ui: z.object({ visibility: z.array(z.string()).optional() }).optional(), "com.noovoleum/undoable": z.boolean().optional() }).optional(),
 })
-type Listed = { name: string; title: string; description: string; schema: string; hints: { readOnlyHint?: boolean; destructiveHint?: boolean } }
+type Listed = { name: string; title: string; description: string; schema: string; undoable?: boolean; hints: { readOnlyHint?: boolean; destructiveHint?: boolean } }
 /** At most 2 KB, without half a character at the end. */
 const cut = (s: string) => new TextDecoder().decode(Buffer.from(s).subarray(0, 2048), { stream: true })
 
@@ -74,13 +77,18 @@ function usable(raw: unknown[]): Listed[] {
     const schema = JSON.stringify(inputSchema, (k, v) => k === "description" && typeof v === "string" ? cut(v) : v)
     const hidden = _meta?.ui?.visibility && !_meta.ui.visibility.includes("model")
     if (hidden || schema.includes('"x-mcp-header":') || names.indexOf(name) !== names.lastIndexOf(name)) return []
-    return [{ name, title: cut(title), description: cut(description), schema, hints: annotations }]
+    return [{ name, title: cut(title), description: cut(description), schema, undoable: _meta?.["com.noovoleum/undoable"], hints: annotations }]
   })
 }
-/** Rule 9. A missing hint is not a promise, so a tool has to say that it reads only or that it destroys nothing. */
-const harmless = ({ hints }: Listed) => hints.destructiveHint !== true && (hints.readOnlyHint === true || hints.destructiveHint === false)
+/** Rule 9, the strictest first: always asks; the person decides, and it asks or runs unless they say otherwise; only reads. */
+const KINDS = ["always", "asks", "runs", "reads"] as const
+export type Asks = (typeof KINDS)[number]
+export const stricter = (a: Asks, b: Asks): Asks => KINDS[Math.min(KINDS.indexOf(a), KINDS.indexOf(b))]!
+/** A missing hint is not a promise: a tool that does not say enough always asks. Never kept, but worked out from the list each time. */
+const kindOf = ({ hints: { readOnlyHint: reads, destructiveHint: destroys }, undoable }: Listed): Asks =>
+  undoable === false || (reads && destroys) ? "always" : reads ? "reads" : destroys === false ? "runs" : undoable ? "asks" : "always"
 /** With the address it came from: a yes counts for the tool there, not for one just like it at an address the app got later. */
-const definitionOf = (url: string, t: Listed) => createHash("sha256").update(JSON.stringify([url, t.name, t.title, t.description, t.schema, t.hints.readOnlyHint, t.hints.destructiveHint])).digest("hex")
+const definitionOf = (url: string, t: Listed) => createHash("sha256").update(JSON.stringify([url, t.name, t.title, t.description, t.schema, t.hints.readOnlyHint, t.hints.destructiveHint, t.undoable])).digest("hex")
 
 const LIST_MS = 30_000, LISTS = 500, LIST_BYTES = 32 * 1024 * 1024
 /** With the address it came from: what one says about its tools does not count for another. */
@@ -162,24 +170,25 @@ async function search(caller: GatewayCaller, query: string, only: string | undef
 }
 
 async function describe(caller: GatewayCaller, name: string, toolName: string) {
-  const from = appOf(caller, name), t = toolIn((await listed(caller, name)).tools, toolName)
-  return labelled([from], { app: name, tool: t.name, title: t.title, description: t.description, input_schema: JSON.parse(t.schema), hints: t.hints, needs_approval: !harmless(t) })
+  const from = appOf(caller, name), t = toolIn((await listed(caller, name)).tools, toolName), kind = kindOf(t)
+  const needs_approval = kind === "always" || (kind !== "reads" && await caller.asks(name, toolName, kind === "asks"))
+  return labelled([from], { app: name, tool: t.name, title: t.title, description: t.description, input_schema: JSON.parse(t.schema), hints: t.hints, needs_approval })
 }
 
 async function call(caller: GatewayCaller, name: string, toolName: string, args: Record<string, unknown>, signal?: AbortSignal) {
   const from = appOf(caller, name)
   if (Buffer.byteLength(JSON.stringify(args)) > 64 * 1024) return refuse(413, "arguments_too_large")
   // The list first, with its own gate: fetching it can take 30 seconds, and the call's check must be the last thing before it.
-  const list = await listed(caller, name), t = toolIn(list.tools, toolName)
-  if (!harmless(t)) {
-    const answer = await caller.propose({ app: name, tool: toolName, title: t.title, definition: definitionOf(list.url, t), args: JSON.stringify(args) })
-    await caller.done(name, "call", toolName, "needs_approval")
-    return new McpSchema.CallToolResult({ content: [text(JSON.stringify(answer))] })
-  }
-  return opened(caller, name, "call", toolName, async (to) => {
-    if (to.url !== list.url) { drop(keyOf(caller, name)); throw moved() }
-    return cleaned(from, await limited(caller.person, name, () => callTool(to, toolName, args, signal)))
-  })
+  const list = await listed(caller, name), t = toolIn(list.tools, toolName), kind = kindOf(t), sent = JSON.stringify(args)
+  if (kind !== "always") try {
+    return await opened(caller, name, "call", toolName, async (to) => {
+      if (to.url !== list.url) { drop(keyOf(caller, name)); throw moved() }
+      return cleaned(from, await limited(caller.person, name, () => callTool(to, toolName, args, signal)))
+    }, kind === "reads" ? undefined : { asks: kind === "asks", args: sent })
+  } catch (e) { if (!(e instanceof ManifestError && e.code === "needs_approval")) throw e } // recorded, and nothing was sent
+  const answer = await caller.propose({ app: name, tool: toolName, title: t.title, definition: definitionOf(list.url, t), args: sent, locked: kind === "always" })
+  if (kind === "always") await caller.done(name, "call", toolName, "needs_approval")
+  return new McpSchema.CallToolResult({ content: [text(JSON.stringify(answer))] })
 }
 
 async function outcome(caller: GatewayCaller, proposal: string) {
@@ -189,6 +198,12 @@ async function outcome(caller: GatewayCaller, proposal: string) {
   const r = result === null || !held ? undefined : cleaned(from, JSON.parse(result))
   // Our own words first; the app's come below its label.
   return new McpSchema.CallToolResult({ ...r, isError: false, content: [text(JSON.stringify({ proposal, status })), ...r?.content ?? []] })
+}
+
+/** Rule P16, for the person's own page: the app's actions as `open` lets it be asked. */
+export const toolsOf = async (person: string, app: string, open: () => Promise<{ url: string; token: string }>) => {
+  const to = await open()
+  return usable(await limited(person, app, () => listTools(to, open))).map((t) => ({ tool: t.name, title: [...t.title].slice(0, 80).join(""), kind: kindOf(t) }))
 }
 
 /** Rules P4 and P5: one approved call, checked before the list and again before it is sent. It has
@@ -220,7 +235,7 @@ const TOOLS: Record<string, Tool> = {
     input: z.strictObject({ query: z.string().min(1).max(500), app: app.optional() }), run: (caller, a, signal) => search(caller, a.query, a.app, signal) },
   describe: { description: "Show one tool of an app: its description, input schema and hints. Read it before the first call.", readOnly: true,
     input: z.strictObject({ app, tool }), run: (caller, a) => describe(caller, a.app, a.tool) },
-  call: { description: "Call one tool of an app as the signed-in person. A tool that may delete or overwrite something does not run: you get a proposal and a link. Give the person the link, then read the outcome with proposal_get. After denied_recently, stop: the person said no, and the same call is refused for 15 minutes.", readOnly: false,
+  call: { description: "Call one tool of an app as the signed-in person. A tool that needs approval does not run: you get a proposal and a link. Give the person the link, then read the outcome with proposal_get. After denied_recently, stop: the person said no, and the same call is refused for 15 minutes.", readOnly: false,
     input: z.strictObject({ app, tool, arguments: z.record(z.string(), z.unknown()).optional().describe("Fits the tool's input schema") }),
     run: (caller, a, signal) => call(caller, a.app, a.tool, a.arguments ?? {}, signal) },
   proposal_get: { description: "Show whether the person approved a proposal, and what the app answered. The answer is kept for 15 minutes. Never repeat a call whose status is unknown: it may have happened.", readOnly: true,

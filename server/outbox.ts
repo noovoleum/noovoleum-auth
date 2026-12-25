@@ -25,7 +25,7 @@ const AUDIT_KEYS = new Set([
   "affects_descendants", "session_id", "parent_id", "previous_parent_id", "apps", "from", "to", "action_set", "actor_set", "q_set",
   "sink", "epoch", "first_seq", "last_seq", "url", "expires_at", "change_id", "detection", "detection_key", "lag_seconds",
   "type_set", "class_set", "subject_set", "provider_id", "domain", "issuer", "previous_domain", "domain_verified", "secret_rotated", "certificate_rotated", "links", "account_subject",
-  "protocol", "idp_entity_id", "decision_deadline", "slug", "previous_slug", "mcp_client", "mcp_client_name", "mcp_tool",
+  "protocol", "idp_entity_id", "decision_deadline", "slug", "previous_slug", "mcp_client", "mcp_client_name", "mcp_tool", "ask",
 ])
 const CONTRACT_KEYS = new Set([
   "org_id", "user_id", "role", "permission", "permissions", "status", "previous_status", "affects_descendants", "session_id",
@@ -139,6 +139,7 @@ const valueRules: Record<string, ValueRule> = {
   type_set: bool,
   class_set: bool,
   subject_set: bool,
+  ask: bool,
   mcp_client: text,
   mcp_client_name: text,
   mcp_tool: text,
@@ -184,6 +185,8 @@ const auditEventRules: Record<string, EventRule> = {
   "mcp.expired": { required: ["user_id", "app"], values: { operation: text } },
   "mcp.cancelled": { required: ["user_id", "app"], values: { operation: text } },
   "mcp.outcome": { required: ["user_id", "app", "status"], values: { operation: text } },
+  "mcp.actions_read": { required: ["user_id", "app", "status"] },
+  "mcp.ask_changed": { required: ["user_id", "app", "ask"], values: { operation: text } },
   "app.mcp_url": { required: ["app"], values: { before: url, after: url } },
   "app.audience": { required: ["app"], values: { before: url, after: url } },
   "app.custom_permissions_updated": { required: ["app"], values: { custom_permissions: customPermissionMap } },

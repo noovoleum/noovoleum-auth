@@ -17,6 +17,7 @@ import { appMcpUrl } from "./outbound.ts"
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider"
 import { insertKeyRotationRequest, listKeyRotationRequests } from "./key-rotation-requests.ts"
 import type { ElevationRequestRow } from "./elevation-requests.ts"
+import { askBinding } from "./mcp-ask.ts"
 import { proposalBinding } from "./proposals.ts"
 import { recordId, SLUG, USERNAME, usernameOf } from "./identity.ts"
 import { registryDiff, registryTarget, stageRegistry } from "./registry.ts"
@@ -127,7 +128,7 @@ const pinnedRole = async (c: Reader, user: string) => {
 // gave this session, the enrolled authenticator, or the code that POST /v1/step-up/email-code mailed to this session.
 // Never a password, a backup code, a passkey sign-in, SSO freshness, a refreshable step-up token or a trusted-device cookie.
 const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage", "auth:audit:export", "auth:settings:manage", "auth:system:manage", "auth:app:manage", "auth:org:manage", "sso:connection:manage", "auth:remote.elevation:request", "auth:remote.elevation:decide"]
-export async function stepUp(actor: string, sid: string, required: string | string[], method: unknown, code: unknown, authorized?: (c: Reader) => Promise<boolean>, mail: "email" | "connect" | { proposal: string } = "email") {
+export async function stepUp(actor: string, sid: string, required: string | string[], method: unknown, code: unknown, authorized?: (c: Reader) => Promise<boolean>, mail: "email" | "connect" | { only: string } = "email") {
   const permissions = Array.isArray(required) ? required : [required]
   // The platform path (platformPermissions) or an org-scoped gate supplied by the route: a connection action's
   // sso:connection:manage lives in an organization role, so its step-up checks that org's entries instead (SSO §5).
@@ -143,8 +144,8 @@ export async function stepUp(actor: string, sid: string, required: string | stri
   const digits = (method === "totp" || method === "email") && typeof code === "string" && /^\d{6}$/.test(code) ? code : undefined
   if (!assertion && !digits) return err(403,"step_up_required")
   if (method === "email" && !emailFrom) return err(403,"step_up_email_unavailable")
-  // A proposal's code or challenge has the proposal and its digest in its name, so it is never found for anything else.
-  const only = typeof mail === "object" ? `proposal:${mail.proposal}` : undefined
+  // The code or challenge for a proposal, or for what needs approval, has all of it in its name, so it is never found for anything else.
+  const only = typeof mail === "object" ? mail.only : undefined
   const mailed = `noov:step-up-${only ?? mail}:${actor}:${sid}`, challenged = `noov:step-up-passkey:${only ? `${only}:` : ""}${actor}:${sid}`
   // The row the code proves: the one enrolled authenticator, the live mailed issuance (row id + keyed hash), or this
   // session's live challenge together with the account's own passkey that answered it.
@@ -243,8 +244,9 @@ async function passkeyChallenge(r: Request) {
   if (asked) {
     let b: Record<string, unknown> | null = null
     try { b = JSON.parse(asked) } catch { /* refused below */ }
-    if (!b || typeof b !== "object" || Object.keys(b).sort().join() !== "digest,proposal") return err(400,"invalid_request")
-    only = `proposal:${await proposalBinding(s, b.proposal, b.digest)}:`
+    const keys = b && typeof b === "object" ? Object.keys(b).sort().join() : ""
+    if (!["ask", "digest,proposal", "digest,proposal,remember"].includes(keys)) return err(400,"invalid_request")
+    only = `${keys === "ask" ? await askBinding(s, b!.ask) : await proposalBinding(s, b!.proposal, b!.digest, b!.remember)}:`
   }
   const userId = s.user.id, identifier = `noov:step-up-passkey:${only}${userId}:${s.session.id}`, challenge = randomBytes(32).toString("base64url")
   return asActor({ actor: `user:${userId}`, userId, op: "step-up.passkey" }, () => transaction(async (c) => {
@@ -300,7 +302,7 @@ async function mailStepUpCode(r: Request) {
   const client = purpose === "connect" ? await appOffer(offer) : null
   const bound = purpose === "proposal" ? await proposalBinding(s, proposal, digest) : null
   const enroll = purpose === "enroll", userId = s.user.id, sid = s.session.id
-  const identifier = `noov:step-up-${enroll ? "enroll" : client ? "connect" : bound ? `proposal:${bound}` : "email"}:${userId}:${sid}`
+  const identifier = `noov:step-up-${enroll ? "enroll" : client ? "connect" : bound ? bound : "email"}:${userId}:${sid}`
   const sends = `noov:step-up-send:${userId}`
   const code = String(randomInt(1_000_000)).padStart(6,"0")
   const value = `${createHmac("sha256",(await auth.$context).secret).update(code).digest("base64url")}:0`
