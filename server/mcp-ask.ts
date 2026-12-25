@@ -8,7 +8,7 @@ import { writeAudit } from "./audit-write.ts"
 import { asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { boundedBody, stepUp, transaction } from "./engine.ts"
 import { joined, toolsOf, type Asks } from "./gateway.ts"
-import { mcpHeld, type McpToken } from "./guards.ts"
+import { mcpHeld, mcpSignedIn, type McpToken } from "./guards.ts"
 import { derivedKey } from "./keys.ts"
 import { appsOf, openApp } from "./mcp-apps.ts"
 
@@ -118,7 +118,9 @@ export async function askTools(s: Session, app: string) {
   if (!(await readSnapshot((c) => appsFor(c, s.user.id))).some((p) => p.startsWith(`${app}:`))) return refuse(404, "not_found")
   const userId = s.user.id, tools = new Map<string, { tool: string; title: string; kind: Asks }>()
   const { rows } = await pool.query<{ session_id: string; client_id: string }>(`select m.session_id,m.client_id from mcp_connection m join "oauthClient" cl on cl."clientId"=m.client_id
-    where m.user_id=$1 and cl.metadata->>'noovMcpClient'='app' order by m.created_at desc,m.id limit 50`, [userId])
+    join session s on s.id=m.session_id and s."expiresAt">clock_timestamp()
+    where m.user_id=$1 and cl.metadata->>'noovMcpClient'='app' and not coalesce(cl.disabled,false) and ${mcpSignedIn}
+      and exists (select 1 from unnest(m.permissions) p where starts_with(p,$2)) order by m.created_at desc,m.id limit 50`, [userId, `${app}:`])
   let reached = 0, error: string | null = null
   await asActor({ actor: `user:${userId}`, userId, op: "mcp.ask.tools" }, async () => {
     for (const m of rows) {
