@@ -26,6 +26,7 @@ const ENDED: Record<Exclude<Status, "open">, { label: string; tone: string; note
 const left = (p: Proposal) => `${Math.max(1, Math.ceil((Date.parse(p.expires_at) - Date.now()) / 60_000))} min left`
 const stateOf = (p: Proposal) => p.status !== "open" ? ENDED[p.status] : Date.parse(p.expires_at) > Date.now() ? { label: left(p), tone: "text-tone-warning" } : ENDED.expired
 const agentOf = (p: Proposal) => plain(p.agent ?? "An agent")
+const time = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })
 /** Characters that hide, or that turn the reading direction around, by their number. */
 export const plain = (s: string) => s.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, (c) => c === "\n" || c === "\t" ? c : `⟨U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}⟩`)
 
@@ -38,7 +39,9 @@ function Items({ title, items, selected }: { title: string; items: Proposal[]; s
         <Link to="/approvals" search={{ id: p.id }}
           className={cn("block border-l-[3px] border-transparent px-3.5 py-2.5 text-sm outline-none hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset", p.id === selected && "md:border-primary md:bg-muted")}>
           <span className="flex justify-between gap-3"><span className="min-w-0 font-medium [overflow-wrap:anywhere]">{plain(p.title)}</span><span className={cn("shrink-0 text-xs leading-5 font-semibold", tone)}>{label}</span></span>
-          <span className="block text-[13px] text-muted-foreground">{p.app_name} · {agentOf(p)}</span>
+          <span className="flex justify-between gap-3 text-[13px] text-muted-foreground"><span className="min-w-0 [overflow-wrap:anywhere]">{p.app_name} · {agentOf(p)}</span>
+            {/* The waiting ones have their minutes left; the others would often read the same without it. */}
+            {!waiting([p]).length && <time dateTime={p.created_at} className="shrink-0 tabular-nums">{time.format(new Date(p.created_at))}</time>}</span>
         </Link>
       </li> })}
     </ul>
@@ -78,7 +81,7 @@ function Detail({ proposal: p }: { proposal: Proposal }) {
         {p.title !== p.tool && <span className="block font-mono text-xs">{plain(p.tool)}</span>}</p>
     </header>
     {note && <p className={cn("rounded-lg border px-3 py-2.5 text-sm", state.tone === "text-tone-warning" && "border-tone-warning/45 bg-tone-warning/10")}>{note}</p>}
-    {open && p.arguments !== undefined && <Arguments value={p.arguments} />}
+    {p.arguments !== undefined && <Arguments value={p.arguments} />}
     {open && (confirming
       ? <div className="border-t pt-4"><ConfirmIdentity busy={busy} error={error} setError={setError} attempt={attempt} submit="Approve" destructive cancel="Back" purpose={{ proposal: p.id, digest: p.digest! }}
           onProof={(proof) => void decide({ decision: "approve", ...proof })} onCancel={() => { setConfirming(false); setError("") }} /></div>

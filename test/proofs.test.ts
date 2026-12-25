@@ -17524,6 +17524,9 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await fresh(); garbled = true
     try { expect(await approve(lost, await steps.next())).toEqual([200, "unknown"]) } finally { garbled = false }
     expect(JSON.parse((await outcomeOf(t.access_token, lost))[0]!).status).toBe("unknown")
+    // Only for this one the page still shows what was asked, so that the person can check it in the app.
+    const ended = (await proposals()).filter((p) => [denied, changed, lost].includes(p.id) && p.arguments !== undefined)
+    expect(ended.map((p) => [p.id, JSON.parse(p.arguments!), p.digest])).toEqual([[lost, { n: 3 }, undefined]])
     expect(deleted().map((s) => s.args)).toEqual([{ n: 3 }])
     // The code stays unspent when the permission or the connection is gone.
     await fresh()
@@ -17547,5 +17550,9 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect(deleted()).toEqual([])
     expect(await approve(one, proof)).toEqual([200, "done"])
     expect(deleted().map((s) => s.args)).toEqual([{ n: 1 }])
+    // A permission lost after the yes, while the app's list is on its way, still stops the call.
+    await fresh(); onList = () => holds([aView, bView])
+    try { expect(await approve(two, await steps.next())).toEqual([200, "failed"]) } finally { onList = async () => {}; await holds([aView, aEdit, bView]) }
+    expect(deleted().length).toBe(1)
   }), 120_000)
 })

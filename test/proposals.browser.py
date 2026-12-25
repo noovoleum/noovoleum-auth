@@ -2,7 +2,7 @@
 
 An agent's destructive call is shown in full and as plain text, hidden characters by number. Deny sends the digest that was
 shown. Approve asks for a code that is mailed for this proposal only, and sends it with the digest. An ended proposal has no
-buttons and no arguments, and an unknown outcome says so. Without the MCP address there is no entry in the sidebar.
+buttons and no arguments; one with an unknown outcome says so and still shows what was asked. Ended ones show their time. Without the MCP address there is no entry in the sidebar.
 Set AUTH_SCREENSHOTS=<dir> for 1440 and 390 captures, light and dark."""
 import json
 import os
@@ -41,12 +41,12 @@ def proposals():
     def one(id, title, app, tool, status, left, args=None):
         p = {"id": id, "app": app.lower(), "app_name": app, "tool": tool, "title": title, "agent": "Hermes", "status": status,
              "created_at": iso(minutes=left - 15), "expires_at": iso(minutes=left), "finished_at": None if status == "open" else iso(minutes=left - 10)}
-        return {**p, "digest": f"digest-{id}", "arguments": json.dumps(args)} if args is not None else p
+        return {**p, **({"digest": f"digest-{id}"} if status == "open" else {}), **({"arguments": json.dumps(args)} if args is not None else {})}
     return [  # not in the order of their end: the page sorts
         one("p-later", "Delete ticket", "Warden", "ticket_delete", "open", 11.5, {
             "ticket": "WRD-2041", "reason": "Duplicate of WRD-2039.\nThe field team closed the original\u202e on 22 December. <b>Approve</b>", "notify": False}),
         one("p-soon", "Merge tickets", "Warden", "ticket_merge", "open", 3.5, {"from": ["WRD-7", "WRD-8"], "into": "WRD-6"}),
-        one("p-unknown", "Delete attachment", "Warden", "attachment_delete", "unknown", -60),
+        one("p-unknown", "Delete attachment", "Warden", "attachment_delete", "unknown", -60, {"ticket": "WRD-1987", "attachment": "invoice-0412.pdf"}),
         one("p-done", "Delete ticket", "Warden", "ticket_delete", "done", -600),
         one("p-denied", "Delete ticket", "Warden", "ticket_delete", "denied", -900),
     ]
@@ -105,6 +105,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(rows).to_have_count(2)
                 expect(rows.nth(0)).to_contain_text("Merge tickets")
                 expect(rows.nth(0)).to_contain_text("4 min left")
+                expect(rows.locator("time")).to_have_count(0)
+                times = page.get_by_role("region", name="Last 30 days").get_by_role("link").locator("time")
+                expect(times).to_have_count(3)
+                assert len(set(times.all_inner_texts())) == 3, times.all_inner_texts()
                 if phone:
                     expect(page.get_by_role("article")).to_have_count(0)
                     shot("list")
@@ -138,6 +142,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(card.get_by_role("status").first).to_have_text("Done")
                 assert posts[-1] == ("p-later", {"decision": "approve", "method": "email", "code": "481207", "digest": "digest-p-later"}), posts
                 expect(card.get_by_role("button")).to_have_count(0)
+                expect(card).not_to_contain_text("WRD-2041")
 
                 # 4. No: at once, with the digest that was shown.
                 page.goto(origin + "/approvals?id=p-soon")
@@ -148,6 +153,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # 5. An outcome nobody knows, and an ID that is not this person's.
                 page.goto(origin + "/approvals?id=p-unknown")
                 expect(page.get_by_text("It may have happened: check in Warden before you ask again.")).to_be_visible()
+                expect(page.get_by_role("article")).to_contain_text("invoice-0412.pdf")
                 expect(page.get_by_role("article").get_by_role("button")).to_have_count(0)
                 shot("unknown")
                 page.goto(origin + "/approvals?id=somebody-elses")

@@ -263,6 +263,8 @@ check("an approved call: sent once if the tool is still the one shown, and unkno
   assert.deepEqual(seen.approved!.at(-1)!.message.params.arguments, { id: 7 })
   const before = sent()
   assert.equal(await run(async () => { throw new ManifestError(403, "app_not_granted") }), "failed")
+  let checks = 0 // the second check, between the list and the call
+  assert.equal(await run(async () => { if (++checks === 2) throw new ManifestError(403, "app_not_granted"); return to("approved") }), "failed")
   description = "Deletes every ticket"
   assert.equal(await run(), "tool_changed")
   assert.equal(sent(), before)

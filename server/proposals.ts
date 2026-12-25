@@ -30,9 +30,10 @@ const as = (p: Pick<Row, "client_id" | "client_name" | "tool">) => ({ mcp: { cli
 const record = (c: Reader, p: Pick<Row, "user_id" | "app" | "tool" | "client_id" | "client_name">, event: "proposed" | "approved" | "denied" | "expired" | "cancelled" | "outcome", status?: Status) =>
   asActor({ actor: `user:${p.user_id}`, userId: p.user_id, op: `mcp.proposal.${event}`, ...as(p) },
     () => writeAudit(c, `user:${p.user_id}`, `mcp.${event}`, { userId: p.user_id, app: p.app, operation: p.tool, ...(status && { status }) }))
-/** The one way a proposal ends. False when another request ended it first. */
+/** The one way a proposal ends. False when another request ended it first. The arguments go, except when nobody knows whether it
+ *  happened: the person has to check that in the app, and needs to see what was asked. */
 async function end(c: Reader, p: Row, from: "open" | "running", status: Status, result: string | null = null) {
-  const { rowCount } = await c.query(`update mcp_proposal set status=$3,arguments=null,result=$4,finished_at=clock_timestamp() where id=$1 and status=$2`, [p.id, from, status, result])
+  const { rowCount } = await c.query(`update mcp_proposal set status=$3,arguments=case when $3='unknown' then arguments end,result=$4,finished_at=clock_timestamp() where id=$1 and status=$2`, [p.id, from, status, result])
   if (!rowCount) return false
   await record(c, p, from === "running" ? "outcome" : status as "denied" | "expired" | "cancelled", from === "running" ? status : undefined)
   return true
@@ -95,13 +96,13 @@ export async function proposalBinding(s: Session, id: unknown, digest: unknown) 
   return `${id}:${digest}`
 }
 
-/** GET /v1/mcp/proposals: this person's own, 30 days. Arguments only while it can still be decided. */
+/** GET /v1/mcp/proposals: this person's own, 30 days. Arguments while it can still be decided, and when its outcome is unknown. */
 export const listProposals = async (s: Session) => {
   const { rows } = await pool.query<Row>(`select * from mcp_proposal where user_id=$1 and created_at>now()-interval '30 days' order by created_at desc,id limit 200`, [s.user.id])
   return Response.json(await Promise.all(rows.map(async (p) => {
     const status = p.status === "open" && p.expires_at.getTime() <= Date.now() ? "expired" : p.status
     return { id: p.id, app: p.app, app_name: p.app_name, tool: p.tool, title: p.title, agent: p.client_name, status, created_at: p.created_at, expires_at: p.expires_at, finished_at: p.finished_at,
-      ...(status === "open" && { digest: p.digest, arguments: await unseal(p.arguments!) }) }
+      ...(status === "open" && { digest: p.digest }), ...((status === "open" || status === "unknown") && { arguments: await unseal(p.arguments!) }) }
   })), { headers: noStore })
 }
 
