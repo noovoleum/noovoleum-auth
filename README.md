@@ -61,6 +61,7 @@ Effect 4 `HttpApi` server on Node (bundled by bun), Better Auth mounted at `/api
 - `server/`: `main.ts` (HTTP), `auth.ts` (Better Auth config), `acl.ts` (catalog, ceiling, role guard, token claims), `cli.ts`.
 - `web/`: the Auth console (`index.html`). OAuth integration fixtures run in tests; the image does not ship a demo service.
 - `e2e/`: owner journeys in a real browser against a seeded server, separate from the per-page fixture suites in `test/*.browser.py`. `bun run build && bun run e2e` (needs Docker, and `bunx playwright install chromium` once); `bun e2e/stack.ts` alone gives a local server to click through.
+- `test/*.browser.py`: one page or flow each, in a real browser against the built bundle and made-up HTTP answers. CI runs every suite as its own `browser (<suite>)` job and keeps the pictures for 14 days: `gh run download <run id> -p 'screenshots-*'`. They are public, so use invented people only.
 
 ## Package versions and publishing
 
