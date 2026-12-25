@@ -2377,7 +2377,7 @@ describe("P13 manifest protocol", () => {
     expect([r.status, r.headers.get("etag"), (await audits())[0].n]).toEqual([200, etag, before])
     expect((await put(m, { "if-none-match": "*" })).status).toBe(412)
     expect((await put(m, { "if-match": '"wrong"' })).status).toBe(412)
-    expect((await put(m, { "if-match": 'W/"wrong"' })).status).toBe(412)
+    for (const wrong of ['W/"wrong"', "W/*"]) expect([wrong, (await put(m, { "if-match": wrong })).status]).toEqual([wrong, 412])
     r = await put(m, { "if-match": `W/${etag}` }) // what a proxy that compresses makes of it
     expect([r.status, r.headers.get("etag"), (await audits())[0].n]).toEqual([200, etag, before])
     expect((await put(m, { "if-match": etag, "if-none-match": "*" })).status).toBe(400)
@@ -17785,8 +17785,8 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     // However many newer connections are over, the one that works is found.
     await qa(`insert into session(id,token,"userId","expiresAt","createdAt","updatedAt") select $1||n,$1||n,$2,now()+interval '1 hour',now(),now() from generate_series(1,51) n`, [`over-${hex}-`, me])
     await qa(`insert into mcp_connection(id,user_id,session_id,client_id,code_identifier,permissions,created_at) select $1||n,$2,$1||n,$3,$1||n,$4,now()+interval '1 minute' from generate_series(1,51) n`, [`over-${hex}-`, me, client, [aView]])
-    const page = await (await req(host, `/v1/mcp/asks/${A}`, { method: "POST", jar, headers: { origin: ORIGIN } })).json() as { connected: boolean; tools: { tool: string; kind: string }[] }
-    await qa(`delete from session where id like $1`, [`over-${hex}-%`]) // takes the connections along
+    const page = await req(host, `/v1/mcp/asks/${A}`, { method: "POST", jar, headers: { origin: ORIGIN } }).then((r) => r.json() as Promise<{ connected: boolean; tools: { tool: string; kind: string }[] }>)
+      .finally(() => qa(`delete from session where id like $1`, [`over-${hex}-%`])) // takes the connections along
     expect([page.connected, page.tools.map((x) => [x.tool, x.kind])]).toEqual([true, [["ticket_show", "reads"], ["ticket_close", "runs"], ["ticket_rename", "asks"], ["ticket_delete", "always"], ["ticket_unclear", "always"]]])
 
     // To be asked less takes a yes made for exactly that; a token, another site and a yes to something else are not one.
