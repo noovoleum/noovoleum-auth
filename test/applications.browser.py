@@ -76,7 +76,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             for item in apps.values():
                 item["agent_clients"] = []
             apps["partner-portal"].update(display_name="Partner Portal", has_icon=True, agent_clients=[
-                {"client_id": "fixture-agent-active", "name": "Fixture CLI", "redirects": ["http://127.0.0.1/callback"], "disabled": False, "created_at": "2026-11-12T10:00:00Z", "updated_at": "2026-11-12T10:00:00Z", "registered_by": "Raisal Wardana"},
+                {"client_id": "fixture-agent-active", "name": "Fixture CLI", "redirects": ["http://127.0.0.1/callback"], "disabled": False, "created_at": "2026-11-12T10:00:00Z", "updated_at": "2026-11-12T10:00:00Z", "registered_by": "Ratna Wibowo"},
                 {"client_id": "fixture-agent-old", "name": "Old editor plugin", "redirects": ["http://127.0.0.1/legacy"], "disabled": True, "created_at": "2026-11-01T10:00:00Z", "updated_at": "2026-11-24T10:00:00Z", "registered_by": None},
             ])
             apps["partner-portal"].update(display_name="Partner Portal", has_icon=True,
@@ -141,7 +141,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         assert method == "POST" and set(payload) == {"name", "redirects"}
                         assert payload["name"] == "Noovoleum test CLI"
                         assert payload["redirects"] == ["http://127.0.0.1/callback", "http://[::1]:4545/oauth/callback"]
-                        created = {"client_id": "fixture-agent-created", "name": payload["name"], "redirects": payload["redirects"], "disabled": False, "created_at": "2026-11-25T10:00:00Z", "updated_at": "2026-11-25T10:00:00Z", "registered_by": "Raisal Wardana"}
+                        created = {"client_id": "fixture-agent-created", "name": payload["name"], "redirects": payload["redirects"], "disabled": False, "created_at": "2026-11-25T10:00:00Z", "updated_at": "2026-11-25T10:00:00Z", "registered_by": "Ratna Wibowo"}
                         apps["partner-portal"]["agent_clients"].insert(0, created)
                         return r.fulfill(status=201, json={"client_id": created["client_id"], "name": created["name"], "redirects": created["redirects"]})
                     if app == "partner-portal/agent-clients/fixture-agent-created/disable":
@@ -825,7 +825,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("Public client, PKCE required, no secret", exact=False)).to_be_visible()
             expect(page.get_by_text("No machine scopes or sensitive-action approval", exact=False)).to_be_visible()
             # #76: "by <display name>"; a registrant who is gone (null) shows no "by".
-            expect(page.get_by_text("by Raisal Wardana", exact=False).first).to_be_visible()
+            expect(page.get_by_text("by Ratna Wibowo", exact=False).first).to_be_visible()
             expect(page.get_by_text("Old editor plugin", exact=True).locator("xpath=..")).not_to_contain_text(" by ")
             shot("agent-clients")
             page.get_by_role("button", name="Register agent client", exact=True).click()
@@ -841,7 +841,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("button", name="Done", exact=True).click()
             created_row = page.get_by_role("list", name="Agent clients").get_by_role("listitem").filter(has_text="Noovoleum test CLI")
             expect(created_row.get_by_text("Enabled", exact=True)).to_be_visible()
-            expect(created_row.get_by_text("by Raisal Wardana", exact=False)).to_be_visible()
+            expect(created_row.get_by_text("by Ratna Wibowo", exact=False)).to_be_visible()
             created_row.get_by_role("button", name="Edit", exact=True).click()
             expect(page.get_by_role("heading", name="Edit Noovoleum test CLI", exact=True)).to_be_visible()
             page.get_by_label("Redirect URIs", exact=True).fill("http://[::1]:4545/oauth/callback")

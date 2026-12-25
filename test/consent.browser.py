@@ -26,8 +26,8 @@ class Site(SimpleHTTPRequestHandler):
 
 
 FACTS = {
-    "client": "ucollect AppAdmin", "redirectHost": "appadmin.ucollect.noovoleum.com",
-    "user": {"name": "Raisal Wardana", "email": "raisal.wardana@noovoleum.com"}, "binding": "user-raisal",
+    "client": "ucollect AppAdmin", "redirectHost": "appadmin.ucollect.example",
+    "user": {"name": "Ratna Wibowo", "email": "ratna.wibowo@noovoleum.example"}, "binding": "user-ratna",
     "permissions": [
         {"scope": "profile", "title": "See your name and profile", "detail": "profile"},
         {"scope": "email", "title": "See your email address", "detail": "email"},
@@ -44,7 +44,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
     thread.start()
     origin = f"http://127.0.0.1:{server.server_port}"
     # Repeated keys, an encoded value and an order the client must not normalise: the body must carry it byte for byte.
-    query = ("response_type=code&client_id=appadmin&redirect_uri=https%3A%2F%2Fappadmin.ucollect.noovoleum.com%2Fcb"
+    query = ("response_type=code&client_id=appadmin&redirect_uri=https%3A%2F%2Fappadmin.ucollect.example%2Fcb"
              "&scope=openid+profile+email&state=s%2Bt&resource=https%3A%2F%2Fappadmin.test&exp=1999999999&ba_iat=1"
              "&ba_param=ba_iat&ba_param=exp&sig=fixture-signature")
     try:
@@ -72,7 +72,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(heading).to_be_focused()
                 assert context_requests[-1] == origin + "/v1/consent-context?" + query, context_requests
                 for line in ["See your name and profile", "See your email address", "Act as you in ucollect AppAdmin",
-                             "appadmin.ucollect.noovoleum.com", "Raisal Wardana", "raisal.wardana@noovoleum.com"]:
+                             "appadmin.ucollect.example", "Ratna Wibowo", "ratna.wibowo@noovoleum.example"]:
                     expect(page.get_by_text(line, exact=True)).to_be_visible()
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 assert page.locator("img").count() == 0  # no remote logos
@@ -100,7 +100,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 busy.click()  # a second click while busy sends nothing
                 page.wait_for_timeout(200)
                 assert [json.loads(p) for p in posted] == [{"accept": True, "oauth_query": query}], posted
-                assert bound == ["user-raisal"], bound
+                assert bound == ["user-ratna"], bound
                 held.pop().abort()
                 expect(page.get_by_role("button", name="Allow", exact=True)).to_be_enabled()  # a failed Allow is retryable
 
@@ -112,7 +112,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 with page.expect_navigation(url=origin + "/sign-in?denied=1"):
                     page.get_by_role("button", name="Deny", exact=True).click()
                 assert [json.loads(p) for p in posted] == [{"accept": False, "oauth_query": query}], posted
-                assert bound == ["user-raisal", "user-raisal"], bound
+                assert bound == ["user-ratna", "user-ratna"], bound
 
                 # Allow follows a legitimate cross-origin callback
                 page.unroute("**/api/auth/oauth2/consent")
@@ -147,7 +147,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     expect(page.get_by_role("button", name="Allow", exact=True)).to_be_enabled()
 
                 # another tab switched the account: the decision is refused and the page reloads the facts for the new account
-                switched = {**FACTS, "user": {"name": "Devi Lestari", "email": "devi@noovoleum.com"}, "binding": "user-devi"}
+                switched = {**FACTS, "user": {"name": "Devi Lestari", "email": "devi@noovoleum.example"}, "binding": "user-devi"}
                 page.unroute("**/v1/consent-context?*")
                 served = [FACTS, switched]
                 page.route("**/v1/consent-context?*", lambda route: route.fulfill(json=served.pop(0) if served else switched))
@@ -163,12 +163,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.goto(url)
                 page.get_by_role("button", name="Allow", exact=True).click()
                 expect(page.get_by_text("Devi Lestari", exact=True)).to_be_visible()
-                expect(page.get_by_text("Raisal Wardana", exact=True)).to_have_count(0)
+                expect(page.get_by_text("Ratna Wibowo", exact=True)).to_have_count(0)
                 expect(page.get_by_role("heading", level=1, name="Allow ucollect AppAdmin?")).to_be_focused()
                 assert page.url == url
                 with page.expect_navigation(url=origin + "/sign-in?allowed=devi"):
                     page.get_by_role("button", name="Allow", exact=True).click()
-                assert bound == ["user-raisal", "user-devi"], bound
+                assert bound == ["user-ratna", "user-devi"], bound
                 page.unroute("**/v1/consent-context?*")
                 page.route("**/v1/consent-context?*", lambda route: route.fulfill(json=FACTS))
 
@@ -191,7 +191,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 outs.pop().fulfill(status=500, json={})
                 expect(page.get_by_text("Could not sign out. Try again.", exact=True)).to_be_visible()
                 assert page.url == url, page.url
-                expect(page.get_by_text("Raisal Wardana", exact=True)).to_be_visible()
+                expect(page.get_by_text("Ratna Wibowo", exact=True)).to_be_visible()
                 page.unroute("**/api/auth/sign-out")
                 page.route("**/api/auth/sign-out", lambda route: route.abort())  # transport failure: same
                 page.get_by_role("button", name="Not you?", exact=True).click()

@@ -31,7 +31,7 @@ screenshots = os.environ.get("AUTH_SCREENSHOTS")
 if screenshots:
     Path(screenshots).mkdir(parents=True, exist_ok=True)
 
-EMAIL = "raisal@noovoleum.example"
+EMAIL = "ratna@noovoleum.example"
 CODE = "481207"
 ORG = {"id": "noovoleum", "slug": "noovoleum", "name": "Noovoleum", "role": "platform_owner", "permissions": []}
 
@@ -48,7 +48,7 @@ def elevation_fixture():
         # predicates: approve needs a non-requester decider (second-owner rule on owner rows),
         # deny is any eligible decider, cancel is the requester only.
         {"id": "elev-later", "subject": {"id": "budi", "name": "Budi Santoso", "email": "budi@noovoleum.example"},
-         "requester": {"id": "raisal", "name": "Raisal Wardana"}, "roles": ["platform_owner"], "status": "pending",
+         "requester": {"id": "ratna", "name": "Ratna Wibowo"}, "roles": ["platform_owner"], "status": "pending",
          "created_at": iso(timedelta(hours=-21, minutes=-59)), "decision_deadline": iso(timedelta(hours=2, minutes=1)),
          "decided_by": None, "decided_at": None, "self_approved": None, "closed_by": None, "closed_at": None,
          "can_approve": False, "can_deny": True, "can_cancel": True},
@@ -63,17 +63,17 @@ def elevation_fixture():
          "decided_by": {"id": "devi", "name": "Devi Lestari"}, "decided_at": iso(timedelta(hours=-20)),
          "self_approved": True, "closed_by": None, "closed_at": None,
          "can_approve": False, "can_deny": False, "can_cancel": False},
-        {"id": "elev-denied", "subject": {"id": "raisal", "name": "Raisal Wardana", "email": EMAIL},
+        {"id": "elev-denied", "subject": {"id": "ratna", "name": "Ratna Wibowo", "email": EMAIL},
          "requester": {"id": "budi", "name": "Budi Santoso"}, "roles": ["platform_security"], "status": "denied",
          "created_at": iso(timedelta(days=-1, hours=-1)), "decision_deadline": iso(timedelta(hours=19)),
          "decided_by": {"id": "devi", "name": "Devi Lestari"}, "decided_at": iso(timedelta(hours=-19)),
          "self_approved": None, "closed_by": None, "closed_at": None,
          "can_approve": False, "can_deny": False, "can_cancel": False},
         {"id": "elev-cancelled", "subject": {"id": "budi", "name": "Budi Santoso", "email": "budi@noovoleum.example"},
-         "requester": {"id": "raisal", "name": "Raisal Wardana"}, "roles": ["platform_auditor"], "status": "cancelled",
+         "requester": {"id": "ratna", "name": "Ratna Wibowo"}, "roles": ["platform_auditor"], "status": "cancelled",
          "created_at": iso(timedelta(days=-1, hours=-2)), "decision_deadline": iso(timedelta(hours=18)),
          "decided_by": None, "decided_at": None, "self_approved": None,
-         "closed_by": {"id": "raisal", "name": "Raisal Wardana"}, "closed_at": iso(timedelta(hours=-18)),
+         "closed_by": {"id": "ratna", "name": "Ratna Wibowo"}, "closed_at": iso(timedelta(hours=-18)),
          "can_approve": False, "can_deny": False, "can_cancel": False},
         {"id": "elev-expired", "subject": {"id": "sari", "name": "Sari Wulandari", "email": "sari@noovoleum.example"},
          "requester": {"id": "devi", "name": "Devi Lestari"}, "roles": ["platform_support"], "status": "expired",
@@ -100,7 +100,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 state = {"elevations": elevation_fixture()}
                 posts = []
 
-                page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "raisal", "name": "Raisal Wardana", "email": EMAIL, "platformAdmin": True}, "orgs": [ORG],
+                page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "ratna", "name": "Ratna Wibowo", "email": EMAIL, "platformAdmin": True}, "orgs": [ORG],
                                                                  "platformOwner": True, "platformRead": True, "elevationRequest": True, "elevationDecide": True,
                                                                  "mfaEnabled": True, "authenticator": True}))
                 page.route("**/v1/meta", lambda r: r.fulfill(json={"issuer": "https://auth.noovoleum.example/api/auth", "sso": False, "ssoProvider": "authentik",
@@ -127,16 +127,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     body = r.request.post_data_json
                     posts.append({"action": action, "id": row["id"], "body": body})
                     if action == "approve":
-                        close(row, "approved", {"id": "raisal", "name": "Raisal Wardana"})
+                        close(row, "approved", {"id": "ratna", "name": "Ratna Wibowo"})
                     elif action == "deny":
-                        close(row, "denied", {"id": "raisal", "name": "Raisal Wardana"})
+                        close(row, "denied", {"id": "ratna", "name": "Ratna Wibowo"})
                     elif action == "cancel":
                         close(row, "cancelled")
                     else:
                         raise AssertionError(f"unexpected elevation action {action}")
                     return r.fulfill(json={"ok": True})
 
-                page.route("**/v1/engine/staff", lambda r: r.fulfill(json={"items": [{"id": "raisal", "name": "Raisal Wardana", "email": EMAIL, "roles": ["platform_owner"], "suspended": False, "eligible": True}]
+                page.route("**/v1/engine/staff", lambda r: r.fulfill(json={"items": [{"id": "ratna", "name": "Ratna Wibowo", "email": EMAIL, "roles": ["platform_owner"], "suspended": False, "eligible": True}]
                     + ([{"id": "sari", "name": "Sari Wulandari", "email": "sari@nusantara.example", "roles": ["platform_support"], "suspended": False, "eligible": True}] if find_row("elev-soon")["status"] == "approved" else []),
                     "more": False, "owners": 1, "usable_owners": 1, "domains": ["noovoleum.example", "nusantara.example"]}))
                 page.route("**/v1/engine/elevation-requests/**", decide)

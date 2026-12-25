@@ -30,7 +30,7 @@ screenshots = os.environ.get("AUTH_SCREENSHOTS")
 if screenshots:
     Path(screenshots).mkdir(parents=True, exist_ok=True)
 
-EMAIL = "raisal@noovoleum.example"
+EMAIL = "ratna@noovoleum.example"
 CODE = "481207"
 ORG = {"id": "noovoleum", "slug": "noovoleum", "name": "Noovoleum", "role": "platform_owner", "permissions": []}
 ROLE_DESCRIPTIONS = [
@@ -48,7 +48,7 @@ def problem(code, status):
 
 def staff_fixture():
     return [
-        {"id": "raisal", "name": "Raisal Wardana", "email": EMAIL, "roles": ["platform_owner"], "suspended": False, "eligible": True},
+        {"id": "ratna", "name": "Ratna Wibowo", "email": EMAIL, "roles": ["platform_owner"], "suspended": False, "eligible": True},
         {"id": "devi", "name": "Devi Lestari", "email": "devi@noovoleum.example", "roles": ["platform_owner"], "suspended": False, "eligible": True},
         {"id": "budi", "name": "Budi Santoso", "email": "budi@noovoleum.example", "roles": ["platform_admin", "platform_developer"], "suspended": False, "eligible": True},
     ]
@@ -74,7 +74,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.clock.install()  # time flows; lets a test make the staff read stale and refetch it on reconnect
 
                 def me(r):
-                    return r.fulfill(json={"user": {"id": "raisal", "name": "Raisal Wardana", "email": EMAIL, "platformAdmin": True}, "orgs": [ORG],
+                    return r.fulfill(json={"user": {"id": "ratna", "name": "Ratna Wibowo", "email": EMAIL, "platformAdmin": True}, "orgs": [ORG],
                                            "platformOwner": True, "platformRead": True, "userRead": True, "staffManage": state["manage"],
                                            "elevationRequest": True, "elevationDecide": True,
                                            "mfaEnabled": True, "authenticator": True})
@@ -116,7 +116,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         row = {"id": uid, "name": "Sari Wulandari", "email": "sari@nusantara.example", "roles": [], "suspended": False, "eligible": True}
                         state["staff"].append(row)
                     row["roles"] = body["roles"] + [x for x in row["roles"] if x == "platform_developer"]
-                    if uid == "raisal" and "platform_owner" not in row["roles"]:
+                    if uid == "ratna" and "platform_owner" not in row["roles"]:
                         state["manage"] = False  # the server stops granting staff management with the owner role
                     return r.fulfill(json={"ok": True})
 
@@ -156,7 +156,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_text("2 of at most 3", exact=True)).to_be_visible()
                 expect(page.get_by_text("noovoleum.example, nusantara.example, cendana.example", exact=True)).to_be_visible()
                 expect(row("Budi Santoso").get_by_text("Developer", exact=True)).to_be_visible()
-                own = row("Raisal Wardana").get_by_role("button", name="Remove my roles")
+                own = row("Ratna Wibowo").get_by_role("button", name="Remove my roles")
                 expect(page.get_by_text("You can remove your own roles, not add one. Ask another instance owner to add one.")).to_be_visible()
                 assert own.get_attribute("aria-describedby"), "the control names its explanation"
                 if not phone:
@@ -165,9 +165,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_role("region")).to_have_count(0)
                 shot("staff-list")
                 own.click()
-                expect(row("Raisal Wardana").get_by_role("checkbox", name="Instance owner")).to_be_enabled()
-                expect(row("Raisal Wardana").get_by_role("checkbox", name="Security manager")).to_be_disabled()
-                row("Raisal Wardana").get_by_role("button", name="Cancel").click()
+                expect(row("Ratna Wibowo").get_by_role("checkbox", name="Instance owner")).to_be_enabled()
+                expect(row("Ratna Wibowo").get_by_role("checkbox", name="Security manager")).to_be_disabled()
+                row("Ratna Wibowo").get_by_role("button", name="Cancel").click()
 
                 # 2. A refusal about the change itself returns to the form with the draft, and asks for no code.
                 row("Devi Lestari").get_by_role("button", name="Change roles").click()
@@ -337,9 +337,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 state["more"] = False
 
                 # 4c. Removing one's own Owner role drops staff management: the page follows without a reload.
-                row("Raisal Wardana").get_by_role("button", name="Remove my roles").click()
-                row("Raisal Wardana").get_by_role("checkbox", name="Instance owner").click()
-                row("Raisal Wardana").get_by_role("button", name="Save roles").click()
+                row("Ratna Wibowo").get_by_role("button", name="Remove my roles").click()
+                row("Ratna Wibowo").get_by_role("checkbox", name="Instance owner").click()
+                row("Ratna Wibowo").get_by_role("button", name="Save roles").click()
                 page.get_by_role("dialog").get_by_label("Authenticator code", exact=True).press_sequentially(CODE)
                 expect(page.get_by_text("You can view this list. Only an instance owner can change it.")).to_be_visible()
                 expect(page.get_by_role("button", name="Change roles")).to_have_count(0)
@@ -372,7 +372,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 # 6. With two owners, a third is added directly: Save asks for a confirmation, never for an approval.
                 if not phone:
-                    state["staff"] = [{"id": "raisal", "name": "Raisal Wardana", "email": EMAIL, "roles": ["platform_owner"], "suspended": False},
+                    state["staff"] = [{"id": "ratna", "name": "Ratna Wibowo", "email": EMAIL, "roles": ["platform_owner"], "suspended": False},
                                       {"id": "devi", "name": "Devi Lestari", "email": "devi@noovoleum.example", "roles": ["platform_owner"], "suspended": False},
                                       {"id": "budi", "name": "Budi Santoso", "email": "budi@noovoleum.example", "roles": ["platform_admin"], "suspended": False}]
                     state["manage"] = True
