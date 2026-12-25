@@ -16,22 +16,16 @@ export const appsOf = async (c: Reader, permissions: readonly string[]) =>
   (await c.query<GatewayApp>(`select app,${NAME} from acl_app where app=any($1) order by name,app`, [[...new Set(permissions.map(appOf))]])).rows
 
 const words = (id: string) => { const s = id.replace(/[._-]+/g, " "); return s.charAt(0).toUpperCase() + s.slice(1) }
-/** Rule 5: these actions only read; the page starts with them. */
+/** Rule 5: these actions only read; they are the page's "View". */
 const VIEW = new Set(["view", "read", "list", "open"])
 /** The permissions in the shape the approval page shows, one entry per app. */
 export async function appGrants(c: Reader, permissions: readonly string[]): Promise<Grant[]> {
-  const { rows } = await c.query<GatewayApp & { about: Record<string, { description?: string }> }>(
-    `select app,${NAME},coalesce(manifest->'permissions','{}'::jsonb)||coalesce(custom_permissions,'{}'::jsonb) about from acl_app where app=any($1) order by name,app`,
-    [[...new Set(permissions.map(appOf))]])
-  return rows.map(({ app, name, about }) => {
+  return (await appsOf(c, permissions)).map(({ app, name }) => {
     const mine = Object.groupBy(permissions.filter((p) => appOf(p) === app).sort(), (p) => p.slice(app.length + 1, p.lastIndexOf(":")))
-    return { app, name, resources: Object.entries(mine).map(([resource, held]) => {
-      const detail = about[resource]?.description
-      return { name: words(resource), ...(detail && { detail }), actions: held!.map((permission) => {
-        const action = permission.slice(permission.lastIndexOf(":") + 1)
-        return { permission, label: words(action), view: VIEW.has(action) }
-      }).sort((a, b) => Number(b.view) - Number(a.view)) }
-    }) }
+    return { app, name, resources: Object.entries(mine).map(([resource, held]) => ({ name: words(resource), actions: held!.map((permission) => {
+      const action = permission.slice(permission.lastIndexOf(":") + 1)
+      return { permission, label: words(action), view: VIEW.has(action) }
+    }) })) }
   })
 }
 

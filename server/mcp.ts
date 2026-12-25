@@ -23,13 +23,13 @@ const noStore = { "cache-control": "no-store" }
 
 // ---- what a connection may be given -------------------------------------------------------------------------------------
 /** The permissions an admin client can be granted: the ones its tools use, in the words of the consent page. */
-const ADMIN_GRANTS: { name: string; detail?: string; actions: Record<string, string> }[] = [
-  { name: "Apps", detail: "The apps registered in Noovoleum Auth", actions: { "auth:app:read": "See", "auth:app:manage": "Register" } },
-  { name: "Members and app roles", detail: "In the Noovoleum organization only", actions: { "auth:org:read": "See", "auth:org:manage": "Change" } },
-  { name: "Apps and features", detail: "Which app permissions the Noovoleum organization can give out", actions: { "auth:org.ceiling:manage": "Change" } },
+const ADMIN_GRANTS: { name: string; actions: Record<string, string> }[] = [
+  { name: "Apps", actions: { "auth:app:read": "See", "auth:app:manage": "Register" } },
+  { name: "Members and app roles", actions: { "auth:org:read": "See", "auth:org:manage": "Change" } },
+  { name: "Apps and features", actions: { "auth:org.ceiling:manage": "Change" } },
 ]
-export type Grant = { app: string; name: string; resources: { name: string; detail?: string; actions: { permission: string; label: string; view: boolean }[] }[] }
-/** `held` in that shape. `view` marks what only reads, for the page's "View only". */
+export type Grant = { app: string; name: string; resources: { name: string; actions: { permission: string; label: string; view: boolean }[] }[] }
+/** `held` in that shape. `view` marks what only reads, for the page's "View". */
 export const adminGrants = (held: readonly string[]): Grant[] => {
   const resources = ADMIN_GRANTS.map(({ actions, ...r }) => ({ ...r, actions: Object.entries(actions).filter(([p]) => held.includes(p)).map(([permission, label]) => ({ permission, label, view: permission.endsWith(":read") })) }))
     .filter((r) => r.actions.length)

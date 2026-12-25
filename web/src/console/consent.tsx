@@ -11,11 +11,12 @@ import { Alert, AlertDescription } from "@/components/ui/alert"
 import { FieldDescription } from "@/components/ui/field"
 import { DialogFooter } from "@/components/ui/dialog"
 import { Logo } from "./logo"
+import { cn } from "@/lib/utils"
 import { meAtom } from "./data"
 import { ApiError, json } from "./directory-data"
 import { MeContext } from "./shell"
 import { ConfirmIdentity, type Proof } from "./pages/access"
-import { GrantPicker, viewOnly, type Grant } from "./components/grant-picker"
+import { GrantPicker, type Grant } from "./components/grant-picker"
 
 type Context = {
   client: string
@@ -49,7 +50,7 @@ const TITLE = "text-xl leading-none font-semibold outline-none"
 
 /** Step two for an MCP client. The proof is sent with the signed request, then `onConfirmed` allows it. `onStale`: the
  *  account or the request changed since the page was read, so no proof can succeed here. */
-function ConfirmConnection({ client, kind, binding, permissions, busy, onBack, onStale, onConfirmed }: { client: string; kind: Context["kind"]; binding: string; permissions: string[]; busy: boolean; onBack: () => void; onStale: () => void; onConfirmed: () => void }) {
+function ConfirmConnection({ kind, binding, permissions, busy, onBack, onStale, onConfirmed }: { kind: Context["kind"]; binding: string; permissions: string[]; busy: boolean; onBack: () => void; onStale: () => void; onConfirmed: () => void }) {
   const me = useAtomValue(meAtom), refreshMe = useAtomRefresh(meAtom)
   const [sending, setSending] = useState(false), [error, setError] = useState(""), [attempt, setAttempt] = useState(0)
   const stale = () => { refreshMe(); onStale() }
@@ -65,7 +66,6 @@ function ConfirmConnection({ client, kind, binding, permissions, busy, onBack, o
     } finally { setSending(false) }
   }
   return <CardContent className="flex flex-col gap-5">
-    <p className="text-center text-sm text-balance text-muted-foreground">{client} won’t ask again each time, so confirm this once.</p>
     {AsyncResult.isSuccess(me) ? <MeContext.Provider value={me.value}>
       <ConfirmIdentity busy={sending || busy} error={error} setError={setError} attempt={attempt} onProof={(p) => void send(p)} onCancel={onBack} onSignedOut={stale} cancel="Back"
         purpose={kind === "app" ? { connect: signedQuery() } : "confirm"} />
@@ -97,7 +97,7 @@ export function Consent() {
     fetch(`/v1/consent-context?${signedQuery()}`, { signal, headers: { accept: "application/json" } }).then(async (r) => {
       if (r.status === 401) return location.replace(`/sign-in?${signedQuery()}`)
       const next = r.ok ? await r.json() as Context : "expired"
-      if (next !== "expired") setGranted(viewOnly(next.grants ?? []))
+      setGranted(new Set())
       setCtx(next)
     }).catch(() => { if (!signal?.aborted) setCtx("expired") })
   }, [])
@@ -141,9 +141,28 @@ export function Consent() {
     setError("Could not sign out. Try again.")
   }
 
+  const facts = ctx === "expired" ? undefined : ctx, deciding = busy === "allow" || busy === "deny"
+  const account = facts && <div className="flex items-center gap-3 rounded-lg border p-3">
+    <Avatar className="size-8"><AvatarFallback className="text-xs font-semibold">{initials(facts.user.name || facts.user.email)}</AvatarFallback></Avatar>
+    <div className="min-w-0">
+      <p className="text-sm font-semibold">{facts.user.name}</p>
+      <p className="text-xs break-words text-muted-foreground">{breakable(facts.user.email)}</p>
+    </div>
+    {!deciding && <button type="button" onClick={notYou} disabled={!!busy}
+      className="ml-auto inline-flex min-h-11 items-center px-1 text-sm whitespace-nowrap underline disabled:opacity-50">Not you?</button>}
+  </div>
+  const decision = <>
+    {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
+    <div className="flex gap-3">
+      <Button variant="outline" className="flex-1 max-sm:h-11" disabled={!!busy} onClick={() => decide(false)}>Deny</Button>
+      <Button className="flex-1 max-sm:h-11 aria-busy:cursor-progress aria-busy:opacity-85" aria-busy={busy === "allow"}
+        disabled={busy === "deny" || busy === "sign-out" || (!!facts?.grants && !granted.size)} onClick={() => facts?.grants ? setConfirming(true) : void decide(true)}>{busy === "allow" ? "Returning…" : "Allow"}</Button>
+    </div>
+  </>
+
   return (
     <div className="flex min-h-svh flex-col items-center justify-center gap-6 bg-background p-6 md:p-10">
-      <div className="flex w-full max-w-[440px] flex-col gap-6">
+      <div className={cn("flex w-full max-w-[440px] flex-col gap-6", facts?.grants && !confirming && "md:max-w-4xl")}>
         <a href="/" className="flex items-center gap-2 self-center font-heading font-semibold">
           <Logo /> noovoleum
         </a>
@@ -164,30 +183,34 @@ export function Consent() {
             <CardHeader className="text-center"><CardDescription aria-busy="true">Loading…</CardDescription></CardHeader>
           ) : confirming ? <>
             <CardHeader className="text-center"><h1 ref={title} tabIndex={-1} className={TITLE}>Allow {ctx.client}</h1></CardHeader>
-            <ConfirmConnection client={ctx.client} kind={ctx.kind} binding={ctx.binding} permissions={[...granted]} busy={!!busy} onBack={() => setConfirming(false)} onStale={startOver} onConfirmed={() => void decide(true)} />
+            <ConfirmConnection kind={ctx.kind} binding={ctx.binding} permissions={[...granted]} busy={!!busy} onBack={() => setConfirming(false)} onStale={startOver} onConfirmed={() => void decide(true)} />
             {error && <CardContent><Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert></CardContent>}
-          </> : <>
+          </> : ctx.grants ? (
+            // Read in this order on a phone; on a wide screen the list gets the right side, and the buttons stay with who is asking.
+            <CardContent className="grid gap-5 md:grid-cols-[17rem_minmax(0,1fr)] md:grid-rows-[auto_1fr] md:gap-x-8 md:p-6">
+              <div className="flex min-w-0 flex-col gap-4">
+                <div>
+                  <h1 ref={title} tabIndex={-1} className="text-xl leading-tight font-semibold text-balance outline-none">{ctx.kind === "admin" ? `Allow ${ctx.client} to manage Noovoleum Auth?` : `Allow ${ctx.client} to use your apps?`}</h1>
+                  <CardDescription className="mt-1.5">Acts as you.</CardDescription>
+                </div>
+                {account}
+                <p className="text-[13px] text-muted-foreground">Returns to <span className="font-semibold break-words text-foreground">{breakable(ctx.redirectHost)}</span></p>
+              </div>
+              <div className="flex min-w-0 flex-col gap-3 md:row-span-2">
+                <GrantPicker grants={ctx.grants} selected={granted} onChange={setGranted} />
+                <p className="text-[13px] text-pretty text-muted-foreground">{ctx.kind === "admin" ? "It can’t delete apps or remove people." : "Destructive changes are blocked."}<br />
+                  Stays connected until you sign out here or disconnect it in Account security.</p>
+              </div>
+              <div className="flex flex-col gap-3">{decision}</div>
+            </CardContent>
+          ) : <>
             <CardHeader className="text-center text-balance">
-              <h1 ref={title} tabIndex={-1} className={TITLE}>{ctx.kind === "admin" ? `Allow ${ctx.client} to manage Noovoleum Auth?` : ctx.kind ? `Allow ${ctx.client} to use your apps?` : `Allow ${ctx.client}?`}</h1>
-              <CardDescription>{ctx.kind ? "It will act as you, with only the access you choose." : "It is asking to use your Noovoleum account."}</CardDescription>
+              <h1 ref={title} tabIndex={-1} className={TITLE}>Allow {ctx.client}?</h1>
+              <CardDescription>It is asking to use your Noovoleum account.</CardDescription>
             </CardHeader>
             <CardContent className="flex flex-col gap-5">
-              <div className="flex items-center gap-3 rounded-lg border p-3">
-                <Avatar className="size-8"><AvatarFallback className="text-xs font-semibold">{initials(ctx.user.name || ctx.user.email)}</AvatarFallback></Avatar>
-                <div className="min-w-0">
-                  <p className="text-sm font-semibold">{ctx.user.name}</p>
-                  <p className="text-xs break-words text-muted-foreground">{breakable(ctx.user.email)}</p>
-                </div>
-                {busy !== "allow" && busy !== "deny" && <button type="button" onClick={notYou} disabled={!!busy}
-                  className="ml-auto inline-flex min-h-11 items-center px-1 text-sm whitespace-nowrap underline disabled:opacity-50">Not you?</button>}
-              </div>
-              {busy !== "allow" && busy !== "deny" && <>
-                {ctx.grants && <div>
-                  <h3 className="mb-2 text-xs font-medium text-muted-foreground">Access</h3>
-                  <GrantPicker grants={ctx.grants} selected={granted} onChange={setGranted} />
-                  {ctx.kind === "app" && <p className="mt-2 text-xs text-pretty text-muted-foreground">
-                    {ctx.grants.length > 1 && `Text in one app could mislead ${ctx.client} in another, so leave out what it doesn’t need. `}Access you get later isn’t included.</p>}
-                </div>}
+              {account}
+              {!deciding && <>
                 <div>
                   <h3 className="mb-1 text-xs font-medium text-muted-foreground">It will be able to</h3>
                   <ul className="flex flex-col">
@@ -202,28 +225,18 @@ export function Consent() {
                     })}
                   </ul>
                 </div>
-                {ctx.kind && <div>
-                  <h3 className="mb-1 text-xs font-medium text-muted-foreground">It can’t</h3>
-                  <p className="text-sm text-pretty text-muted-foreground">{ctx.kind === "admin" ? "Delete apps or remove people, or change owners, instance admins, sign-in security or signing keys."
-                    : "Do anything an app marks as destructive, or manage Noovoleum Auth."}</p>
-                </div>}
                 <dl className="grid grid-cols-[auto_1fr] items-baseline gap-x-3 gap-y-1.5 rounded-lg bg-muted p-3 text-[13px]">
                   <dt className="text-muted-foreground">Returns to</dt><dd className="font-semibold break-words">{breakable(ctx.redirectHost)}</dd>
                   <dt className="text-muted-foreground">Registered by</dt><dd>Noovoleum administrators</dd>
                 </dl>
               </>}
-              {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
-              <div className="flex gap-3">
-                <Button variant="outline" className="flex-1 max-sm:h-11" disabled={!!busy} onClick={() => decide(false)}>Deny</Button>
-                <Button className="flex-1 max-sm:h-11 aria-busy:cursor-progress aria-busy:opacity-85" aria-busy={busy === "allow"}
-                  disabled={busy === "deny" || busy === "sign-out" || (!!ctx.grants && !granted.size)} onClick={() => ctx.grants ? setConfirming(true) : void decide(true)}>{busy === "allow" ? "Returning…" : "Allow"}</Button>
-              </div>
+              {decision}
             </CardContent>
           </>}
         </Card>
-        <FieldDescription className="px-6 text-center">
+        {!facts?.grants && <FieldDescription className="px-6 text-center">
           Developers: <a href="/docs">API and integration guide</a>
-        </FieldDescription>
+        </FieldDescription>}
       </div>
     </div>
   )

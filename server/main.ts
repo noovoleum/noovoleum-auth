@@ -553,7 +553,6 @@ const SCOPE_WORDS: Record<string, { title: string; detail: string } | null> = {
   email: { title: "See your email address", detail: "email" },
   offline_access: { title: "Stay signed in while this browser session lasts", detail: "Sign out here to stop it" },
 }
-const MCP_WORDS = [{ scope: "offline_access", title: "Stay connected while you’re signed in here", detail: "Sign out of this browser to stop it" }]
 /** Supported UserInfo claims -> the scope row that already words them (sub/sid/auth_time are the "who" row itself). */
 const CLAIM_ROWS: Record<string, string> = { email: "email", email_verified: "email", name: "profile", picture: "profile" }
 const consentContext = (req: HttpServerRequest.HttpServerRequest) => db(async () => {
@@ -581,7 +580,7 @@ const consentContext = (req: HttpServerRequest.HttpServerRequest) => db(async ()
     ?? (URL.canParse(eligible[0]!) ? new URL(eligible[0]!).host : eligible[0])
   // The MCP endpoint: the page offers what the person may grant to this kind of client, and asks for one confirmation after Allow.
   if (eligible[0] === MCP_RESOURCE) return HttpServerResponse.jsonUnsafe({ client: client.name || offer.get("client_id"), redirectHost: new URL(redirect).host,
-    user: { name: s.user.name, email: s.user.email }, binding: s.user.id, permissions: MCP_WORDS,
+    user: { name: s.user.name, email: s.user.email }, binding: s.user.id, permissions: [],
     ...await readSnapshot(async (c) => { const kind = await mcpKind(offer.get("client_id"), c); return { kind, grants: await grantsFor(kind, await mcpHeld(s.user.id, kind, c), c) } }) }, { headers: { "cache-control": "no-store" } })
   // r1 M4: signed claims.userinfo names (bounded by claims_supported, as the provider does) disclose the same rows.
   let claimed: string[] = []

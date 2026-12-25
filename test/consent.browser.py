@@ -34,32 +34,30 @@ FACTS = {
         {"scope": "resource", "title": "Act as you in ucollect AppAdmin", "detail": "Only what your organisation roles already allow there"},
     ],
 }
-def resource(name, detail, *actions):
-    return {"name": name, **({"detail": detail} if detail else {}),
-            "actions": [{"permission": p, "label": label, "view": p.split(":")[-1] in ("read", "view")} for p, label in actions]}
+def resource(name, *actions):
+    return {"name": name, "actions": [{"permission": p, "label": label, "view": p.split(":")[-1] in ("read", "view")} for p, label in actions]}
 
 
-STAY = [{"scope": "offline_access", "title": "Stay connected while you’re signed in here", "detail": "Sign out of this browser to stop it"}]
 MCP_FACTS = {
-    "client": "Hermes", "redirectHost": "127.0.0.1:43110", "user": FACTS["user"], "binding": "user-sari", "kind": "admin", "permissions": STAY,
+    "client": "Hermes", "redirectHost": "127.0.0.1:43110", "user": FACTS["user"], "binding": "user-sari", "kind": "admin", "permissions": [],
     "grants": [{"app": "auth", "name": "Noovoleum Auth", "resources": [
-        resource("Apps", "The apps registered in Noovoleum Auth", ("auth:app:read", "See"), ("auth:app:manage", "Register")),
-        resource("Members and app roles", "In the Noovoleum organization only", ("auth:org:read", "See"), ("auth:org:manage", "Change")),
-        resource("Apps and features", "Which app permissions the Noovoleum organization can give out", ("auth:org.ceiling:manage", "Change")),
+        resource("Apps", ("auth:app:read", "See"), ("auth:app:manage", "Register")),
+        resource("Members and app roles", ("auth:org:read", "See"), ("auth:org:manage", "Change")),
+        resource("Apps and features", ("auth:org.ceiling:manage", "Change")),
     ]}],
 }
 MCP_ME = {"user": {"id": "user-sari", **FACTS["user"], "platformAdmin": True}, "orgs": [], "mfaEnabled": True, "authenticator": True, "passkey": False}
-# What an app connection will look like: the server offers this kind once apps can be connected.
+# An MCP client for the person's apps.
 APP_FACTS = {
     **MCP_FACTS, "kind": "app",
     "grants": [
         {"app": "warden-erp", "name": "Warden", "resources": [
-            resource("Tickets", None, ("warden-erp:tickets:view", "View"), ("warden-erp:tickets:create", "Create"), ("warden-erp:tickets:assign", "Assign")),
-            resource("Boxes", None, ("warden-erp:box:view", "View")),
-            resource("Alerts", None, ("warden-erp:alerts:view", "View"), ("warden-erp:alerts:manage", "Manage")),
-            resource("Inventory", None, ("warden-erp:inventory:view", "View"), ("warden-erp:inventory:transfer", "Transfer")),
+            resource("Tickets", ("warden-erp:tickets:view", "View"), ("warden-erp:tickets:create", "Create"), ("warden-erp:tickets:assign", "Assign")),
+            resource("Boxes", ("warden-erp:box:view", "View")),
+            resource("Alerts", ("warden-erp:alerts:view", "View"), ("warden-erp:alerts:manage", "Manage")),
+            resource("Inventory", ("warden-erp:inventory:view", "View"), ("warden-erp:inventory:transfer", "Transfer")),
         ]},
-        {"app": "example", "name": "Example app", "resources": [resource("Reports", None, ("example:reports:view", "View"), ("example:reports:export", "Export"))]},
+        {"app": "example", "name": "Example app", "resources": [resource("Reports", ("example:reports:view", "View"), ("example:reports:export", "Export"))]},
     ],
 }
 shots = os.environ.get("AUTH_SCREENSHOTS")
@@ -285,24 +283,37 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                                                                         route.fulfill(json={"redirect": True, "url": "https://rp.test/cb?code=mcp"})))
                 page.goto(url)
                 expect(page.get_by_role("heading", level=1, name="Allow Hermes to manage Noovoleum Auth?")).to_be_focused()
-                expect(page.get_by_text("Delete apps or remove people, or change owners, instance admins, sign-in security or signing keys.", exact=True)).to_be_visible()
+                expect(page.get_by_text("127.0.0.1:43110")).to_be_visible()
+                expect(page.get_by_role("link", name="API and integration guide")).to_have_count(0)
                 # an app's name is never broken inside a word, also on a phone
                 assert page.get_by_text("Noovoleum Auth", exact=True).evaluate("e => { const r = document.createRange(); r.setStart(e.firstChild, 0); r.setEnd(e.firstChild, 9); return r.getClientRects().length }") == 1
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 if shots:
                     page.screenshot(path=f"{shots}/mcp-1-allow-{tag}.png", full_page=True)
-                # it starts with what only reads; a level sets every box, a box makes the level Custom, nothing at all cannot be allowed
-                level = page.get_by_label("Access to Noovoleum Auth")
-                box = lambda group, name: page.get_by_role("group", name=group).get_by_role("checkbox", name=name)
-                expect(level).to_have_value("view")
-                expect(box("Apps", "Register")).not_to_be_checked()
-                level.select_option("none")
-                expect(page.get_by_role("button", name="Allow", exact=True)).to_be_disabled()
-                level.select_option("all")
-                expect(page.get_by_text("5 of 5 permissions")).to_be_visible()
-                box("Members and app roles", "Change").click()
-                box("Apps and features", "Change").click()
-                expect(level).to_have_value("custom")
+                # it starts with nothing, which cannot be allowed; a level sets every box, a box makes the level Custom
+                access = page.get_by_role("group", name="Access to Noovoleum Auth")
+                level = lambda name: access.get_by_role("radio", name=name, exact=True)
+                box = lambda name: page.get_by_role("checkbox", name=name, exact=True)
+                allow = page.get_by_role("button", name="Allow", exact=True)
+                expect(level("No access")).to_be_checked()
+                expect(level("Custom")).to_have_count(0)
+                expect(allow).to_be_disabled()
+                for name in ("No access", "View", "Full"):
+                    size = access.locator("label", has_text=name).bounding_box()
+                    assert width > 768 or min(size["width"], size["height"]) >= 44, (name, size)
+                level("No access").focus()
+                page.keyboard.press("ArrowRight")  # the keyboard moves through the levels
+                expect(level("View")).to_be_checked()
+                expect(allow).to_be_enabled()
+                page.get_by_role("button", name="Exact permissions in Noovoleum Auth").click()
+                expect(box("Apps: See")).to_be_checked()
+                expect(box("Apps: Register")).not_to_be_checked()
+                level("Full").click()
+                for name in ("Apps: See", "Apps: Register", "Members and app roles: See", "Members and app roles: Change", "Apps and features: Change"):
+                    expect(box(name)).to_be_checked()
+                box("Members and app roles: Change").click()
+                box("Apps and features: Change").click()
+                expect(level("Custom")).to_be_checked()
                 given = ["auth:app:read", "auth:app:manage", "auth:org:read"]
                 page.get_by_role("button", name="Allow", exact=True).click()
                 expect(page.get_by_role("heading", name="Confirm it’s you")).to_be_visible()
@@ -328,6 +339,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.unroute("**/v1/me")
                 page.route("**/v1/me", lambda route: route.fulfill(status=500, json={}))
                 page.goto(url)
+                level("View").click()
                 page.get_by_role("button", name="Allow", exact=True).click()
                 expect(page.get_by_role("alert").filter(has_text="Could not load your account.")).to_be_visible()
                 if shots:
@@ -355,6 +367,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.route("**/v1/me", lambda route: route.fulfill(json={**MCP_ME, "passkey": True}))
                 page.route("**/v1/step-up/passkey", lambda route: route.fulfill(status=401, json={"code": "unauthorized"}))
                 page.goto(url)
+                level("View").click()
                 page.get_by_role("button", name="Allow", exact=True).click()
                 expect(page.get_by_role("button", name="Use passkey", exact=True)).to_be_visible()
                 page.unroute("**/v1/consent-context?*")
@@ -367,15 +380,18 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.route("**/v1/consent-context?*", lambda route: route.fulfill(json=APP_FACTS))
                 page.goto(url)
                 expect(page.get_by_role("heading", level=1, name="Allow Hermes to use your apps?")).to_be_focused()
-                expect(page.get_by_text("4 of 8 permissions")).to_be_visible()
+                expect(allow).to_be_disabled()
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 if shots:
                     page.screenshot(path=f"{shots}/mcp-3-apps-{tag}.png", full_page=True)
-                page.get_by_label("Access to Example app").select_option("none")
-                page.get_by_role("button", name="Permissions in Warden").click()
-                page.get_by_role("group", name="Tickets").get_by_role("checkbox", name="Create").click()
-                expect(page.get_by_label("Access to Warden")).to_have_value("custom")
-                page.get_by_text("Tickets", exact=True).click()  # rest the pointer
+                warden, example = (page.get_by_role("group", name=f"Access to {x}") for x in ("Warden", "Example app"))
+                example.get_by_role("radio", name="View").click()
+                warden.get_by_role("radio", name="View").click()
+                page.get_by_role("button", name="Exact permissions in Warden").click()
+                box("Tickets: Create").click()
+                expect(warden.get_by_role("radio", name="Custom")).to_be_checked()
+                expect(example.get_by_role("radio", name="View")).to_be_checked()
+                page.mouse.move(0, 0)
                 page.wait_for_timeout(300)
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 if shots:
