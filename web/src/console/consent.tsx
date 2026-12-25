@@ -200,7 +200,7 @@ export function Consent() {
             {error && <CardContent><Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert></CardContent>}
           </> : ctx.grants ? (
             // Read in this order on a phone; on a wide screen the list gets the right side, and the buttons stay with who is asking.
-            <div className="md:grid md:grid-cols-[18rem_minmax(0,1fr)] md:grid-rows-[1fr_auto]">
+            <div className="md:grid md:grid-cols-[18rem_minmax(0,1fr)] md:grid-rows-[auto_1fr]">
               <div className="flex min-w-0 flex-col gap-4 p-4 md:p-6">
                 <div>
                   <h1 ref={title} tabIndex={-1} className="text-xl leading-tight font-semibold text-balance outline-none">{ctx.kind === "admin" ? `Allow ${ctx.client} to manage Noovoleum Auth?` : `Allow ${ctx.client} to use your apps?`}</h1>

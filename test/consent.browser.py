@@ -496,6 +496,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     expect(x).to_have_attribute("aria-disabled", "true")
                 expect(page.get_by_role("paragraph").filter(has_text=asked)).to_have_count(1 if width <= 768 else 0)  # the key, where there is no hover
                 expect(page.get_by_role("list", name="Exact permissions in Example app")).to_have_count(0)  # only the app that was asked for is open
+                if width > 768:  # Allow stays below who is asking, however long the list gets
+                    returns = page.get_by_text("Returns to").bounding_box()
+                    assert allow.bounding_box()["y"] - returns["y"] - returns["height"] < 60
                 # The columns are the same in every row, and no name is cut or lies over another.
                 left = "l => [...new Set(l.map((x) => Math.round(x.getBoundingClientRect().left)))].length"
                 assert exact.get_by_role("checkbox").evaluate_all(left) == (3 if width > 768 else 2)
