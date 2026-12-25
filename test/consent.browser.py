@@ -497,7 +497,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 for x in (missing, both):
                     expect(x).not_to_be_checked()
                     expect(x).to_have_attribute("aria-disabled", "true")
-                expect(page.get_by_text(asked)).to_be_hidden()  # no key and no tooltip: the words are the hint alone
+                # No key and no open hint: the words are the hint alone. (A closed hint stays in the page, hidden.)
+                assert page.get_by_text(asked).locator("visible=true").count() == 0
                 expect(page.get_by_role("list", name="Exact permissions in Example app")).to_have_count(0)  # only the app that was asked for is open
                 if width > 768:  # Allow stays below who is asking, however long the list gets
                     returns = page.get_by_text("Returns to").bounding_box()
