@@ -10,6 +10,10 @@ import { AccessIcon } from "../pages/access"
 type Action = { permission: string; label: string; view: boolean }
 export type Grant = { app: string; name: string; icon?: string; resources: { name: string; actions: Action[] }[] }
 
+/** An app chooses its own display name, so its ID is shown too, unless the name is simply that ID. Any other character counts as a
+ *  difference. Auth's own name is not chosen by an app. */
+export const idUnlessSame = (app: string, name: string) => app === "auth" || name.toLowerCase().replace(/[ ._-]/g, "") === app.replace(/[_-]/g, "") ? null : app
+
 type Level = "none" | "view" | "all" | "custom"
 /** The colour only repeats what the word says. */
 const LEVELS: { level: Level; label: string; on: string }[] = [
@@ -42,7 +46,7 @@ function AppGrant({ grant, selected, onChange }: { grant: Grant; selected: Reado
     <Collapsible open={open} onOpenChange={setOpen}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2 p-3">
         <AccessIcon app={{ id: grant.app, icon: grant.icon ?? null }} className="size-6" />
-        <p className="min-w-0 flex-1 text-sm font-medium [overflow-wrap:anywhere]">{grant.name}</p>
+        <p className="min-w-0 flex-1 text-sm font-medium [overflow-wrap:anywhere]">{grant.name}{idUnlessSame(grant.app, grant.name) && <>{" "}<span className="ml-1 font-mono text-xs font-normal text-muted-foreground">{grant.app}</span></>}</p>
         <fieldset className="order-last grid w-full grid-cols-[1.25fr_1fr_1fr_1fr] rounded-lg border bg-muted/50 p-0.5 @lg:order-none @lg:w-72">
           <legend className="sr-only">Access to {grant.name}</legend>
           {LEVELS.map(({ level: l, label, on }) => (

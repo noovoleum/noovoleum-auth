@@ -420,6 +420,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.goto(url)
                 expect(page.get_by_role("heading", level=1, name="Allow Hermes to use your apps?")).to_be_focused()
                 expect(allow).to_be_disabled()
+                # An app's ID stands beside its name only when the name says something else.
+                expect(page.get_by_text("field", exact=True)).to_be_visible()
+                expect(page.get_by_text("warden", exact=True)).to_have_count(0)
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 page.wait_for_function("document.querySelector('img[src$=\"/field/icon\"]')?.naturalWidth === 32")  # its own picture
                 if shots:

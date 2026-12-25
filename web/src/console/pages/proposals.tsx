@@ -7,6 +7,7 @@ import { ChevronLeft, ShieldCheck } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 import { EmptyState } from "@/components/ui/empty-state"
+import { idUnlessSame } from "../components/grant-picker"
 import { QueryState } from "../components/query-state"
 import { json } from "../directory-data"
 import { proposalsQuery, waiting, type Proposal, type ProposalStatus as Status } from "../proposals-data"
@@ -63,6 +64,7 @@ function Detail({ proposal: p }: { proposal: Proposal }) {
   const me = useMe(), cache = useQueryClient()
   const [confirming, setConfirming] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState(""), [attempt, setAttempt] = useState(0)
   const open = p.status === "open" && Date.parse(p.expires_at) > Date.now(), state = stateOf(p)
+  const names = [idUnlessSame(p.app, p.app_name), p.title !== p.tool && plain(p.tool)].filter(Boolean).join(" · ")
   const note = p.status === "open" ? undefined : ENDED[p.status].note?.(p.app_name)
   const decide = async (body: { decision: "deny" } | ({ decision: "approve" } & Proof)) => {
     if (busy) return
@@ -78,7 +80,7 @@ function Detail({ proposal: p }: { proposal: Proposal }) {
       <div className="flex items-start justify-between gap-3"><h2 id="proposal" className="min-w-0 text-lg leading-tight font-semibold [overflow-wrap:anywhere]">{plain(p.title)}</h2>
         <span role="status" className={cn("shrink-0 text-xs leading-6 font-semibold", state.tone)}>{state.label}</span></div>
       <p className="mt-1 text-[13px] text-muted-foreground">{open ? `${agentOf(p)} asks to do this in ${p.app_name}, as you.` : `${agentOf(p)} asked to do this in ${p.app_name}, as you.`}
-        {p.title !== p.tool && <span className="block font-mono text-xs">{plain(p.tool)}</span>}</p>
+        {names && <span className="block font-mono text-xs">{names}</span>}</p>
     </header>
     {note && <p className={cn("rounded-lg border px-3 py-2.5 text-sm", state.tone === "text-tone-warning" && "border-tone-warning/45 bg-tone-warning/10")}>{note}</p>}
     {p.arguments !== undefined && <Arguments value={p.arguments} />}

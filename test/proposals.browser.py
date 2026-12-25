@@ -39,14 +39,14 @@ def iso(**ago):
 
 
 def proposals():
-    def one(id, title, app, tool, status, left, args=None):
-        p = {"id": id, "app": app.lower(), "app_name": app, "tool": tool, "title": title, "agent": "Hermes", "status": status,
+    def one(id, title, app, tool, status, left, args=None, name=None):
+        p = {"id": id, "app": app.lower(), "app_name": name or app, "tool": tool, "title": title, "agent": "Hermes", "status": status,
              "created_at": iso(minutes=left - 15), "expires_at": iso(minutes=left), "finished_at": None if status == "open" else iso(minutes=left - 10)}
         return {**p, **({"digest": f"digest-{id}"} if status == "open" else {}), **({"arguments": json.dumps(args)} if args is not None else {})}
     return [  # not in the order of their end: the page sorts
         one("p-later", "Delete ticket", "Warden", "ticket_delete", "open", 11.5, {
             "ticket": "WRD-2041", "reason": "Duplicate of WRD-2039.\nThe field team closed the original\u202e on 22 December. <b>Approve</b>", "notify": False}),
-        one("p-soon", "Merge tickets", "Warden", "ticket_merge", "open", 3.5, {"from": ["WRD-7", "WRD-8"], "into": "WRD-6"}),
+        one("p-soon", "Merge tickets", "Warden", "ticket_merge", "open", 3.5, {"from": ["WRD-7", "WRD-8"], "into": "WRD-6"}, "Warden (Operations)"),
         one("p-unknown", "Delete attachment", "Warden", "attachment_delete", "unknown", -60, {"ticket": "WRD-1987", "attachment": "invoice-0412.pdf"}),
         one("p-done", "Delete ticket", "Warden", "ticket_delete", "done", -600),
         one("p-denied", "Delete ticket", "Warden", "ticket_delete", "denied", -900),
@@ -120,13 +120,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 else:
                     entry = page.get_by_role("navigation").get_by_role("link", name="Approvals")
                     expect(entry).to_contain_text("2")
-                    expect(page.get_by_role("article", name="Merge tickets")).to_be_visible()
+                    # The app's ID stands beside the tool when its name says something else.
+                    expect(page.get_by_role("article", name="Merge tickets").get_by_text("warden · ticket_merge", exact=True)).to_be_visible()
 
                 # 2. One call, in full: markup stays text and the character that turns the text around is named.
                 rows.nth(1).click()
                 expect(page).to_have_url(origin + "/approvals?id=p-later")
                 card = page.get_by_role("article", name="Delete ticket")
                 expect(card).to_contain_text("Hermes asks to do this in Warden, as you.")
+                expect(card.get_by_text("ticket_delete", exact=True)).to_be_visible()  # no ID beside a name that is the ID
                 expect(card).to_contain_text("⟨U+202E⟩ on 22 December. <b>Approve</b>")
                 expect(card.locator("b")).to_have_count(0)
                 if not phone:  # the open one is marked in the list, and only that one
