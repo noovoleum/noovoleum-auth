@@ -52,7 +52,7 @@ function person(names: string[], change: Partial<GatewayCaller> = {}) {
   const id = `person-${++people}`, log: string[] = []
   const caller: GatewayCaller = { person: id, cacheKey: id, apps: names.map((app) => ({ app, name: app.toUpperCase() })),
     open: async (app, kind, tool, change) => { log.push(`open ${app} ${kind} ${tool}`); if (change?.asks) throw new ManifestError(409, "needs_approval"); return to(app) },
-    asks: async (_app, _tool, byDefault) => byDefault, settled: async (app, tool, args) => { log.push(`settled ${app} ${tool} ${args}`) },
+    asks: async (_app, _tool, byDefault) => byDefault, settled: async (mark) => { log.push(`settled ${mark}`) },
     done: async (app, kind, tool, outcome) => { log.push(`done ${app} ${kind} ${tool} ${outcome}`) },
     propose: async () => ({ status: "waiting_for_approval" }), outcome: async () => { throw new ManifestError(404, "not_found") }, ...change }
   const use = async (name: string, input: unknown, signal?: AbortSignal) => {
@@ -261,7 +261,7 @@ check("rule P13: a destructive call by choice uses a fresh list, and is settled 
   // `before`: what happens between the list and the call, and where the app is by then.
   let before = async () => "settle"
   const h = held(); apps.filling = h.app
-  const p = person(["settle", "filling"], { open: async (app, kind) => to(app === "settle" && kind === "call" ? await before() : app) }), settled = () => p.log.filter((l) => l.startsWith("settled")).length
+  const p = person(["settle", "filling"], { open: async (app, kind, _tool, change) => ({ ...to(app === "settle" && kind === "call" ? await before() : app), ...(change?.asks && { mark: "its-own" }) }) }), settled = () => p.log.filter((l) => l === "settled its-own").length
   for (const [want, clear, app] of [["ok", 1, reply], ["ok", 1, (m, res) => send(res, answer(m, { ...ok, isError: true }))], ["app_refused", 1, (_, res) => send(res, "", 403)],
     ["app_response_invalid", 0, (_, res) => send(res, "no")]] as [string, number, App][]) {
     const had = settled(); reply = app
@@ -281,6 +281,22 @@ check("rule P13: a destructive call by choice uses a fresh list, and is settled 
   const lists = asked("settle", "tools/list"), calls = asked("settle", "tools/call")
   undoable = false
   assert.deepEqual([await p.call("settle", "rename"), asked("settle", "tools/list") - lists, asked("settle", "tools/call") - calls], ["waiting_for_approval", 1, 0])
+})
+
+check("rule P13: a list that was already on its way when the call came is not a fresh one", async () => {
+  let undoable = true, go: (() => void) | undefined
+  const tools = () => [{ name: "rename", inputSchema: schema, annotations: { destructiveHint: true }, _meta: { "com.noovoleum/undoable": undoable } }], app = plain(tools)
+  apps.joined = (m, res, s) => {
+    if (go) return app(m, res, s)
+    const said = answer(m, { resultType: "complete", tools: tools() })
+    go = () => send(res, said)
+  }
+  const p = person(["joined"], { open: async () => to("joined") }), early = p.describe("joined", "rename")
+  await until(() => go !== undefined)
+  undoable = false
+  const late = p.call("joined", "rename")
+  go!(); await early
+  assert.deepEqual([await late, asked("joined", "tools/list"), asked("joined", "tools/call")], ["waiting_for_approval", 2, 0])
 })
 
 check("rule 9: a hint that turns destructive counts within 30 seconds", async () => {

@@ -112,7 +112,7 @@ const isOpen = (p: Row, digest: unknown) => {
   if (digest !== p.digest) return refuse(409, "proposal_changed")
 }
 /** Rule P15: "don't ask again" is not there for a tool that always asks, nor while every change asks. */
-const canRemember = async (c: Reader, p: Row) => !p.locked && !await setting(c, p.user_id, p.app, "")
+const canRemember = async (c: Reader, p: Row) => !p.locked && !(await setting(c, p.user_id, p.app, ""))?.ask
 /** For the step-up routes: the name a code or passkey challenge gets, so that it confirms this proposal and nothing else. A yes that
  *  also means "don't ask again" has a name of its own, and no code is ever mailed for it. */
 export async function proposalBinding(s: Session, id: unknown, digest: unknown, remember: unknown = undefined) {
@@ -177,11 +177,11 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
   const ended = await asActor(actor, () => transaction((c) => end(c, p, "running", status, kept))), shown = ended ? status : "unknown"
   if (!remember) return Response.json({ status: shown }, { headers: noStore })
   // On its own, so that it can never undo the record above. Only when it was sent, so for the version of the tool the person saw, and not over what they
-  // chose on another page meanwhile.
+  // chose on another page meanwhile, also when that is what it was before.
   const remembered = status !== "tool_changed" && status !== "not_sent" && await asActor(actor, () => transaction(async (c) => {
     const now = await setting(c, userId, p.app, p.tool)
-    if (now === false) return true // already so, nothing to record
-    if (now !== before) return false
+    if (now?.ask === false) return true // already so, nothing to record
+    if (now?.at !== before?.at) return false
     await saveSettings(c, userId, p.app, [{ tool: p.tool, to: false }])
     return true
   })).catch((e) => { console.error("mcp choice not saved", e instanceof Error ? e.name : "unknown"); return false })

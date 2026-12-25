@@ -30,33 +30,32 @@ export async function asks(c: Reader, userId: string, app: string, tool: string,
 /** A destructive call that runs by choice leaves this before it is sent, and takes it away when the app gave a clear answer. What
  *  stays may have happened: a lost answer, or a server that stopped on the way. */
 export const sentMark = (hash: string) => `noov:mcp-sent:${hash}`
-/** Rule P13, in the transaction that records the call as started: null = it may start. A choice to run never repeats a call: not one
+/** Rule P13, in the transaction that records the call as started: why it may not start, or the mark it left. A choice to run never repeats a call: not one
  *  that waits for its person or is on its way, not one they just denied, not one that may have happened and was not repeated with a yes
  *  since. One they approved and that just ran is not repeated either: the agent asks for its outcome this way, not for a second run. */
-export async function whyNot(c: Reader, t: McpToken, app: string, tool: string, change: { asks: boolean; args: string }): Promise<"needs_approval" | "already_ran" | null> {
-  if (await asks(c, t.userId, app, tool, change.asks)) return "needs_approval"
+export async function mayStart(c: Reader, t: McpToken, app: string, tool: string, change: { asks: boolean; args: string }): Promise<{ no: "needs_approval" | "already_ran"; proposal?: string } | { mark?: string }> {
+  const ask = { no: "needs_approval" } as const
+  if (await asks(c, t.userId, app, tool, change.asks)) return ask
   const { rows: [m] } = await c.query<{ id: string; code_identifier: string }>(`select id,code_identifier from mcp_connection where user_id=$1 and session_id=$2 and client_id=$3`, [t.userId, t.sessionId, t.clientId])
-  if (!m) return "needs_approval"
+  if (!m) return ask
   const hash = callHash(m.code_identifier, app, tool, change.args)
-  const { rows: [last] } = await c.query<{ status: string; recent: boolean }>(`select status,finished_at>clock_timestamp()-interval '15 minutes' recent from mcp_proposal where user_id=$1 and connection_id=$2 and call_hash=$3
+  const { rows: [last] } = await c.query<{ id: string; status: string; recent: boolean }>(`select id,status,finished_at>clock_timestamp()-interval '15 minutes' recent from mcp_proposal where user_id=$1 and connection_id=$2 and call_hash=$3
     and (status in ('running','unknown','done') or (status='open' and expires_at>clock_timestamp())
       or (status in ('denied','failed') and finished_at>clock_timestamp()-interval '15 minutes')) order by created_at desc limit 1`, [t.userId, m.id, hash])
-  if (last?.status === "done" && last.recent) return "already_ran"
-  if (last && last.status !== "done") return "needs_approval"
-  if ((await c.query(`select 1 from verification where identifier=$1 and "expiresAt">clock_timestamp()`, [sentMark(hash)])).rowCount) return "needs_approval"
-  if (!change.asks) return null
+  if (last?.status === "done" && last.recent) return { no: "already_ran", proposal: last.id }
+  if (last && last.status !== "done") return ask
+  if ((await c.query(`select 1 from verification where identifier=$1 and "expiresAt">clock_timestamp()`, [sentMark(hash)])).rowCount) return ask
+  if (!change.asks) return {}
   await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'',clock_timestamp()+interval '30 days',now(),now())`, [randomUUID(), sentMark(hash)])
-  return null
+  return { mark: sentMark(hash) }
 }
-/** The app answered, or nothing was sent: the same call may run again. */
-export const settled = (t: McpToken, app: string, tool: string, args: string) => transaction(async (c) => {
-  const { rows: [m] } = await c.query<{ code_identifier: string }>(`select code_identifier from mcp_connection where user_id=$1 and session_id=$2 and client_id=$3`, [t.userId, t.sessionId, t.clientId])
-  if (m) await c.query(`delete from verification where identifier=$1`, [sentMark(callHash(m.code_identifier, app, tool, args))])
-})
+/** The app answered, or nothing was sent: the same call may run again. By its own mark, because the agent can have connected again
+ *  since, and the same call there is another one. */
+export const settled = (mark: string) => transaction(async (c) => { await c.query(`delete from verification where identifier=$1`, [mark]) })
 
-/** The setting as the page shows it. For a tool null = never chosen; an empty tool is "every change", on or off. */
-export const setting = async (c: Reader, userId: string, app: string, tool: string): Promise<boolean | null> =>
-  (await c.query<{ ask: boolean }>(`select ask from mcp_ask where user_id=$1 and app=$2 and tool=$3`, [userId, app, tool])).rows[0]?.ask ?? (tool === "" ? false : null)
+/** What a person saved, and when. An empty tool is "every change". */
+export const setting = async (c: Reader, userId: string, app: string, tool: string): Promise<{ ask: boolean; at: string } | undefined> =>
+  (await c.query<{ ask: boolean; at: string }>(`select ask,at::text at from mcp_ask where user_id=$1 and app=$2 and tool=$3`, [userId, app, tool])).rows[0]
 /** At most 1,000 single settings; "every change" does not count, so a full list never keeps a person from being asked more. */
 export async function saveSettings(c: Reader, userId: string, app: string, changes: { tool: string; to: boolean }[]) {
   const kept = changes.filter((n) => n.tool || n.to), tools = kept.map((n) => n.tool)
@@ -137,12 +136,13 @@ export async function askTools(s: Session, app: string) {
         if (code === "not_connected" || code === "app_not_granted") continue
         error = code
         if (code === "rate_limited") continue // no app was asked
+        if (code === "busy") break // nor here, and another connection has the same places
       }
       reached++
     }
     if (reached) await writeAudit(pool, `user:${userId}`, "mcp.actions_read", { userId, app, status: error ?? "ok" })
   })
-  if (!reached && error) return refuse(429, error)
+  if (!reached && error) return refuse(error === "busy" ? 503 : 429, error)
   return Response.json({ connected: reached > 0, error, tools: [...tools.values()] }, { headers: noStore })
 }
 

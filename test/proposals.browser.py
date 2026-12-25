@@ -288,7 +288,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_role("navigation", name="Approvals pages").locator("[aria-current=page]")).to_have_text("What needs approval")
                 app, save = page.get_by_role("article", name="Warden"), page.get_by_role("button", name="Save", exact=True)
                 switch = lambda title: app.get_by_role("switch", name=f"Ask before: {title}", exact=True)
-                assert app.get_by_role("region", name="You decide").get_by_role("listitem").all_inner_texts() == [f"{t}\n{'Asks first' if k == 'asks' else 'Runs'}" for t, _, k in ACTIONS]
+                expect(app.get_by_role("region", name="You decide").get_by_role("listitem")).to_have_text([f"{t}{'Asks first' if k == 'asks' else 'Runs'}" for t, _, k in ACTIONS])
                 expect(app.get_by_role("region", name="Always asks").get_by_role("listitem")).to_have_text(["Delete ticketCan’t be undone"])
                 expect(app.get_by_role("region", name="Never asks")).to_contain_text("15 actions that only read")
                 expect(app.get_by_role("radio", name="Ask only when it matters")).to_be_checked()

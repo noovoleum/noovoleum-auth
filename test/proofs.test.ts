@@ -17846,6 +17846,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect(await approve(one, yes)).toEqual([200, "done"])
     // The agent that asks once more instead of reading the outcome gets no second run, until the person's yes is a while ago.
     const sentFor = (n: number) => seen.filter((x) => x.name === "ticket_rename" && (x.args as { n: number }).n === n).length
+    expect(JSON.stringify(await rpc(t, "tools/call", { name: "call", arguments: { app: A, tool: "ticket_rename", arguments: { n: 41 } } }))).toContain(one) // it names the request
     expect([(await chosen()).settings, await tried(t, "ticket_rename", { n: 41 }), sentFor(41), await tried(t, "ticket_rename", { n: 42 })]).toEqual([[{ tool: "ticket_rename", ask: false }], "already_ran", 1, "ran"])
     await qa(`update mcp_proposal set finished_at=finished_at-interval '16 minutes' where id=$1`, [one])
     expect([await tried(t, "ticket_rename", { n: 41 }), sentFor(41)]).toEqual(["ran", 2])
@@ -17857,6 +17858,12 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     renames = "Renames every ticket"
     try { expect(await approve(two, { remember, ...await answerTo(key, { proposal: two, digest: await digestOf(two), remember }) })).toEqual([200, "tool_changed"]) } finally { renames = "Renames a ticket" }
     expect([seen.slice(before).filter((x) => x.method === "tools/call").length, (await chosen()).settings]).toEqual([0, [{ tool: "ticket_rename", ask: true }]])
+
+    // While the approved call runs, the person turns asking off and on again: that newer choice stays, although it reads the same.
+    const three = await tried(t, "ticket_rename", { n: 47 })
+    onCall = async () => { await qa(`update mcp_ask set at=clock_timestamp() where user_id=$1 and app=$2 and tool='ticket_rename'`, [me, A]) }
+    try { expect(await approve(three, { remember, ...await answerTo(key, { proposal: three, digest: await digestOf(three), remember }) })).toEqual([200, "done"]) } finally { onCall = async () => {} }
+    expect((await chosen()).settings).toEqual([{ tool: "ticket_rename", ask: true }])
 
     // Two requests answered with it leave one record, and while every change asks it is not there.
     await fresh()
@@ -17958,11 +17965,23 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     destroys = false
     try { expect([await renameThere(8), await renameThere(9)]).toEqual([expect.stringMatching(WAITS), "ran"]) } finally { destroys = true }
 
-    // Above the rate no app is asked, so nothing is recorded. A name the audit log would take for an address is refused.
+    // With both of the person's places taken no app is asked, so nothing is recorded. The same above the rate. A name the audit log would
+    // take for an address is refused.
+    const reads = async () => Number((await q(`select count(*)::int n from acl_audit where what='mcp.actions_read' and detail->>'app'=$1`, [A]))[0].n), before = await reads()
+    const readActions = async () => (await req(host, `/v1/mcp/asks/${A}`, { method: "POST", jar, headers: { origin: ORIGIN } })).status
+    let on = 0, end = () => {}
+    const over = new Promise<void>((r) => { end = r })
+    onCall = async () => { on++; await over }
+    try {
+      const two = [tried(u, "ticket_show", { n: 11 }), tried(u, "ticket_show", { n: 12 })]
+      for (let n = 0; on < 2; n++) { expect(n).toBeLessThan(1000); await Bun.sleep(5) }
+      expect([await readActions(), await reads()]).toEqual([503, before])
+      end()
+      expect(await Promise.all(two)).toEqual(["ran", "ran"])
+    } finally { end(); onCall = async () => {} }
     await q(`delete from verification where identifier=$1`, [`noov:mcp:${me}:${client}`])
     await q(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'60',now()+interval '1 minute',now(),now())`, [randomUUID(), `noov:mcp:${me}:${client}`])
-    const reads = async () => Number((await q(`select count(*)::int n from acl_audit where what='mcp.actions_read' and detail->>'app'=$1`, [A]))[0].n), before = await reads()
-    expect([(await req(host, `/v1/mcp/asks/${A}`, { method: "POST", jar, headers: { origin: ORIGIN } })).status, await reads()]).toEqual([429, before])
+    expect([await readActions(), await reads()]).toEqual([429, before])
     expect((await change({ tool: "10.0.0.1", from: null, to: true }))[0]).toBe(400)
   }), 180_000)
 })

@@ -239,7 +239,7 @@ async function callApps(caller: Caller["Service"], name: string, input: unknown)
       // The request itself was counted at the gate, so the first app is; every further app counts again (rule 6).
       open: (app, _kind, tool, change) => { const counted = !asked.size || asked.has(app); asked.add(app); return inPlace(() => openApp(token, app, counted, tool, change)) },
       // If this fails, the same call only asks once more.
-      settled: (app, tool, args) => inPlace(() => settled(token, app, tool, args)).catch((e) => console.error("mcp call not settled", e instanceof Error ? e.name : "unknown")),
+      settled: (mark) => inPlace(() => settled(mark)).catch((e) => console.error("mcp call not settled", e instanceof Error ? e.name : "unknown")),
       asks: (app, tool, byDefault) => inPlace(() => readSnapshot((c) => asks(c, token.userId, app, tool, byDefault))),
       propose: (call) => inPlace(() => propose(token, call)),
       outcome: (id) => inPlace(() => proposalOutcome(token, id)),
