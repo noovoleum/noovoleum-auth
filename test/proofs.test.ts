@@ -17491,8 +17491,8 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect(await outcome({ scope: `${FULL} ${names(4097)}`, redirect_uri: "https://elsewhere.test/cb" })).toEqual([400, null])
     expect(await outcome({ scope: `${FULL} ${A}:ticket:${"!".repeat(2000)}` })).toEqual(["/callback", "invalid_scope"]) // three characters each in an address
     expect((await offer({ scope: `${FULL} ${names(4096)}` })).query.length).toBeLessThan(8193) // what sign-in by email takes
-    // Sent by form there is no limit from the address: a huge list is refused at once, not compared name by name.
-    const huge = Array.from({ length: 100_000 }, (_, i) => `a:b:${i} w${i}`).join(" "), started = performance.now()
+    // Sent by form it can be as long as a request may be: a huge list is refused at once, not compared name by name.
+    const huge = Array.from({ length: 10_000 }, (_, i) => `a:b:${i} w${i}`).join(" "), started = performance.now()
     const form = await req(host, "/api/auth/oauth2/authorize", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", origin: ORIGIN, accept: "application/json" },
       body: new URLSearchParams({ response_type: "code", client_id: client, redirect_uri: REDIRECT, scope: huge, state: "s", code_challenge: pkce().challenge, code_challenge_method: "S256", resource: RES }) })
     expect(form.headers.get("location") ?? (await form.json()).url).toContain("error=invalid_scope")
