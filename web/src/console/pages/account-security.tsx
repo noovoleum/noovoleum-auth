@@ -244,7 +244,7 @@ function ConnectedAgents() {
   const agents = useQuery({
     queryKey: ["mcp-connections"], retry: false,
     // 404: this installation has no MCP endpoint.
-    queryFn: () => json<{ id: string; name: string | null; created_at: string; grants: Grant[] }[]>("/v1/mcp/connections").catch((e) => { if (e instanceof ApiError && e.status === 404) return []; throw e }),
+    queryFn: () => json<{ id: string; name: string | null; created_at: string; used: string | null; grants: Grant[] }[]>("/v1/mcp/connections").catch((e) => { if (e instanceof ApiError && e.status === 404) return []; throw e }),
   })
   const { busy, done, error, run } = useAction()
   if (agents.isPending || (agents.isSuccess && !agents.data.length && !done)) return null
@@ -254,7 +254,7 @@ function ConnectedAgents() {
       {agents.data.map((a) => <li key={a.id} className="flex flex-wrap items-start gap-3 p-3 text-sm">
         <Bot aria-hidden className="mt-0.5 size-4" />
         <div className="min-w-0 flex-1">{a.name || "Agent"}
-          <span className="block text-xs text-muted-foreground">Connected {when(a.created_at)}</span>
+          <span className="block text-xs text-muted-foreground">Connected {when(a.created_at)}{a.used && ` · last used ${when(a.used)}`}</span>
           {a.grants.map((g) => <dl key={g.app} className="mt-2 grid gap-1 text-xs">
             <dt className="font-medium">{g.name}</dt>
             {g.resources.map((r) => <dd key={r.name} className="text-muted-foreground">{r.name}: {r.actions.map((x) => x.label.toLowerCase()).join(", ")}</dd>)}

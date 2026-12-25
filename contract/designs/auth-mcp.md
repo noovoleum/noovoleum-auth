@@ -17,7 +17,7 @@ Auth's admin tools; a standalone agent may not. Reaching other apps through this
 | Term | Meaning |
 |---|---|
 | Client | The program that calls the tools, for example Hermes. Registered here in advance; public, PKCE, no secret. |
-| Connection | One confirmed approval by one person for one client, a row in `mcp_connection`. It ends with the browser session that approved it. |
+| Connection | One confirmed approval by one person for one client, a row in `mcp_connection`. An `admin` client's ends with the browser session that approved it; an `app` client's does not (mcp-gateway.md rule 18). |
 | MCP resource | The value of `MCP_RESOURCE`, the only audience this endpoint accepts. |
 | Code | The step-up confirmation the console asks for (`stepUp` in `server/engine.ts`). |
 | Allowed permissions | The organization ceiling, `acl_org_ceiling`. |
@@ -80,19 +80,19 @@ sequenceDiagram
      service alias. A confirmation cannot serve another request, because the PKCE challenge (S256 only) would differ.
    - The provider remembers consent and would then skip the page, so a direct authorize request for this
      resource always gets `prompt=consent`, set before the guard returns early for someone who is not signed in. The provider's own re-entry after Allow does not, or the page would never end. It answers `prompt=none` with `consent_required`.
-   - There is one connection per person, session and client. Connecting again asks again, replaces it, and deletes its
+   - There is one connection per person, client and session it was approved in. Connecting again asks again, replaces it, and deletes its
      refresh tokens. A code from the earlier attempt no longer matches.
    - The proof can be a passkey, an authenticator code or an emailed code, as for every critical action in the console. The route takes 16 KiB for a passkey
      answer, needs the Auth `Origin`, and never renews the session.
 7. **Every call checks live state, inside the transaction that does the work,** after taking the same lock as other access
    changes: the token (signature, issuer, `at+jwt`, ES256, exact single audience, not expired, no leeway, no unknown critical
-   claim); the session in `sid` belongs to `sub` and has not ended; the person is active; the client is enabled and still
+   claim); the session of the connection belongs to `sub` and has not ended (`admin` clients); the person is active; the client is enabled and still
    linked to the MCP resource, which is enabled; the connection row exists; a refresh token that is
-   neither revoked nor expired carries that connection's code identifier, session, person and client, so revocation and
+   neither revoked nor expired carries that connection's code identifier, person and client, so revocation and
    reuse detection also stop the access token; the person may still connect (rule 5); and the permission the action needs.
    `tools/list` runs the same checks. Rotation revokes the old row just before it adds the new one, so a call in between
    gets a 401 and the client tries again. The 10 second reuse window never counts as live.
-8. **What ends a connection:** signing out or ending that session, disabling or unlinking the client, suspending or deleting
+8. **What ends a connection:** signing out or ending that session (`admin` clients; for `app` clients see mcp-gateway.md rule 18), disabling or unlinking the client, suspending or deleting
    the person, revoking the token, or losing the permission. The next call is refused. Devices lists only connections that
    still have a working refresh token, and those whose approved code can still be exchanged (10 minutes), so a person can end them. A spent refresh token used again after the 10 seconds ends only the connection it
    came from (CONTRACT §7.2); the person's other computers stay connected.
@@ -194,7 +194,6 @@ the table can stay.
 |---|---|---|
 | A confirmation is stored on the connection row | It is a two minute row in `verification`, keyed by a hash of person, session, client, redirect and PKCE challenge | The table and its expiry sweep exist already; `mcp_connection` then only holds real connections |
 | Everything but two routes on the MCP host is 404 | A wrong method on those two is 405 | MCP clients expect 405 for the stream they may try to open |
-| A refresh that races a reconnect leaves no working token of the old connection | It leaves no working refresh token. An access token up to 5 minutes old, for the same person, session and client, works under the new connection | Telling them apart needs a comparison of two clocks, which could refuse a good connection |
 | Four calls at once, others wait | At most 32 wait; more get a 503 | A queue without an end is its own flood |
 | A connection has all of the person's permissions | The person grants exact permissions on the approval page, starting with the ones that only read. They are part of the confirmation, and a call needs the permission to be both granted and still held | An agent should get only what its work needs |
 | A connection ends with the session, the client or the person | The person can also end it in Account settings, under Devices, from any session | Grants need a place to be seen and taken back |

@@ -5,6 +5,7 @@ are signed in and sign other devices out, and refuses to remove the last way to 
 Set AUTH_SCREENSHOTS=<dir> for 1440 and 390 captures, light and dark, of each state."""
 import json
 import os
+import re
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -84,7 +85,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                                                                    "social": ["google", "microsoft"], "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000}))
                 page.route("**/v1/setup", lambda r: r.fulfill(status=404, json={"code": "not_found"}))
                 page.route("**/v1/me/apps", lambda r: r.fulfill(json=[]))
-                state["agents"] = [{"id": "agent-1", "name": "Hermes", "created_at": "2026-12-24T07:00:00.000Z", "grants": [{"app": "auth", "name": "Noovoleum Auth", "resources": [
+                state["agents"] = [{"id": "agent-1", "name": "Hermes", "created_at": "2026-12-24T07:00:00.000Z", "used": "2026-12-25T09:30:00.000Z", "grants": [{"app": "auth", "name": "Noovoleum Auth", "resources": [
                     {"name": "Apps", "actions": [{"permission": "auth:app:read", "label": "See", "view": True}, {"permission": "auth:app:manage", "label": "Register", "view": False}]},
                     {"name": "Members and app roles", "actions": [{"permission": "auth:org:read", "label": "See", "view": True}]}]}]}]
                 ended = []
@@ -289,6 +290,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # Connected agents: what each may do, and ending one.
                 expect(page.get_by_role("heading", name="Connected agents", exact=True)).to_be_visible()
                 expect(page.get_by_text("Apps: see, register", exact=True)).to_be_visible()
+                expect(page.get_by_text(re.compile("^Connected .* · last used .*2026"))).to_be_visible()
                 shot("account-agents")
                 twice(page.get_by_role("button", name="Disconnect Hermes"))
                 expect(page.get_by_role("status").filter(has_text="Hermes disconnected.")).to_be_visible()

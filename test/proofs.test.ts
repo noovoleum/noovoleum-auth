@@ -17266,7 +17266,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
   const hex = randomBytes(4).toString("hex"), A = `gwa${hex}`, B = `gwb${hex}`, SECRET = `never-stored-${hex}`, email = `gw-${hex}@noov.test`
   const other = `gw-other-${hex}@noov.test` // a person of its own: a sign-in by email in another proof takes the shared ones' password away
   const [aView, aEdit, bView] = [`${A}:ticket:view`, `${A}:ticket:edit`, `${B}:report:view`], TEMPLATE = `gw_${hex}`
-  let srv: Child, base = "", pin = "", me = "", jar: Jar, steps: Awaited<ReturnType<typeof enrollStepUp>>, client = "", keys: ReturnType<typeof createLocalJWKSet>
+  let srv: Child, base = "", pin = "", me = "", jar: Jar, spare: Jar[] = [], steps: Awaited<ReturnType<typeof enrollStepUp>>, client = "", keys: ReturnType<typeof createLocalJWKSet>
   let extra: Record<string, string> = {}, savedCeiling: Record<string, string[]> = {}
   const at = <T,>(f: () => Promise<T>) => { reqBase = base; return f().finally(() => { reqBase = BASE }) }
 
@@ -17372,6 +17372,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await waitHealthy(base, "gateway server", srv)
     await at(async () => {
       keys = createLocalJWKSet(await (await req(host, "/api/auth/jwks")).json())
+      for (let n = 0; n < 6; n++) spare.push(await signIn(host, email)) // before the authenticator, which a sign-in would ask for
       jar = await signIn(host, email); steps = await enrollStepUp(host, jar, me)
     })
   }, 120_000)
@@ -18162,4 +18163,138 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect([await readActions(), await reads()]).toEqual([429, before + 1])
     expect((await change({ tool: "10.0.0.1", from: null, to: true }))[0]).toBe(400)
   }), 180_000)
+
+  // Rule 18: app agents outlive the sign-in. The last tests here, because they end this person's sessions and then the person.
+  type Tokens = { access_token: string; refresh_token: string }
+  const inBrowser = async <T,>(who: Jar, f: () => Promise<T>) => { const was = jar; jar = who; try { return await f() } finally { jar = was } }
+  const agentIn = async (who: Jar, permissions = [aView]) => { await fresh(); await steps.reset(); return inBrowser(who, () => connect(permissions)) as Promise<Tokens> }
+  /** A call and a renewal; the renewed tokens take the place of the old ones. */
+  const goesOn = async (t: Tokens) => {
+    const called = (await rpc(t.access_token, "tools/list")).status, r = await post({ grant_type: "refresh_token", refresh_token: t.refresh_token })
+    if (r.status === 200) Object.assign(t, r.body)
+    return [called, r.status]
+  }
+  const GOES_ON = [200, 200], ENDED = [401, 400]
+  const sidOf = async (who: Jar) => (await (await req(host, "/api/auth/get-session", { jar: who })).json()).session.id as string
+  const own = (path: string, body: object, more: { jar?: Jar; headers?: Record<string, string> } = { jar }) =>
+    req(host, `/api/auth${path}`, { method: "POST", ...more, headers: { ...json(0), origin: ORIGIN, ...more.headers }, body: JSON.stringify(body) })
+  const agents = async () => (await (await req(host, "/v1/mcp/connections", { jar })).json()) as { id: string; used: string | null }[]
+  const leftover = async () => (await q(`select 1 from "oauthRefreshToken" where "userId"=$1 and "clientId"=$2`, [me, client])).length
+  const endedAudits = async () => (await q(`select 1 from acl_audit where what='mcp.disconnected' and detail->>'mcpClient'=$1`, [client])).length
+
+  test("an app agent goes on when its browser session ends, and stops when it is disconnected", () => at(async () => {
+    await qa(`delete from mcp_connection where user_id=$1`, [me]); await holds([aView, aEdit, bView])
+    const ends: [string, (who: Jar, sid: string) => Promise<unknown>][] = [
+      ["signed out", async (who) => expect((await own("/sign-out", {}, { jar: who })).status).toBe(200)],
+      ["session gone", (_, sid) => qa(`delete from session where id=$1`, [sid])],
+      ["session ran out, row still there", (_, sid) => qa(`update session set "expiresAt"=now()-interval '1 second' where id=$1`, [sid])],
+    ]
+    for (const [what, end] of ends) {
+      const who = spare.shift()!, sid = await sidOf(who), t = await agentIn(who)
+      expect(await q(`select session_id,approved_in from mcp_connection where user_id=$1`, [me])).toEqual([{ session_id: null, approved_in: sid }])
+      expect(await q(`select distinct "sessionId" from "oauthRefreshToken" where "userId"=$1 and "clientId"=$2`, [me, client])).toEqual([{ sessionId: null }])
+      await end(who, sid)
+      expect([what, await goesOn(t), await goesOn(t)]).toEqual([what, GOES_ON, GOES_ON])
+      const [mine, ...more] = await agents()
+      expect([more.length, Date.now() - Date.parse(mine!.used!) < 60_000]).toEqual([0, true])
+      expect((await req(host, `/v1/mcp/connections/${mine!.id}`, { method: "DELETE", jar, headers: { origin: ORIGIN } })).status).toBe(200)
+      expect([what, await goesOn(t), await leftover()]).toEqual([what, ENDED, 0])
+    }
+  }), 180_000)
+
+  test("without a session everything else still counts: what was granted, the sign-in's age, and one connection per sign-in", () => at(async () => {
+    // Nothing granted is held any more, though the person can still use another app: no renewal, so it does not come back later.
+    const lost = await agentIn(jar)
+    await holds([bView])
+    try { expect(await goesOn(lost)).toEqual(ENDED) } finally { await holds([aView, aEdit, bView]) }
+    // Approved again in the same sign-in, also over a connection from before the release, which had a session.
+    const before = await agentIn(jar, [aView, aEdit])
+    await qa(`update mcp_connection set session_id=approved_in,approved_in=null where user_id=$1`, [me])
+    const after = await agentIn(jar)
+    expect([await goesOn(before), await goesOn(after), (await agents()).length]).toEqual([ENDED, GOES_ON, 1])
+    // A spent refresh token ends its own connection only.
+    const beside = await agentIn(spare[0]!), spent = beside.refresh_token
+    expect(await goesOn(beside)).toEqual(GOES_ON)
+    await qa(`update "oauthRefreshToken" set "rotationReplayExpiresAt"=now()-interval '1 second' where "userId"=$1 and "clientId"=$2 and "rotatedAt" is not null`, [me, client])
+    expect((await post({ grant_type: "refresh_token", refresh_token: spent })).status).toBe(400)
+    expect([await goesOn(beside), await goesOn(after), (await agents()).length]).toEqual([ENDED, GOES_ON, 1])
+    // The sweep takes one whose tokens ran out, and neither a new one nor one that is just being renewed.
+    const sweep = () => sh([process.execPath, "-e", `const { sweepProposals } = await import("./server/proposals.ts"); await sweepProposals(); process.exit(0)`], { ...extra, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0" })
+    const rows = async () => { await sweep(); return (await q(`select 1 from mcp_connection where user_id=$1`, [me])).length }
+    const token = (set: string) => qa(`update "oauthRefreshToken" set ${set} where "userId"=$1 and "clientId"=$2`, [me, client])
+    await token(`"expiresAt"=now()-interval '1 second',"createdAt"=now()-interval '31 days',"rotatedAt"=null`)
+    expect(await rows()).toBe(1) // made less than an hour ago
+    await qa(`update mcp_connection set created_at=now()-interval '31 days' where user_id=$1`, [me])
+    await token(`"rotatedAt"=now()`)
+    expect(await rows()).toBe(1)
+    await token(`"rotatedAt"=null`)
+    expect([await goesOn(after), await rows()]).toEqual([ENDED, 0])
+    // Approving needs a sign-in of the last 30 days, made in any way: only a client's own max_age wants one at Auth itself.
+    const lands = async (who: Jar) => {
+      const { r } = await authorize({}, who), url = new URL(r.headers.get("location") ?? (await r.json()).url, ORIGIN)
+      return [url.pathname, url.searchParams.get("noov_local")]
+    }
+    const old = spare[0]!, age = async (days: number) => qa(`update session set "createdAt"=now()-make_interval(days=>$2) where id=$1`, [await sidOf(old), days])
+    await age(29); expect(await lands(old)).toEqual(["/consent", null])
+    const waiting = await offer({}, old)
+    await age(31); expect(await lands(old)).toEqual(["/sign-in", null])
+    await fresh(); await steps.reset()
+    const late = await inBrowser(old, async () => { await confirm(waiting.query, [aView], await steps.next()); return (await allow(waiting.query).catch(() => new URLSearchParams())).get("code") })
+    expect([late, (await agents()).length]).toEqual([null, 0]) // it became too old while the page was open
+    expect(await lands({})).toEqual(["/sign-in", null])
+  }), 240_000)
+
+  test("whatever ends a person's sessions for safety ends their app agents", () => at(async () => {
+    const boss = `gw-boss-${hex}@noov.test`, bossId = await cli("user", boss, "Gateway Boss")
+    await qa(`update member set role='platform_admin' where id=$1`, [await cli("member", "noovoleum", boss, "member")])
+    const bossJar = await signIn(host, boss), proof = await enrollStepUp(host, bossJar, bossId)
+    const asBoss = async (path: string, body: object, method = "POST") =>
+      (await req(host, `/v1/engine/${path}`, { method, jar: bossJar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ ...body, ...await proof.next() }) })).status
+    const again = async () => { await steps.cleanup(); jar = await signIn(host, email); steps = await enrollStepUp(host, jar, me) }
+    try {
+      // One device: the agents approved there, by the person or by an admin; the others go on.
+      const lost = spare.shift()!, here = await agentIn(jar)
+      const there = await agentIn(lost), token = (await q<{ token: string }>(`select token from session where id=$1`, [await sidOf(lost)]))[0]!.token
+      expect((await own("/revoke-session", { token })).status).toBe(200)
+      expect([await goesOn(there), await goesOn(here)]).toEqual([ENDED, GOES_ON])
+      const seized = spare.shift()!, taken = await agentIn(seized)
+      expect(await asBoss(`sessions/${await sidOf(seized)}/end`, {})).toBe(200)
+      expect([await goesOn(taken), await goesOn(here)]).toEqual([ENDED, GOES_ON])
+
+      // Everywhere else: every app agent, also this browser's. A request that is refused ends nothing.
+      expect((await own("/revoke-other-sessions", {}, {})).status).toBe(401)
+      expect((await own("/revoke-other-sessions", {}, { jar, headers: { origin: "https://evil.test" } })).status).toBe(403)
+      expect(await goesOn(here)).toEqual(GOES_ON)
+      const last = spare.shift()!, lastSid = await sidOf(last), audits = await endedAudits()
+      // One approved in the moment in which that session goes.
+      await qa(`create function gw_late() returns trigger language plpgsql as $$ begin if old.id='${lastSid}' then insert into mcp_connection(id,user_id,approved_in,client_id,code_identifier,permissions)
+        values(gen_random_uuid()::text,old."userId",old.id,'${client}','late-${hex}','{${aView}}'); end if; return old; end $$`)
+      await qa(`create trigger gw_late after delete on session for each row execute function gw_late()`)
+      try { expect((await own("/revoke-other-sessions", {})).status).toBe(200) } finally { await qa(`drop trigger gw_late on session`); await qa(`drop function gw_late()`) }
+      expect([await goesOn(here), (await agents()).length, await leftover(), await endedAudits() - audits]).toEqual([ENDED, 0, 0, 2])
+
+      // A password change that ends the other sessions; not one that is refused. Several at once do not wait for each other for ever.
+      const change = (currentPassword: string) => own("/change-password", { currentPassword, newPassword: PW, revokeOtherSessions: true })
+      const kept = await agentIn(jar)
+      expect((await change("wrong-password")).status).toBe(400)
+      expect(await goesOn(kept)).toEqual(GOES_ON)
+      const all = await Promise.all(Array.from({ length: 6 }, () => change(PW)))
+      expect(all.some((r) => r.status === 200)).toBe(true)
+      expect(await goesOn(kept)).toEqual(ENDED)
+
+      // Suspended, and deleted: in the transaction that does it, so nothing comes back with the person.
+      await again()
+      for (const [down, up] of [[() => asBoss(`users/${me}`, { suspended: true }, "PATCH"), () => asBoss(`users/${me}`, { suspended: false }, "PATCH")],
+        [() => asBoss(`users/${me}/delete`, {}), () => asBoss(`users/${me}/restore`, {})]] as const) {
+        const t = await agentIn(jar)
+        expect([await goesOn(t), await down(), await goesOn(t), (await q(`select 1 from mcp_connection where user_id=$1`, [me])).length]).toEqual([GOES_ON, 200, ENDED, 0])
+        await proof.reset()
+        expect([await up(), await goesOn(t)]).toEqual([200, ENDED])
+        await proof.reset(); await again()
+      }
+    } finally {
+      await proof.cleanup()
+      await qa(`delete from member where "userId"=$1`, [bossId])
+    }
+  }), 300_000)
 })
