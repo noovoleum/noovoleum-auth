@@ -69,7 +69,7 @@ def check_console(base, origin, app):
     pixel = bytes((10, 89, 20, 255))
     request(icon, 400, 'PUT', b'not a PNG', cookie, 'image/png')
     request(icon, 400, 'PUT', image(257, pixel), cookie, 'image/png')
-    request(icon, 400, 'PUT', b'\x00' * (256 * 1024 + 1), cookie, 'image/png')
+    request(icon, 413, 'PUT', b'\x00' * (256 * 1024 + 1), cookie, 'image/png')
     request(icon, 200, 'PUT', image(1, pixel), cookie, 'image/png')
     headers, encoded = request(icon, 200, cookie=cookie)
     assert headers.get_content_type() == 'image/png'
