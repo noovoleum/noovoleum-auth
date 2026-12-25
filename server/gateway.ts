@@ -151,7 +151,7 @@ async function search(caller: GatewayCaller, query: string, only: string | undef
       }
     } catch (e) {
       const known = refusal(e)
-      if (!recorded.has(known)) await caller.done(a.app, "list", null, known.code) // it waited for somebody else's request
+      if (e instanceof ManifestError && !recorded.has(e)) await caller.done(a.app, "list", null, known.code) // it waited for somebody else's request
       did_not_answer.push({ app: a.app, error: known.code })
     }
   }
