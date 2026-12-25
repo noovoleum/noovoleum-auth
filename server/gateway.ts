@@ -199,14 +199,14 @@ export async function runApproved(person: string, open: () => Promise<{ url: str
       const list = await open(), now = usable(await listTools(list, open)).find((t) => t.name === p.tool)
       if (!now || definitionOf(now) !== p.definition) return { status: "tool_changed", result: null }
       const to = await open(), args = JSON.parse(p.args)
-      if (to.url !== list.url) return { status: "tool_changed", result: null }
+      if (to.url !== list.url) throw moved()
       sent = true
       const r = await callTool(to, p.tool, args)
       return { status: r.isError ? "failed" : "done", result: JSON.stringify(r) }
     })
   } catch (e) {
     const { code } = refusal(e)
-    if (!sent) return { status: "not_sent", result: null }
+    if (!sent) return { status: code === "app_address_changed" ? "tool_changed" : "not_sent", result: null }
     if (code === "app_refused" || code === "app_error") return { status: "failed", result: null }
     throw e
   }

@@ -82,10 +82,15 @@ export async function propose(token: McpToken, call: { app: string; tool: string
 
 /** Rule P7, for the agent: how it ended, on the connection that asked and nowhere else. */
 export async function proposalOutcome(token: McpToken, id: string) {
-  const p = await readSnapshot(async (c) => (await c.query<Row>(`select p.* from mcp_proposal p join mcp_connection m on m.id=p.connection_id and m.code_identifier=p.code_identifier
-    where p.id=$1 and m.user_id=$2 and m.session_id=$3 and m.client_id=$4`, [id, token.userId, token.sessionId, token.clientId])).rows[0]) ?? refuse(404, "not_found")
+  // Live state once more, with the row: access can end while this waits for its turn.
+  const { p, held } = await readSnapshot(async (c) => {
+    const live = await mcpConnection(c, token) ?? refuse(401, "not_connected")
+    const p = (await c.query<Row>(`select p.* from mcp_proposal p join mcp_connection m on m.id=p.connection_id and m.code_identifier=p.code_identifier
+      where p.id=$1 and m.user_id=$2 and m.session_id=$3 and m.client_id=$4`, [id, token.userId, token.sessionId, token.clientId])).rows[0] ?? refuse(404, "not_found")
+    return { p, held: (await appsOf(c, live.permissions)).some((a) => a.app === p.app) }
+  })
   const status = p.status === "open" && p.expires_at.getTime() <= Date.now() ? "expired" : p.status
-  return { app: { app: p.app, name: p.app_name }, status, result: p.result ? await unseal(p.result) : null }
+  return { app: { app: p.app, name: p.app_name }, status, result: held && p.result ? await unseal(p.result) : null }
 }
 
 type Session = { user: { id: string }; session: { id: string } }
@@ -149,15 +154,16 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
     return { status: "unknown" as const, result: null }
   })
   const kept = result === null ? null : await seal(result)
-  await asActor(actor, () => transaction((c) => end(c, p, "running", status, kept)))
-  return Response.json({ status }, { headers: noStore })
+  // Not ours to end any more: the sweep gave up on it, and what it wrote is what everybody reads.
+  const ended = await asActor(actor, () => transaction((c) => end(c, p, "running", status, kept)))
+  return Response.json({ status: ended ? status : "unknown" }, { headers: noStore })
 }
 
-/** Rules P5, P6 and P8: ends what ran out or lost its connection, gives up on answers that never came, forgets results. */
+/** Rules P5, P6 and P8: ends what ran out or lost its connection or permission, gives up on answers that never came, forgets results. */
 export async function sweepProposals() {
-  const { rows } = await pool.query<{ id: string }>(`select p.id from mcp_proposal p where (p.status='open' and (p.expires_at<=clock_timestamp()
-      or not exists (select 1 from mcp_connection m where m.id=p.connection_id and m.code_identifier=p.code_identifier)))
-    or (p.status='running' and p.decided_at<clock_timestamp()-interval '2 minutes') order by p.created_at limit 200`)
+  // ponytail: every open one, each under the access lock. Above 200 at once the newest wait until older ones end, 15 minutes at most.
+  const { rows } = await pool.query<{ id: string }>(`select id from mcp_proposal where status='open'
+    or (status='running' and decided_at<clock_timestamp()-interval '2 minutes') order by created_at limit 200`)
   for (const { id } of rows) await asActor({ actor: "system:mcp", op: "mcp.proposal.sweep" }, () => transaction(async (c) => {
     const { rows: [p] } = await c.query<Row & { late: boolean }>(`select *,decided_at<clock_timestamp()-interval '2 minutes' late from mcp_proposal where id=$1 for update`, [id])
     if (p?.status === "running" && p.late) await end(c, p, "running", "unknown")

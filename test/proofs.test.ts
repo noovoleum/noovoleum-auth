@@ -17577,10 +17577,14 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     const key = await softPasskey(me), three = (await ask(t.access_token, { n: 3 })).proposal
     expect((await approve(two, await withPasskey(key, three, await digestOf(three))))[0]).toBe(403)
     expect(deleted().length).toBe(1)
+    // The sweep gave up on it before the app answered: the person hears what is stored, not what came late.
+    await fresh(); onList = () => qa(`update mcp_proposal set status='unknown',finished_at=clock_timestamp() where id=$1`, [three])
+    try { expect(await approve(three, await withPasskey(key, three, await digestOf(three)))).toEqual([200, "unknown"]) } finally { onList = async () => {} }
+    expect([await status(three), deleted().length]).toEqual(["unknown", 2])
     // A permission lost after the yes, while the app's list is on its way, still stops the call.
     await fresh(); onList = () => holds([aView, bView])
     try { expect(await approve(two, await withPasskey(key, two, await digestOf(two)))).toEqual([200, "not_sent"]) } finally { onList = async () => {}; await holds([aView, aEdit, bView]) }
-    expect(deleted().length).toBe(1)
+    expect(deleted().length).toBe(2)
   }), 120_000)
 
   const newest = async (id: string) => (await q<{ status: string; arguments: string | null; result: string | null }>(`select status,arguments,result from mcp_proposal where id=$1`, [id]))[0]
@@ -17588,7 +17592,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await fresh(); seen = []
     const key = await softPasskey(me), t = (await connect([aEdit, bView])).access_token
     const make = async (n: number) => (await ask(t, { n })).proposal
-    const [once, late, no, cut, moved] = [await make(1), await make(2), await make(3), await make(4), await make(5)]
+    const once = await make(1)
     // Two different good confirmations, both let in while the proposal is open: the lock is held until both wait for it.
     const code = await steps.next(), shown = await digestOf(once), touch = await withPasskey(key, once, shown), gate = await db.connect()
     let both: [number, string][]
@@ -17608,6 +17612,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await holds([bView])
     try { expect(await outcomeOf(t, once)).toEqual([JSON.stringify({ proposal: once, status: "done" })]) } finally { await holds([aView, aEdit, bView]) }
 
+    const [late, no, cut, moved] = [await make(2), await make(3), await make(4), await make(5)] // only now: the server's own sweep cancels what is open without a permission
     const old = await digestOf(late)
     await qa(`update mcp_proposal set expires_at=clock_timestamp()-interval '1 second' where id=$1`, [late])
     expect(await decide(late, { decision: "approve", digest: old, ...await steps.peek() })).toEqual([409, "proposal_closed"])
@@ -17653,10 +17658,17 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     // An unknown outcome stays on the page, however many proposals came after it.
     await qa(`insert into mcp_proposal select (jsonb_populate_record(p,jsonb_build_object('id',p.id||n,'created_at',clock_timestamp()+interval '1 minute'))).* from mcp_proposal p,generate_series(1,200) n where p.id=$1`, [mine[8]])
     await qa(`delete from mcp_connection where id=(select connection_id from mcp_proposal where id=$1)`, [waits])
-    const sweep = `await import("./dist/server/server/mcp.js"); const { sweepProposals } = await import("./dist/server/server/proposals.js"); await sweepProposals(); console.log("swept"); process.exit(0)`
-    expect(await sh([NODE, "--input-type=module", "-e", sweep], { ...extra, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0" })).toBe("swept")
+    // One whose permission is there stays open, and is read only while the connection is alive.
+    const [open] = await q(`select user_id "userId",client_id "clientId",session_id "sessionId",code_identifier code from mcp_proposal where id=$1`, [mine[5]])
+    const inServer = (code: string) => sh([NODE, "--input-type=module", "-e", `await import("./dist/server/server/mcp.js"); const { sweepProposals, proposalOutcome } = await import("./dist/server/server/proposals.js"); ${code}; process.exit(0)`],
+      { ...extra, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0" })
+    const read = (exp: string) => `await proposalOutcome({ ...${JSON.stringify(open)}, exp: ${exp} }, "${mine[5]}").then((o) => o.status, (e) => e.code)`
+    expect(await inServer(`await sweepProposals(); console.log(${read("Date.now() / 1000 + 60")}, ${read("1")})`)).toBe("open not_connected")
     expect([(await newest(stuck))!.status, (await newest(finished))!.result, await newest(ancient), (await newest(waits))!.status]).toEqual(["unknown", null, undefined, "cancelled"])
     expect(await status(stuck)).toBe("unknown")
+    await holds([bView])
+    try { expect(await inServer(`await sweepProposals(); console.log("swept")`)).toBe("swept") } finally { await holds([aView, aEdit, bView]) }
+    expect((await newest(mine[5]!))!.status).toBe("cancelled") // its connection is still there
     expect(deleted()).toEqual([])
     await qa(`delete from mcp_proposal where user_id=$1`, [me])
   }), 180_000)
