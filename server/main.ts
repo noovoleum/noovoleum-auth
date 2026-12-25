@@ -776,9 +776,11 @@ const visitorScheme = (cfVisitor: string | undefined) => origin.startsWith("http
  *  here; one that takes less checks that itself. */
 const BODY_LIMIT = ByteSize.kibibytes(256), SAML_ANSWER_LIMIT = ByteSize.mebibytes(1)
 const readBody = (req: HttpServerRequest.HttpServerRequest, path: string) => req.arrayBuffer.pipe(
+  Effect.interruptible, // outside a route nothing else ends the read when the client is gone or the server stops
   Effect.provideService(HttpIncomingMessage.MaxBodySize, path.startsWith("/api/auth/sso/saml2/sp/acs/") ? SAML_ANSWER_LIMIT : BODY_LIMIT),
   Effect.match({
-    // The body can be read from the wire only once. `text` and `json` keep what was read; `stream`, which toWeb uses, would start again.
+    // The body can be read from the wire only once. `text` and `json` keep what was read; `stream`, which toWeb uses, would start again,
+    // and so would a request changed with `modify`: only GET routes do that.
     onSuccess: (body) => void Object.defineProperty(req, "stream", { value: body.byteLength ? Stream.succeed(new Uint8Array(body)) : Stream.empty }),
     onFailure: (e) => e.reason._tag === "RequestParseError" && e.reason.reason === "BodyTooLarge" ? problem(413) : problem(400),
   }))

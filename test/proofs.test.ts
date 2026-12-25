@@ -2283,6 +2283,17 @@ describe("P11 /v1 problem+json (§10)", () => {
       expect(await wire("Content-Length: 10", filled(LIMIT + 1))).toBe("400")
       expect((await req(A_HOST, "/healthz")).status).toBe(200)
     })
+    test("a request that is cut off halfway leaves nothing behind: the server stops at once", async () => {
+      const port = await freePort(), srv = spawnServer([NODE, "dist/server/server/main.js"], { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port) })
+      try {
+        await waitHealthy(`http://127.0.0.1:${port}`, "server", srv)
+        // Reset, not closed: a closed connection ends the read by itself. A connection that asks for an upgrade is the one Node does not end.
+        await sh([NODE, "-e", `const s = require("node:net").connect(${port}, "127.0.0.1", () => s.write("POST /nowhere HTTP/1.1\\r\\nHost: x\\r\\nConnection: Upgrade\\r\\nUpgrade: x\\r\\nContent-Length: 1000\\r\\n\\r\\nhalf", () => setTimeout(() => s.resetAndDestroy(), 300)))`])
+        await Bun.sleep(300)
+        srv.kill()
+        expect(await Promise.race([srv.exited.then(() => "stopped"), Bun.sleep(4000).then(() => "still running")])).toBe("stopped")
+      } finally { await stopServer(srv) }
+    }, 60_000)
     test("every route has it, also one that does not exist", async () => {
       const own = new URL(ORIGIN).host, form = { "content-type": "application/x-www-form-urlencoded" }, big = "a".repeat(LIMIT + 1)
       for (const [to, method, host, headers] of [
