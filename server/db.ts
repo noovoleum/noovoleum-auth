@@ -1,4 +1,5 @@
 import pg from "pg"
+import { CompiledQuery, Kysely, PostgresDialect } from "kysely"
 import { AsyncLocalStorage, AsyncResource } from "node:async_hooks"
 import type { AuthContext } from "better-auth"
 import { APIError } from "better-auth/api"
@@ -28,10 +29,23 @@ export const transaction = async <T>(f: (c: Reader) => Promise<T>) => {
   try { await c.query("begin"); await c.query(`select revision from acl_revision where one for update`); const r = await f(c); await c.query("commit"); return r }
   catch (e) { await c.query("rollback"); throw e } finally { c.release() }
 }
-/** The reader of the engine transaction this async chain runs in (enrolment). A read taken inside it rides that
- *  transaction's own connection: a fresh pool checkout there can starve against a full pool (DB_POOL_MAX=2) while
- *  the transaction holds its connection — the session-create choke-point check deadlocked an enrolment that way. */
+/** The reader of the Better Auth transaction this async chain runs in. Our reads and writes
+ *  inside it use that transaction's own connection, never a second one from the pool. */
 export const txReader = new AsyncLocalStorage<Reader>()
+/** Our SQL on the connection of a Kysely transaction. */
+export const readerOf = (trx: Kysely<any>): Reader => ({ query: async <R>(text: string, values: unknown[] = []) => {
+  const result = await trx.executeQuery<R>(CompiledQuery.raw(text, values))
+  return { rows: result.rows, rowCount: Number(result.numAffectedRows ?? result.rows.length) }
+} })
+/** Better Auth's database: `pool`, and every transaction it opens is the `txReader` of the hooks that run in it. */
+const kysely = new Kysely<any>({ dialect: new PostgresDialect({ pool }) })
+const begin = kysely.transaction.bind(kysely)
+kysely.transaction = () => {
+  const t = begin(), execute = t.execute.bind(t)
+  t.execute = (f) => execute((trx) => txReader.run(readerOf(trx), () => f(trx)))
+  return t
+}
+export const database = { db: kysely, type: "postgres" as const, transaction: true }
 export async function activeUser(id: string, c: Reader = txReader.getStore() ?? pool) {
   return !!(await c.query(`select 1 from "user" where id=$1 and deleted_at is null and (not coalesce(banned,false) or "banExpires"<=now())`, [id])).rowCount
 }

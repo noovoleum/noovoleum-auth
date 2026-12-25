@@ -11,7 +11,7 @@ import { passkey } from "@better-auth/passkey"
 import { sso } from "@better-auth/sso"
 import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2"
 import { domainToASCII, domainToUnicode } from "node:url"
-import { activeUser, actorCtx, pool, txReader } from "./db.ts"
+import { activeUser, actorCtx, database, pool, txReader } from "./db.ts"
 import { ac, roles, orgAccess, providerCapability } from "./acl.ts"
 import { ID_TOKEN_ALG, issuer, origin, sign as signWithKeyTable } from "./keys.ts"
 import { MCP_RESOURCE } from "./mcp-resource.ts"
@@ -224,7 +224,7 @@ const baseURL = allowedHosts.length
 export const auth = betterAuth({
   baseURL,
   secret: env.BETTER_AUTH_SECRET,
-  database: pool,
+  database,
   // Better Auth requires verified matching emails on both sides. Do not trust a provider by name.
   // allowUnlinkingAll: its last-account rule only counts accounts; server/signin-lock.ts counts passkeys and the email code in the delete's own transaction.
   account: { accountLinking: { requireLocalEmailVerified: true, allowUnlinkingAll: true } },

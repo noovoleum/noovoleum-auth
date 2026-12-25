@@ -16746,6 +16746,28 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
 })
 
 // ---- MCP: Auth's admin actions for a client that acts as the person (contract/designs/auth-mcp.md) ---------------------
+test("a person's sessions are changed and ended on a single database connection", async () => {
+  const email = `one-connection-${randomBytes(4).toString("hex")}@noov.test`, id = await cli("user", email, "One Connection")
+  const port = await freePort(), was = reqBase, own = spawnServer([NODE, "dist/server/server/main.js"], { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port), DB_POOL_MAX: "1" })
+  // Every step has to manage with the connection its own transaction holds.
+  const post = (jar: Jar, path: string, body: object = {}) => req(A_HOST, `/api/auth${path}`, { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify(body), signal: AbortSignal.timeout(10_000) }).then((r) => r.status, () => "no answer")
+  const sessions = async () => (await q(`select 1 from session where "userId"=$1`, [id])).length
+  let steps: Awaited<ReturnType<typeof enrollStepUp>> | undefined
+  try {
+    await waitHealthy(`http://127.0.0.1:${port}`, "a server with one connection", own); reqBase = `http://127.0.0.1:${port}`
+    const jar = await signIn(A_HOST, email), change = (revokeOtherSessions: boolean) => post(jar, "/change-password", { currentPassword: PW, newPassword: PW, revokeOtherSessions })
+    await signIn(A_HOST, email)
+    expect([await change(false), await sessions()]).toEqual([200, 2])
+    expect([await change(true), await sessions()]).toEqual([200, 1])
+    await signIn(A_HOST, email)
+    expect([await post(jar, "/revoke-other-sessions"), await sessions()]).toEqual([200, 1])
+    const other = await signIn(A_HOST, email), { token } = (await q<{ token: string }>(`select token from session where "userId"=$1 order by "createdAt" desc limit 1`, [id]))[0]!
+    expect([await post(jar, "/revoke-session", { token }), await sessions(), (await (await req(A_HOST, "/api/auth/get-session", { jar: other })).json())]).toEqual([200, 1, null])
+    steps = await enrollStepUp(A_HOST, jar, id)
+    expect([await post(jar, "/revoke-sessions"), await sessions()]).toEqual([200, 0])
+  } finally { reqBase = was; await stopServer(own); await steps?.cleanup() }
+}, 90_000)
+
 test("MCP app addresses never overlap with an audience, a resource or each other, also when written at once", async () => {
   const hex = randomBytes(4).toString("hex"), [a, b] = [`mcpa${hex}`, `mcpb${hex}`], url = (s: string) => `https://${s}-${hex}.example/mcp`
   const add = (app: string, audience: string) => qa(`insert into acl_app(app,audience) values($1,$2)`, [app, audience])
