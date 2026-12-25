@@ -153,9 +153,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     if screenshots:
                         page.screenshot(path=f"{screenshots}/{name}-{width}-{theme}.png", animations="disabled", full_page=True)
 
-                def load():
-                    page.goto(origin + "/account/security")
-                    expect(page.get_by_role("heading", name="Where you're signed in", exact=True)).to_be_visible()
+                def load(name="Security"):
+                    page.goto(origin + {"General": "/account", "Security": "/account/security", "Devices": "/account/devices"}[name])
+                    expect(page.get_by_role("heading", level=1, name=name, exact=True)).to_be_visible()
 
                 def twice(button):
                     """A double-click confirm: the first click arms it, the second (within three seconds) does it."""
@@ -174,15 +174,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if phone:
                     assert page.evaluate("matchMedia('(pointer: coarse)').matches"), "phone run must emulate a coarse pointer"
 
-                # 1. The page: profile, methods with their passkeys, sessions. No IP address anywhere.
-                load()
+                # 1. The pages: profile, methods with their passkeys, sessions. No IP address anywhere.
+                load("General")
                 expect(page.get_by_label("Display name", exact=True)).to_have_value("Ratna Wibowo")
                 expect(page.get_by_text(EMAIL, exact=True)).to_be_visible()
-                expect(page.get_by_text("can't be changed here", exact=False)).to_be_visible()
-                expect(page.get_by_text("Your email code always works.", exact=False)).to_be_visible()
+                expect(page.get_by_text("can’t be changed here", exact=False)).to_be_visible()
                 assert page.get_by_role("textbox").evaluate_all("els => els.filter(e => e.value === " + json.dumps(EMAIL) + ").length") == 0, "the email must not be editable"
+                tall(page.get_by_role("button", name="Save changes", exact=True), page.get_by_role("button", name="Upload", exact=True))
+                shot("account-general")
+                load()
+                expect(page.get_by_text("Your email code always works.", exact=False)).to_be_visible()
                 expect(page.get_by_text("MacBook Touch ID")).to_be_visible()
                 expect(page.get_by_role("button", name="Remove Passkey", exact=True)).to_be_visible()  # the unnamed one
+                tall(page.get_by_role("button", name="Remove MacBook Touch ID"), page.get_by_role("button", name="Unlink Google"), page.get_by_role("button", name="Link", exact=True))
+                shot("account-overview")
+                load("Devices")
                 expect(page.get_by_text("Chrome on macOS")).to_be_visible()
                 expect(page.get_by_text("Safari on iOS")).to_be_visible()
                 expect(page.get_by_text("Firefox on Windows")).to_be_visible()
@@ -190,10 +196,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(here.get_by_text("This device", exact=True)).to_be_visible()
                 expect(here.get_by_role("button")).to_have_count(0)  # no sign-out for the session you are using
                 assert IP not in page.inner_text("body"), "an IP address is on the page"
-                tall(page.get_by_role("button", name="Save name", exact=True), page.get_by_role("button", name="Remove MacBook Touch ID"),
-                     page.get_by_role("button", name="Unlink Google"), page.get_by_role("button", name="Sign out Firefox on Windows"),
-                     page.get_by_role("button", name="Sign out other devices", exact=True), page.get_by_role("button", name="Link", exact=True))
-                shot("account-overview")
+                tall(page.get_by_role("button", name="Sign out Firefox on Windows"), page.get_by_role("button", name="Sign out other devices", exact=True))
+                shot("account-devices")
+                load()
 
                 # 2. Remove a passkey: one click only arms it; the second removes exactly that passkey.
                 remove = page.get_by_role("button", name="Remove MacBook Touch ID")
@@ -267,7 +272,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 # 6. Sessions: sign one device out, then the rest.
                 state.update(email=True, accounts=[{"id": "acc-google", "providerId": "google"}])
-                load()
+                load("Devices")
                 twice(page.get_by_role("button", name="Sign out Firefox on Windows"))
                 expect(page.get_by_role("status").filter(has_text="Device signed out.")).to_be_visible()
                 assert last_post() == ("/revoke-session", {"token": "tok-win"}), posts
@@ -292,31 +297,33 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 # 7. Name: trimmed and saved; empty is stopped on the page.
                 state.update(sessions=fresh_state()["sessions"])
-                load()
+                load("General")
                 field = page.get_by_label("Display name", exact=True)
                 before = len(posts)
                 field.fill("   ")
-                page.get_by_role("button", name="Save name", exact=True).click()
-                expect(page.get_by_role("alert").filter(has_text="Use 1 to 120 characters for the name.")).to_be_visible()
+                page.get_by_role("button", name="Save changes", exact=True).click()
+                expect(page.get_by_role("alert").filter(has_text="Enter a name.")).to_be_visible()
                 assert len(posts) == before, "an empty name must send nothing"
                 field.fill("  Ratna Wibowo-Putri  ")
-                page.get_by_role("button", name="Save name", exact=True).click()
-                expect(page.get_by_role("status").filter(has_text="Name saved.")).to_be_visible()
+                page.get_by_role("button", name="Save changes", exact=True).click()
+                expect(page.get_by_role("status").filter(has_text="Saved.")).to_be_visible()
                 assert last_post() == ("/update-user", {"name": "Ratna Wibowo-Putri"}), posts
                 expect(field).to_have_value("Ratna Wibowo-Putri")
                 shot("account-name-saved")
 
                 # 8. A sign-in older than 24 hours: the two routes that need a fresh one (unlink, list sessions) say so.
                 state.update(stale=True, email=True, accounts=[{"id": "acc-google", "providerId": "google"}], passkeys=[])
-                load()
+                load("Devices")
                 stale = "Sign in again first. This needs a sign-in from the last 24 hours."
                 expect(page.get_by_role("alert").filter(has_text=stale)).to_have_count(1)  # the sessions list
                 shot("account-stale-sessions")
+                load()
                 twice(page.get_by_role("button", name="Unlink Google"))
-                expect(page.get_by_role("alert").filter(has_text=stale)).to_have_count(2)  # and the unlink
+                expect(page.get_by_role("alert").filter(has_text=stale)).to_have_count(1)  # and the unlink
                 expect(page.get_by_role("button", name="Unlink Google")).to_be_visible()
-                page.get_by_role("button", name="Add passkey", exact=True).click()
-                expect(page.get_by_role("alert").filter(has_text=stale)).to_have_count(2)  # said in the same place, before any code
+                with page.expect_response("**/passkey/generate-register-options"):  # the unlink left the same words on the page
+                    page.get_by_role("button", name="Add passkey", exact=True).click()
+                expect(page.get_by_role("alert").filter(has_text=stale)).to_have_count(1)  # said in the same place, before any code
                 expect(page.get_by_role("dialog")).to_have_count(0)
                 state["stale"] = False
 

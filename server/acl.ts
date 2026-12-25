@@ -6,6 +6,7 @@ import { createHash } from "node:crypto"
 import { APIError, getSessionFromCtx } from "better-auth/api"
 import { activeUser, actorCtx, asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { migrateEngine } from "./engine-store.ts"
+import { migrateIdentity } from "./identity.ts"
 import { instanceAdmin } from "./instance-admin.ts"
 import { ManifestError } from "./manifest-error.ts"
 import { FLUSH_OUTBOX_NOW, migrateAudit, writeAudit, type AuditEvent } from "./audit-write.ts"
@@ -449,6 +450,7 @@ export async function migrate(backfillAudit = false) {
     await migrateKeyRotationRequests(client)
     await migrateElevationRequests(client)
     await asActor({ actor: "system:migration", op: "db.migrate" }, () => migrateEngine(client))
+    await migrateIdentity(client)
     await client.query(AUDIT_TRIGGERS)
     await migrateAudit(client, backfillAudit)
   // System-owned capabilities are code-defined, never an application-supplied manifest.

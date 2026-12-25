@@ -25,7 +25,7 @@ const AUDIT_KEYS = new Set([
   "affects_descendants", "session_id", "parent_id", "previous_parent_id", "apps", "from", "to", "action_set", "actor_set", "q_set",
   "sink", "epoch", "first_seq", "last_seq", "url", "expires_at", "change_id", "detection", "detection_key", "lag_seconds",
   "type_set", "class_set", "subject_set", "provider_id", "domain", "issuer", "previous_domain", "domain_verified", "secret_rotated", "certificate_rotated", "links", "account_subject",
-  "protocol", "idp_entity_id", "decision_deadline", "mcp_client", "mcp_client_name", "mcp_tool",
+  "protocol", "idp_entity_id", "decision_deadline", "slug", "previous_slug", "mcp_client", "mcp_client_name", "mcp_tool",
 ])
 const CONTRACT_KEYS = new Set([
   "org_id", "user_id", "role", "permission", "permissions", "status", "previous_status", "affects_descendants", "session_id",
@@ -126,6 +126,8 @@ const valueRules: Record<string, ValueRule> = {
   domain: text,
   issuer: text,
   previous_domain: text,
+  slug: text,
+  previous_slug: text,
   domain_verified: bool,
   secret_rotated: bool,
   certificate_rotated: bool,
@@ -160,6 +162,7 @@ const auditEventRules: Record<string, EventRule> = {
   "user.created": { required: ["user_id"] },
   "user.deleted": { required: ["user_id"] },
   "user.restored": { required: ["user_id"] },
+  "user.username_changed": { required: ["user_id"] },
   "org.deleted": { required: ["org_id"] },
   "org.restored": { required: ["org_id"] },
   "org.reparented": { required: ["org_id", "parent_id"], values: { affects_descendants: bool } },
@@ -284,7 +287,7 @@ export const semanticType: Record<string, string> = {
 }
 const topLevelKey: Record<string, string> = {
   orgId: "org_id", userId: "user_id", requestId: "request_id", auditIds: "audit_ids", previousRole: "previous_role",
-  previousRoles: "previous_roles", previousStatus: "previous_status", sessionId: "session_id", parentId: "parent_id",
+  previousRoles: "previous_roles", previousStatus: "previous_status", previousSlug: "previous_slug", sessionId: "session_id", parentId: "parent_id",
   previousParentId: "previous_parent_id", actionSet: "action_set", actorSet: "actor_set", qSet: "q_set",
   firstSeq: "first_seq", lastSeq: "last_seq", detectionKey: "detection_key", lagSeconds: "lag_seconds",
   typeSet: "type_set", classSet: "class_set", subjectSet: "subject_set",

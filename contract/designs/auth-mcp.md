@@ -195,7 +195,7 @@ the table can stay.
 | A refresh that races a reconnect leaves no working token of the old connection | It leaves no working refresh token. An access token up to 5 minutes old, for the same person, session and client, works under the new connection | Telling them apart needs a comparison of two clocks, which could refuse a good connection |
 | Four calls at once, others wait | At most 32 wait; more get a 503 | A queue without an end is its own flood |
 | A connection has all of the person's permissions | The person grants exact permissions on the approval page, starting with the ones that only read. They are part of the confirmation, and a call needs the permission to be both granted and still held | An agent should get only what its work needs |
-| A connection ends with the session, the client or the person | The person can also end it in Account security, from any session | Grants need a place to be seen and taken back |
+| A connection ends with the session, the client or the person | The person can also end it in Account settings, under Devices, from any session | Grants need a place to be seen and taken back |
 | Every way into authorize is tried for P4 | A service alias and a refresh that races a reconnect are not | They meet the same check as the others: codes are stored in one place, and exchanged only for a connection that names them |
 | P12 is a proof | It is done by hand with the real client after the release | It needs the public address |
 

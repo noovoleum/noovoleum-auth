@@ -2,6 +2,7 @@
 // Starts PROOFS_PG_IMAGE (default postgres:18) on a unique port and the built server; removes both afterwards.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test"
 import { createHash, createHmac, generateKeyPairSync, privateDecrypt, randomBytes, randomUUID, sign as signDer } from "node:crypto"
+import { PNG } from "pngjs"
 import { connect, connect as connectTcp, createServer } from "node:net"
 import { createLocalJWKSet, decodeJwt, decodeProtectedHeader, importJWK, jwtVerify, SignJWT } from "jose"
 import pg from "pg"
@@ -1171,6 +1172,50 @@ test("v3 system directory uses scoped authority and live organization eligibilit
     const user = await (await req(host,`/v1/engine/users/${ids["staff@cendana.test"]}`,{jar:actor})).json()
     expect(user.sessions).toBeNull()
     expect(user.apps.map((a:{id:string})=>a.id)).toEqual(["nexus"])
+    // Slugs: an old one keeps opening its organization, and nobody else can ever have it.
+    {
+      const send = async (url: string, method: string, body: unknown, jar = actor) => { const r = await req(host,url,{jar,method,headers:{...json(0),origin:ORIGIN},body:JSON.stringify(body)}); return [r.status, await r.json().catch(() => ({}))] as const }
+      const tag = randomUUID().slice(0,8), at = async (ref: string) => { const r = await req(host,`/v1/engine/orgs/${ref}`,{jar:actor}); return r.status === 200 ? (await r.json()).id : r.status }
+      const [,{ id: one }] = await send("/v1/engine/orgs","POST",{name:"Slug one",slug:`one-${tag}`}), [,{ id: two }] = await send("/v1/engine/orgs","POST",{name:"Slug two",slug:`two-${tag}`})
+      for (const slug of ["X","-a","a".repeat(64),7]) expect((await send(`/v1/engine/orgs/${one}`,"PATCH",{slug}))[0]).toBe(400)
+      expect((await send(`/v1/engine/orgs/${one}`,"PATCH",{slug:`new-${tag}`}))[0]).toBe(200)
+      expect([await at(one),await at(`one-${tag}`),await at(`new-${tag}`)]).toEqual([one,one,one])
+      for (const slug of [`one-${tag}`,`new-${tag}`]) {
+        const [status,body] = await send(`/v1/engine/orgs/${two}`,"PATCH",{slug})
+        expect([status,body.code]).toEqual([409,"slug_taken"])
+        expect((await send("/v1/engine/orgs","POST",{name:"Taker",slug}))[0]).toBe(409)
+      }
+      expect((await send(`/v1/engine/orgs/${one}`,"PATCH",{slug:`one-${tag}`}))[0]).toBe(200) // back to its own old one
+      expect([await at(`one-${tag}`),await at(`new-${tag}`),await at(`two-${tag}`)]).toEqual([one,one,two])
+      expect((await q(`select detail from acl_audit where what='organization.rename' and detail->>'orgId'=$1 order by id limit 1`,[one]))[0]!.detail)
+        .toMatchObject({ previousSlug:`one-${tag}`, slug:`new-${tag}` })
+      // Another organization's id is an address too. The database holds all of this, whoever writes.
+      expect((await send(`/v1/engine/orgs/${two}`,"PATCH",{slug:one}))[1].code).toBe("slug_taken")
+      expect((await send("/v1/engine/orgs","POST",{name:"Taker",slug:one}))[0]).toBe(409)
+      await qa(`update organization set slug=$2 where id=$1`,[two,`sql-${tag}`])
+      expect([await at(`two-${tag}`),await at(`sql-${tag}`)]).toEqual([two,two])
+      await expect(qa(`update organization set slug=$2 where id=$1`,[one,`two-${tag}`])).rejects.toThrow("another organization")
+      // A person opens by id and by every username they have had.
+      const who = ids["staff@cendana.test"]!, person = async (ref: string) => (await (await req(host,`/v1/engine/users/${ref}`,{jar:actor})).json()).id
+      const handle = (await (await req(host,"/v1/me",{jar:staff})).json()).user.username as string
+      expect((await send("/v1/engine/me","PATCH",{username:`staff-${tag}`},staff))[0]).toBe(200)
+      expect([await person(who),await person(handle),await person(`staff-${tag}`)]).toEqual([who,who,who])
+      expect((await send(`/v1/engine/orgs/${pin}`,"PATCH",{slug:`pin-${tag}`}))[0]).toBe(403)
+      expect((await send(`/v1/engine/orgs/${one}`,"PATCH",{slug:`mine-${tag}`},staff))[0]).toBe(403)
+
+      // Pictures: re-encoded PNG only; a member sees it, somebody outside does not, and only an owner, an admin or an operator sets it.
+      const png = PNG.sync.write(new PNG({ width: 8, height: 8 }))
+      const picture = (url: string, jar: Jar, method = "GET", body?: Buffer) => req(host,url,{jar,method,headers:{origin:ORIGIN,"content-type":"image/png"},...(body && {body: body as never})}).then((r) => r.status)
+      const orgPic = `/v1/engine/orgs/${tenant}/avatar`
+      expect([await picture(orgPic,staff,"PUT",png),await picture(orgPic,actor,"PUT",Buffer.from("<svg/>")),await picture(orgPic,staff)]).toEqual([403,400,404])
+      expect([await picture(orgPic,actor,"PUT",png),await picture(orgPic,staff)]).toEqual([200,200])
+      expect([await picture(`/v1/engine/orgs/${one}/avatar`,actor,"PUT",png),await picture(`/v1/engine/orgs/${one}/avatar`,staff)]).toEqual([200,403])
+      expect([await picture(orgPic,actor,"DELETE"),await picture(orgPic,staff)]).toEqual([200,404])
+      const mine = "/v1/engine/me/avatar"
+      expect([await picture(mine,staff),await picture(mine,staff,"PUT",png),await picture(mine,staff),await picture(mine,actor)]).toEqual([404,200,200,404])
+      expect((await (await req(host,"/v1/me",{jar:staff})).json()).user.image).toMatch(/^\/v1\/engine\/me\/avatar\?v=\d+$/)
+      expect(await picture(mine,staff,"DELETE")).toBe(200)
+    }
     const org = await (await req(host,path,{jar:actor})).json()
     const target = org.members.find((m: {id: string}) => m.id === ids["staff@cendana.test"])
     expect(target?.member_id).toEqual(expect.any(String))
@@ -1845,6 +1890,17 @@ describe("P8 review closures (R-proofs)", () => {
     const r = await req(A_HOST, `/api/auth/oauth2/authorize?${qs}`, { jar, headers: { accept: "application/json" } })
     const loc = r.headers.get("location") ?? (await r.json().catch(() => ({}))).url
     expect(loc ? new URL(loc, BASE).searchParams.get("code") : null).toBeNull()
+  })
+  test("an organization's owner changes its name only: not the slug, the logo or the metadata", async () => {
+    const org = await ORG("cendana"), [saved] = await q(`select name,slug from organization where id=$1`, [org])
+    const [row] = await q(`select u.email from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and 'owner'=any(string_to_array(m.role,',')) limit 1`, [org])
+    const owner = await signIn(A_HOST, row!.email)
+    try {
+      for (const data of [{ slug: "other-x" }, { name: "Other", slug: "other-x" }, { logo: "https://evil.test/x.png" }, { metadata: { a: 1 } }, { name: " " }, {}])
+        expect((await post(owner, "organization/update", { organizationId: org, data })).status).toBe(400)
+      expect((await post(owner, "organization/update", { organizationId: org, data: { name: "Renamed" } })).status).toBe(200)
+      expect((await q(`select name,slug from organization where id=$1`, [org]))[0]).toEqual({ name: "Renamed", slug: saved!.slug })
+    } finally { await qa(`update organization set name=$2 where id=$1`, [org, saved!.name]) }
   })
   test("M7: renaming the platform org is refused, and a different org taking the slug gains nothing", async () => {
     const owner = await signIn(A_HOST, "owner@noov.test")
@@ -8728,6 +8784,34 @@ describe("F5 account: self-service sign-in methods, sessions and name", () => {
     expect(await name()).toEqual({ name: "x".repeat(120), email })
   })
 
+  test("a username starts from the name, is unique, is the person's own to change, and never shadows an id", async () => {
+    const make = async (n: string) => { const email = `f5-${hex}-${n}@noov.test`; return { id: await cli("user", email, "Devi Lestari"), jar: await signIn(A_HOST, email) } }
+    const a = await make("ua"), b = await make("ub")
+    const username = async (jar: Jar) => (await (await req(A_HOST, "/v1/me", { jar })).json()).user.username as string
+    const set = async (jar: Jar, body: unknown, origin = ORIGIN) => outcome(await req(new URL(ORIGIN).host, "/v1/engine/me", { method: "PATCH", jar, headers: { ...json(0), origin }, body: JSON.stringify(body) }))
+    const [first, second] = [await username(a.jar), await username(b.jar)]
+    expect(first).toMatch(/^devi-lestari-[0-9a-f]{4,}$/)
+    expect(second).not.toBe(first)
+    for (const bad of ["", "x", "-ab", "ab-", "Devi", "a b", "x".repeat(40), 7]) expect(await set(a.jar, { username: bad })).toEqual([400, "invalid_username"])
+    expect(await set(a.jar, { username: `d-${hex}`, id: b.id })).toEqual([400, "invalid_username"])
+    expect(await set(a.jar, { username: second })).toEqual([409, "username_taken"])
+    expect((await set(a.jar, { username: `d-${hex}` }, "https://evil.test"))[0]).toBe(403)
+    expect(await username(a.jar)).toBe(first)
+    expect((await set(a.jar, { username: `d-${hex}` }))[0]).toBe(200)
+    expect([await username(a.jar), await username(b.jar)]).toEqual([`d-${hex}`, second])
+    // The name given up stays theirs: nobody else gets it, and they can go back to it.
+    expect(await set(b.jar, { username: first })).toEqual([409, "username_taken"])
+    expect((await set(a.jar, { username: first }))[0]).toBe(200)
+    expect(await username(a.jar)).toBe(first)
+    for (let n = 0; n < 8; n++) expect((await set(a.jar, { username: `d-${hex}-${n}` }))[0]).toBe(200)
+    expect(await set(a.jar, { username: `d-${hex}-more` })).toEqual([409, "username_limit"])
+    expect((await set(a.jar, { username: `d-${hex}` }))[0]).toBe(200)
+    const logged = await q(`select detail from acl_audit where what='user.username_changed' and actor=$1`, [`user:${a.id}`])
+    expect(logged).toHaveLength(11)
+    expect(logged[0]).toEqual({ detail: { userId: a.id } }) // no name in the log
+    if (/^[a-z0-9][a-z0-9-]{0,37}[a-z0-9]$/.test(b.id)) expect(await set(a.jar, { username: b.id })).toEqual([409, "username_taken"])
+  })
+
   test("my sessions: list, sign out one device, sign out the others; never another user's", async () => {
     const email = `f5-${hex}-sess@noov.test`, id = await cli("user", email, "F5 sess")
     const here = await signIn(A_HOST, email), second = await signIn(A_HOST, email), third = await signIn(A_HOST, email)
@@ -14031,6 +14115,8 @@ void (await import("node:dns/promises")).lookup("control.invalid", { all: true }
       expect([r.status, r.body.code]).toEqual([409, "conflict"])
       expect(await snapshot()).toEqual(before)
       r = await engineCall(mgr.jar, "POST", "sso/connections", body(orgD, `sso-${hex()}`, staffDomain))
+      expect([r.status, r.body.code]).toEqual([409, "domain_unclaimable"])
+      r = await engineCall(mgr.jar, "POST", "sso/connections", body(orgD, `sso-${hex()}`, "Noovoleum.Test")) // an instance admin domain (CONSOLE §0.4)
       expect([r.status, r.body.code]).toEqual([409, "domain_unclaimable"])
       expect(await snapshot()).toEqual(before)
       const finalPid = `sso-${hex()}`

@@ -26,8 +26,8 @@ export type NavItem = { title: string; icon: LucideIcon; link: ReactElement; act
 /** `label` is an optional heading; `name` is what screen readers hear. Nothing folds: the list stays put as you move. */
 export type NavGroup = { name: string; label?: string; items: NavItem[]; bottom?: boolean }
 /** `keywords` are extra words the search finds it by, such as a slug. */
-export type ScopeItem = { id: string; name: string; detail?: string; keywords?: string[] }
-export type ShellAccount = { name: string; email: string; badge?: string; items?: { title: string; icon: LucideIcon; link: ReactElement }[]; onSignOut: () => void }
+export type ScopeItem = { id: string; name: string; /** Its picture; the initials without one. */ image?: string; detail?: string; keywords?: string[] }
+export type ShellAccount = { name: string; email: string; /** Their picture; the initials without one. */ image?: string; badge?: string; items?: { title: string; icon: LucideIcon; link: ReactElement }[]; onSignOut: () => void }
 
 const popup =
   "z-50 origin-(--transform-origin) rounded-lg border bg-popover text-popover-foreground shadow-md outline-none motion-safe:transition-[opacity,scale] motion-safe:duration-150 data-starting-style:scale-95 data-starting-style:opacity-0 data-ending-style:opacity-0"
@@ -100,13 +100,14 @@ function Crumbs({ crumbs, inline = false, className }: { crumbs: Crumb[]; inline
   )
 }
 
-function AccountMenu({ name, email, badge, items = [], onSignOut }: ShellAccount) {
+function AccountMenu({ name, email, image, badge, items = [], onSignOut }: ShellAccount) {
   const dark = useHtmlDark()
   const item = cn(row, "data-highlighted:bg-accent [&_svg]:size-4 [&_svg]:text-muted-foreground")
   return (
     <Menu>
       <MenuTrigger aria-label="Account menu" className="grid size-8 shrink-0 place-items-center rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:size-11">
-        <span className="grid size-7 place-items-center rounded-full bg-primary/10 text-xs font-semibold text-primary">{initials(name || email)}</span>
+        {image ? <img src={image} alt="" className="size-7 rounded-full object-cover" />
+          : <span className="grid size-7 place-items-center rounded-full bg-primary/10 text-xs font-semibold text-primary">{initials(name || email)}</span>}
       </MenuTrigger>
       <MenuContent align="end" sideOffset={6} className={cn(popup, "w-64 p-1.5")}>
         <div className="px-2 pt-1 pb-2">
@@ -136,7 +137,7 @@ export function ScopeSelector({ label, items, current, onSelect, actions = [] }:
 }) {
   const [open, setOpen] = useState(false)
   const pick = (f: () => void) => () => { setOpen(false); f() }
-  const tile = (s: ScopeItem, size: string) => <span aria-hidden="true" className={cn("grid shrink-0 place-items-center rounded-md bg-primary/10 font-semibold text-primary", size)}>{initials(s.name)}</span>
+  const tile = (s: ScopeItem, size: string) => s.image ? <img src={s.image} alt="" className={cn("shrink-0 rounded-md object-cover", size)} /> : <span aria-hidden="true" className={cn("grid shrink-0 place-items-center rounded-md bg-primary/10 font-semibold text-primary", size)}>{initials(s.name)}</span>
   const option = cn(row, "data-highlighted:bg-accent [&_svg]:size-4 [&_svg]:text-muted-foreground")
   return (
     <Popover open={open} onOpenChange={setOpen}>
