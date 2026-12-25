@@ -120,6 +120,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(card).to_contain_text("Hermes asks to do this in Warden, as you.")
                 expect(card).to_contain_text("⟨U+202E⟩ on 22 December. <b>Approve</b>")
                 expect(card.locator("b")).to_have_count(0)
+                if not phone:  # the open one is marked in the list, and only that one
+                    marks = [r.evaluate("e => getComputedStyle(e).borderLeftColor") for r in rows.all()]
+                    assert marks[0] == "rgba(0, 0, 0, 0)" != marks[1], marks
                 expect(card).to_contain_text("notify")
                 shot("open")
 

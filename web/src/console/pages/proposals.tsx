@@ -34,8 +34,9 @@ function Items({ title, items, selected }: { title: string; items: Proposal[]; s
     <h2 className="mb-2 text-xs font-medium text-muted-foreground">{title}</h2>
     <ul className="divide-y overflow-hidden rounded-lg border bg-card">
       {items.map((p) => { const { label, tone } = stateOf(p); return <li key={p.id}>
-        <Link to="/approvals" search={{ id: p.id }} aria-current={p.id === selected || undefined}
-          className="block border-l-[3px] border-transparent px-3.5 py-2.5 text-sm outline-none hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset aria-[current=true]:border-primary aria-[current=true]:bg-muted">
+        {/* Marked by class: the router sets aria-current itself, and only for the request named in the address. */}
+        <Link to="/approvals" search={{ id: p.id }}
+          className={cn("block border-l-[3px] border-transparent px-3.5 py-2.5 text-sm outline-none hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset", p.id === selected && "md:border-primary md:bg-muted")}>
           <span className="flex justify-between gap-3"><span className="min-w-0 font-medium [overflow-wrap:anywhere]">{plain(p.title)}</span><span className={cn("shrink-0 text-xs leading-5 font-semibold", tone)}>{label}</span></span>
           <span className="block text-[13px] text-muted-foreground">{p.app_name} · {agentOf(p)}</span>
         </Link>
@@ -79,7 +80,7 @@ function Detail({ proposal: p }: { proposal: Proposal }) {
     {note && <p className={cn("rounded-lg border px-3 py-2.5 text-sm", state.tone === "text-tone-warning" && "border-tone-warning/45 bg-tone-warning/10")}>{note}</p>}
     {open && p.arguments !== undefined && <Arguments value={p.arguments} />}
     {open && (confirming
-      ? <div className="border-t pt-4"><ConfirmIdentity busy={busy} error={error} setError={setError} attempt={attempt} submit="Approve" cancel="Back" purpose={{ proposal: p.id, digest: p.digest! }}
+      ? <div className="border-t pt-4"><ConfirmIdentity busy={busy} error={error} setError={setError} attempt={attempt} submit="Approve" destructive cancel="Back" purpose={{ proposal: p.id, digest: p.digest! }}
           onProof={(proof) => void decide({ decision: "approve", ...proof })} onCancel={() => { setConfirming(false); setError("") }} /></div>
       : <>{error && <p role="alert" className="text-sm text-destructive">{error}</p>}
         <div className="flex gap-3"><Button variant="outline" className="max-sm:flex-1 touch:h-11" disabled={busy} onClick={() => void decide({ decision: "deny" })}>Deny</Button>
