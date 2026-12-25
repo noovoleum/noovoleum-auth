@@ -16746,6 +16746,48 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
 })
 
 // ---- MCP: Auth's admin actions for a client that acts as the person (contract/designs/auth-mcp.md) ---------------------
+describe("requests and the database connections they use", () => {
+  /** A person of its own and a server with one connection; every request of `f` goes there. */
+  const onOne = async (f: (who: { email: string; id: string; post: (jar: Jar, path: string, body?: object, ms?: number) => Promise<number | string>; sessions: () => Promise<number> }) => Promise<void>) => {
+    const email = `pool-${randomBytes(4).toString("hex")}@noov.test`, id = await cli("user", email, "Pool Person")
+    const port = await freePort(), was = reqBase, own = spawnServer([NODE, "dist/server/server/main.js"], { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port), DB_POOL_MAX: "1" })
+    try {
+      await waitHealthy(`http://127.0.0.1:${port}`, "a server with one connection", own); reqBase = `http://127.0.0.1:${port}`
+      await f({ email, id, sessions: async () => (await q(`select 1 from session where "userId"=$1`, [id])).length,
+        post: (jar, path, body = {}, ms = 10_000) => req(A_HOST, `/api/auth${path}`, { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify(body), signal: AbortSignal.timeout(ms) }).then((r) => r.status, () => "failed") })
+    } finally { reqBase = was; await stopServer(own) }
+  }
+  const change = (revokeOtherSessions: boolean) => ({ currentPassword: PW, newPassword: PW, revokeOtherSessions })
+
+  test("a person's sessions are changed and ended on a single connection", () => onOne(async ({ email, id, post, sessions }) => {
+    const jar = await signIn(A_HOST, email)
+    await signIn(A_HOST, email)
+    expect([await post(jar, "/change-password", change(false)), await sessions()]).toEqual([200, 2])
+    expect([await post(jar, "/change-password", change(true)), await sessions()]).toEqual([200, 1])
+    await signIn(A_HOST, email)
+    expect([await post(jar, "/revoke-other-sessions"), await sessions()]).toEqual([200, 1])
+    const other = await signIn(A_HOST, email), { token } = (await q<{ token: string }>(`select token from session where "userId"=$1 order by "createdAt" desc limit 1`, [id]))[0]!
+    expect([await post(jar, "/revoke-session", { token }), await sessions(), await (await req(A_HOST, "/api/auth/get-session", { jar: other })).json()]).toEqual([200, 1, null])
+    const steps = await enrollStepUp(A_HOST, jar, id)
+    try { expect([await post(jar, "/revoke-sessions"), await sessions()]).toEqual([200, 0]) } finally { await steps.cleanup() }
+  }), 90_000)
+
+  test("a request that gets no connection fails, and the next one works", () => onOne(async ({ email, post, sessions }) => {
+    const jar = await signIn(A_HOST, email), lock = await db.connect()
+    try {
+      await lock.query("begin"); await lock.query(`select revision from acl_revision where one for update`)
+      const first = post({ ...jar }, "/change-password", change(true), 60_000)
+      for (let n = 0; !(await q(`select 1 from pg_stat_activity where usename=$1 and wait_event_type='Lock'`, [APP_ROLE])).length; n++) { expect(n).toBeLessThan(100); await Bun.sleep(50) }
+      const started = performance.now(), refused = await req(A_HOST, "/api/auth/get-session", { jar, signal: AbortSignal.timeout(45_000) })
+      expect([refused.status, /connection|timeout|postgres/i.test(await refused.text())]).toEqual([500, false])
+      expect(performance.now() - started).toBeGreaterThan(25_000)
+      await lock.query("rollback")
+      expect([await first, await sessions()]).toEqual([200, 1])
+    } finally { await lock.query("rollback").catch(() => {}); lock.release() }
+    expect([await post(await signIn(A_HOST, email), "/revoke-other-sessions"), await sessions()]).toEqual([200, 1])
+  }), 90_000)
+})
+
 test("MCP app addresses never overlap with an audience, a resource or each other, also when written at once", async () => {
   const hex = randomBytes(4).toString("hex"), [a, b] = [`mcpa${hex}`, `mcpb${hex}`], url = (s: string) => `https://${s}-${hex}.example/mcp`
   const add = (app: string, audience: string) => qa(`insert into acl_app(app,audience) values($1,$2)`, [app, audience])
@@ -18376,7 +18418,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       try { expect((await own("/revoke-other-sessions", {})).status).toBe(200) } finally { await qa(`drop trigger gw_late on session`); await qa(`drop function gw_late()`) }
       expect([await goesOn(here), (await agents()).length, await leftover(), await endedAudits() - audits]).toEqual([ENDED, 0, 0, 2])
 
-      // A password change that ends the other sessions; not one that is refused. Several at once do not wait for each other for ever.
+      // A password change that ends the other sessions; not one that is refused. Several at once all get an answer.
       const change = (currentPassword: string) => own("/change-password", { currentPassword, newPassword: PW, revokeOtherSessions: true })
       const kept = await agentIn(jar)
       expect((await change("wrong-password")).status).toBe(400)

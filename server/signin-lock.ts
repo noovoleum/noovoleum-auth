@@ -11,9 +11,9 @@ import { createAuthEndpoint, unlinkAccount } from "better-auth/api"
 import { getAdapter } from "better-auth/db/adapter"
 import { PASSKEY_ERROR_CODES } from "@better-auth/passkey"
 import { hasRequestState, runWithRequestState, runWithTransaction } from "@better-auth/core/context"
-import { CompiledQuery, Kysely, PostgresDialect } from "kysely"
+import { Kysely, PostgresDialect } from "kysely"
 import type { PoolClient } from "pg"
-import { pool, type Reader } from "./db.ts"
+import { pool, readerOf, txReader, type Reader } from "./db.ts"
 
 const one = async <T extends Record<string, any> = Record<string, any>>(c: Reader, sql: string, args: unknown[]) => (await c.query<T>(sql, args)).rows[0]
 const unauthorized = () => new APIError("UNAUTHORIZED", { message: "Unauthorized", code: "UNAUTHORIZED" })
@@ -61,10 +61,7 @@ async function transact<A>(context: AuthContext, key: string, f: (tx: Reader, ad
       return await runWithTransaction({
         ...context.adapter,
         transaction: (fn) => new Kysely({ dialect: new PostgresDialect({ pool: oneClient }) }).transaction().execute(async (trx) => {
-          reader = { query: async <R>(text: string, values: unknown[] = []) => {
-            const result = await trx.executeQuery<R>(CompiledQuery.raw(text, values))
-            return { rows: result.rows, rowCount: Number(result.numAffectedRows ?? result.rows.length) }
-          } }
+          reader = readerOf(trx)
           adapter = await getAdapter({ ...context.options, database: { db: trx, type: "postgres" } })
           await reader.query(`set local lock_timeout = '5s'`)
           await reader.query(`set local statement_timeout = '10s'`)
@@ -73,7 +70,8 @@ async function transact<A>(context: AuthContext, key: string, f: (tx: Reader, ad
           // hold, taken right after the account's own sign-in lock, so a removal and a deletion started together end
           // one after the other and each check sees what the other committed.
           await reader.query(`select revision from acl_revision where one for update`)
-          return fn(adapter)
+          const txAdapter = adapter
+          return txReader.run(reader, () => fn(txAdapter))
         }),
       }, async () => {
         if (!reader || !adapter) throw new Error("sign-in lock requires a database transaction")
