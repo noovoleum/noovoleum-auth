@@ -174,7 +174,7 @@ export const mcpConfirmation = (userId: string, sessionId: string, q: Record<str
 export type McpConfirmed = { granted: string[]; asked: string[]; others: number }
 /** Rule 6, in the transaction that stores the code: spends the confirmation and makes this code the client's only
  *  connection in this session. The ACL lock orders it against running MCP calls. */
-async function useMcpConfirmation(c: Reader, v: any, codeIdentifier: string) {
+async function useMcpConfirmation(c: Reader, v: any, codeIdentifier: string, browser: string | null) {
   await c.query(`select revision from acl_revision where one for update`)
   const kind = await mcpKind(v.query.client_id, c)
   if (!kind) return false
@@ -182,8 +182,7 @@ async function useMcpConfirmation(c: Reader, v: any, codeIdentifier: string) {
   if (!confirmed) return false
   const { granted, asked, others } = JSON.parse(confirmed.value) as McpConfirmed
   // Under the lock, which ending a session takes too: a connection without a session must not come out of one that just ended.
-  const { rows: [session] } = await c.query<{ browser: string | null }>(`select left("userAgent",512) browser from session where id=$1 and "userId"=$2 and "expiresAt">clock_timestamp()`, [v.sessionId, v.userId])
-  if (!session) return false
+  if (!(await c.query(`select 1 from session where id=$1 and "userId"=$2 and "expiresAt">clock_timestamp()`, [v.sessionId, v.userId])).rowCount) return false
   // Read here, seconds after the person confirmed and under the lock: what they lost meanwhile does not come back later.
   const orgs: OrgGrant[] = kind === "app" ? (await appEntries(v.userId, c)).map((e) => ({ id: e.id, scope: e.scope, permissions: e.permissions.filter((p) => granted.includes(p)) })).filter((e) => e.permissions.length) : []
   if (kind === "app" && !orgs.length) return false // also for a person suspended meanwhile
@@ -191,7 +190,7 @@ async function useMcpConfirmation(c: Reader, v: any, codeIdentifier: string) {
   const { rows: earlier } = await c.query<{ code: string }>(`delete from mcp_connection where user_id=$1 and client_id=$3 and (session_id=$2 or approved_in=$2) returning code_identifier code`, [v.userId, v.sessionId, v.query.client_id])
   await endTokens(c, v.userId, earlier.map((m) => m.code))
   const { rows: [client] } = await c.query<{ name: string | null }>(`insert into mcp_connection(id,user_id,session_id,approved_in,client_id,code_identifier,permissions,orgs,approved_on) values($1,$2,$3,$4,$5,$6,$7,$8,$9)
-    returning (select name from "oauthClient" where "clientId"=client_id) name`, [randomUUID(), v.userId, kind === "app" ? null : v.sessionId, v.sessionId, v.query.client_id, codeIdentifier, granted, JSON.stringify(orgs), session.browser])
+    returning (select name from "oauthClient" where "clientId"=client_id) name`, [randomUUID(), v.userId, kind === "app" ? null : v.sessionId, v.sessionId, v.query.client_id, codeIdentifier, granted, JSON.stringify(orgs), browser?.slice(0, 512) || null])
   await asActor({ actor: `user:${v.userId}`, userId: v.userId, op: "mcp.connect", mcp: { client: String(v.query.client_id), name: client?.name ?? null, tool: "connect" } },
     () => writeAudit(c, `user:${v.userId}`, "mcp.connected", { userId: v.userId, permissions: byResource(granted), ...(asked.length && { asked: byResource(asked) }), ...(others && { askedOthers: others }) }))
   return true
@@ -265,7 +264,8 @@ export type McpToken = NonNullable<Awaited<ReturnType<typeof verifyMcpToken>>>
 export const mcpInSession = `(m.session_id is null or exists (select 1 from session s where s.id=m.session_id and s."userId"=m.user_id and s."expiresAt">clock_timestamp()))`
 /** Whether connection `m` still has a refresh token that works. Without one it is over for good, unless its code is still to be exchanged. */
 export const mcpSignedIn = `exists (select 1 from "oauthRefreshToken" t where t."authorizationCodeId"=m.code_identifier and t."userId"=m.user_id
-        and t."clientId"=m.client_id and t.revoked is null and (t."expiresAt" is null or t."expiresAt">clock_timestamp()))`
+        and t."clientId"=m.client_id and t.revoked is null and (t."expiresAt" is null or t."expiresAt">clock_timestamp())
+        and t."authTime">clock_timestamp()-interval '${MAX_AUTH_AGE_MS / 1000} seconds')`
 /** Rule 7, live state, read in the caller's transaction after the ACL lock: null when anything ended the connection.
  *  The token may also have expired while the call waited for that lock.
  *  `permissions` is what was granted to it and the person still holds, `entries` the same for an app client by organization;
@@ -447,7 +447,7 @@ export async function codeIssuance(data: Record<string, unknown>, ctx: any): Pro
     c.on("error", onError)
     try {
       await c.query("begin")
-      unconfirmed = mcp && !await useMcpConfirmation(c, v, String(data.identifier))
+      unconfirmed = mcp && !await useMcpConfirmation(c, v, String(data.identifier), ctx?.headers?.get("user-agent") ?? null)
       const r = unconfirmed ? { rows: [] } : await c.query(`insert into verification (id, identifier, value, "expiresAt", "createdAt", "updatedAt")
         select $1, $2, $3, $4, $5, $6 where ${ok} returning ${ok} as ok`,
         [randomUUID(), data.identifier, data.value, data.expiresAt, data.createdAt, data.updatedAt, aged ? String(v.authTime) : null, aged ? String(v.query.noov_max_age) : null])
@@ -942,9 +942,8 @@ export const afterHook = createAuthMiddleware(async (ctx) => {
   }
   const returned = ctx.context.returned
   const uid = actorCtx.getStore()?.userId
-  // Rule 18, the second time: see endAgentsWithSessions. A password change ends the others in its own transaction, so only here.
+  // Rule 18, the second time: see endAgentsWithSessions.
   const ended = actorCtx.getStore()?.endAgents
-    ?? (ctx.path === "/change-password" && ctx.body?.revokeOtherSessions === true && uid && !(returned instanceof Error) ? { userId: uid, session: null } : undefined)
   if (ended) await transaction((c) => endAgents(c, `user:${ended.userId}`, ended.userId, ended.session))
   // The provider's own refusal (unknown account or wrong password) reaches the after hook; ours for an inactive account
   // is thrown by the before hook below, which never gets here, so it records itself.

@@ -184,7 +184,7 @@ P1 to P11 are tests in `test/proofs.test.ts`, under "MCP admin tools act as the 
 
 ## Storage and rollback
 
-One small table is added, `mcp_connection`, whose rows go when the session or client goes. Its audit class is
+One small table is added, `mcp_connection`, whose rows go when the client goes, and an `admin` client's also with its session. Its audit class is
 `open`, like `session`, because expired sessions are removed without an actor. Rollback: unset `MCP_RESOURCE`;
 the table can stay.
 
@@ -196,7 +196,7 @@ the table can stay.
 | Everything but two routes on the MCP host is 404 | A wrong method on those two is 405 | MCP clients expect 405 for the stream they may try to open |
 | Four calls at once, others wait | At most 32 wait; more get a 503 | A queue without an end is its own flood |
 | A connection has all of the person's permissions | The person grants exact permissions on the approval page, starting with the ones that only read. They are part of the confirmation, and a call needs the permission to be both granted and still held | An agent should get only what its work needs |
-| A connection ends with the session, the client or the person | The person can also end it in Account settings, under Devices, from any session | Grants need a place to be seen and taken back |
+| An `admin` client's connection ends with the session, the client or the person | The person can also end it in Account settings, under Devices, from any session | Grants need a place to be seen and taken back |
 | Every way into authorize is tried for P4 | A service alias and a refresh that races a reconnect are not | They meet the same check as the others: codes are stored in one place, and exchanged only for a connection that names them |
 | P12 is a proof | It is done by hand with the real client after the release | It needs the public address |
 

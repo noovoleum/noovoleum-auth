@@ -139,7 +139,7 @@ export async function migrate(backfillAudit = false) {
     -- approved_in is where the person approved it: no foreign key, because that session can be gone.
     alter table mcp_connection alter column session_id drop not null;
     alter table mcp_connection add column if not exists approved_in text;
-    alter table mcp_connection add column if not exists approved_on text; -- that browser's User-Agent, for Devices
+    alter table mcp_connection add column if not exists approved_on text; -- the User-Agent of the browser that approved it, for Devices
     create unique index if not exists mcp_connection_code on mcp_connection (code_identifier);
     -- Destructive calls waiting for their person's yes (contract/designs/mcp-gateway.md, Proposals). No foreign key to the
     -- connection: a proposal outlives it, to say that it was cancelled.

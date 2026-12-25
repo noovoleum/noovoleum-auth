@@ -2,7 +2,8 @@ import { betterAuth } from "better-auth"
 import { APIError, createAuthEndpoint, getOAuthState } from "better-auth/api"
 import { google } from "@better-auth/core/social-providers"
 import { verifyProviderIdToken } from "@better-auth/core/oauth2"
-import { tryGetCurrentAuthEndpointContext } from "@better-auth/core/context"
+import type { AuthContext } from "@better-auth/core"
+import { getCurrentDBAdapterAsyncLocalStorage, tryGetCurrentAuthEndpointContext } from "@better-auth/core/context"
 import { z } from "zod"
 import { admin, emailOTP, genericOAuth, jwt, openAPI, organization } from "better-auth/plugins"
 import { oauthProvider } from "@better-auth/oauth-provider"
@@ -10,7 +11,7 @@ import { passkey } from "@better-auth/passkey"
 import { sso } from "@better-auth/sso"
 import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2"
 import { domainToASCII, domainToUnicode } from "node:url"
-import { activeUser, pool } from "./db.ts"
+import { activeUser, actorCtx, pool, txReader } from "./db.ts"
 import { ac, roles, orgAccess, providerCapability } from "./acl.ts"
 import { ID_TOKEN_ALG, issuer, origin, sign as signWithKeyTable } from "./keys.ts"
 import { MCP_RESOURCE } from "./mcp-resource.ts"
@@ -409,13 +410,24 @@ if (adapter?.create) {
     return deleteMany(ctx ? { ...input, where: await oneSignIn(input.where, shown.get(ctx)) } : input)
   }
 }
-// Rule 18: whoever ends every session of a person ends their app agents. A password change does it in the after hook instead: this
-// would need a second connection while the provider's transaction holds one.
-const internal = (authContext as { internalAdapter?: { deleteUserSessions(userId: string): Promise<void> } } | undefined)?.internalAdapter
+// Rule 18: whoever ends every session of a person ends their app agents.
+const internal = (authContext as { internalAdapter?: AuthContext["internalAdapter"] } | undefined)?.internalAdapter
 if (internal) {
-  const deleteUserSessions = internal.deleteUserSessions.bind(internal)
+  const deleteUserSessions = internal.deleteUserSessions.bind(internal), createSession = internal.createSession.bind(internal)
   internal.deleteUserSessions = async (userId) => {
-    if (tryGetCurrentAuthEndpointContext()?.path !== "/change-password") await endAgentsWithSessions(userId)
-    return deleteUserSessions(userId)
+    const tx = (await getCurrentDBAdapterAsyncLocalStorage()).getStore()
+    if (!tx?.isTransactionActive) { await endAgentsWithSessions(userId); return deleteUserSessions(userId) }
+    // In the provider's own transaction (a password change) a second connection would wait for this one for ever. So their tokens end
+    // here, on this one, and the after hook does the rest.
+    await deleteUserSessions(userId)
+    await tx.adapter.updateMany({ model: "oauthRefreshToken", where: [{ field: "userId", value: userId }, { field: "sessionId", value: null }], update: { revoked: new Date() } })
+    const store = actorCtx.getStore()
+    if (store) store.endAgents = { userId, session: null }
+  }
+  // Setting up an authenticator replaces the session by a new one: the same sign-in, so its agents stay with it.
+  internal.createSession = async (...args) => {
+    const session = await createSession(...args), before = args[2]?.id
+    if (session && before) await (txReader.getStore() ?? pool).query(`update mcp_connection set approved_in=$2 where approved_in=$1 and session_id is null`, [before, session.id])
+    return session
   }
 }

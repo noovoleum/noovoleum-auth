@@ -18178,26 +18178,38 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
   const sidOf = async (who: Jar) => (await (await req(host, "/api/auth/get-session", { jar: who })).json()).session.id as string
   const own = (path: string, body: object, more: { jar?: Jar; headers?: Record<string, string> } = { jar }) =>
     req(host, `/api/auth${path}`, { method: "POST", ...more, headers: { ...json(0), origin: ORIGIN, ...more.headers }, body: JSON.stringify(body) })
-  const agents = async () => (await (await req(host, "/v1/mcp/connections", { jar })).json()) as { id: string; used: string | null }[]
+  const agents = async () => (await (await req(host, "/v1/mcp/connections", { jar })).json()) as { id: string; used: string | null; browser: string | null }[]
   const leftover = async () => (await q(`select 1 from "oauthRefreshToken" where "userId"=$1 and "clientId"=$2`, [me, client])).length
+  /** Signs in with the emailed link, from a request that is waiting for it when there is one. */
+  const byLink = async (who: Jar, oauth_query?: string) => {
+    mail = []
+    expect((await own("/sign-in/send-magic-link", { email, oauth_query }, { jar: who })).status).toBe(200)
+    for (let i = 0; i < 40 && !mail.length; i++) await Bun.sleep(50)
+    const link = await own("/sign-in/magic-link", { token: /#magic=([A-Za-z0-9_-]{43})/.exec(mail[0]!)![1] }, { jar: who })
+    expect(link.status).toBe(200)
+    return (await link.json()).url as string
+  }
+  const clean = async () => { for (const t of [`mcp_connection where user_id`, `"oauthRefreshToken" where "userId"`]) await qa(`delete from ${t}=$1`, [me]); await holds([aView, aEdit, bView]) }
   const endedAudits = async () => (await q(`select 1 from acl_audit where what='mcp.disconnected' and detail->>'mcpClient'=$1`, [client])).length
 
   test("an app agent goes on when its browser session ends, and stops when it is disconnected", () => at(async () => {
-    for (const t of [`mcp_connection where user_id`, `"oauthRefreshToken" where "userId"`]) await qa(`delete from ${t}=$1`, [me]) // of the tests before
-    await holds([aView, aEdit, bView])
+    await clean()
     const ends: [string, (who: Jar, sid: string) => Promise<unknown>][] = [
       ["signed out", async (who) => expect((await own("/sign-out", {}, { jar: who })).status).toBe(200)],
       ["session gone", (_, sid) => qa(`delete from session where id=$1`, [sid])],
       ["session ran out, row still there", (_, sid) => qa(`update session set "expiresAt"=now()-interval '1 second' where id=$1`, [sid])],
     ]
     for (const [what, end] of ends) {
-      const who = spare.shift()!, sid = await sidOf(who), t = await agentIn(who)
+      const who = spare.shift()!, sid = await sidOf(who)
+      await qa(`update session set "userAgent"='the browser that signed in' where id=$1`, [sid])
+      const t = await agentIn(who)
       expect(await q(`select session_id,approved_in from mcp_connection where user_id=$1`, [me])).toEqual([{ session_id: null, approved_in: sid }])
       expect(await q(`select distinct "sessionId" from "oauthRefreshToken" where "userId"=$1 and "clientId"=$2`, [me, client])).toEqual([{ sessionId: null }])
       await end(who, sid)
       expect([what, await goesOn(t), await goesOn(t)]).toEqual([what, GOES_ON, GOES_ON])
       const [mine, ...more] = await agents()
       expect([more.length, Date.now() - Date.parse(mine!.used!) < 60_000]).toEqual([0, true])
+      expect(mine!.browser).toContain("Bun") // the one that approved, which can be another one with the same cookie
       expect((await req(host, `/v1/mcp/connections/${mine!.id}`, { method: "DELETE", jar, headers: { origin: ORIGIN } })).status).toBe(200)
       expect([what, await goesOn(t), await leftover()]).toEqual([what, ENDED, 0])
     }
@@ -18206,6 +18218,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
   test("without a session everything else still counts: what was granted, the sign-in's age, and one connection per sign-in", () => at(async () => {
     // Nothing granted is held any more, though the person can still use another app: no renewal. The token is not spent and the
     // connection stays, so a permission that was gone for a moment costs nothing.
+    await clean()
     const lost = await agentIn(jar)
     await holds([bView])
     try { expect([(await call(lost.access_token, A, "ticket_show")).error, (await goesOn(lost))[1], (await agents()).length]).toEqual(["unknown_app", 400, 1]) } finally { await holds([aView, aEdit, bView]) }
@@ -18225,6 +18238,11 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     const sweep = () => sh([process.execPath, "-e", `const { sweepProposals } = await import("./server/proposals.ts"); await sweepProposals(); process.exit(0)`], { ...extra, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0" })
     const rows = async () => { await sweep(); return (await q(`select 1 from mcp_connection where user_id=$1`, [me])).length }
     const token = (set: string) => qa(`update "oauthRefreshToken" set ${set} where "userId"=$1 and "clientId"=$2`, [me, client])
+    // 90 days after the sign-in it is over, and not listed any more.
+    await token(`"authTime"="authTime"-interval '91 days'`)
+    expect([await goesOn(after), (await agents()).length]).toEqual([ENDED, 0])
+    await token(`"authTime"="authTime"+interval '91 days'`)
+    expect((await agents()).length).toBe(1)
     await token(`"expiresAt"=now()-interval '1 second',"createdAt"=now()-interval '31 days',"rotatedAt"=null`)
     expect(await rows()).toBe(1) // made less than an hour ago
     await qa(`update mcp_connection set created_at=now()-interval '31 days' where user_id=$1`, [me])
@@ -18245,6 +18263,9 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     const late = await inBrowser(old, async () => { await confirm(waiting.query, [aView], await steps.next()); return (await allow(waiting.query).catch(() => new URLSearchParams())).get("code") })
     expect([late, (await agents()).length]).toEqual([null, 0]) // it became too old while the page was open
     expect(await lands({})).toEqual(["/sign-in", null])
+    // Back through SSO: a sign-in that was not made at Auth itself counts as well.
+    await age(0); await qa(`update session set "authMethod"='federated' where id=$1`, [await sidOf(old)])
+    expect(await goesOn(await agentIn(old))).toEqual(GOES_ON)
   }), 240_000)
 
   test("what an agent asked for survives the new sign-in, also through the emailed link", () => at(async () => {
@@ -18261,17 +18282,12 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
         expect(Math.abs(Date.parse(p.page.until) - Date.now() - 90 * 86_400_000)).toBeLessThan(60_000)
         return [at.pathname, p.asked]
       }
-      const oauth_query = to.search.slice(1)
-      mail = []
-      expect((await own("/sign-in/send-magic-link", { email, oauth_query }, { jar: who })).status).toBe(200)
-      for (let i = 0; i < 40 && !mail.length; i++) await Bun.sleep(50)
-      const link = await own("/sign-in/magic-link", { token: /#magic=([A-Za-z0-9_-]{43})/.exec(mail[0]!)![1] }, { jar: who })
-      expect(link.status).toBe(200)
-      expect(await page((await link.json()).url)).toEqual(["/consent", [aView, aEdit]])
+      expect(await page(await byLink(who, to.search.slice(1)))).toEqual(["/consent", [aView, aEdit]])
     } finally { jar = await signIn(host, email); steps = await enrollStepUp(host, jar, me) }
   }), 120_000)
 
   test("whatever ends a person's sessions for safety ends their app agents", () => at(async () => {
+    await clean()
     const boss = `gw-boss-${hex}@noov.test`, bossId = await cli("user", boss, "Gateway Boss")
     await qa(`update member set role='platform_admin' where id=$1`, [await cli("member", "noovoleum", boss, "member")])
     const bossJar = await signIn(host, boss), proof = await enrollStepUp(host, bossJar, bossId)
@@ -18308,7 +18324,18 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       expect(all.some((r) => r.status === 200)).toBe(true)
       expect(await goesOn(kept)).toEqual(ENDED)
 
-      // Every session at once, as also when the owner of an address takes over an account that somebody else made with it.
+      // Setting up an authenticator replaces the session. The agents stay with that sign-in, and end with its new session.
+      await again()
+      const moved = await agentIn(jar), old = await sidOf(jar)
+      await steps.cleanup()
+      const elsewhere = await signIn(host, email)
+      steps = await enrollStepUp(host, jar, me)
+      const now = await sidOf(jar)
+      expect([now === old, (await q(`select approved_in from mcp_connection where user_id=$1`, [me]))[0]!.approved_in, await goesOn(moved)]).toEqual([false, now, GOES_ON])
+      expect((await own("/revoke-session", { token: (await q<{ token: string }>(`select token from session where id=$1`, [now]))[0]!.token }, { jar: elsewhere })).status).toBe(200)
+      expect(await goesOn(moved)).toEqual(ENDED)
+
+      // Every session at once.
       await again()
       const everywhere = await agentIn(jar)
       expect((await own("/revoke-sessions", {})).status).toBe(200)
@@ -18324,6 +18351,13 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
         expect([await up(), await goesOn(t)]).toEqual([200, ENDED])
         await proof.reset(); await again()
       }
+
+      // The owner of the address takes over an account that somebody else made with it. The last one: it takes the password away.
+      const squatter = await agentIn(jar)
+      await steps.cleanup()
+      await qa(`update "user" set "emailVerified"=false where id=$1`, [me])
+      await byLink({})
+      expect(await goesOn(squatter)).toEqual(ENDED)
     } finally {
       await proof.cleanup()
       await qa(`delete from member where "userId"=$1`, [bossId])

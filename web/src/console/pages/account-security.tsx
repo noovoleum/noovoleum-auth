@@ -228,13 +228,13 @@ export function AccountDevices() {
             <span className="min-w-0 flex-1">{label}{here && <span className="ml-2 rounded-full border px-2 py-0.5 text-xs">This device</span>}
               <span className="block text-xs text-muted-foreground">Signed in {when(s.createdAt)} · expires {when(s.expiresAt)}</span></span>
             {!here && <ConfirmButton size="sm" variant="outline" mode="double" label="Sign out" aria-label={`Sign out ${label}`} disabled={busy}
-              description="That device will have to sign in again. Agents approved there disconnect."
+              description="That device will have to sign in again. Agents approved in this sign-in disconnect."
               onConfirm={() => run(async () => { await call("/revoke-session", { token: s.token }); await Promise.all([sessions.refetch(), agents.refetch()]); return "Device signed out." })} />}
           </li>
         })}
       </ul>}
-    {/* The list fails when this sign-in is older than a day; ending the others still works then. */}
-    {(list.length > 1 || sessions.isError || agents.data?.some((a) => a.kind === "app")) && <ConfirmButton variant="outline" mode="double" label="Sign out everywhere else" disabled={busy}
+    {/* The list fails when this sign-in is older than a day; ending the others still works then, and also when the agents cannot be read. */}
+    {(list.length > 1 || sessions.isError || agents.isError || agents.data?.some((a) => a.kind === "app")) && <ConfirmButton variant="outline" mode="double" label="Sign out everywhere else" disabled={busy}
       description="Also disconnects agents that use your apps."
       onConfirm={() => run(async () => { await call("/revoke-other-sessions", {}); await Promise.all([sessions.refetch(), agents.refetch()]); return "Signed out everywhere else." })} />}
     <Notes done={done} error={error} />
