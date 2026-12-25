@@ -54,3 +54,5 @@ export async function authorizationWakeup(app: string, client: string, seconds: 
   if (signal.aborted) { close(); throw signal.reason }
   return { changed, close }
 }
+
+// scratch: proves that a server-only pull request skips the browser suites
