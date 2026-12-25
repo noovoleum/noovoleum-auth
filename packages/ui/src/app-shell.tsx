@@ -1,9 +1,9 @@
 "use client"
 // The Noovoleum app shell: one app bar over one sidebar, the same in every frontend.
 //   App bar  app / scope (organization) / breadcrumb ... search, theme, account
-//   Sidebar  the pages of the area you are in; collapse at the foot
+//   Sidebar  the pages of the area you are in; collapse at the foot. On a phone, a drawer with the app and scope in full on top
 // The host passes data and its router's link elements; it never styles the frame.
-import { cloneElement, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react"
+import { Children, cloneElement, createContext, Fragment, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react"
 import type { CSSProperties, FocusEvent, ReactElement, ReactNode } from "react"
 import { Check, ChevronDown, LogOut, Moon, PanelLeft, PanelLeftClose, PanelLeftOpen, Search, Sun, X } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
@@ -36,18 +36,26 @@ const initials = (s: string) => s.split(/[\s@.]+/).filter(Boolean).slice(0, 2).m
 
 // ---------- app bar ----------
 
+/** Where a selector is. `packed`: in the bar beside another one, where a phone only has room for their pictures. `drawer`: spelled out. */
+const Place = createContext<"bar" | "packed" | "drawer">("bar")
+const useTrigger = (bar: string) => cn("flex h-8 min-w-0 items-center gap-2 rounded-md px-1.5 text-sm font-semibold outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring data-open:bg-accent pointer-coarse:h-11",
+  useContext(Place) === "drawer" ? "w-full" : `max-sm:justify-center pointer-coarse:max-sm:min-w-11 ${bar}`)
+/** A phone's bar has no room for it; the drawer shows it. */
+const Arrow = () => <ChevronDown className={cn("size-3.5 shrink-0 text-muted-foreground", useContext(Place) === "drawer" ? "ml-auto" : "max-sm:hidden")} aria-hidden="true" />
+
 function AppSelector({ app, apps, onSelect, footer }: { app: CurrentApp; apps: ShellApp[]; onSelect?: (id: string) => void; footer?: ReactElement }) {
   const headingId = useId()
+  const drawer = useContext(Place) === "drawer"
   // The current app always leads the list, so the selector is there even before any other app is available.
   const all: (CurrentApp & { href?: string })[] = [app, ...apps.filter((a) => a.id !== app.id)]
   const wide = all.length > 5
   return (
     <Popover>
       <PopoverTrigger aria-label={`Switch app (current: ${app.title})`}
-        className="flex h-8 max-w-56 shrink-0 items-center gap-2 rounded-md px-1.5 text-sm font-semibold outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring data-open:bg-accent pointer-coarse:h-11">
+        className={useTrigger("max-w-56 shrink-0")}>
         <span className="grid size-5 shrink-0 place-items-center [&_svg]:size-5">{app.icon ?? <AppIcon appId={app.id} />}</span>
-        <span className="truncate max-sm:sr-only">{app.title}</span>
-        <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+        <span className={cn("truncate", !drawer && "max-sm:sr-only")}>{app.title}</span>
+        <Arrow />
       </PopoverTrigger>
       <PopoverContent align="start" sideOffset={6} aria-labelledby={headingId}
         className={cn(popup, "max-h-(--available-height) max-w-[calc(100vw-1rem)] overflow-y-auto p-1.5", wide ? "w-[32rem]" : "w-72")}>
@@ -136,20 +144,21 @@ export function ScopeSelector({ label, items, current, onSelect, actions = [] }:
   actions?: { title: string; icon: LucideIcon; onSelect: () => void }[]
 }) {
   const [open, setOpen] = useState(false)
+  const packed = useContext(Place) === "packed"
   const pick = (f: () => void) => () => { setOpen(false); f() }
-  const tile = (s: ScopeItem, size: string) => s.image ? <img src={s.image} alt="" className={cn("shrink-0 rounded-md object-cover", size)} /> : <span aria-hidden="true" className={cn("grid shrink-0 place-items-center rounded-md bg-primary/10 font-semibold text-primary", size)}>{initials(s.name)}</span>
+  const tile = (s: ScopeItem, size: string) => s.image ? <img src={s.image} alt="" className={cn("shrink-0 rounded-md object-cover outline-1 -outline-offset-1 outline-foreground/15", size)} /> : <span aria-hidden="true" className={cn("grid shrink-0 place-items-center rounded-md bg-primary/10 font-semibold text-primary", size)}>{initials(s.name)}</span>
   const option = cn(row, "data-highlighted:bg-accent [&_svg]:size-4 [&_svg]:text-muted-foreground")
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger aria-label={`Switch ${label} (current: ${current?.name ?? "none"})`}
-        className="flex h-8 max-w-72 min-w-0 items-center gap-2 rounded-md px-1.5 text-sm font-semibold outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring data-open:bg-accent pointer-coarse:h-11">
+        className={useTrigger("max-w-72")}>
         {tile(current ?? { id: "", name: "?" }, "size-5 text-[9px]")}
         {/* A phone stacks the two, so the name keeps the width. */}
-        <span className="flex min-w-0 items-center gap-2 max-md:flex-col max-md:items-start max-md:gap-0 max-md:leading-tight">
-          <span className="max-w-full truncate">{current?.name ?? `Choose ${label}`}</span>
+        <span className={cn("flex min-w-0 items-center gap-2 max-md:flex-col max-md:items-start max-md:gap-0 max-md:leading-tight", packed && "max-sm:contents")}>
+          <span className={cn("max-w-full truncate", packed && "max-sm:sr-only")}>{current?.name ?? `Choose ${label}`}</span>
           {current?.detail && !items.some((s) => s.id === current.id) && <span className="shrink-0 text-[11px] font-normal whitespace-nowrap text-muted-foreground md:rounded md:border md:px-1">{current.detail}</span>}
         </span>
-        <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+        <Arrow />
       </PopoverTrigger>
       <PopoverContent align="start" sideOffset={6} className={cn(popup, "w-72 max-w-[calc(100vw-1rem)]")}>
         <Command autoHighlight>
@@ -241,7 +250,7 @@ export function AppShell({ app, apps = [], onSelectApp, appsFooter, crumbs, onSe
   account?: ShellAccount
   /** Extra controls before the theme button. Navigation and counts belong in the sidebar. */
   actions?: ReactNode
-  /** A `ScopeSelector`, between the app and the breadcrumb. Leave it out in an area that is not about one scope. */
+  /** A `ScopeSelector`, between the app and the breadcrumb; or an array of them, widest first, such as organization and region. Leave it out in an area that is not about one scope. */
   scope?: ReactNode
   /** The pages of this area. With none, there is no sidebar. */
   nav: NavGroup[]
@@ -264,6 +273,8 @@ export function AppShell({ app, apps = [], onSelectApp, appsFooter, crumbs, onSe
   const Main = preview ? "div" : "main" // a preview is not the page's landmark
   const close = useCallback(() => setOpen(false), [])
   const hasSide = nav.some((g) => g.items.length > 0)
+  const scopes = Children.toArray(scope)
+  const selector = <AppSelector app={app} apps={apps} onSelect={onSelectApp} footer={appsFooter} />
   const toggle = useCallback(() => {
     if (!hasSide) return
     if (phone) return setOpen((o) => !o)
@@ -306,9 +317,11 @@ export function AppShell({ app, apps = [], onSelectApp, appsFooter, crumbs, onSe
         {/* Moves focus itself: the fragment may belong to the page or its router. */}
         {!preview && <a href="#main" onClick={(e) => { e.preventDefault(); document.getElementById("main")?.focus() }} className="sr-only rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground focus:not-sr-only focus:absolute focus:left-2 focus:z-30">Skip to content</a>}
         {hasSide && <button ref={toggler} type="button" className={cn(iconButton, "md:hidden")} aria-label="Toggle sidebar" aria-expanded={open} onClick={toggle}><PanelLeft aria-hidden="true" /></button>}
-        <AppSelector app={app} apps={apps} onSelect={onSelectApp} footer={appsFooter} />
-        {scope && <><span aria-hidden="true" className="shrink-0 text-muted-foreground/50 select-none">/</span>{scope}</>}
-        <Crumbs crumbs={crumbs} className={cn(scope && "max-md:hidden")} />
+        <Place value={scopes.length > 1 ? "packed" : "bar"}>
+          {selector}
+          {scopes.map((s, i) => <Fragment key={i}><span aria-hidden="true" className="shrink-0 text-muted-foreground/50 select-none">/</span>{s}</Fragment>)}
+        </Place>
+        <Crumbs crumbs={crumbs} className={cn(scopes.length > 0 && "max-md:hidden")} />
         <div className="ml-auto flex shrink-0 items-center gap-1">
           {onSearch && (
             <button type="button" onClick={onSearch} aria-label="Open search" aria-keyshortcuts={preview ? undefined : "Meta+K Control+K"}
@@ -339,9 +352,11 @@ export function AppShell({ app, apps = [], onSelectApp, appsFooter, crumbs, onSe
           <DrawerContent finalFocus={() => toggler.current ?? document.getElementById("main")} className="flex h-full w-72 max-w-[85vw] flex-col border-r bg-sidebar text-sidebar-foreground shadow-lg outline-none"
             onClick={(e) => { if ((e.target as Element).closest("a")) close() }}>
             <DrawerTitle className="sr-only">Sidebar</DrawerTitle>
-            <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b pr-1 pl-4 text-sm font-semibold">
-              <span className="truncate">{app.title}</span>
-              <button type="button" className={iconButton} aria-label="Close sidebar" onClick={close}><X aria-hidden="true" /></button>
+            <div className="flex shrink-0 flex-col gap-0.5 border-b p-2">
+              <Place value="drawer">
+                <div className="flex items-center gap-1">{selector}<button type="button" className={iconButton} aria-label="Close sidebar" onClick={close}><X aria-hidden="true" /></button></div>
+                {scopes}
+              </Place>
             </div>
             <SideNav nav={nav} rail={false} />
             {footer && <div className={cn(smallPrint, "shrink-0 border-t px-4 py-2")}>{footer}</div>}
@@ -349,7 +364,7 @@ export function AppShell({ app, apps = [], onSelectApp, appsFooter, crumbs, onSe
         </Drawer>
         <Main id={preview ? undefined : "main"} tabIndex={-1}
           className={cn("min-w-0 flex-1 outline-none", fullBleed && "h-[calc(var(--shell-height)-3rem)] overflow-hidden")}>
-          {fullBleed ? children : <div className="mx-auto flex w-full max-w-[75rem] flex-col gap-4 px-4 py-5 md:px-8 md:py-7">{scope && crumbs.length > 1 && <Crumbs crumbs={crumbs} inline className="md:hidden" />}{children}</div>}
+          {fullBleed ? children : <div className="mx-auto flex w-full max-w-[75rem] flex-col gap-4 px-4 py-5 md:px-8 md:py-7">{scopes.length > 0 && crumbs.length > 1 && <Crumbs crumbs={crumbs} inline className="md:hidden" />}{children}</div>}
         </Main>
       </div>
     </div>

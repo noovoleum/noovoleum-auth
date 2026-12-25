@@ -65,7 +65,7 @@ export function Layout() {
 
 | Slot | Holds | Keep out |
 |---|---|---|
-| App bar, left | App selector, `ScopeSelector` (organization), then the breadcrumb | Page actions |
+| App bar, left | App selector, `ScopeSelector` (organization; an array for more levels, such as a region of it), then the breadcrumb | Page actions |
 | App bar, right | Search, theme, account | Navigation, counts |
 | Sidebar | The pages of the area you are in; `count` when something waits | Links to other apps, related pages that could be tabs |
 | Sidebar, foot | A `bottom` group: the way into a separate area. Below it, the collapse button and `footer`, one short line such as the version | Account pages |
@@ -79,7 +79,8 @@ export function Layout() {
 - What is not about one organization, such as platform settings, is an area of its own: one link to it in a `bottom` group, and
   there a `nav` that starts with "Back to app" and no `scope`.
 - On a phone the breadcrumb moves to the top of the page when the bar holds a `scope`, and shows only with two steps or more.
-- The sidebar collapses to icons (Ctrl/Cmd+B, remembered per browser) and becomes a drawer below 768 px.
+- The sidebar collapses to icons (Ctrl/Cmd+B, remembered per browser) and becomes a drawer below 768 px. The drawer starts with
+  the app and scope selectors at full width, because a phone's bar shows them small and without arrows.
 - `fullBleed` gives the page the whole area below the bar, for a map or an embedded reference. `height` renders a preview.
 
 `AppIcon` renders the shared marks by app ID: `auth`, `ucoapp`, `warden`, and `nexus` (also used for `nexus-link`).
@@ -89,6 +90,7 @@ Exports: `AppShell`, `ScopeSelector` and their types, `AppIcon`, `Logo`, `ThemeT
 `THEME_BOOT_SCRIPT`, `cn`.
 
 0.5.0 moves `scope` from the sidebar to the app bar and the collapse button to the foot of the sidebar. Labelled groups no longer fold. `footer` is new.
+`scope` takes an array, and the phone's drawer holds the selectors.
 
 0.4.0 removes `TopBar`, `TopBarBrand` and `AppSwitcher`; `AppShell` replaces all three.
 The `SwitcherApp` type is now `ShellApp`.

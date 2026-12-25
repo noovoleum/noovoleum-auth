@@ -122,7 +122,7 @@ export function AppShellPage() {
             <TableHeader><TableRow><TableHead className="w-44">Slot</TableHead><TableHead>Holds</TableHead><TableHead>Keep out</TableHead></TableRow></TableHeader>
             <TableBody>
               {[
-                ["App bar, left", "App, then organization, then the breadcrumb", "Page actions"],
+                ["App bar, left", "App, then organization, then the breadcrumb. A phone shows the first two small here, and in full at the top of the sidebar", "Page actions"],
                 ["App bar, right", "Search, theme, account", "Navigation, counts, approvals"],
                 ["Sidebar", "The organization's pages, the same list on every one of them. A count when something waits", "Links to other apps, folding groups, related pages that could be tabs"],
                 ["Separate area", "What is not about one organization, such as Instance settings: \"Back to app\" first, then only its pages, and no organization in the bar", "The organization's pages"],
