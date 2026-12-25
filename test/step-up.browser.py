@@ -302,13 +302,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(confirm.get_by_label("Authenticator code", exact=True)).to_be_visible()
                 confirm.get_by_role("button", name="Cancel", exact=True).click()
 
-                # 5. Neither: the dialog says so and points at Account security; there is nothing to submit.
+                # 5. Neither: the dialog says so and points at Account settings; there is nothing to submit.
                 state.update(mfa=False, email=False)
                 confirm = open_action("Suspend user")
                 expect(confirm.get_by_text("This needs a passkey, an authenticator code or an emailed code, and none is available for your account.")).to_be_visible()
                 for gone in ("Verify and confirm", "Send code"):
                     expect(confirm.get_by_role("button", name=gone, exact=True)).to_have_count(0)
-                expect(confirm.get_by_role("link", name="Account security")).to_have_attribute("href", "/account/security")
+                expect(confirm.get_by_role("link", name="Account settings")).to_have_attribute("href", "/account/security")
                 shot("step-up-unavailable")
                 assert patches[-1]["code"] == CODE, "the unavailable dialog must not send anything"
                 confirm.get_by_role("button", name="Cancel", exact=True).click()
@@ -392,7 +392,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 state["verify"] = problem("totp_already_set_up", 403)
                 typed_code.fill(CODE)
                 verify.click()
-                already = page.get_by_role("alert").filter(has_text="This authenticator is already set up. Reload Account security to check it.")
+                already = page.get_by_role("alert").filter(has_text="This authenticator is already set up. Reload this page to check it.")
                 expect(already).to_be_visible()
                 expect(key).to_have_count(0)
                 expect(setup).to_be_visible()

@@ -65,7 +65,7 @@ export function MyApps() {
             ? <Button asChild variant="outline"><Link to="/orgs/$orgId/overview" params={{ orgId: firstOrg.slug }}>View organization</Link></Button>
             : me.appManage
               ? <Button asChild><Link to="/applications/register" search={{ q: "" }}><Plus aria-hidden />Register application</Link></Button>
-              : <Button asChild variant="outline"><Link to="/account/security">Account security</Link></Button>}
+              : <Button asChild variant="outline"><Link to="/account/security">Account settings</Link></Button>}
         />}
     </QueryState>
   </>
@@ -242,7 +242,7 @@ export function useMailedCode(purpose: "confirm" | "enroll" | "passkey") {
   }
   return { sent, wait, pending, send }
 }
-/** Where the mailed code goes and how to ask for it; the same words in the step-up dialog and Account security. */
+/** Where the mailed code goes and how to ask for it; the same words in the step-up dialog and account settings. */
 export function MailedCodePrompt({ email, mail, onSend }: { email: string; mail: ReturnType<typeof useMailedCode>; onSend: () => void }) {
   return <div className="space-y-2 text-sm">
     <p>{mail.sent ? <>We emailed a 6-digit code to <b className="font-medium text-foreground">{email}</b>.</>
@@ -362,7 +362,7 @@ export function ConfirmUserAction({ action, close, refresh, refreshConflict, blo
   return <Dialog open onOpenChange={(open) => { if (!open && !busy) close() }}><DialogContent>
     <DialogHeader><DialogTitle>{action.title}</DialogTitle><DialogDescription>{action.description}</DialogDescription></DialogHeader>
     <ConfirmIdentity busy={busy} blocked={blocked} error={error} setError={setError} attempt={attempt} onProof={(proof) => void confirm(proof)} onCancel={close} />
-    <Link to="/account/security" className="text-sm underline">Account security</Link>
+    <Link to="/account/security" className="text-sm underline">Account settings</Link>
   </DialogContent></Dialog>
 }
 function ReparentOrg({ item, begin }: { item: Detail; begin: (parentId: string | null) => void }) {

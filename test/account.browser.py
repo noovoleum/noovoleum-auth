@@ -299,8 +299,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 twice(page.get_by_role("button", name="Unlink Google"))
                 expect(page.get_by_role("alert").filter(has_text=stale)).to_have_count(1)  # and the unlink
                 expect(page.get_by_role("button", name="Unlink Google")).to_be_visible()
-                page.get_by_role("button", name="Add passkey", exact=True).click()
-                expect(page.get_by_role("alert").filter(has_text=stale)).to_have_count(2)  # said in the same place, before any code
+                with page.expect_response("**/passkey/generate-register-options"):  # the unlink left the same words on the page
+                    page.get_by_role("button", name="Add passkey", exact=True).click()
+                expect(page.get_by_role("alert").filter(has_text=stale)).to_have_count(1)  # said in the same place, before any code
                 expect(page.get_by_role("dialog")).to_have_count(0)
                 state["stale"] = False
 

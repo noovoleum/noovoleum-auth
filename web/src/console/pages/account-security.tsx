@@ -321,8 +321,8 @@ export function AccountSecurity() {
       }
       // An authenticator that is already set up is not this page's to replace: read the account again.
       const changed: Record<string, string> = {
-        totp_already_set_up: "This authenticator is already set up. Reload Account security to check it.",
-        TOTP_ALREADY_ENABLED: "This authenticator is already set up. Reload Account security to check it.",
+        totp_already_set_up: "This authenticator is already set up. Reload this page to check it.",
+        TOTP_ALREADY_ENABLED: "This authenticator is already set up. Reload this page to check it.",
       }
       const code = body.code ?? ""
       const startOver = emailed ? refusals[code] : undefined
@@ -331,7 +331,7 @@ export function AccountSecurity() {
       if (changed[code]) setSetup(undefined)
       if (!refusal && confirming && (res.status === 409 || (res.ok && res.headers.get("x-auth-enrollment-confirmed") !== "true"))) {
         setSetup(undefined); setEnrol("")
-        throw new Error("Could not confirm these backup codes. Reload Account security to check your setup before trying again.")
+        throw new Error("Could not confirm these backup codes. Reload this page to check your setup before trying again.")
       }
       if (!res.ok) throw new Error(refusal || (confirming ? "Could not verify that code. Check your authenticator and try again."
         : hasPassword ? "Could not start setup. Check your password and try again." : "Could not start setup. Try again."))
