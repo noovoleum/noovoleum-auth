@@ -122,6 +122,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     expect(entry).to_contain_text("2")
                     # The app's ID stands beside the tool when its name says something else.
                     expect(page.get_by_role("article", name="Merge tickets").get_by_text("warden · ticket_merge", exact=True)).to_be_visible()
+                    shot("app-id")
 
                 # 2. One call, in full: markup stays text and the character that turns the text around is named.
                 rows.nth(1).click()
