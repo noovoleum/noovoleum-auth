@@ -545,11 +545,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(tip).to_have_count(0)
                 box("Tickets: Assign").click()
                 box("Tickets: Create").click()
-                missing.focus()
+                # With the keyboard, as a person does: Tab to the greyed box, its hint opens; Tab on to the next, that hint closes
+                # and the next opens. Focus moved by a script is not keyboard input, and Tabbing on at once leaves the first
+                # hint's opening delay running, so it opened after focus had moved on.
+                for n in range(6):
+                    if box("Tickets: Delete").evaluate("e => e === document.activeElement"):
+                        break
+                    page.keyboard.press("Tab")
+                expect(box("Tickets: Delete")).to_be_focused()
+                expect(tip).to_have_count(1)
+                expect(tip).to_contain_text(LACKS)
                 page.keyboard.press("Tab")
                 expect(box("Tickets: Restore archived")).to_be_focused()
+                page.wait_for_timeout(700)  # longer than the close delay of the hint that lost focus
+                expect(tip).to_have_count(1)
                 expect(tip).to_contain_text(LACKS)
-                page.wait_for_timeout(300)
                 assert abs(middle(tip.locator("> :last-child")) - middle(square(box("Tickets: Restore archived")))) < 2  # on focus too
                 page.keyboard.press("Space")
                 expect(box("Tickets: Restore archived")).not_to_be_checked()
