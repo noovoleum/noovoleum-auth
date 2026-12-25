@@ -17129,7 +17129,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
 
   // Two stand-in apps on one HTTPS server. They check Auth's token the way an app has to, and keep what they were sent.
   type Seen = { app: string; method: string; name?: string; args?: unknown; token: string; claims: Record<string, any> }
-  let apps: ReturnType<typeof Bun.serve>, seen: Seen[] = []
+  let apps: ReturnType<typeof Bun.serve>, seen: Seen[] = [], onList: () => Promise<unknown> = async () => {}
   const urlOf = (app: string) => `https://localhost:${apps.port}/${app}`
   const schema = { type: "object" }, read = { readOnlyHint: true }
   const toolsIn = (app: string) => app === A
@@ -17142,6 +17142,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     const claims = await jwtVerify(token, keys, { issuer: ISSUER, audience: urlOf(app), algorithms: ["ES256"], typ: "at+jwt" }).then((v) => v.payload, () => null)
     if (!claims) return Response.json({ error: "invalid_token" }, { status: 401 })
     seen.push({ app, method: m.method, name: m.params.name, args: m.params.arguments, token, claims })
+    if (m.method === "tools/list") await onList()
     return Response.json({ jsonrpc: "2.0", id: m.id, result: m.method === "tools/list" ? { resultType: "complete", tools: toolsIn(app) }
       : { resultType: "complete", content: [{ type: "text", text: `${m.params.name} ran, ${SECRET}-result` }] } })
   }
@@ -17254,7 +17255,64 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     const appToken = seen[0]!.token
     expect((await rpc(appToken, "tools/list")).status).toBe(401)
     expect((await req(host, "/api/auth/oauth2/userinfo", { headers: { authorization: `Bearer ${appToken}` } })).status).toBe(401)
+    expect((await req(host, "/v1/me/orgs", { headers: { authorization: `Bearer ${appToken}` } })).status).toBe(401)
   }), 120_000)
+
+  test("a permission lost while the app's list is on its way stops the call", () => at(async () => {
+    await fresh(); seen = []
+    const t = await connect([aEdit]) // a set of its own, so the call has to fetch the list first
+    onList = () => holds([aView, bView])
+    try { expect((await call(t.access_token, A, "ticket_close")).error).toBe("app_not_granted") }
+    finally { onList = async () => {}; await holds([aView, aEdit, bView]) }
+    expect(seen.map((s) => s.method)).toEqual(["tools/list"])
+    expect((await call(t.access_token, A, "ticket_close")).text).toContain("ticket_close ran")
+  }), 120_000)
+
+  test("access the person gets later in another organization is not the agent's until they connect again", () => at(async () => {
+    await fresh()
+    const later = randomUUID(), orgsAsked = async (token: string) => {
+      seen = []
+      expect((await call(token, A, "ticket_show")).text).toContain("ticket_show ran")
+      return (seen.at(-1)!.claims.orgs as { id: string; permissions: string[] }[]).map((o) => [o.id, o.permissions]).sort()
+    }
+    const t = await connect([aView])
+    await qa(`insert into organization (id, name, slug, "createdAt", kind, status) values ($1,$2,$3,now(),'partner','active')`, [later, `Later ${hex}`, `gw-later-${hex}`])
+    try {
+      await cli("ceiling", `gw-later-${hex}`, JSON.stringify({ "*": ["*"] }))
+      await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'owner',now())`, [randomUUID(), later, me])
+      expect(await orgsAsked(t.access_token)).toEqual([[pin, [aView]]])
+      expect(await orgsAsked((await connect([aView])).access_token)).toEqual([[pin, [aView]], [later, [aView]]].sort())
+    } finally {
+      await qa(`delete from member where "organizationId"=$1`, [later]); await qa(`delete from organization where id=$1`, [later])
+    }
+  }), 120_000)
+
+  test("an app cannot have an address on Auth's own hosts, where it would get tokens meant for Auth", async () => {
+    for (const url of [RES, `https://${MCP_HOST}/other`]) await expect(sh([NODE, "dist/server/server/cli.js", "app", "mcp-url", A, url], extra)).rejects.toThrow("invalid_mcp_url")
+  }, 60_000)
+
+  test("an admin client that already exists is refused while the admin tools are off", () => at(async () => {
+    await fresh()
+    const admin = JSON.parse(await sh([NODE, "dist/server/server/cli.js", "mcp-client", "create", "Old Admin", "--redirect", REDIRECT, "--admin"], { ...extra, MCP_ADMIN_TOOLS: "1" })).client_id as string
+    const qs = new URLSearchParams({ response_type: "code", client_id: admin, redirect_uri: REDIRECT, scope: "mcp offline_access", state: "s", code_challenge: pkce().challenge, code_challenge_method: "S256", resource: RES })
+    const r = await req(host, `/api/auth/oauth2/authorize?${qs}`, { jar, headers: { accept: "application/json" } })
+    expect(`${r.headers.get("location")} ${await r.text()}`).not.toContain("/consent")
+  }), 60_000)
+
+  test("a server does not start on an older schema, and a migration lists the audiences that were there before", async () => {
+    const [saved] = await q<{ version: number }>(`select version from noov_schema_version where one`)
+    try {
+      await qa(`update noov_schema_version set version=version-1`)
+      const refused = await sh([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { ...extra, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(await freePort()) }).then(() => "started", String)
+      expect(refused).toContain(`database schema ${saved!.version - 1} is older than ${saved!.version}`)
+      await qa(`delete from acl_app_uri where app=$1`, [B])
+      await sh([NODE, "dist/server/server/cli.js", "migrate"], extra)
+      expect(await q(`select uri,kind from acl_app_uri where app=$1`, [B])).toEqual([{ uri: `https://${B}.test/api`, kind: "audience" }])
+    } finally {
+      await qa(`update noov_schema_version set version=$1`, [saved!.version])
+      for (const value of ["--off", urlOf(B)]) await sh([NODE, "dist/server/server/cli.js", "app", "mcp-url", B, value], extra)
+    }
+  }, 90_000)
 
   test("an app that was not granted, and a tool that may destroy something, are never reached", () => at(async () => {
     await fresh()
@@ -17306,7 +17364,8 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect(found.did_not_answer.map((x: any) => x.error)).toEqual(["rate_limited"])
     await fresh()
     expect((await call(t.access_token, A, "ticket_close", { note: SECRET })).text).toContain("ticket_close ran")
-    const [last] = await q<{ detail: Record<string, any> }>(`select detail from acl_audit where what='mcp.call' and detail->>'app'=$1 order by id desc limit 1`, [A])
+    const [last, before] = await q<{ detail: Record<string, any> }>(`select detail from acl_audit where what='mcp.call' and detail->>'app'=$1 order by id desc limit 2`, [A])
+    expect(before!.detail).toMatchObject({ app: A, operation: "ticket_close", status: "started" }) // written before the request leaves
     expect(last!.detail).toMatchObject({ app: A, operation: "ticket_close", status: "ok", mcpClient: client, mcpClientName: "Hermes", mcpTool: "call" })
     for (const table of ["acl_audit", "acl_audit_pii", "audit_event", "event_outbox"]) expect([table, (await q(`select 1 from ${table} x where to_jsonb(x)::text like $1 limit 1`, [`%${SECRET}%`])).length]).toEqual([table, 0])
   }), 120_000)

@@ -2,10 +2,11 @@
 // token behind every request to an app. How an app is called is in gateway.ts, which knows no database and no keys.
 import { randomUUID } from "node:crypto"
 import { ManifestError } from "./acl.ts"
+import { writeAudit } from "./audit-write.ts"
 import type { Reader } from "./db.ts"
 import { transaction } from "./engine.ts"
 import type { GatewayApp } from "./gateway.ts"
-import { appEntries, mcpConnection, mcpTick, type McpToken } from "./guards.ts"
+import { mcpConnection, mcpTick, type McpToken } from "./guards.ts"
 import { issuer, signForApp } from "./keys.ts"
 import type { Grant } from "./mcp.ts"
 
@@ -32,17 +33,19 @@ export async function appGrants(c: Reader, permissions: readonly string[]): Prom
 
 /** Rules 3 and 6, just before a request to an app: the connection is live, and the token holds what was granted and is still
  *  held, in this app only. Its roles are left out: they would name more than was granted. `counted`: this request already
- *  used one of the person's calls. */
-export async function openApp(token: McpToken, app: string, counted: boolean): Promise<{ url: string; token: string }> {
+ *  used one of the person's calls. `tool`: the call this is for, recorded as started together with the check, so a crash on the
+ *  way cannot hide it; null for a list. */
+export async function openApp(token: McpToken, app: string, counted: boolean, tool: string | null): Promise<{ url: string; token: string }> {
   // Refusals are returned, not thrown, so the count is kept.
   const found = await transaction(async (c) => {
     if (!counted && !await mcpTick(c, token)) return "rate_limited" as const
     const live = await mcpConnection(c, token)
     if (live?.kind !== "app") return "not_connected" as const
-    const orgs = (await appEntries(token.userId, c, app))
-      .map((e) => ({ ...e, roles: [], permissions: e.permissions.filter((p) => live.permissions.includes(p)) })).filter((e) => e.permissions.length)
+    const orgs = live.entries.map((e) => ({ ...e, roles: [], permissions: e.permissions.filter((p) => appOf(p) === app) })).filter((e) => e.permissions.length)
     const { rows: [at] } = await c.query<{ mcp_url: string | null }>(`select mcp_url from acl_app where app=$1`, [app])
-    return orgs.length && at?.mcp_url ? { url: at.mcp_url, orgs } : "app_not_granted" as const
+    if (!orgs.length || !at?.mcp_url) return "app_not_granted" as const
+    if (tool !== null) await writeAudit(c, `user:${token.userId}`, "mcp.call", { userId: token.userId, app, operation: tool, status: "started" })
+    return { url: at.mcp_url, orgs }
   })
   if (typeof found === "string") throw new ManifestError(found === "rate_limited" ? 429 : found === "not_connected" ? 401 : 403, found)
   const iat = Math.floor(Date.now() / 1000)

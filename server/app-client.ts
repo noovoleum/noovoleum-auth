@@ -46,6 +46,9 @@ async function request(to: AppAddress, method: string, params: Record<string, un
     "mcp-protocol-version": REVISION, "mcp-method": method, ...(name === undefined ? {} : { "mcp-name": name }),
   }, { bytes: limit.bytes, ms: limit.until - Date.now(), signal: limit.signal })
   limit.bytes -= r.body.length
+  // An app that shows what it received would hand its token to the agent. The signature is enough to look for: without it a
+  // token opens nothing. This stops an accident, not an app that hides the token on purpose.
+  if (r.body.includes(to.token.slice(to.token.lastIndexOf(".") + 1))) throw failed("app_response_refused")
   if (r.status === 401 || r.status === 403) throw failed("app_refused")
   const messages = messagesOf(r), reply = Reply.safeParse(messages.pop())
   if (!reply.success || reply.data.id !== id || !messages.every((m) => Notification.safeParse(m).success)) throw invalid()

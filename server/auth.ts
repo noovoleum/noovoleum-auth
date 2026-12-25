@@ -26,11 +26,12 @@ const list = (v?: string) => (v ? v.split(",").map((s) => s.trim()).filter(Boole
 /** App audiences + the two machine audiences (§8.1, §7.4). */
 export const configuredResources = [...list(env.RESOURCES), `${origin}/v1/apps`, `${origin}/v1/decisions`, ...(MCP_RESOURCE ? [MCP_RESOURCE] : [])]
 /** oauthResource is a privileged (audited) table. The provider seeds it from plugin init, outside any actor, which the
- *  trigger refuses; so migration seeds it attributed and the provider's insertOnly seed finds the rows and writes nothing. */
+ *  trigger refuses; so migration seeds it attributed and the provider's insertOnly seed finds the rows and writes nothing.
+ *  Under the ACL lock, like every writer of an app's MCP address: the two may never be the same (noov_resource_uri). */
 export async function seedResources() {
   for (const id of configuredResources) await pool.query(
     `insert into "oauthResource" (id, identifier, name, "dpopBoundAccessTokensRequired", disabled, "policyVersion", "createdAt", "updatedAt")
-     values (gen_random_uuid()::text, $1, $1, false, false, 1, now(), now()) on conflict (identifier) do nothing`, [id])
+     select gen_random_uuid()::text, $1::text, $1::text, false, false, 1, now(), now() from (select 1 from acl_revision where one for update) locked on conflict (identifier) do nothing`, [id])
 }
 
 export const accessTokenTtl = Number(env.ACCESS_TOKEN_TTL ?? 300)

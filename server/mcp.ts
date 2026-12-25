@@ -175,7 +175,7 @@ const listed = Object.entries(TOOLS).map(([name, t]) => ({ permission: t.permiss
 // ---- the endpoint -------------------------------------------------------------------------------------------------------
 /** Who is calling, handed to Effect with each request. Never read it from actorCtx in a tool: Effect's scheduler is shared
  *  between requests, so ambient state could belong to another person. `end` replaces the answer with that status. */
-class Caller extends Context.Service<Caller, { token: McpToken; as: Actor & { mcp: NonNullable<Actor["mcp"]> }; permissions: string[]; apps: GatewayApp[]; turn: Turn; end?: 401 | 503 }>()("noov/mcp/Caller") {}
+class Caller extends Context.Service<Caller, { token: McpToken; as: Actor & { mcp: NonNullable<Actor["mcp"]> }; permissions: string[]; apps: GatewayApp[]; turn: Turn; signal: AbortSignal; end?: 401 | 503 }>()("noov/mcp/Caller") {}
 
 const json = (status: number, error: string, headers: Record<string, string> = {}) => Response.json({ error }, { status, headers: { ...noStore, ...headers } })
 const unauthorized = () => json(401, "invalid_token", { "www-authenticate": `Bearer error="invalid_token", resource_metadata="${mcpMetadataUrl}", scope="${MCP_SCOPES.join(" ")}"` })
@@ -213,16 +213,17 @@ async function callTool(caller: Caller["Service"], name: string, input: unknown)
 async function callApps(caller: Caller["Service"], name: string, input: unknown): Promise<McpSchema.CallToolResult | undefined> {
   const { token } = caller, label = gatewayTools.some((t) => t.name === name) ? name : "unknown_tool"
   const as: Actor = { ...caller.as, op: `mcp:${label}`, mcp: { ...caller.as.mcp, tool: label } }
-  let asked = 0
+  const asked = new Set<string>()
   try {
     if (label !== name) { await auditRefused(as, "unknown_tool"); return undefined }
     return await callGateway({
       person: token.userId, apps: caller.apps, cacheKey: JSON.stringify([token.userId, token.sessionId, token.clientId, caller.permissions]),
-      // The request itself was counted at the gate, so the first app is; every further one counts again (rule 6).
-      open: (app) => { const counted = asked++ === 0; return asActor(as, () => caller.turn(() => openApp(token, app, counted), () => { throw new ManifestError(503, "busy") }))
+      // The request itself was counted at the gate, so the first app is; every further app counts again (rule 6).
+      open: (app, _kind, tool) => { const counted = !asked.size || asked.has(app); asked.add(app); return asActor(as, () => caller.turn(() => openApp(token, app, counted, tool), () => { throw new ManifestError(503, "busy") }))
         .catch((e) => { if (e instanceof ManifestError && e.status === 401) caller.end = 401; throw e }) },
-      done: async (app, kind, tool, outcome) => { if (kind === "call" || outcome !== "ok") await asActor(as, () => writeAudit(pool, as.actor, "mcp.call", { userId: token.userId, app, ...(tool && { operation: tool }), status: outcome })) },
-    }, name, input)
+      done: (app, _kind, tool, outcome) => app === null ? auditRefused(as, outcome)
+        : asActor(as, () => writeAudit(pool, as.actor, "mcp.call", { userId: token.userId, app, ...(tool && { operation: tool }), status: outcome })),
+    }, name, input, caller.signal)
   } catch (e) {
     console.error("mcp app call failed", e instanceof Error ? e.name : "unknown")
     caller.end = 503
@@ -296,7 +297,7 @@ async function answer(token: McpToken, r: Request, body: string, leave: () => vo
   if (gate === "limited") return json(429, "rate_limited", { "retry-after": "60" })
   if (!gate) { await auditRefused(as, "not_connected"); return unauthorized() }
   as.mcp.name = gate.name
-  const caller: Caller["Service"] = { token, as, permissions: gate.permissions, apps: gate.apps, turn: inTurn }
+  const caller: Caller["Service"] = { token, as, permissions: gate.permissions, apps: gate.apps, turn: inTurn, signal: r.signal }
   if (gate.kind === "app") leave()
   const headers = new Headers(r.headers)
   for (const h of ["authorization", "cookie", "content-length"]) headers.delete(h)

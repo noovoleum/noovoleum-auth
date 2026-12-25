@@ -43,15 +43,16 @@ export async function post(target: string, body: string, headers: Record<string,
       }, (res) => {
         const status = res.statusCode ?? 0, encoding = res.headers["content-encoding"]
         if ((status >= 300 && status < 400) || (encoding && encoding !== "identity")) return stop(new ManifestError(502, "app_response_refused"))
-        const chunks: Buffer[] = []
-        let n = 0
+        // One buffer that grows: a list of chunks costs far more than its bytes when an app sends them one by one.
+        let body = Buffer.allocUnsafe(Math.min(limit.bytes, 64 * 1024)), n = 0
         res.on("data", (b: Buffer) => {
-          n += b.length
-          if (n > limit.bytes) stop(new ManifestError(502, "app_response_too_large"))
-          else chunks.push(b)
+          const size = n + b.length
+          if (size > limit.bytes) return stop(new ManifestError(502, "app_response_too_large"))
+          if (size > body.length) { const bigger = Buffer.allocUnsafe(Math.min(limit.bytes, 2 * size)); body.copy(bigger, 0, 0, n); body = bigger }
+          b.copy(body, n); n = size
         })
         res.on("error", () => no(unavailable()))
-        res.on("end", () => ok({ status, headers: res.headers, body: Buffer.concat(chunks) }))
+        res.on("end", () => ok({ status, headers: res.headers, body: body.subarray(0, n) }))
       })
       ended.catch(stop)
       req.on("close", () => no(unavailable())) // no effect once the answer is complete

@@ -12,7 +12,7 @@ import { Api, CurrentClient, CurrentUser, Forbidden, InvalidRequest, Registratio
 import { auth, accessTokenTtl, emailFrom, refreshTokenTtl, seedResources, socialSignIn, ssoEnabled, ssoProvider, supportedClaims } from "./auth.ts"
 import { effectiveSsoDomains } from "./settings.ts"
 import { usernameOf } from "./identity.ts"
-import { ManifestError, getManifest, ceiling, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling, roleTokens, ELEVATION_REQUEST, ELEVATION_DECIDE } from "./acl.ts"
+import { ManifestError, getManifest, ceiling, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, requireSchema, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling, roleTokens, ELEVATION_REQUEST, ELEVATION_DECIDE } from "./acl.ts"
 import { instanceAdmin, requireInstanceAdminDomains } from "./instance-admin.ts"
 import { activeUser, asActor, discoveryPool, pool, readSnapshot, type Actor } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
@@ -711,15 +711,17 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
   yield* router.add("POST", "/v1/audit/export", systemAuditExport)
   yield* router.add("GET", "/v1/orgs/:orgId/audit/export", orgAuditExport)
   yield* router.add("POST", "/v1/orgs/:orgId/audit/export", orgAuditExport)
-  yield* router.add("*", "/v1/engine/*", (req) => db(async () => {
+  /** Tells the handler when the client went away. */
+  const abortable = (req: HttpServerRequest.HttpServerRequest, f: (r: Request) => Promise<Response>) => db(async () => {
     const controller = new AbortController(), response = NodeHttpServerRequest.toServerResponse(req)
     const disconnect = () => controller.abort()
     response.once("close", disconnect)
     try {
       const web = await Effect.runPromise(HttpServerRequest.toWeb(req))
-      return HttpServerResponse.fromWeb(await engine(new Request(web, { signal: controller.signal })))
+      return HttpServerResponse.fromWeb(await f(new Request(web, { signal: controller.signal })))
     } finally { response.off("close", disconnect) }
-  }))
+  })
+  yield* router.add("*", "/v1/engine/*", (req) => abortable(req, engine))
   // Same session and Origin rules as /v1/engine/* (engine.ts checks both itself).
   yield* router.add("POST", "/v1/step-up/email-code", (req) => db(async () =>
     HttpServerResponse.fromWeb(await stepUpEmailCode(new Request(await Effect.runPromise(HttpServerRequest.toWeb(req)))))))
@@ -734,8 +736,7 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
     return HttpServerResponse.fromWeb(await endMcpConnection(new Request(web), new URL(web.url).pathname.split("/").at(-1)!))
   }))
   // The MCP host only (mcpHostRefusal in the Security middleware).
-  yield* router.add("POST", "/mcp", (req) => db(async () =>
-    HttpServerResponse.fromWeb(await mcp(new Request(await Effect.runPromise(HttpServerRequest.toWeb(req)))))))
+  yield* router.add("POST", "/mcp", (req) => abortable(req, mcp))
   yield* router.add("GET", "/.well-known/oauth-protected-resource/mcp", (req) => Effect.sync(() => HttpServerResponse.fromWeb(mcpMetadata(req.headers.host))))
   yield* router.add("POST", "/v1/sessions/:sid/end", endSession) // server-only class: the ingress does not route it publicly
   yield* router.add("GET", "/v1/setup", (req) => (bootstrapEmail || setupPort) && req.headers.host === setupHost
@@ -856,6 +857,7 @@ const boot = Effect.promise(async () => {
   await asActor({ actor: "system", op: "boot", system: true }, async () => {
     if (ddl) { await migrate(); await prepareInstallation(); await migrateKeys(); await seedResources() }
     await requireRestrictedRole()
+    await requireSchema()
     await requirePlatformOrg()
     await requireInstanceAdminDomains()
     await requireMcpConfig(pool)

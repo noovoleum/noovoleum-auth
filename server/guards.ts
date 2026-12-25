@@ -112,12 +112,25 @@ export const mcpKind = async (clientId: unknown, c: Reader): Promise<McpKind | n
   const { rows: [row] } = await c.query<{ kind: string | null }>(`select metadata->>'noovMcpClient' kind from "oauthClient" where "clientId"=$1 and not coalesce(disabled,false)`, [String(clientId)])
   return row?.kind === "app" || (row?.kind === "admin" && MCP_ADMIN_TOOLS) ? row.kind : null
 }
-/** The person's organization entries in the apps that have an MCP address, or in one of them. Nothing for an inactive person. */
-export async function appEntries(userId: string, c: Reader, app: string | null = null): Promise<OrgEntry[]> {
+/** The person's organization entries in the apps that have an MCP address. Nothing for an inactive person. */
+async function appEntries(userId: string, c: Reader): Promise<OrgEntry[]> {
   if (!await activeUser(userId, c)) return []
   const { rows } = await c.query<{ audience: string }>(`select a.audience from acl_app a join "oauthClient" cl on cl."clientId"=a.client_id and not coalesce(cl.disabled,false)
-    where a.mcp_url is not null and ($1::text is null or a.app=$1)`, [app])
+    where a.mcp_url is not null`)
   return rows.length ? orgAccess(userId, rows.map((r) => r.audience), c) : []
+}
+/** Rule 5: `entries` without what was not granted in that organization. Access the person gets later, in another organization or
+ *  for the organizations below, is not part of the grant; an entry that reaches further than granted is cut back. */
+export type OrgGrant = Pick<OrgEntry, "id" | "scope" | "permissions">
+export const grantedEntries = (entries: OrgEntry[], granted: readonly OrgGrant[]): OrgEntry[] => {
+  const out = new Map<string, OrgEntry>()
+  for (const e of entries) for (const g of granted) {
+    const permissions = g.id === e.id ? e.permissions.filter((p) => g.permissions.includes(p)) : []
+    if (!permissions.length) continue
+    const scope = e.scope === "subtree" && g.scope === "subtree" ? "subtree" : "org", key = `${e.id} ${scope}`
+    out.set(key, { ...e, scope, permissions: [...new Set([...out.get(key)?.permissions ?? [], ...permissions])].sort() })
+  }
+  return [...out.values()]
 }
 /** Everything the person holds that a client of this kind could be granted. */
 export const mcpHeld = async (userId: string, kind: McpKind | null, c: Reader): Promise<string[]> => kind === "admin" ? platformPermissions(userId, c)
@@ -143,14 +156,17 @@ export const mcpConfirmation = (userId: string, sessionId: string, q: Record<str
  *  connection in this session. The ACL lock orders it against running MCP calls. */
 async function useMcpConfirmation(c: Reader, v: any, codeIdentifier: string) {
   await c.query(`select revision from acl_revision where one for update`)
-  if (!await mcpKind(v.query.client_id, c)) return false
+  const kind = await mcpKind(v.query.client_id, c)
+  if (!kind) return false
   const { rows: [confirmed] } = await c.query<{ value: string }>(`delete from verification where identifier=$1 and "expiresAt">clock_timestamp() returning value`, [mcpConfirmation(v.userId, v.sessionId, v.query)])
   if (!confirmed) return false
   const granted = JSON.parse(confirmed.value) as string[]
+  // Read here, seconds after the person confirmed and under the lock: what they lost meanwhile does not come back later.
+  const orgs: OrgGrant[] = kind === "app" ? (await appEntries(v.userId, c)).map((e) => ({ id: e.id, scope: e.scope, permissions: e.permissions.filter((p) => granted.includes(p)) })).filter((e) => e.permissions.length) : []
   await c.query(`delete from "oauthRefreshToken" where "userId"=$1 and "sessionId"=$2 and "clientId"=$3`, [v.userId, v.sessionId, v.query.client_id])
-  const { rows: [client] } = await c.query<{ name: string | null }>(`insert into mcp_connection(id,user_id,session_id,client_id,code_identifier,permissions) values($1,$2,$3,$4,$5,$6)
-    on conflict(session_id,client_id) do update set user_id=excluded.user_id,code_identifier=excluded.code_identifier,permissions=excluded.permissions,created_at=clock_timestamp()
-    returning (select name from "oauthClient" where "clientId"=client_id) name`, [randomUUID(), v.userId, v.sessionId, v.query.client_id, codeIdentifier, granted])
+  const { rows: [client] } = await c.query<{ name: string | null }>(`insert into mcp_connection(id,user_id,session_id,client_id,code_identifier,permissions,orgs) values($1,$2,$3,$4,$5,$6,$7)
+    on conflict(session_id,client_id) do update set user_id=excluded.user_id,code_identifier=excluded.code_identifier,permissions=excluded.permissions,orgs=excluded.orgs,created_at=clock_timestamp()
+    returning (select name from "oauthClient" where "clientId"=client_id) name`, [randomUUID(), v.userId, v.sessionId, v.query.client_id, codeIdentifier, granted, JSON.stringify(orgs)])
   await asActor({ actor: `user:${v.userId}`, userId: v.userId, op: "mcp.connect", mcp: { client: String(v.query.client_id), name: client?.name ?? null, tool: "connect" } },
     () => writeAudit(c, `user:${v.userId}`, "mcp.connected", { userId: v.userId, permissions: byResource(granted) }))
   return true
@@ -186,9 +202,10 @@ export async function verifyMcpToken(token: string) {
 export type McpToken = NonNullable<Awaited<ReturnType<typeof verifyMcpToken>>>
 /** Rule 7, live state, read in the caller's transaction after the ACL lock: null when anything ended the connection.
  *  The token may also have expired while the call waited for that lock.
- *  `permissions` is what was granted to it and the person still holds; nothing else may decide what a call can do. */
+ *  `permissions` is what was granted to it and the person still holds, `entries` the same for an app client by organization;
+ *  nothing else may decide what a call can do. */
 export async function mcpConnection(c: Reader, t: McpToken) {
-  const { rows: [row] } = await c.query<{ name: string | null; permissions: string[] }>(`select cl.name,m.permissions from mcp_connection m
+  const { rows: [row] } = await c.query<{ name: string | null; permissions: string[]; orgs: OrgGrant[] }>(`select cl.name,m.permissions,m.orgs from mcp_connection m
     join session s on s.id=m.session_id and s."userId"=m.user_id and s."expiresAt">clock_timestamp()
     join "oauthClient" cl on cl."clientId"=m.client_id and not coalesce(cl.disabled,false)
     join "oauthClientResource" l on l."clientId"=m.client_id and l."resourceId"=$4
@@ -199,8 +216,9 @@ export async function mcpConnection(c: Reader, t: McpToken) {
   [t.userId, t.sessionId, t.clientId, MCP_RESOURCE, t.exp])
   const kind = row ? await mcpKind(t.clientId, c) : null
   if (!row || !kind || !await mayUseMcp(t.userId, kind, c)) return null // also for a suspended or deleted person
-  const held = await mcpHeld(t.userId, kind, c)
-  return { name: row.name, kind, permissions: row.permissions.filter((p) => held.includes(p)) }
+  const entries = kind === "app" ? grantedEntries(await appEntries(t.userId, c), row.orgs) : []
+  const held = kind === "app" ? entries.flatMap((e) => e.permissions) : await mcpHeld(t.userId, kind, c)
+  return { name: row.name, kind, entries, permissions: row.permissions.filter((p) => held.includes(p)) }
 }
 
 const invalidGrant = (why: string) => new APIError("BAD_REQUEST", { error: "invalid_grant", error_description: why })

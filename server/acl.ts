@@ -104,6 +104,12 @@ export async function requirePlatformOrg() {
   if (!rows.length) throw new Error("platform org not pinned (or pinned org missing): run `cli platform <slug>` as the migration role")
 }
 
+/** Server start: new code on an older schema would fail one query at a time, and some checks answer a failed query with "no". */
+export async function requireSchema() {
+  const { rows: [row] } = await pool.query<{ version: number }>(`select version from noov_schema_version where one`)
+  if (!row || row.version < MIGRATION_VERSION) throw new Error(`database schema ${row?.version ?? "unknown"} is older than ${MIGRATION_VERSION}: run \`cli migrate\` as the migration role first`)
+}
+
 export async function migrate(backfillAudit = false) {
   const client = await pool.connect()
   try {
@@ -127,6 +133,8 @@ export async function migrate(backfillAudit = false) {
     create table if not exists mcp_connection (id text primary key, user_id text not null references "user"(id) on delete cascade,
       session_id text not null references session(id) on delete cascade, client_id text not null references "oauthClient"("clientId") on delete cascade,
       code_identifier text not null, permissions text[] not null, created_at timestamptz not null default clock_timestamp(), unique (session_id, client_id));
+    -- Where an app client's permissions were held when they were granted: [{id, scope, permissions}] (mcp-gateway.md rule 5).
+    alter table mcp_connection add column if not exists orgs jsonb not null default '[]';
     -- contract/designs/mcp-gateway.md rule 1: a token for an app's MCP address must never be good for another app, so every
     -- audience and MCP address shares one primary key, which also holds between two writes at the same moment.
     alter table acl_app add column if not exists mcp_url text;
