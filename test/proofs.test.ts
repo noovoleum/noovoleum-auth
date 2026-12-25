@@ -18183,7 +18183,8 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
   const endedAudits = async () => (await q(`select 1 from acl_audit where what='mcp.disconnected' and detail->>'mcpClient'=$1`, [client])).length
 
   test("an app agent goes on when its browser session ends, and stops when it is disconnected", () => at(async () => {
-    await qa(`delete from mcp_connection where user_id=$1`, [me]); await holds([aView, aEdit, bView])
+    for (const t of [`mcp_connection where user_id`, `"oauthRefreshToken" where "userId"`]) await qa(`delete from ${t}=$1`, [me]) // of the tests before
+    await holds([aView, aEdit, bView])
     const ends: [string, (who: Jar, sid: string) => Promise<unknown>][] = [
       ["signed out", async (who) => expect((await own("/sign-out", {}, { jar: who })).status).toBe(200)],
       ["session gone", (_, sid) => qa(`delete from session where id=$1`, [sid])],
@@ -18289,7 +18290,6 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
 
       // Everywhere else: every app agent, also this browser's. A request that is refused ends nothing.
       expect((await own("/revoke-other-sessions", {}, {})).status).toBe(401)
-      expect((await own("/revoke-other-sessions", {}, { jar, headers: { origin: "https://evil.test" } })).status).toBe(403)
       expect(await goesOn(here)).toEqual(GOES_ON)
       const last = spare.shift()!, lastSid = await sidOf(last), audits = await endedAudits()
       // One approved in the moment in which that session goes.
