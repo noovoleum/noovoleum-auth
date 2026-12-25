@@ -432,7 +432,8 @@ the issuer is identical everywhere.
    client's linked OAuth resource and that the binding is unique; mismatches fail before activation.
 3. **Concurrency.**
    - Create with `If-None-Match: *`.
-   - Updates require `If-Match`: missing → 428, mismatch → 412.
+   - Updates require `If-Match`: missing → 428, mismatch → 412. A leading `W/` is ignored, because a proxy that
+     compresses the answer adds it.
    - Arrays are normalized (sorted, de-duplicated). The same normalized state keeps the same ETag and
      writes no audit row.
    - **Rolling deploys.** `manifest_version` is a non-negative integer (≤ 2^53−1), compared
