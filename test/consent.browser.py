@@ -513,13 +513,35 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     page.screenshot(path=f"{shots}/mcp-7-apps-asked-{tag}.png", full_page=True)
                 # The hint: on hover, on focus and on a press of what cannot be chosen, which stays unchosen.
                 tip = page.get_by_role("tooltip")
+                square = lambda x: x.locator("[aria-hidden] > span")
+                middle = lambda x: (lambda b: b["x"] + b["width"] / 2)(x.bounding_box())
                 both.hover()
                 expect(tip).to_contain_text(f"{asked}. {LACKS}")
                 page.wait_for_timeout(300)
+                assert abs(middle(tip.locator("> :last-child")) - middle(square(both))) < 2  # it points at the box, not at the word
                 if shots:
                     page.screenshot(path=f"{shots}/mcp-8-apps-hint-{tag}.png", full_page=True)
                 page.mouse.move(0, 0)
                 expect(tip).to_have_count(0)
+                # A box looks the same whoever asked for it; what was asked has an outline around it, also unticked and greyed.
+                look = lambda x: square(x).evaluate("e => [getComputedStyle(e.firstElementChild).backgroundColor, getComputedStyle(e.firstElementChild).borderColor, e.querySelectorAll('svg').length]")
+                outlined = lambda x: square(x).evaluate("e => getComputedStyle(e).outlineStyle !== 'none'")
+                ticked = look(box("Tickets: View"))
+                box("Tickets: Assign").click()
+                box("Tickets: Create").click()
+                assert look(box("Tickets: Assign")) == ticked != look(box("Tickets: Create")) == look(box("Boxes: Edit"))
+                assert look(both) == look(missing)
+                assert [outlined(box(x)) for x in ("Tickets: View", "Tickets: Create", "Alerts: Manage", "Tickets: Assign", "Boxes: Edit", "Tickets: Delete")] == [True] * 3 + [False] * 3
+                box("Tickets: View").hover()
+                expect(tip).to_have_text(asked)
+                page.wait_for_timeout(300)
+                assert abs(middle(tip.locator("> :last-child")) - middle(square(box("Tickets: View")))) < 2
+                if shots:
+                    page.screenshot(path=f"{shots}/mcp-10-apps-asked-changed-{tag}.png", full_page=True)
+                page.mouse.move(0, 0)
+                expect(tip).to_have_count(0)
+                box("Tickets: Assign").click()
+                box("Tickets: Create").click()
                 missing.focus()
                 page.keyboard.press("Tab")
                 expect(box("Tickets: Restore archived")).to_be_focused()

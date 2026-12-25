@@ -40,16 +40,25 @@ const joined = (grants: readonly Grant[], lacking: readonly Grant[]): Grant[] =>
 })
 
 /** A button that says more on hover, on focus and, when it cannot be used, on a press or tap. It is never `disabled`, which would
- *  keep all three from it. The tooltip describes it to a screen reader, open or not, so the hint is not in its name too. */
-function Hinted({ name, hint, off, className, children, ...props }: { name: string; hint: string; off: boolean; className: string; children: ReactNode; role: "radio" | "checkbox"; "aria-checked": boolean; onClick?: () => void }) {
+ *  keep all three from it. The tooltip describes it to a screen reader, open or not, so the hint is not in its name too. With a
+ *  `box`, it points at that and not at the middle of the button. */
+function Hinted({ name, hint, off, box, className, children, ...props }: { name: string; hint: string; off: boolean; box?: ReactNode; className: string; children: ReactNode; role: "radio" | "checkbox"; "aria-checked": boolean; onClick?: () => void }) {
+  const [anchor, setAnchor] = useState<HTMLElement | null>(null)
   return <Tooltip toggleable={off} disabled={!hint}>
-    <TooltipTrigger {...props} aria-label={name} aria-disabled={off || undefined} className={cn("outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50", off && "cursor-not-allowed", className)}>{children}</TooltipTrigger>
-    <TooltipContent className="max-w-64">{hint}</TooltipContent>
+    <TooltipTrigger {...props} aria-label={name} aria-disabled={off || undefined} className={cn("outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50", off && "cursor-not-allowed", className)}>{box && <span ref={setAnchor} aria-hidden className="shrink-0">{box}</span>}{children}</TooltipTrigger>
+    <TooltipContent anchor={anchor} sideOffset={box ? 8 : undefined} className="max-w-64">{hint}</TooltipContent>
   </Tooltip>
 }
 
 const LEVEL = "relative inline-flex h-7 items-center justify-center rounded-md border border-transparent text-[13px] whitespace-nowrap text-muted-foreground max-sm:text-xs touch:h-11"
-export const REQUESTED = "Requested by agents"
+const REQUESTED = "Requested by agents"
+/** The outline says only that it was asked for. Ticked, unticked and greyed look the same with and without it. */
+const Box = ({ on, wanted, off }: { on?: boolean; wanted: boolean; off?: boolean }) =>
+  <span className={cn("block size-3.5 rounded-[4px]", wanted && "outline-2 outline-offset-2 outline-tone-info")}>
+    <span className={cn("grid size-full place-content-center rounded-[4px] border border-muted-foreground", on && "border-primary bg-primary text-primary-foreground", off && "opacity-50")}>{on && <Check className="size-2.5" strokeWidth={3} />}</span>
+  </span>
+/** A phone has no hover, so there a key says what the outline means. */
+export const RequestedKey = () => <p className="ml-1 hidden items-center gap-2.5 text-xs text-muted-foreground touch:flex"><span aria-hidden><Box wanted /></span>{REQUESTED}</p>
 
 function AppGrant({ grant, asked, selected, onChange }: { grant: Grant; asked: ReadonlySet<string>; selected: ReadonlySet<string>; onChange: (next: Set<string>) => void }) {
   const actions = grant.resources.flatMap((r) => r.actions), held = actions.filter((a) => !a.lacking), views = held.filter((a) => a.view)
@@ -99,9 +108,7 @@ function AppGrant({ grant, asked, selected, onChange }: { grant: Grant; asked: R
                 {r.actions.map((a) => {
                   const on = selected.has(a.permission), wanted = asked.has(a.permission)
                   return <Hinted key={a.permission} role="checkbox" aria-checked={on} name={`${r.name}: ${a.label}`} hint={[wanted && REQUESTED, a.lacking && missing].filter(Boolean).join(". ")} off={!!a.lacking}
-                    onClick={a.lacking ? undefined : () => set([a], () => !on)} className="flex min-h-6 items-center gap-1.5 rounded text-left touch:min-h-8">
-                    <span aria-hidden className={cn("grid size-3.5 shrink-0 place-content-center rounded-[4px] border border-muted-foreground", a.lacking && "opacity-50",
-                      wanted ? "border-tone-info text-tone-info" : on && "border-primary bg-primary text-primary-foreground")}>{on && <Check className="size-2.5" strokeWidth={3} />}</span>
+                    box={<Box on={on} wanted={wanted} off={a.lacking} />} onClick={a.lacking ? undefined : () => set([a], () => !on)} className="-ml-1 flex min-h-6 items-center gap-2 rounded px-1 text-left touch:min-h-8">
                     <span className={cn("min-w-0 [overflow-wrap:anywhere]", a.lacking && "text-muted-foreground opacity-50")}>{a.label}</span>
                   </Hinted>
                 })}
