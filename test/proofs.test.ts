@@ -16988,9 +16988,23 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     expect(await both(beside.access_token)).toEqual([200, 200])
     expect((await req(host, "/api/auth/oauth2/revoke", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: client, token: beside.refresh_token, token_type_hint: "refresh_token" }) })).status).toBe(200)
     expect(await both(beside.access_token)).toEqual([200, 401])
+    // Devices lists what is still connected, not every row.
+    const listed = async () => (await (await req(host, "/v1/mcp/connections", { jar })).json() as unknown[]).length
+    expect([await listed(), (await q(`select 1 from mcp_connection where user_id=$1`, [me])).length]).toEqual([1, 2])
     await fresh()
     beside = await connect(ALL, second)
-    expect(await both(beside.access_token)).toEqual([200, 200])
+    expect([await both(beside.access_token), await listed()]).toEqual([[200, 200], 2])
+    // A spent refresh token, used again after the ten seconds: the provider ends this client for the person in every session.
+    const spent = t.refresh_token
+    t = (await post({ grant_type: "refresh_token", refresh_token: spent })).body as typeof t
+    expect([await both(beside.access_token), await listed()]).toEqual([[200, 200], 2])
+    await qa(`update "oauthRefreshToken" set "rotationReplayExpiresAt"=now()-interval '1 second' where "clientId"=$1 and "rotatedAt" is not null`, [client])
+    expect((await post({ grant_type: "refresh_token", refresh_token: spent })).status).toBe(400)
+    expect([await both(beside.access_token), await listed()]).toEqual([[401, 401], 0])
+    await fresh()
+    t = await connect()
+    beside = await connect(ALL, second)
+    expect([await both(beside.access_token), await listed()]).toEqual([[200, 200], 2])
     expect((await req(host, "/api/auth/sign-out", { method: "POST", jar: second, headers: { ...json(0), origin: ORIGIN }, body: "{}" })).status).toBe(200)
     expect(await both(beside.access_token)).toEqual([200, 401])
     expect((await post({ grant_type: "refresh_token", refresh_token: beside.refresh_token })).status).toBe(400)

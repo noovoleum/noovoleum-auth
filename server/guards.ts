@@ -200,6 +200,9 @@ export async function verifyMcpToken(token: string) {
   } catch { return null }
 }
 export type McpToken = NonNullable<Awaited<ReturnType<typeof verifyMcpToken>>>
+/** Whether connection `m` still has a refresh token that works. Without one it is over for good: its code is spent. */
+export const mcpSignedIn = `exists (select 1 from "oauthRefreshToken" t where t."authorizationCodeId"=m.code_identifier and t."userId"=m.user_id and t."sessionId"=m.session_id
+        and t."clientId"=m.client_id and t.revoked is null and (t."expiresAt" is null or t."expiresAt">clock_timestamp()))`
 /** Rule 7, live state, read in the caller's transaction after the ACL lock: null when anything ended the connection.
  *  The token may also have expired while the call waited for that lock.
  *  `permissions` is what was granted to it and the person still holds, `entries` the same for an app client by organization;
@@ -211,8 +214,7 @@ export async function mcpConnection(c: Reader, t: McpToken) {
     join "oauthClientResource" l on l."clientId"=m.client_id and l."resourceId"=$4
     join "oauthResource" r on r.identifier=l."resourceId" and not coalesce(r.disabled,false)
     where m.user_id=$1 and m.session_id=$2 and m.client_id=$3 and to_timestamp($5)>clock_timestamp()
-      and exists (select 1 from "oauthRefreshToken" t where t."authorizationCodeId"=m.code_identifier and t."userId"=m.user_id and t."sessionId"=m.session_id
-        and t."clientId"=m.client_id and t.revoked is null and (t."expiresAt" is null or t."expiresAt">clock_timestamp()))`,
+      and ${mcpSignedIn}`,
   [t.userId, t.sessionId, t.clientId, MCP_RESOURCE, t.exp])
   const kind = row ? await mcpKind(t.clientId, c) : null
   if (!row || !kind || !await mayUseMcp(t.userId, kind, c)) return null // also for a suspended or deleted person

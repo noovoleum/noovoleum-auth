@@ -13,7 +13,7 @@ import { auth } from "./auth.ts"
 import { activeUser, asActor, pool, poolMax, readSnapshot, type Actor, type Reader } from "./db.ts"
 import { addMember, boundedBody, changeMemberRoles, listApps, listAppRoles, PERM, provisionApp, provisionCheck, readApp, readOrg, saveAppRole, stepUp, transaction } from "./engine.ts"
 import { callGateway, gatewayTools, type GatewayApp } from "./gateway.ts"
-import { assertOffer, byResource, mayUseMcp, mcpConfirmation, mcpConnection, mcpHeld, mcpKind, mcpTick, verifyMcpToken, type McpKind, type McpToken } from "./guards.ts"
+import { assertOffer, byResource, mayUseMcp, mcpConfirmation, mcpConnection, mcpHeld, mcpKind, mcpSignedIn, mcpTick, verifyMcpToken, type McpKind, type McpToken } from "./guards.ts"
 import { origin } from "./keys.ts"
 import { appGrants, appsOf, openApp } from "./mcp-apps.ts"
 import { MCP_RESOURCE, mcpMetadataUrl, MCP_SCOPES, onMcpHost } from "./mcp-resource.ts"
@@ -55,10 +55,12 @@ async function consoleRequest(r: Request, f: (s: { user: { id: string }; session
   }
 }
 
-/** GET /v1/mcp/connections: the agents connected as this person, from any of their sessions. */
+/** GET /v1/mcp/connections: the agents connected as this person, from any of their sessions. One whose tokens were revoked,
+ *  spent twice or expired is not connected any more, though its row stays until its session ends. */
 export const listMcpConnections = (r: Request) => consoleRequest(r, async (s) => {
   const { rows } = await pool.query<{ id: string; name: string | null; created_at: Date; permissions: string[]; kind: McpKind }>(`select m.id,cl.name,m.created_at,m.permissions,cl.metadata->>'noovMcpClient' kind
-    from mcp_connection m join "oauthClient" cl on cl."clientId"=m.client_id where m.user_id=$1 order by m.created_at desc,m.id`, [s.user.id])
+    from mcp_connection m join "oauthClient" cl on cl."clientId"=m.client_id
+    join session s on s.id=m.session_id and s."expiresAt">clock_timestamp() where m.user_id=$1 and ${mcpSignedIn} order by m.created_at desc,m.id`, [s.user.id])
   return Response.json(await Promise.all(rows.map(async ({ permissions, kind, ...m }) => ({ ...m, grants: await grantsFor(kind, permissions, pool) }))), { headers: noStore })
 })
 /** DELETE /v1/mcp/connections/:id: ends one of them. Only takes access away, so it asks for no confirmation. */
