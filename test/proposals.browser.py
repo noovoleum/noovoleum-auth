@@ -186,10 +186,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.goto(origin + "/approvals?id=somebody-elses")
                 expect(page.get_by_text("This request isn’t yours, or it is older than 30 days.")).to_be_visible()
 
-                # The app chooses its own name: nothing in it can turn the sentence around.
-                state["items"] = [{**proposals()[0], "app_name": "War\u202eden"}]
+                # The app chooses its own name: nothing in it can turn the sentence around, and a typed mark is no real one.
+                state["items"] = [{**proposals()[0], "app_name": "War\u202eden ⟨U+202E⟩"}]
                 page.goto(origin + "/approvals?id=p-later")
-                expect(page.get_by_role("article")).to_contain_text("Hermes asks to do this in War⟨U+202E⟩den, as you.")
+                expect(page.get_by_role("article")).to_contain_text("Hermes asks to do this in War⟨U+202E⟩den ⟨U+27E8⟩U+202E⟩, as you.")
 
                 # 6. Nothing yet, and no MCP address at all.
                 state["items"] = []

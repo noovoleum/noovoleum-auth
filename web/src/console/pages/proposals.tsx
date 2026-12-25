@@ -30,8 +30,8 @@ const stateOf = (p: Proposal) => p.status !== "open" ? ENDED[p.status] : Date.pa
 const appOf = (p: Proposal) => plain(p.app_name)
 const agentOf = (p: Proposal) => plain(p.agent ?? "An agent")
 const time = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })
-/** Characters that hide, that look like a plain space, or that turn the reading direction around, by their number. */
-export const plain = (s: string) => s.replace(/(?! )[\p{Cc}\p{Cf}\p{Cs}\p{Z}\p{Default_Ignorable_Code_Point}\u2800]/gu, (c) => c === "\n" || c === "\t" ? c : `⟨U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}⟩`)
+/** Characters that hide, that look like a plain space, or that turn the reading direction around, by their number. The ⟨ itself too, so that nobody can type such a mark. */
+export const plain = (s: string) => s.replace(/(?! )[\p{Cc}\p{Cf}\p{Cs}\p{Z}\p{Default_Ignorable_Code_Point}\u2800⟨]/gu, (c) => c === "\n" || c === "\t" ? c : `⟨U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}⟩`)
 
 function Items({ title, items, selected }: { title: string; items: Proposal[]; selected?: string }) {
   return <section aria-label={title}>

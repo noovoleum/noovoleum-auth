@@ -17501,13 +17501,13 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
 
   test("a destructive call waits for its person, runs once with the arguments shown, and answers only the connection that asked", () => at(async () => {
     await fresh(); seen = []
-    const t = await connect([aView, aEdit]), args = { id: "T-9", note: SECRET }
+    const t = await connect([aView, aEdit]), args = { note: SECRET, id: "T-9" }
     const p = await ask(t.access_token, args)
     expect([p.status, p.approve_at]).toEqual(["waiting_for_approval", `${ORIGIN}/approvals?id=${p.proposal}`])
     expect((await ask(t.access_token, args)).proposal).toBe(p.proposal) // asking again makes no second one
-    expect((await ask(t.access_token, { note: SECRET, id: "T-9" })).proposal).toBe(p.proposal) // nor in another order
+    expect((await ask(t.access_token, { id: "T-9", note: SECRET })).proposal).toBe(p.proposal) // nor in another order
     const shown = (await proposals()).find((x) => x.id === p.proposal)!
-    expect([shown.status, shown.agent, shown.app, JSON.parse(shown.arguments!)]).toEqual(["open", "Hermes", A, args])
+    expect([shown.status, shown.agent, shown.app, shown.arguments]).toEqual(["open", "Hermes", A, JSON.stringify(args)])
     expect(JSON.parse((await outcomeOf(t.access_token, p.proposal))[0]!).status).toBe("open")
     // Only this person's browser session, on the Auth host, with a proof and the digest that was shown.
     const digest = shown.digest!, yes = { decision: "approve", digest, ...await withPasskey(await softPasskey(me), p.proposal, digest) }
@@ -17518,7 +17518,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect((await decide(p.proposal, yes, { jar: await signIn(host, "nobody@cendana.test") }))[0]).toBe(404)
     expect(deleted()).toEqual([])
     const both = await Promise.all([decide(p.proposal, yes), decide(p.proposal, yes)])
-    expect([both.filter((b) => b[0] === 200), deleted().map((s) => s.args)]).toEqual([[[200, "done"]], [args]])
+    expect([both.filter((b) => b[0] === 200), deleted().map((s) => JSON.stringify(s.args))]).toEqual([[[200, "done"]], [JSON.stringify(args)]]) // in the order they came
     expect(deleted()[0]!.claims).toMatchObject({ sub: me, azp: client, aud: urlOf(A) })
     expect((await decide(p.proposal, yes))[0]).toBe(409)
     const [own, label, result] = await outcomeOf(t.access_token, p.proposal)
