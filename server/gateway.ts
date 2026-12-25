@@ -79,7 +79,8 @@ function usable(raw: unknown[]): Listed[] {
 }
 /** Rule 9. A missing hint is not a promise, so a tool has to say that it reads only or that it destroys nothing. */
 const harmless = ({ hints }: Listed) => hints.destructiveHint !== true && (hints.readOnlyHint === true || hints.destructiveHint === false)
-const definitionOf = (t: Listed) => createHash("sha256").update(JSON.stringify([t.name, t.title, t.description, t.schema, t.hints.readOnlyHint, t.hints.destructiveHint])).digest("hex")
+/** With the address it came from: a yes counts for the tool there, not for one just like it at an address the app got later. */
+const definitionOf = (url: string, t: Listed) => createHash("sha256").update(JSON.stringify([url, t.name, t.title, t.description, t.schema, t.hints.readOnlyHint, t.hints.destructiveHint])).digest("hex")
 
 const LIST_MS = 30_000, LISTS = 500, LIST_BYTES = 32 * 1024 * 1024
 /** With the address it came from: what one says about its tools does not count for another. */
@@ -171,7 +172,7 @@ async function call(caller: GatewayCaller, name: string, toolName: string, args:
   // The list first, with its own gate: fetching it can take 30 seconds, and the call's check must be the last thing before it.
   const list = await listed(caller, name), t = toolIn(list.tools, toolName)
   if (!harmless(t)) {
-    const answer = await caller.propose({ app: name, tool: toolName, title: t.title, definition: definitionOf(t), args: JSON.stringify(args) })
+    const answer = await caller.propose({ app: name, tool: toolName, title: t.title, definition: definitionOf(list.url, t), args: JSON.stringify(args) })
     await caller.done(name, "call", toolName, "needs_approval")
     return new McpSchema.CallToolResult({ content: [text(JSON.stringify(answer))] })
   }
@@ -197,7 +198,7 @@ export async function runApproved(person: string, open: () => Promise<{ url: str
   try {
     return await limited(`${person} approved`, `${p.app} approved`, async (): ReturnType<Runner> => {
       const list = await open(), now = usable(await listTools(list, open)).find((t) => t.name === p.tool)
-      if (!now || definitionOf(now) !== p.definition) return { status: "tool_changed", result: null }
+      if (!now || definitionOf(list.url, now) !== p.definition) return { status: "tool_changed", result: null }
       const to = await open(), args = JSON.parse(p.args)
       if (to.url !== list.url) throw moved()
       sent = true

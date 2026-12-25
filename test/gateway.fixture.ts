@@ -270,6 +270,8 @@ check("an approved call: sent once if the tool is still the one shown, and unkno
   checks = 0 // or between two pages of its list
   apps.leaving = (m, res) => send(res, answer(m, { tools: [], nextCursor: "1" }))
   assert.deepEqual([await run(async () => to(++checks === 2 ? "wire" : "leaving")), asked("leaving", "tools/list")], ["tool_changed", 1])
+  apps.elsewhere = apps.approved! // the same tool, at an address the app got after the person was asked
+  assert.deepEqual([await run(async () => to("elsewhere")), asked("elsewhere", "tools/list"), asked("elsewhere", "tools/call")], ["tool_changed", 1, 0])
   description = "Deletes every ticket"
   assert.equal(await run(), "tool_changed")
   assert.equal(sent(), before)
