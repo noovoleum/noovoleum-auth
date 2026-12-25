@@ -4136,6 +4136,26 @@ describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () =>
   })
 })
 
+/** A software passkey for an account: `answer` signs a challenge as the browser would, with whatever is overridden. */
+const softPasskey = async (userId: string, counter = 0) => {
+  const id = randomBytes(32).toString("base64url")
+  const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" })
+  const jwk = publicKey.export({ format: "jwk" }) as { x: string; y: string }
+  const cose = Buffer.concat([Buffer.from([0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]),
+    Buffer.from(jwk.x, "base64url"), Buffer.from([0x22, 0x58, 0x20]), Buffer.from(jwk.y, "base64url")])
+  await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,$2,$3,$4,$5,'singleDevice',false,now())`,
+    [randomUUID(), cose.toString("base64"), userId, id, counter])
+  const answer = (challenge: string, { verified = true, from = ORIGIN, count = 0, rp = new URL(ISSUER).hostname, forged = false } = {}) => {
+    const clientData = Buffer.from(JSON.stringify({ type: "webauthn.get", challenge, origin: from, crossOrigin: false }))
+    const counted = Buffer.alloc(4); counted.writeUInt32BE(count)
+    const authData = Buffer.concat([createHash("sha256").update(rp).digest(), Buffer.from([verified ? 0x05 : 0x01]), counted])
+    const signature = signDer("sha256", forged ? randomBytes(69) : Buffer.concat([authData, createHash("sha256").update(clientData).digest()]), { key: privateKey, dsaEncoding: "der" })
+    return { id, rawId: id, type: "public-key", clientExtensionResults: {},
+      response: { clientDataJSON: clientData.toString("base64url"), authenticatorData: authData.toString("base64url"), signature: signature.toString("base64url") } }
+  }
+  return { id, answer, counter: async () => Number((await q<{ counter: number }>(`select counter from passkey where "credentialID"=$1`, [id]))[0]!.counter) }
+}
+
 describe("P25 step-up v2: a critical action takes an authenticator code or an emailed code, never a password", () => {
   let port = 0, base = ""
   const mail: { to: string; subject: string; text: string; html?: string }[] = []
@@ -4358,25 +4378,6 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
     }
   })
 
-  /** A software passkey for an account: `answer` signs a challenge as the browser would, with whatever is overridden. */
-  const softPasskey = async (userId: string, counter = 0) => {
-    const id = randomBytes(32).toString("base64url")
-    const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" })
-    const jwk = publicKey.export({ format: "jwk" }) as { x: string; y: string }
-    const cose = Buffer.concat([Buffer.from([0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]),
-      Buffer.from(jwk.x, "base64url"), Buffer.from([0x22, 0x58, 0x20]), Buffer.from(jwk.y, "base64url")])
-    await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,$2,$3,$4,$5,'singleDevice',false,now())`,
-      [randomUUID(), cose.toString("base64"), userId, id, counter])
-    const answer = (challenge: string, { verified = true, from = ORIGIN, count = 0, rp = new URL(ISSUER).hostname, forged = false } = {}) => {
-      const clientData = Buffer.from(JSON.stringify({ type: "webauthn.get", challenge, origin: from, crossOrigin: false }))
-      const counted = Buffer.alloc(4); counted.writeUInt32BE(count)
-      const authData = Buffer.concat([createHash("sha256").update(rp).digest(), Buffer.from([verified ? 0x05 : 0x01]), counted])
-      const signature = signDer("sha256", forged ? randomBytes(69) : Buffer.concat([authData, createHash("sha256").update(clientData).digest()]), { key: privateKey, dsaEncoding: "der" })
-      return { id, rawId: id, type: "public-key", clientExtensionResults: {},
-        response: { clientDataJSON: clientData.toString("base64url"), authenticatorData: authData.toString("base64url"), signature: signature.toString("base64url") } }
-    }
-    return { id, answer, counter: async () => Number((await q<{ counter: number }>(`select counter from passkey where "credentialID"=$1`, [id]))[0]!.counter) }
-  }
   const askPasskey = (who: Jar = jar, origin = ORIGIN) => req(A_HOST, "/v1/step-up/passkey", { method: "POST", jar: who, headers: { origin } })
   const challengeFor = async (who: Jar = jar) => (await (await askPasskey(who)).json() as { challenge: string }).challenge
   const dropPasskeys = () => qa(`delete from passkey where "userId"=any($1::text[])`, [[operatorId, secondId, codelessId]])
@@ -17471,6 +17472,12 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     const b = await r.json() as { status?: string; code?: string }
     return [r.status, b.code ?? b.status] as [number, string] // a refusal also has its number in `status`
   }
+  /** The passkey's answer to a challenge the server made for this one proposal. */
+  const withPasskey = async (key: Awaited<ReturnType<typeof softPasskey>>, id: string, digest: string) => {
+    const r = await req(host, "/v1/step-up/passkey", { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ proposal: id, digest }) })
+    expect(r.status).toBe(200)
+    return { method: "passkey", code: key.answer((await r.json() as { challenge: string }).challenge) }
+  }
   const digestOf = async (id: string) => (await proposals()).find((p) => p.id === id)!.digest!
   const approve = async (id: string, proof: object) => decide(id, { decision: "approve", digest: await digestOf(id), ...proof })
   const deleted = () => seen.filter((s) => s.name === "ticket_delete")
@@ -17486,7 +17493,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect([shown.status, shown.agent, shown.app, JSON.parse(shown.arguments!)]).toEqual(["open", "Hermes", A, args])
     expect(JSON.parse((await outcomeOf(t.access_token, p.proposal))[0]!).status).toBe("open")
     // Only this person's browser session, on the Auth host, with a proof and the digest that was shown.
-    const { digest } = shown, proof = await steps.next(), yes = { decision: "approve", digest, ...proof }
+    const digest = shown.digest!, yes = { decision: "approve", digest, ...await withPasskey(await softPasskey(me), p.proposal, digest) }
     expect(await decide(p.proposal, { decision: "approve", digest })).toEqual([403, "step_up_required"])
     expect(await decide(p.proposal, { ...yes, digest: "0".repeat(64) })).toEqual([409, "proposal_changed"])
     expect((await decide(p.proposal, yes, { headers: { authorization: `Bearer ${t.access_token}` } }))[0]).toBe(401)
@@ -17539,7 +17546,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect([await status(taken), await status(cut), deleted().length]).toEqual(["cancelled", "cancelled", 1])
   }), 180_000)
 
-  test("an emailed code confirms the one proposal it was made for", () => at(async () => {
+  test("an emailed code, or a passkey's answer, confirms the one proposal it was made for", () => at(async () => {
     await fresh(); seen = []
     const t = await connect([aEdit]), [one, two] = [(await ask(t.access_token, { n: 1 })).proposal, (await ask(t.access_token, { n: 2 })).proposal]
     mail = []
@@ -17550,9 +17557,12 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect(deleted()).toEqual([])
     expect(await approve(one, proof)).toEqual([200, "done"])
     expect(deleted().map((s) => s.args)).toEqual([{ n: 1 }])
+    const key = await softPasskey(me), three = (await ask(t.access_token, { n: 3 })).proposal
+    expect((await approve(two, await withPasskey(key, three, await digestOf(three))))[0]).toBe(403)
+    expect(deleted().length).toBe(1)
     // A permission lost after the yes, while the app's list is on its way, still stops the call.
     await fresh(); onList = () => holds([aView, bView])
-    try { expect(await approve(two, await steps.next())).toEqual([200, "failed"]) } finally { onList = async () => {}; await holds([aView, aEdit, bView]) }
+    try { expect(await approve(two, await withPasskey(key, two, await digestOf(two)))).toEqual([200, "failed"]) } finally { onList = async () => {}; await holds([aView, aEdit, bView]) }
     expect(deleted().length).toBe(1)
   }), 120_000)
 })

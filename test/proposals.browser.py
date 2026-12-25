@@ -1,7 +1,8 @@
 """Approvals page against the built SPA with synthetic HTTP fixtures (contract/designs/mcp-gateway.md, Proposals).
 
 An agent's destructive call is shown in full and as plain text, hidden characters by number. Deny sends the digest that was
-shown. Approve asks for a code that is mailed for this proposal only, and sends it with the digest. An ended proposal has no
+shown. Approve asks for the passkey first, for this proposal only; a code is
+mailed only when the person asks for one instead, for this proposal only too. Either goes out with the digest. An ended proposal has no
 buttons and no arguments; one with an unknown outcome says so and still shows what was asked. Ended ones show their time. Without the MCP address there is no entry in the sidebar.
 Set AUTH_SCREENSHOTS=<dir> for 1440 and 390 captures, light and dark."""
 import json
@@ -63,9 +64,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page = context.new_page()
                 page.set_default_timeout(5000)
                 page.add_init_script(f"localStorage.theme = {json.dumps(theme)}")
-                errors, posts, mails, state = [], [], [], {"items": proposals()}
+                # The browser's passkey prompt, answered by the test (as in step-up.browser.py; e2e/journeys.spec.ts runs the real one).
+                page.add_init_script("""PublicKeyCredential.parseRequestOptionsFromJSON = (o) => o
+                    navigator.credentials.get = async ({ publicKey }) => ({ toJSON: () => ({ id: 'key-1', challenge: publicKey.challenge }) })""")
+                errors, posts, mails, asked, state = [], [], [], [], {"items": proposals()}
                 page.on("pageerror", lambda e: errors.append(str(e)))
-                page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "sari", "name": "Sari Wijaya", "email": EMAIL, "platformAdmin": False}, "orgs": [
+                page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "sari", "name": "Sari Wijaya", "email": EMAIL, "platformAdmin": False}, "passkey": True, "orgs": [
                     {"id": "noovoleum", "slug": "noovoleum", "name": "Noovoleum", "role": "member", "permissions": []}]}))
                 page.route("**/v1/meta", lambda r: r.fulfill(json={"issuer": "https://auth.noovoleum.example/api/auth", "sso": False, "ssoProvider": "authentik",
                                                                     "emailCode": True, "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000}))
@@ -88,6 +92,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     r.fulfill(json={"status": status})
 
                 page.route("**/v1/step-up/email-code", mail)
+                page.route("**/v1/step-up/passkey", lambda r: (asked.append(r.request.post_data_json), r.fulfill(json={"challenge": "challenge-1", "allowCredentials": []})))
                 page.route("**/v1/mcp/proposals/*", decide)
 
                 def shot(name):
@@ -130,12 +135,27 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(card).to_contain_text("notify")
                 shot("open")
 
-                # 3. Yes: a code mailed for this proposal and digest only. A wrong one changes nothing.
+                # 3. Yes: with the passkey, asked for this proposal and digest only. Nothing is mailed.
                 card.get_by_role("button", name="Approve").click()
+                expect(card.get_by_role("button", name="Use passkey", exact=True)).to_be_visible()
+                shot("confirm")
+                card.get_by_role("button", name="Use passkey", exact=True).click()
+                expect(card.get_by_role("status").first).to_have_text("Done")
+                assert asked == [{"proposal": "p-later", "digest": "digest-p-later"}], asked
+                assert posts[-1] == ("p-later", {"decision": "approve", "method": "passkey", "code": {"id": "key-1", "challenge": "challenge-1"}, "digest": "digest-p-later"}), posts
+
+                # Or with a code, once the person asks for one: for this proposal and digest only. A wrong one changes nothing.
+                state["items"] = proposals()
+                page.reload()
+                card.get_by_role("button", name="Approve").click()
+                card.get_by_role("button", name="Use email OTP instead").click()
+                expect(card.get_by_role("button", name="Send code")).to_be_visible()
+                page.wait_for_timeout(200)
+                assert mails == [], mails
                 card.get_by_role("button", name="Send code").click()
                 expect(card.get_by_text("We emailed a 6-digit code to")).to_be_visible()
                 assert mails == [{"purpose": "proposal", "proposal": "p-later", "digest": "digest-p-later"}], mails
-                shot("confirm")
+                shot("confirm-code")
                 card.get_by_label("Email code", exact=True).fill("000000")
                 expect(card.get_by_role("alert")).to_have_text("That code isn’t right. Check it and try again.")
                 card.get_by_label("Email code", exact=True).fill("481207")
@@ -171,4 +191,4 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 context.close()
     finally:
         server.shutdown()
-print("proposals page: list order, full plain text, bound code, deny, unknown outcome, other people's IDs, off without MCP")
+print("proposals page: list order, full plain text, passkey first, bound code, deny, unknown outcome, other people's IDs, off without MCP")
