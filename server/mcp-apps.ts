@@ -20,9 +20,10 @@ const words = (id: string) => { const s = id.replace(/[._-]+/g, " "); return s.c
 const VIEW = new Set(["view", "read", "list", "open"])
 /** The permissions in the shape the approval page shows, one entry per app. */
 export async function appGrants(c: Reader, permissions: readonly string[]): Promise<Grant[]> {
+  const { rows: pictures } = await c.query<{ app: string }>(`select app from acl_app where app=any($1) and client_id is not null and icon_png is not null`, [[...new Set(permissions.map(appOf))]])
   return (await appsOf(c, permissions)).map(({ app, name }) => {
     const mine = Object.groupBy(permissions.filter((p) => appOf(p) === app).sort(), (p) => p.slice(app.length + 1, p.lastIndexOf(":")))
-    return { app, name, resources: Object.entries(mine).map(([resource, held]) => ({ name: words(resource), actions: held!.map((permission) => {
+    return { app, name, ...(pictures.some((p) => p.app === app) && { icon: `/v1/engine/apps/${app}/icon` }), resources: Object.entries(mine).map(([resource, held]) => ({ name: words(resource), actions: held!.map((permission) => {
       const action = permission.slice(permission.lastIndexOf(":") + 1)
       return { permission, label: words(action), view: VIEW.has(action) }
     }) })) }

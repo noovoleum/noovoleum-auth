@@ -7,6 +7,8 @@ navigation sink follows only http(s) callbacks or same-origin continuations.
 """
 import json
 import os
+import struct
+import zlib
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -51,15 +53,23 @@ MCP_ME = {"user": {"id": "user-sari", **FACTS["user"], "platformAdmin": True}, "
 APP_FACTS = {
     **MCP_FACTS, "kind": "app",
     "grants": [
-        {"app": "warden-erp", "name": "Warden", "resources": [
-            resource("Tickets", ("warden-erp:tickets:view", "View"), ("warden-erp:tickets:create", "Create"), ("warden-erp:tickets:assign", "Assign")),
-            resource("Boxes", ("warden-erp:box:view", "View")),
-            resource("Alerts", ("warden-erp:alerts:view", "View"), ("warden-erp:alerts:manage", "Manage")),
-            resource("Inventory", ("warden-erp:inventory:view", "View"), ("warden-erp:inventory:transfer", "Transfer")),
+        {"app": "warden", "name": "Warden", "resources": [
+            resource("Tickets", ("warden:tickets:view", "View"), ("warden:tickets:create", "Create"), ("warden:tickets:assign", "Assign")),
+            resource("Boxes", ("warden:box:view", "View")),
+            resource("Alerts", ("warden:alerts:view", "View"), ("warden:alerts:manage", "Manage")),
+            resource("Inventory", ("warden:inventory:view", "View"), ("warden:inventory:transfer", "Transfer")),
         ]},
+        {"app": "field", "name": "Field work", "icon": "/v1/engine/apps/field/icon", "resources": [resource("Routes", ("field:routes:view", "View"), ("field:routes:edit", "Edit"))]},
         {"app": "example", "name": "Example app", "resources": [resource("Reports", ("example:reports:view", "View"), ("example:reports:export", "Export"))]},
     ],
 }
+
+
+def png(size, colour):
+    chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress((b"\0" + bytes(colour) * size) * size)) + chunk(b"IEND", b"")
+
+
 shots = os.environ.get("AUTH_SCREENSHOTS")
 if shots:
     Path(shots).mkdir(parents=True, exist_ok=True)
@@ -283,7 +293,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                                                                         route.fulfill(json={"redirect": True, "url": "https://rp.test/cb?code=mcp"})))
                 page.goto(url)
                 expect(page.get_by_role("heading", level=1, name="Allow Hermes to manage Noovoleum Auth?")).to_be_focused()
+                expect(page.get_by_text("Returns to this computer")).to_be_visible()
                 expect(page.get_by_text("127.0.0.1:43110")).to_be_visible()
+                lines = "e => { const r = document.createRange(); r.selectNodeContents(e); return new Set([...r.getClientRects()].map((x) => Math.round(x.top))).size }"
+                assert page.get_by_text(MCP_FACTS["user"]["email"], exact=True).evaluate(lines) == 1  # the address is not broken
                 expect(page.get_by_role("link", name="API and integration guide")).to_have_count(0)
                 # an app's name is never broken inside a word, also on a phone
                 assert page.get_by_text("Noovoleum Auth", exact=True).evaluate("e => { const r = document.createRange(); r.setStart(e.firstChild, 0); r.setEnd(e.firstChild, 9); return r.getClientRects().length }") == 1
@@ -296,16 +309,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 box = lambda name: page.get_by_role("checkbox", name=name, exact=True)
                 allow = page.get_by_role("button", name="Allow", exact=True)
                 expect(level("No access")).to_be_checked()
-                expect(level("Custom")).to_have_count(0)
                 expect(allow).to_be_disabled()
-                for name in ("No access", "View", "Full"):
+                expect(allow).to_have_accessible_description("Choose access for at least one app")
+                for name in ("No access", "View", "Full", "Custom"):
                     size = access.locator("label", has_text=name).bounding_box()
                     assert width > 768 or min(size["width"], size["height"]) >= 44, (name, size)
                 level("No access").focus()
                 page.keyboard.press("ArrowRight")  # the keyboard moves through the levels
                 expect(level("View")).to_be_checked()
                 expect(allow).to_be_enabled()
-                page.get_by_role("button", name="Exact permissions in Noovoleum Auth").click()
+                expect(allow).to_have_accessible_description("")
+                page.keyboard.press("ArrowRight")
+                page.keyboard.press("ArrowRight")  # Custom changes nothing by itself: it opens the exact permissions
+                expect(level("Custom")).to_be_checked()
+                expect(box("Members and app roles: Change")).to_be_checked()
+                level("View").click()
                 expect(box("Apps: See")).to_be_checked()
                 expect(box("Apps: Register")).not_to_be_checked()
                 level("Full").click()
@@ -380,19 +398,31 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # an MCP client for apps: each app is chosen on its own
                 page.unroute("**/v1/consent-context?*")
                 page.route("**/v1/consent-context?*", lambda route: route.fulfill(json=APP_FACTS))
+                page.route("**/v1/engine/apps/field/icon", lambda route: route.fulfill(body=png(32, (22, 120, 140)), content_type="image/png"))
                 page.goto(url)
                 expect(page.get_by_role("heading", level=1, name="Allow Hermes to use your apps?")).to_be_focused()
                 expect(allow).to_be_disabled()
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                page.wait_for_function("document.querySelector('img[src$=\"/field/icon\"]')?.naturalWidth === 32")  # its own picture
                 if shots:
                     page.screenshot(path=f"{shots}/mcp-3-apps-{tag}.png", full_page=True)
-                warden, example = (page.get_by_role("group", name=f"Access to {x}") for x in ("Warden", "Example app"))
-                example.get_by_role("radio", name="View").click()
+                warden, field, example = (page.get_by_role("group", name=f"Access to {x}") for x in ("Warden", "Field work", "Example app"))
+                edges = lambda: [(b["x"], b["width"]) for b in (x.bounding_box() for x in (warden, field, example))]
+                before = edges()
+                field.get_by_role("radio", name="View").click()
+                example.get_by_role("radio", name="Full").click()
                 warden.get_by_role("radio", name="View").click()
                 page.get_by_role("button", name="Exact permissions in Warden").click()
                 box("Tickets: Create").click()
                 expect(warden.get_by_role("radio", name="Custom")).to_be_checked()
-                expect(example.get_by_role("radio", name="View")).to_be_checked()
+                expect(field.get_by_role("radio", name="View")).to_be_checked()
+                expect(example.get_by_role("radio", name="Full")).to_be_checked()
+                assert len(set(before)) == 1 and edges() == before, (before, edges())  # the rows line up, in every state
+                exact = page.get_by_role("list", name="Exact permissions in Warden")
+                assert exact.evaluate("e => e.scrollWidth <= e.clientWidth")
+                for x in exact.locator("label").all():
+                    size = x.bounding_box()
+                    assert width > 768 or min(size["width"], size["height"]) >= 44, size
                 page.mouse.move(0, 0)
                 page.wait_for_timeout(300)
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")

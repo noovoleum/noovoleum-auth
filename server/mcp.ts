@@ -28,7 +28,7 @@ const ADMIN_GRANTS: { name: string; actions: Record<string, string> }[] = [
   { name: "Members and app roles", actions: { "auth:org:read": "See", "auth:org:manage": "Change" } },
   { name: "Apps and features", actions: { "auth:org.ceiling:manage": "Change" } },
 ]
-export type Grant = { app: string; name: string; resources: { name: string; actions: { permission: string; label: string; view: boolean }[] }[] }
+export type Grant = { app: string; name: string; icon?: string; resources: { name: string; actions: { permission: string; label: string; view: boolean }[] }[] }
 /** `held` in that shape. `view` marks what only reads, for the page's "View". */
 export const adminGrants = (held: readonly string[]): Grant[] => {
   const resources = ADMIN_GRANTS.map(({ actions, ...r }) => ({ ...r, actions: Object.entries(actions).filter(([p]) => held.includes(p)).map(([permission, label]) => ({ permission, label, view: permission.endsWith(":read") })) }))

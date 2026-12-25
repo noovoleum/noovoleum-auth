@@ -24,10 +24,10 @@ import type { PersonalApp } from "../../../../shared/api.ts"
 
 type App = typeof PersonalApp.Type
 
-function AccessIcon({ app }: { app: App }) {
+export function AccessIcon({ app, className = "size-9" }: { app: Pick<App, "id" | "icon">; className?: string }) {
   const [failed, setFailed] = useState(false)
-  return app.icon && !failed ? <img src={app.icon} alt="" className="size-9 shrink-0 rounded-md object-contain" onError={() => setFailed(true)} />
-    : <AppIcon appId={app.id} className="size-9 shrink-0" />
+  return app.icon && !failed ? <img src={app.icon} alt="" className={cn("shrink-0 rounded-md object-contain", className)} onError={() => setFailed(true)} />
+    : <AppIcon appId={app.id} className={className} />
 }
 
 export function AppAccessList({ apps }: { apps: readonly App[] }) {

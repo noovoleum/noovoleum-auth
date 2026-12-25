@@ -32,6 +32,8 @@ type Context = {
 }
 const ICONS: Record<string, LucideIcon> = { profile: User, email: Mail, resource: LayoutGrid, offline_access: RefreshCw }
 const initials = (s: string) => s.split(/[\s@.]+/).filter(Boolean).slice(0, 2).map((x) => x[0]!.toUpperCase()).join("")
+/** Only the program on the person's own machine can be there; the server takes no other plain-http address. */
+const LOOPBACK = /^(127\.0\.0\.1|\[::1\])(:\d+)?$/
 /** Hosts and emails wrap at their dots and @, never mid-label (as the mockup's <wbr>s). */
 const breakable = (s: string) => s.split(/(?<=[.@])/).flatMap((part, i) => (i ? [<wbr key={i} />, part] : [part]))
 const signedQuery = () => location.search.slice(1)
@@ -142,31 +144,33 @@ export function Consent() {
   }
 
   const facts = ctx === "expired" ? undefined : ctx, deciding = busy === "allow" || busy === "deny"
-  const account = facts && <div className="flex items-center gap-3 rounded-lg border p-3">
-    <Avatar className="size-8"><AvatarFallback className="text-xs font-semibold">{initials(facts.user.name || facts.user.email)}</AvatarFallback></Avatar>
-    <div className="min-w-0">
-      <p className="text-sm font-semibold">{facts.user.name}</p>
-      <p className="text-xs break-words text-muted-foreground">{breakable(facts.user.email)}</p>
+  const account = facts && <div className="rounded-lg border p-3">
+    <div className="flex items-center gap-3">
+      <Avatar className="size-8"><AvatarFallback className="text-xs font-semibold">{initials(facts.user.name || facts.user.email)}</AvatarFallback></Avatar>
+      <p className="min-w-0 text-sm font-semibold break-words">{facts.user.name}</p>
+      {!deciding && <button type="button" onClick={notYou} disabled={!!busy}
+        className="ml-auto inline-flex min-h-11 items-center px-1 text-sm whitespace-nowrap underline disabled:opacity-50">Not you?</button>}
     </div>
-    {!deciding && <button type="button" onClick={notYou} disabled={!!busy}
-      className="ml-auto inline-flex min-h-11 items-center px-1 text-sm whitespace-nowrap underline disabled:opacity-50">Not you?</button>}
+    <p className="mt-1 text-xs break-words text-muted-foreground">{breakable(facts.user.email)}</p>
   </div>
+  const unchosen = !!facts?.grants && !granted.size
   const decision = <>
     {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
+    {unchosen && <p id="choose-first" className="text-[13px] text-muted-foreground">Choose access for at least one app</p>}
     <div className="flex gap-3">
       <Button variant="outline" className="flex-1 max-sm:h-11" disabled={!!busy} onClick={() => decide(false)}>Deny</Button>
-      <Button className="flex-1 max-sm:h-11 aria-busy:cursor-progress aria-busy:opacity-85" aria-busy={busy === "allow"}
-        disabled={busy === "deny" || busy === "sign-out" || (!!facts?.grants && !granted.size)} onClick={() => facts?.grants ? setConfirming(true) : void decide(true)}>{busy === "allow" ? "Returning…" : "Allow"}</Button>
+      <Button className="flex-1 max-sm:h-11 aria-busy:cursor-progress aria-busy:opacity-85" aria-busy={busy === "allow"} aria-describedby={unchosen ? "choose-first" : undefined}
+        disabled={busy === "deny" || busy === "sign-out" || unchosen} onClick={() => facts?.grants ? setConfirming(true) : void decide(true)}>{busy === "allow" ? "Returning…" : "Allow"}</Button>
     </div>
   </>
 
   return (
     <div className="flex min-h-svh flex-col items-center justify-center gap-6 bg-background p-6 md:p-10">
-      <div className={cn("flex w-full max-w-[440px] flex-col gap-6", facts?.grants && !confirming && "md:max-w-4xl")}>
+      <div className={cn("flex w-full max-w-[440px] flex-col gap-6", facts?.grants && !confirming && "md:max-w-5xl")}>
         <a href="/" className="flex items-center gap-2 self-center font-heading font-semibold">
           <Logo /> noovoleum
         </a>
-        <Card className="bg-card">
+        <Card className={cn("bg-card", facts?.grants && !confirming && "gap-0 py-0")}>
           {ctx === "expired" ? <>
             <CardHeader className="text-center">
               <h1 ref={title} tabIndex={-1} className={TITLE}>This request has expired</h1>
@@ -187,22 +191,25 @@ export function Consent() {
             {error && <CardContent><Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert></CardContent>}
           </> : ctx.grants ? (
             // Read in this order on a phone; on a wide screen the list gets the right side, and the buttons stay with who is asking.
-            <CardContent className="grid gap-5 md:grid-cols-[17rem_minmax(0,1fr)] md:grid-rows-[auto_1fr] md:gap-x-8 md:p-6">
-              <div className="flex min-w-0 flex-col gap-4">
+            <div className="md:grid md:grid-cols-[18rem_minmax(0,1fr)] md:grid-rows-[1fr_auto]">
+              <div className="flex min-w-0 flex-col gap-4 p-4 md:p-6">
                 <div>
                   <h1 ref={title} tabIndex={-1} className="text-xl leading-tight font-semibold text-balance outline-none">{ctx.kind === "admin" ? `Allow ${ctx.client} to manage Noovoleum Auth?` : `Allow ${ctx.client} to use your apps?`}</h1>
                   <CardDescription className="mt-1.5">Acts as you.</CardDescription>
                 </div>
                 {account}
-                <p className="text-[13px] text-muted-foreground">Returns to <span className="font-semibold break-words text-foreground">{breakable(ctx.redirectHost)}</span></p>
+                {LOOPBACK.test(ctx.redirectHost)
+                  ? <p className="text-[13px] font-semibold">Returns to this computer <span className="block text-xs font-normal text-muted-foreground">{ctx.redirectHost}</span></p>
+                  : <p className="text-[13px] text-muted-foreground">Returns to <span className="font-semibold break-words text-foreground">{breakable(ctx.redirectHost)}</span></p>}
               </div>
-              <div className="flex min-w-0 flex-col gap-3 md:row-span-2">
+              <div className="flex min-w-0 flex-col gap-3 border-y bg-muted/40 p-4 md:col-start-2 md:row-span-2 md:row-start-1 md:rounded-r-lg md:border-y-0 md:border-l md:p-6">
+                <h2 className="text-sm font-semibold">Choose what it can use</h2>
                 <GrantPicker grants={ctx.grants} selected={granted} onChange={setGranted} />
                 <p className="text-[13px] text-pretty text-muted-foreground">{ctx.kind === "admin" ? "It can’t delete apps or remove people." : "Destructive changes are blocked."}<br />
                   Stays connected until you sign out here or disconnect it in Account › Devices.</p>
               </div>
-              <div className="flex flex-col gap-3">{decision}</div>
-            </CardContent>
+              <div className="flex flex-col gap-3 p-4 md:p-6 md:pt-0">{decision}</div>
+            </div>
           ) : <>
             <CardHeader className="text-center text-balance">
               <h1 ref={title} tabIndex={-1} className={TITLE}>Allow {ctx.client}?</h1>
