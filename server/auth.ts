@@ -296,9 +296,9 @@ export const auth = betterAuth({
       // row. This hook is what refuses email-otp, passkey, the two-factor verify and the already-linked OAuth
       // callback for a deleted subject; password is refused earlier by the guards hook, magic link by
       // magic-link.ts, and an SSO link race by the auth bridge's inactive-session refusal. (A banned subject is
-      // refused earlier with BANNED_USER; the banned half here is defence in depth.) The read below and the
-      // insert are separate pool checkouts, so a deletion committing in between still reaches the trigger as a
-      // 500 — the trigger (engine-store.ts) stays as the database's last line.
+      // refused earlier with BANNED_USER; the banned half here is defence in depth.) Outside a
+      // transaction the read below and the insert are separate, so a deletion committing in between still reaches the
+      // trigger as a 500 — the trigger (engine-store.ts) stays as the database's last line.
       if (!await activeUser(session.userId)) throw new APIError("UNAUTHORIZED", { message: "This account can no longer be used to sign in", code: "INACTIVE_SUBJECT" })
       return { data: { ...session, authMethod: await sessionAuthMethod(ctx, session.userId) } }
     } } },
@@ -417,8 +417,7 @@ if (internal) {
   internal.deleteUserSessions = async (userId) => {
     const tx = (await getCurrentDBAdapterAsyncLocalStorage()).getStore()
     if (!tx?.isTransactionActive) { await endAgentsWithSessions(userId); return deleteUserSessions(userId) }
-    // In the provider's own transaction (a password change) a second connection would wait for this one for ever. So their tokens end
-    // here, on this one, and the after hook does the rest.
+    // Inside the provider's own transaction, use its connection: their tokens end here, and the after hook does the rest.
     await deleteUserSessions(userId)
     await tx.adapter.updateMany({ model: "oauthRefreshToken", where: [{ field: "userId", value: userId }, { field: "sessionId", value: null }], update: { revoked: new Date() } })
     const store = actorCtx.getStore()

@@ -17,7 +17,8 @@ export const asActor = <A>(a: Actor, f: () => Promise<A>) => actorCtx.run(a, f)
 
 export const poolMax = process.env.DB_POOL_MAX === undefined ? 10 : Number(process.env.DB_POOL_MAX)
 if (!Number.isInteger(poolMax) || poolMax < 1 || poolMax > 100) throw new Error("DB_POOL_MAX must be an integer in [1, 100]")
-export const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: poolMax })
+/** A request waits at most 30 seconds for a connection, then fails. */
+export const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: poolMax, connectionTimeoutMillis: 30_000 })
 /** Unauthenticated discovery reads (/v1/meta) get their own two-connection pool with a server-side statement timeout
  *  and a bounded checkout wait: a stalled read is cancelled by PostgreSQL and can never hold or queue ahead of the
  *  sign-in connections in `pool`. */
@@ -37,7 +38,7 @@ export const readerOf = (trx: Kysely<any>): Reader => ({ query: async <R>(text: 
   const result = await trx.executeQuery<R>(CompiledQuery.raw(text, values))
   return { rows: result.rows, rowCount: Number(result.numAffectedRows ?? result.rows.length) }
 } })
-/** Better Auth's database: `pool`, and every transaction it opens is the `txReader` of the hooks that run in it. */
+/** Better Auth's database: `pool`, and every transaction it opens, always with `transaction().execute`, is the `txReader` of the hooks that run in it. */
 const kysely = new Kysely<any>({ dialect: new PostgresDialect({ pool }) })
 const begin = kysely.transaction.bind(kysely)
 kysely.transaction = () => {
