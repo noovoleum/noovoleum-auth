@@ -368,7 +368,8 @@ the issuer is identical everywhere.
 2. **Reuse.** Presenting an already-rotated refresh token (after a 10 s grace) revokes **all refresh
    tokens of that user for that client**. `sid` is the browser session id, not a token-family id.
    For a client without a secret, which runs on many computers under one client ID, it revokes only the tokens of the
-   sign-in it came from, on `/oauth2/token` and `/oauth2/revoke` alike. Another client that presents it revokes nothing.
+   sign-in it came from, on `/oauth2/token` and `/oauth2/revoke` alike. When that sign-in is not known, the wide rule
+   applies. Another client that presents it revokes nothing.
 3. **Revocation.** The token endpoint MUST refuse `refresh_token` grants (`invalid_grant`), whatever
    `offline_access` says, when:
    - the user is banned or deactivated, or

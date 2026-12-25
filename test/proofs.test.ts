@@ -8532,8 +8532,9 @@ describe("F3C sessions", () => {
       // The accepted window holds three codes; a proof needing more waits for the next period instead of failing.
       const freshCode = async (): Promise<string> => {
         for (let tries = 0; tries < 3; tries++) {
-          const period = Math.floor(Date.now() / 30_000)
-          for (const offset of [0, 1, -1]) {
+          // The previous period's code dies when this one ends, so it is given out only with time left to use it.
+          const now = Date.now(), period = Math.floor(now / 30_000)
+          for (const offset of now % 30_000 < 20_000 ? [0, 1, -1] : [0, 1]) {
             const candidate = totp(period + offset)
             if (!usedCodes.has(candidate)) {
               usedCodes.add(candidate)
@@ -12322,8 +12323,9 @@ describe("f6 soft delete and re-parent", () => {
   const spent = new Set<string>()
   const fresh = async (encoded: string) => {
     for (let tries = 0; tries < 3; tries++) {
+      // The previous period's code dies when this one ends, so it is given out only with time left to use it.
       const now = Date.now()
-      for (const offset of [0, 1, -1]) {
+      for (const offset of now % 30_000 < 20_000 ? [0, 1, -1] : [0, 1]) {
         const code = totp(encoded, Math.floor(now / 30_000) + offset)
         if (!spent.has(code)) { spent.add(code); return code }
       }
@@ -17694,16 +17696,17 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     // Nor while the agent renews its token: the old one is spent just before the new one is there.
     const renewed = await qa(`update "oauthRefreshToken" set revoked=now(),"rotatedAt"=now() where "authorizationCodeId"=$1 and revoked is null returning id`, [open.code])
     expect(await inServer(`await sweepProposals(); console.log("swept")`)).toBe("swept")
-    expect([(await newest(mine[5]!))!.status, await approve(mine[5]!, await steps.next())]).toEqual(["open", [503, "busy"]])
-    expect((await newest(mine[5]!))!.status).toBe("open")
+    const key = await softPasskey(me), again = async () => approve(mine[7]!, await withPasskey(key, mine[7]!, await digestOf(mine[7]!)))
+    expect([(await newest(mine[5]!))!.status, await again(), (await newest(mine[7]!))!.status, deleted()]).toEqual(["open", [503, "agent_renewing"], "open", []])
     await qa(`update "oauthRefreshToken" set revoked=null,"rotatedAt"=null where id=any($1)`, [renewed.map((r) => r.id)])
+    expect([await again(), deleted().map((s) => s.args)]).toEqual([[200, "done"], [{ n: 3 }]]) // with a new passkey prompt
     // Nor does a server that has MCP switched off end it, as during a rollout.
     expect(await inServer(`await sweepProposals(); console.log("swept")`, { MCP_RESOURCE: "" })).toBe("swept")
     expect((await newest(mine[5]!))!.status).toBe("open")
     await holds([bView])
     try { expect(await inServer(`await sweepProposals(); console.log("swept")`)).toBe("swept") } finally { await holds([aView, aEdit, bView]) }
     expect((await newest(mine[5]!))!.status).toBe("cancelled") // its connection is still there
-    expect(deleted()).toEqual([])
+    expect(deleted().length).toBe(1)
     await qa(`delete from mcp_proposal where user_id=$1`, [me])
   }), 180_000)
 })

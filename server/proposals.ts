@@ -145,7 +145,7 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
     const args = await unseal(p.arguments!)
     if (digestOf(p, args, p.expires_at) !== p.digest) return refuse(409, "proposal_changed")
     if (!(await stillAllowed(c, p)).length) {
-      if (await renewing(c, p)) return refuse(503, "busy") // nothing is spent or ended: the person tries again
+      if (await renewing(c, p)) return refuse(503, "agent_renewing") // nothing is spent or ended: the person tries again
       await end(c, p, "open", "cancelled")
       return null // returned, so the end is kept
     }
