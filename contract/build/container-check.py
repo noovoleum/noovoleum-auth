@@ -134,7 +134,7 @@ def check(image, platform):
     env = {'DATABASE_URL': f'postgres://postgres:{password}@{pg}:5432/postgres',
            'BETTER_AUTH_URL': origin, 'ISSUER': origin + '/api/auth',
            'BETTER_AUTH_SECRET': secrets.token_hex(32), 'APP_DB_ROLE': 'auth_ci_runtime',
-           'ALLOW_DB_OWNER': '0', 'DB_POOL_MAX': '1', 'INSTANCE_ADMIN_DOMAINS': 'noovoleum.com'}
+           'ALLOW_DB_OWNER': '0', 'DB_POOL_MAX': '1', 'INSTANCE_ADMIN_DOMAINS': 'image-fixture.test'}
 
     def docker_env(values):
         return [part for k, v in values.items() for part in ('-e', k + '=' + v)]

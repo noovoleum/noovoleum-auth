@@ -9702,7 +9702,7 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
     try { expect(await q(`select owners,usable from noov_count_platform_owners($1)`, [pin])).toEqual([{ owners: 2, usable: 1 }]) }
     finally { await qa(`update "user" set email=$2 where id=$1`, [keeperId, keeperEmail]) }
 
-    const list = async () => (await q<{ domain: string }>(`select domain from instance_admin_domain order by domain`)).map((r) => r.domain)
+    const list = async () => (await q<{ domain: string }>(`select domain from instance_admin_domain`)).map((r) => r.domain).sort()
     const configured = env.INSTANCE_ADMIN_DOMAINS!.split(",").sort()
     expect(await list()).toEqual(configured)
     const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
