@@ -17443,7 +17443,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       return to ? [new URL(to, ORIGIN).pathname, new URL(to, ORIGIN).searchParams.get("error")] : [r.status, null]
     }
     const names = (chars: number) => { const one = `${A}:ticket:`; return one + "x".repeat(chars - encodeURIComponent(one).length) }
-    for (const scope of [`mcp ${aView}`, `offline_access ${aView}`, `${FULL} ${names(4097)}`]) expect([scope.slice(0, 60), await outcome({ scope })]).toEqual([scope.slice(0, 60), ["/callback", "invalid_scope"]])
+    for (const scope of [`mcp ${aView}`, `offline_access ${aView}`, `${FULL} openid ${aView}`, `${FULL} ${names(4097)}`]) expect([scope.slice(0, 60), await outcome({ scope })]).toEqual([scope.slice(0, 60), ["/callback", "invalid_scope"]])
     expect(await outcome({ scope: `${FULL} ${names(4097)}`, redirect_uri: "https://elsewhere.test/cb" })).toEqual([400, null])
     expect(await outcome({ scope: `${FULL} ${A}:ticket:${"!".repeat(2000)}` })).toEqual(["/callback", "invalid_scope"]) // three characters each in an address
     expect((await offer({ scope: `${FULL} ${names(4096)}` })).query.length).toBeLessThan(8193) // what sign-in by email takes
