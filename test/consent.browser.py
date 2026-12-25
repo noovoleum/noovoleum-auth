@@ -48,7 +48,7 @@ MCP_FACTS = {
         resource("Apps and features", ("auth:org.ceiling:manage", "Change")),
     ]}],
 }
-MCP_ME = {"user": {"id": "user-sari", **FACTS["user"], "platformAdmin": True}, "orgs": [], "mfaEnabled": True, "authenticator": True, "passkey": False}
+MCP_ME = {"user": {"id": "user-sari", **FACTS["user"], "platformAdmin": True}, "orgs": [], "mfaEnabled": True, "authenticator": True, "passkey": True}
 # An MCP client for the person's apps.
 APP_FACTS = {
     **MCP_FACTS, "kind": "app",
@@ -90,11 +90,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page = browser.new_page(viewport={"width": width, "height": height}, color_scheme=theme)
                 page.set_default_timeout(3500)
                 page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
+                # The browser's passkey prompt, answered by the test (as in step-up.browser.py; e2e/journeys.spec.ts runs the real one).
+                page.add_init_script("""PublicKeyCredential.parseRequestOptionsFromJSON = (o) => o
+                    navigator.credentials.get = async ({ publicKey }) => ({ toJSON: () => ({ id: 'key-1', challenge: publicKey.challenge }) })""")
                 errors = []
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 context_requests = []
                 page.route("**/v1/meta", lambda route: route.fulfill(json={
-                    "issuer": origin + "/api/auth", "sso": False, "ssoProvider": "authentik",
+                    "issuer": origin + "/api/auth", "sso": False, "ssoProvider": "authentik", "emailCode": True,
                     "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 3600}))
                 page.route("**/v1/setup", lambda route: route.fulfill(status=404, json={}))
                 page.route("**/v1/consent-context?*", lambda route: (context_requests.append(route.request.url), route.fulfill(json=FACTS)))
@@ -281,7 +284,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.route("**/v1/consent-context?*", lambda route: route.fulfill(json=MCP_FACTS))
                 page.route("**/v1/me", lambda route: route.fulfill(json=MCP_ME))
                 page.unroute("**/api/auth/oauth2/consent")
-                order = []
+                order, mails = [], []
+                page.route("**/v1/step-up/passkey", lambda route: route.fulfill(json={"challenge": "challenge-1", "allowCredentials": []}))
+                page.route("**/v1/step-up/email-code", lambda route: (mails.append(route.request.post_data_json), route.fulfill(json={"ok": True})))
 
                 def confirmed(route):
                     order.append(("confirm", json.loads(route.request.post_data), route.request.headers.get("x-noov-consent-user")))
@@ -335,6 +340,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 given = ["auth:app:read", "auth:app:manage", "auth:org:read"]
                 page.get_by_role("button", name="Allow", exact=True).click()
                 expect(page.get_by_role("heading", name="Confirm it’s you")).to_be_visible()
+                passkey = page.get_by_role("button", name="Use passkey", exact=True)
+                expect(passkey).to_be_visible()  # the first choice for an account that has one
                 assert order == [], order  # nothing is allowed before the confirmation
                 if shots:
                     page.wait_for_timeout(200)
@@ -342,6 +349,18 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.get_by_role("button", name="Back", exact=True).click()
                 expect(page.get_by_role("heading", level=1, name="Allow Hermes to manage Noovoleum Auth?")).to_be_focused()
                 page.get_by_role("button", name="Allow", exact=True).click()
+                with page.expect_navigation(url="https://rp.test/cb?code=mcp"):
+                    passkey.click()
+                order[0][1]["permissions"].sort()
+                assert order == [("confirm", {"oauth_query": query, "permissions": sorted(given), "method": "passkey", "code": {"id": "key-1", "challenge": "challenge-1"}}, "user-sari"),
+                                 ("consent", {"accept": True, "oauth_query": query}, None)], order
+
+                # the same with an authenticator code, when the person asks for that instead
+                order.clear()
+                page.goto(url)
+                level("View").click()
+                page.get_by_role("button", name="Allow", exact=True).click()
+                page.get_by_role("button", name="Use authenticator OTP instead", exact=True).click()
                 page.get_by_label("Authenticator code").first.click()
                 page.keyboard.type("000000")
                 expect(page.get_by_role("alert").filter(has_text="That code isn’t right")).to_be_visible()
@@ -350,7 +369,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 with page.expect_navigation(url="https://rp.test/cb?code=mcp"):
                     page.keyboard.type("123456")
                 order[1][1]["permissions"].sort()
-                assert order[1:] == [("confirm", {"oauth_query": query, "permissions": sorted(given), "method": "totp", "code": "123456"}, "user-sari"),
+                assert order[1:] == [("confirm", {"oauth_query": query, "permissions": ["auth:app:read", "auth:org:read"], "method": "totp", "code": "123456"}, "user-sari"),
                                      ("consent", {"accept": True, "oauth_query": query}, None)], order
 
                 # who is signed in cannot be read: the step says so, and offers another try and a way back
@@ -370,15 +389,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.unroute("**/v1/me")
                 page.route("**/v1/me", lambda route: route.fulfill(json=MCP_ME))
                 page.get_by_role("button", name="Try again", exact=True).click()
-                expect(page.get_by_label("Authenticator code").first).to_be_visible()
+                expect(passkey).to_be_visible()
 
                 # another tab switched the account: the confirmation is refused and the page asks again for the new account
                 page.unroute("**/v1/mcp/connections")
                 page.route("**/v1/mcp/connections", lambda route: route.fulfill(status=409, json={"code": "account_changed"}))
                 page.unroute("**/v1/consent-context?*")
                 page.route("**/v1/consent-context?*", lambda route: route.fulfill(json={**MCP_FACTS, "user": switched["user"], "binding": "user-devi"}))
-                page.get_by_label("Authenticator code").first.click()
-                page.keyboard.type("123456")
+                passkey.click()
                 expect(page.get_by_text("Devi Lestari", exact=True)).to_be_visible()
                 expect(page.get_by_role("heading", level=1, name="Allow Hermes to manage Noovoleum Auth?")).to_be_focused()
 
@@ -428,6 +446,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 if shots:
                     page.screenshot(path=f"{shots}/mcp-4-apps-custom-{tag}.png", full_page=True)
+                # no code is ever mailed until the person asks for one, and then for this request only
+                allow.click()
+                page.get_by_role("button", name="Use email OTP instead", exact=True).click()
+                send = page.get_by_role("button", name="Send code", exact=True)
+                expect(send).to_be_visible()
+                page.wait_for_timeout(200)
+                assert mails == [], mails
+                send.click()
+                expect(page.get_by_text("We emailed a 6-digit code to")).to_be_visible()
+                assert mails == [{"purpose": "connect", "oauth_query": query}], mails
 
                 # no session: back to sign-in with the same signed query
                 page.unroute("**/v1/consent-context?*")
