@@ -16385,7 +16385,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
   test("off without its address, and refuses to start with one that mixes with sign-in", async () => {
     expect((await req(MCP_HOST, "/mcp", { method: "POST", headers: json(0), body: "{}" })).status).toBe(404) // the main proofs server has no MCP_RESOURCE
     expect((await req(MCP_HOST, "/.well-known/oauth-protected-resource/mcp")).status).toBe(404)
-    for (const more of <Record<string, string>[]>[{ MCP_RESOURCE: `${ORIGIN}/mcp` }, { MCP_RESOURCE: "https://mcp.localhost/other" }, { COOKIE_DOMAIN: "localhost" }, { TRUSTED_ORIGINS: `${ORIGIN},https://MCP.localhost.` }, { ALLOWED_HOSTS: `${host},mcp.localhost:8443` }]) {
+    for (const more of <Record<string, string>[]>[{ MCP_RESOURCE: `${ORIGIN}/mcp` }, { MCP_RESOURCE: "https://mcp.localhost/other" }, { MCP_RESOURCE: `${RES}#a` }, { MCP_RESOURCE: `${RES}?a` }, { COOKIE_DOMAIN: "localhost" }, { TRUSTED_ORIGINS: `${ORIGIN},https://MCP.localhost.` }, { ALLOWED_HOSTS: `${host},mcp.localhost:8443` }]) {
       const { child } = await bootServer(more)
       expect([JSON.stringify(more), await Promise.race([child.exited.then((c) => c !== 0), Bun.sleep(30_000).then(() => "still running")])]).toEqual([JSON.stringify(more), true])
       await stopServer(child)
@@ -16644,6 +16644,23 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
       expect((await call).status).toBe(401)
       expect(await q(`select 1 from acl_template where id=$1`, [`late-${hex}`])).toEqual([])
     } finally { for (const c of [holder, taker]) { await c.query("rollback").catch(() => {}); c.release() } await roleIs("platform_admin") }
+
+    // So does the token running out during that wait. A server with short-lived tokens issues it.
+    const brief = await bootServer({ ACCESS_TOKEN_TTL: "15" })
+    try {
+      await waitHealthy(brief.url, "short token server", brief.child)
+      reqBase = brief.url
+      t = (await post({ grant_type: "refresh_token", refresh_token: t.refresh_token })).body as typeof t
+    } finally { reqBase = base; await stopServer(brief.child) }
+    const wait = await db.connect()
+    try {
+      await wait.query("begin"); await wait.query(lock)
+      const call = tool(t.access_token, "apps_list")
+      await waitingFor("acl_revision", 1) // so the token was still good when it was read
+      await Bun.sleep(JSON.parse(Buffer.from(t.access_token.split(".")[1]!, "base64url").toString()).exp * 1000 + 500 - Date.now())
+      await wait.query("commit")
+      expect((await call).status).toBe(401)
+    } finally { await wait.query("rollback").catch(() => {}); wait.release() }
 
     // Refresh keeps the connection; scope narrowing is refused; connecting again kills the old refresh token.
     const next = await post({ grant_type: "refresh_token", refresh_token: t.refresh_token })

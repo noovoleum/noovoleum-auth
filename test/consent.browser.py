@@ -48,6 +48,7 @@ MCP_FACTS = {
         resource("Apps and features", "Which app permissions the Noovoleum organization can give out", ("auth:org.ceiling:manage", "Change")),
     ]}],
 }
+MCP_ME = {"user": {"id": "user-sari", **FACTS["user"], "platformAdmin": True}, "orgs": [], "mfaEnabled": True, "authenticator": True, "passkey": False}
 # What an app connection will look like: the server offers this kind once apps can be connected.
 APP_FACTS = {
     **MCP_FACTS, "kind": "app",
@@ -270,8 +271,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # an MCP client for Auth itself: Allow asks for one confirmation, and only then allows
                 page.unroute("**/v1/consent-context?*")
                 page.route("**/v1/consent-context?*", lambda route: route.fulfill(json=MCP_FACTS))
-                page.route("**/v1/me", lambda route: route.fulfill(json={"user": {"id": "user-sari", **MCP_FACTS["user"], "platformAdmin": True}, "orgs": [],
-                                                                         "mfaEnabled": True, "authenticator": True, "passkey": False}))
+                page.route("**/v1/me", lambda route: route.fulfill(json=MCP_ME))
                 page.unroute("**/api/auth/oauth2/consent")
                 order = []
 
@@ -323,6 +323,32 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 order[1][1]["permissions"].sort()
                 assert order[1:] == [("confirm", {"oauth_query": query, "permissions": sorted(given), "method": "totp", "code": "123456"}, "user-sari"),
                                      ("consent", {"accept": True, "oauth_query": query}, None)], order
+
+                # who is signed in cannot be read: the step says so, and offers another try and a way back
+                page.unroute("**/v1/me")
+                page.route("**/v1/me", lambda route: route.fulfill(status=500, json={}))
+                page.goto(url)
+                page.get_by_role("button", name="Allow", exact=True).click()
+                expect(page.get_by_role("alert").filter(has_text="Could not load your account.")).to_be_visible()
+                if shots:
+                    page.screenshot(path=f"{shots}/mcp-5-no-account-{tag}.png", full_page=True)
+                page.get_by_role("button", name="Back", exact=True).click()
+                page.get_by_role("button", name="Allow", exact=True).click()
+                expect(page.get_by_role("alert").filter(has_text="Could not load your account.")).to_be_visible()
+                page.unroute("**/v1/me")
+                page.route("**/v1/me", lambda route: route.fulfill(json=MCP_ME))
+                page.get_by_role("button", name="Try again", exact=True).click()
+                expect(page.get_by_label("Authenticator code").first).to_be_visible()
+
+                # another tab switched the account: the confirmation is refused and the page asks again for the new account
+                page.unroute("**/v1/mcp/connections")
+                page.route("**/v1/mcp/connections", lambda route: route.fulfill(status=409, json={"code": "account_changed"}))
+                page.unroute("**/v1/consent-context?*")
+                page.route("**/v1/consent-context?*", lambda route: route.fulfill(json={**MCP_FACTS, "user": switched["user"], "binding": "user-devi"}))
+                page.get_by_label("Authenticator code").first.click()
+                page.keyboard.type("123456")
+                expect(page.get_by_text("Devi Lestari", exact=True)).to_be_visible()
+                expect(page.get_by_role("heading", level=1, name="Allow Hermes to manage Noovoleum Auth?")).to_be_focused()
 
                 # an MCP client for apps: each app is chosen on its own
                 page.unroute("**/v1/consent-context?*")

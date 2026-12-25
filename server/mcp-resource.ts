@@ -30,8 +30,7 @@ export function mcpHostRefusal(host: string | undefined, method: string, path: s
 export async function requireMcpConfig(c: Reader) {
   if (!MCP_RESOURCE) return
   const bad = (why: string): never => { throw new Error(`MCP_RESOURCE: ${why}`) }
-  const url = URL.canParse(MCP_RESOURCE) ? new URL(MCP_RESOURCE) : bad("not a URL")
-  if (url.protocol !== "https:" || url.pathname !== "/mcp" || url.href !== MCP_RESOURCE || url.username || url.password) bad("must be exactly https://<host>/mcp")
+  if (!URL.canParse(MCP_RESOURCE) || MCP_RESOURCE !== `https://${new URL(MCP_RESOURCE).host}/mcp`) bad("must be exactly https://<host>/mcp")
   if (env.COOKIE_DOMAIN) bad("COOKIE_DOMAIN must be unset, or the MCP host receives session cookies")
   const list = (v: string | undefined) => (v ?? "").split(",").map((x) => x.trim()).filter(Boolean)
   const others = [issuer, ...list(env.ALLOWED_HOSTS), ...list(env.TRUSTED_ORIGINS)]

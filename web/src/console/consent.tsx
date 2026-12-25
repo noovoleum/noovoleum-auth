@@ -1,7 +1,7 @@
 // OAuth consent page (OIDC-PARITY §2.5). The provider redirects here with a signed offer; every fact shown comes from
 // GET /v1/consent-context, which verifies that offer. Allow/Deny post the offer back unchanged and follow the reply.
 import { useCallback, useEffect, useRef, useState } from "react"
-import { useAtomValue } from "@effect/atom-react"
+import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { KeyRound, LayoutGrid, Mail, RefreshCw, TriangleAlert, User, type LucideIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -9,9 +9,10 @@ import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { FieldDescription } from "@/components/ui/field"
+import { DialogFooter } from "@/components/ui/dialog"
 import { Logo } from "./logo"
 import { meAtom } from "./data"
-import { json } from "./directory-data"
+import { ApiError, json } from "./directory-data"
 import { MeContext } from "./shell"
 import { ConfirmIdentity, type Proof } from "./pages/access"
 import { GrantPicker, viewOnly, type Grant } from "./components/grant-picker"
@@ -46,9 +47,10 @@ const navigable = (u: unknown) => {
 }
 const TITLE = "text-xl leading-none font-semibold outline-none"
 
-/** Step two for an MCP client. The proof is sent with the signed request, then `onConfirmed` allows it. */
-function ConfirmConnection({ client, binding, permissions, busy, onBack, onConfirmed }: { client: string; binding: string; permissions: string[]; busy: boolean; onBack: () => void; onConfirmed: () => void }) {
-  const me = useAtomValue(meAtom)
+/** Step two for an MCP client. The proof is sent with the signed request, then `onConfirmed` allows it. `onStale`: the
+ *  account or the request changed since the page was read, so no proof can succeed here. */
+function ConfirmConnection({ client, binding, permissions, busy, onBack, onStale, onConfirmed }: { client: string; binding: string; permissions: string[]; busy: boolean; onBack: () => void; onStale: () => void; onConfirmed: () => void }) {
+  const me = useAtomValue(meAtom), refreshMe = useAtomRefresh(meAtom)
   const [sending, setSending] = useState(false), [error, setError] = useState(""), [attempt, setAttempt] = useState(0)
   const send = async (proof: Proof) => {
     if (sending || busy) return
@@ -56,13 +58,19 @@ function ConfirmConnection({ client, binding, permissions, busy, onBack, onConfi
     try {
       await json("/v1/mcp/connections", { method: "POST", headers: { "x-noov-consent-user": binding }, body: JSON.stringify({ oauth_query: signedQuery(), permissions, ...proof }) })
       onConfirmed()
-    } catch (e) { setAttempt((n) => n + 1); setError(e instanceof Error ? e.message : "Could not confirm. Try again.") } finally { setSending(false) }
+    } catch (e) {
+      if (e instanceof ApiError && (e.status === 401 || e.code === "account_changed" || e.code === "invalid_signature")) { refreshMe(); return onStale() }
+      setAttempt((n) => n + 1); setError(e instanceof Error ? e.message : "Could not confirm. Try again.")
+    } finally { setSending(false) }
   }
   return <CardContent className="flex flex-col gap-5">
     <p className="text-center text-sm text-balance text-muted-foreground">{client} won’t ask again each time, so confirm this once.</p>
     {AsyncResult.isSuccess(me) ? <MeContext.Provider value={me.value}>
       <ConfirmIdentity busy={sending || busy} error={error} setError={setError} attempt={attempt} onProof={(p) => void send(p)} onCancel={onBack} cancel="Back" />
-    </MeContext.Provider> : <p aria-busy="true" className="text-center text-sm text-muted-foreground">Loading…</p>}
+    </MeContext.Provider> : AsyncResult.isFailure(me) ? <>
+      <p role="alert" className="text-center text-sm text-destructive">Could not load your account.</p>
+      <DialogFooter><Button variant="outline" onClick={onBack}>Back</Button><Button disabled={me.waiting} onClick={refreshMe}>Try again</Button></DialogFooter>
+    </> : <p aria-busy="true" className="text-center text-sm text-muted-foreground">Loading…</p>}
   </CardContent>
 }
 
@@ -99,6 +107,8 @@ export function Consent() {
   // Every state change (loaded, expired, reloaded for another account) moves focus to the new heading.
   useEffect(() => { title.current?.focus() }, [ctx, confirming])
 
+  /** Reads the offer again: for the account signed in now, or as expired, or through sign-in. */
+  const startOver = () => { setCtx(undefined); setConfirming(false); load() }
   const decide = async (accept: boolean) => {
     if (!ctx || ctx === "expired" || !begin(accept ? "allow" : "deny")) return
     try {
@@ -112,11 +122,8 @@ export function Consent() {
       if (j.error === "invalid_signature") { setCtx("expired"); end(); return }
       if (j.error === "account_changed") {
         // The signed-in account changed in another tab: show who is signed in now and ask again.
-        setCtx(undefined)
-        setConfirming(false)
         end()
-        load()
-        return
+        return startOver()
       }
       throw new Error(j.message ?? j.error_description ?? "Could not continue. Try again.")
     } catch (e) {
@@ -155,7 +162,7 @@ export function Consent() {
             <CardHeader className="text-center"><CardDescription aria-busy="true">Loading…</CardDescription></CardHeader>
           ) : confirming ? <>
             <CardHeader className="text-center"><h1 ref={title} tabIndex={-1} className={TITLE}>Allow {ctx.client}</h1></CardHeader>
-            <ConfirmConnection client={ctx.client} binding={ctx.binding} permissions={[...granted]} busy={!!busy} onBack={() => setConfirming(false)} onConfirmed={() => void decide(true)} />
+            <ConfirmConnection client={ctx.client} binding={ctx.binding} permissions={[...granted]} busy={!!busy} onBack={() => setConfirming(false)} onStale={startOver} onConfirmed={() => void decide(true)} />
             {error && <CardContent><Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert></CardContent>}
           </> : <>
             <CardHeader className="text-center text-balance">

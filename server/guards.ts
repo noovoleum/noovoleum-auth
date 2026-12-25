@@ -158,11 +158,12 @@ export async function verifyMcpToken(token: string) {
     const aud = Array.isArray(p.aud) ? p.aud : [p.aud]
     if (aud.length !== 1 || p.nv !== "1" || unsupportedCritical(p) || !String(p.scope ?? "").split(" ").includes("mcp")) return null
     if (![p.sub, p.azp, p.sid].every((v) => typeof v === "string" && v)) return null
-    return { userId: p.sub!, clientId: p.azp as string, sessionId: p.sid as string }
+    return { userId: p.sub!, clientId: p.azp as string, sessionId: p.sid as string, exp: p.exp! }
   } catch { return null }
 }
 export type McpToken = NonNullable<Awaited<ReturnType<typeof verifyMcpToken>>>
 /** Rule 7, live state, read in the caller's transaction after the ACL lock: null when anything ended the connection.
+ *  The token may also have expired while the call waited for that lock.
  *  `permissions` is what was granted to it and the person still holds; nothing else may decide what a call can do. */
 export async function mcpConnection(c: Reader, t: McpToken) {
   const { rows: [row] } = await c.query<{ name: string | null; permissions: string[] }>(`select cl.name,m.permissions from mcp_connection m
@@ -170,10 +171,10 @@ export async function mcpConnection(c: Reader, t: McpToken) {
     join "oauthClient" cl on cl."clientId"=m.client_id and not coalesce(cl.disabled,false) and cl.metadata->>'noovMcpClient'='admin'
     join "oauthClientResource" l on l."clientId"=m.client_id and l."resourceId"=$4
     join "oauthResource" r on r.identifier=l."resourceId" and not coalesce(r.disabled,false)
-    where m.user_id=$1 and m.session_id=$2 and m.client_id=$3
+    where m.user_id=$1 and m.session_id=$2 and m.client_id=$3 and to_timestamp($5)>clock_timestamp()
       and exists (select 1 from "oauthRefreshToken" t where t."authorizationCodeId"=m.code_identifier and t."userId"=m.user_id and t."sessionId"=m.session_id
         and t."clientId"=m.client_id and t.revoked is null and (t."expiresAt" is null or t."expiresAt">clock_timestamp()))`,
-  [t.userId, t.sessionId, t.clientId, MCP_RESOURCE])
+  [t.userId, t.sessionId, t.clientId, MCP_RESOURCE, t.exp])
   if (!row || !await mayUseMcp(t.userId, c)) return null // also for a suspended or deleted person
   const held = await platformPermissions(t.userId, c)
   return { name: row.name, permissions: row.permissions.filter((p) => held.includes(p)) }
