@@ -16682,8 +16682,8 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     await setCeilingRows([...["app:read", "app:manage", "org:read", "org:manage", "org.ceiling:manage", "audit:read"].map((p) => ({ resource: `auth:${p.split(":")[0]}`, action: p.split(":")[1]! })), { resource: "nexus:box", action: "read" }])
     me = await cli("user", `mcp-${hex}@noov.test`, "Mcp Admin")
     await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), pin, me])
-    await sh([NODE, "dist/server/server/cli.js", "migrate"], extra)
-    client = JSON.parse(await sh([NODE, "dist/server/server/cli.js", "mcp-client", "create", "Hermes", "--redirect", REDIRECT, "--redirect", REDIRECT_2, "--admin"], extra)).client_id
+    await withoutOwnerCheck(() => sh([NODE, "dist/server/server/cli.js", "migrate"], extra))
+    client = JSON.parse(await sh([NODE, "dist/server/server/cli.js", "mcp-client", "create", "Hermes", "--redirect", REDIRECT, "--redirect", REDIRECT_2, "--admin"], { ...extra, RUN_MIGRATIONS: "0" })).client_id
     const s = await bootServer({}); srv = s.child; base = s.url
     await waitHealthy(base, "mcp server", srv)
     await at(async () => { second = await signIn(host, `mcp-${hex}@noov.test`); jar = await signIn(host, `mcp-${hex}@noov.test`); steps = await enrollStepUp(host, jar, me) })
@@ -17195,10 +17195,10 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     pin = await ORG("noovoleum")
     for (const x of await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])) (savedCeiling[x.resource] ??= []).push(x.action)
     await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
-    await sh([NODE, "dist/server/server/cli.js", "migrate"], extra)
+    await withoutOwnerCheck(() => sh([NODE, "dist/server/server/cli.js", "migrate"], extra))
     for (const app of [A, B]) {
       await cli("app", "create", app, "--audience", `https://${app}.test/api`, "--redirect", `https://${app}.test/cb`)
-      expect(JSON.parse(await sh([NODE, "dist/server/server/cli.js", "app", "mcp-url", app, urlOf(app)], extra))).toEqual({ app, mcp_url: urlOf(app) })
+      expect(JSON.parse(await sh([NODE, "dist/server/server/cli.js", "app", "mcp-url", app, urlOf(app)], { ...extra, RUN_MIGRATIONS: "0" }))).toEqual({ app, mcp_url: urlOf(app) })
     }
     for (const p of [aView, aEdit, bView]) await qa(`insert into acl_permission(app,resource,action) values($1,$2,$3)`, [p.split(":")[0], p.slice(0, p.lastIndexOf(":")), p.split(":")[2]])
     me = await cli("user", email, "Gateway Person")
@@ -17206,7 +17206,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'member',now())`, [member, pin, me])
     await qa(`insert into acl_template(org_id,id,name,permissions,version) values($1,$2,'Gateway',$3,1)`, [pin, TEMPLATE, JSON.stringify([aView, aEdit, bView])])
     await qa(`insert into acl_attachment(org_id,template_id,member_id) values($1,$2,$3)`, [pin, TEMPLATE, member])
-    client = JSON.parse(await sh([NODE, "dist/server/server/cli.js", "mcp-client", "create", "Hermes", "--redirect", REDIRECT], extra)).client_id
+    client = JSON.parse(await sh([NODE, "dist/server/server/cli.js", "mcp-client", "create", "Hermes", "--redirect", REDIRECT], { ...extra, RUN_MIGRATIONS: "0" })).client_id
     const port = await freePort()
     srv = spawnServer([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { ...env, ...extra, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port) })
     base = `http://127.0.0.1:${port}`
@@ -17288,12 +17288,12 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
   }), 120_000)
 
   test("an app cannot have an address on Auth's own hosts, where it would get tokens meant for Auth", async () => {
-    for (const url of [RES, `https://${MCP_HOST}/other`]) await expect(sh([NODE, "dist/server/server/cli.js", "app", "mcp-url", A, url], extra)).rejects.toThrow("invalid_mcp_url")
+    for (const url of [RES, `https://${MCP_HOST}/other`]) await expect(sh([NODE, "dist/server/server/cli.js", "app", "mcp-url", A, url], { ...extra, RUN_MIGRATIONS: "0" })).rejects.toThrow("invalid_mcp_url")
   }, 60_000)
 
   test("an admin client that already exists is refused while the admin tools are off", () => at(async () => {
     await fresh()
-    const admin = JSON.parse(await sh([NODE, "dist/server/server/cli.js", "mcp-client", "create", "Old Admin", "--redirect", REDIRECT, "--admin"], { ...extra, MCP_ADMIN_TOOLS: "1" })).client_id as string
+    const admin = JSON.parse(await sh([NODE, "dist/server/server/cli.js", "mcp-client", "create", "Old Admin", "--redirect", REDIRECT, "--admin"], { ...extra, MCP_ADMIN_TOOLS: "1", RUN_MIGRATIONS: "0" })).client_id as string
     const qs = new URLSearchParams({ response_type: "code", client_id: admin, redirect_uri: REDIRECT, scope: "mcp offline_access", state: "s", code_challenge: pkce().challenge, code_challenge_method: "S256", resource: RES })
     const r = await req(host, `/api/auth/oauth2/authorize?${qs}`, { jar, headers: { accept: "application/json" } })
     expect(`${r.headers.get("location")} ${await r.text()}`).not.toContain("/consent")
@@ -17306,11 +17306,11 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       const refused = await sh([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { ...extra, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(await freePort()) }).then(() => "started", String)
       expect(refused).toContain(`database schema ${saved!.version - 1} is older than ${saved!.version}`)
       await qa(`delete from acl_app_uri where app=$1`, [B])
-      await sh([NODE, "dist/server/server/cli.js", "migrate"], extra)
+      await withoutOwnerCheck(() => sh([NODE, "dist/server/server/cli.js", "migrate"], extra))
       expect(await q(`select uri,kind from acl_app_uri where app=$1`, [B])).toEqual([{ uri: `https://${B}.test/api`, kind: "audience" }])
     } finally {
       await qa(`update noov_schema_version set version=$1`, [saved!.version])
-      for (const value of ["--off", urlOf(B)]) await sh([NODE, "dist/server/server/cli.js", "app", "mcp-url", B, value], extra)
+      for (const value of ["--off", urlOf(B)]) await sh([NODE, "dist/server/server/cli.js", "app", "mcp-url", B, value], { ...extra, RUN_MIGRATIONS: "0" })
     }
   }, 90_000)
 
@@ -17341,7 +17341,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await without("organization limit", () => cli("ceiling", "noovoleum", JSON.stringify({ [`${B}:report`]: ["view"] })), () => cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] })))
     const enabled = (on: boolean) => qa(`update "oauthClient" set disabled=$2 where "clientId"=(select client_id from acl_app where app=$1)`, [A, !on])
     await without("app switched off", () => enabled(false), () => enabled(true))
-    const address = (value: string) => sh([NODE, "dist/server/server/cli.js", "app", "mcp-url", A, value], extra)
+    const address = (value: string) => sh([NODE, "dist/server/server/cli.js", "app", "mcp-url", A, value], { ...extra, RUN_MIGRATIONS: "0" })
     await without("app address", () => address("--off"), () => address(urlOf(A)))
     // With nothing left the connection is refused as a whole.
     await holds([])
