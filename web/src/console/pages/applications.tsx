@@ -296,7 +296,7 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
     {query.isRefetchError && <LoadFailure error={query.error} message="Could not refresh this application. Retry before making more changes." retry={() => void query.refetch()} />}
     {current === "redirects" ? <Redirects key={app} client={client} canEdit={canEdit} patchApp={patchApp} />
       : current === "permissions" ? <Permissions key={app} client={client} canEdit={canEdit} patchApp={patchApp} />
-      : current === "agents" ? <Agents key={app} client={client} canEdit={canEdit} />
+      : current === "agents" ? <Agents key={app} client={client} canEdit={canEdit} confirm={setStepUp} />
       : <>{current === "overview" && <dl className="divide-y rounded-lg border bg-card text-sm">
         <div className="grid gap-1 px-4 py-3 sm:grid-cols-[12rem_minmax(0,1fr)] sm:items-center">
           <dt className="font-medium">Client ID</dt><dd className="flex min-w-0 items-center justify-between gap-2"><code className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{client.client_id}</code><Button variant="outline" size="sm" aria-label="Copy client ID" onClick={() => void copy(client.client_id)}>Copy</Button></dd>
@@ -829,7 +829,7 @@ const checkAgentRedirects = (uris: string[]) => !uris.length ? "Enter at least o
 
 type AgentClient = NonNullable<Client["agent_clients"]>[number]
 
-function Agents({ client, canEdit }: { client: Client; canEdit: boolean }) {
+function Agents({ client, canEdit, confirm }: { client: Client; canEdit: boolean; confirm: (action: UserAction) => void }) {
   const cache = useQueryClient()
   const id = useId()
   const ttl = useAccessTokenTtl()
@@ -860,15 +860,26 @@ function Agents({ client, canEdit }: { client: Client; canEdit: boolean }) {
     const invalid = checkAgentRedirects(redirects)
     if (invalid) { setError({ field: "redirects", message: invalid }); return }
     setBusy(true); setError(undefined)
-    try {
-      if (editing) {
-        await request(Saved, client.app, { method: "PATCH", body: JSON.stringify({ name, redirects }) }, `/agent-clients/${encodeURIComponent(editing.client_id)}`)
-        setEditing(null); toast.success("Agent client saved"); void refresh()
-      } else {
-        const result = await request(IssuedAgent, client.app, { method: "POST", body: JSON.stringify({ name, redirects }) }, "/agent-clients")
-        setIssued(result); setAdding(false); void refresh()
-      }
-    } catch (e) { setError({ message: appError(e, editing ? "Could not save. Check the name and redirect URIs, then try again." : "Check the name and redirect URIs, then try again.") }) }
+    const path = editing ? `/agent-clients/${encodeURIComponent(editing.client_id)}` : "/agent-clients", method = editing ? "PATCH" : "POST"
+    const done = (result: unknown) => {
+      if (editing) { setEditing(null); toast.success("Agent client saved") }
+      else { setIssued(Schema.decodeUnknownSync(IssuedAgent)(result)); setAdding(false) }
+      void refresh()
+    }
+    const refuse = (e: unknown) => setError({ message: appError(e, editing ? "Could not save. Check the name and redirect URIs, then try again." : "Check the name and redirect URIs, then try again.") })
+    try { done(await request(Schema.Unknown, client.app, { method, body: JSON.stringify({ name, redirects }) }, path)) }
+    catch (e) {
+      if (e instanceof AppRequestError && e.status === 403 && e.code === "step_up_required") confirm({
+        title: editing ? `Save ${name}` : `Register ${name}`, description: editing ? "Saves its name and redirect URIs." : `Creates an agent client for ${client.display_name ?? client.app}.`,
+        url: engineUrl(client.app) + path, method, fields: { name, redirects }, onSuccess: done,
+        // A refusal of the draft goes back to the form; a refusal of the confirmation stays in the dialog. A create without
+        // an answer may have happened, so it does not invite a second one.
+        back: (err) => !editing && !(err instanceof ApiError && err.status < 500)
+          ? (setError({ message: "No answer came back. Look in the list before you try again." }), void refresh(), true)
+          : err instanceof ApiError && [400, 404, 409].includes(err.status) && !err.code?.startsWith("step_up") ? (refuse(err), true) : false,
+      })
+      else refuse(e)
+    }
     finally { setBusy(false) }
   }
   function submit(event: FormEvent<HTMLFormElement>) {

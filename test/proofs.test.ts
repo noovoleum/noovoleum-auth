@@ -830,7 +830,9 @@ async function enrollStepUp(host: string, jar: Jar, userId: string) {
     await q(`delete from verification where identifier=any($1::text[]) or starts_with(identifier,$2) or starts_with(identifier,$3)`,
       [[`noov:step-up-attempt:${userId}`, `noov:step-up-send:${userId}`], `noov:step-up-used:${userId}:`, `noov:step-up-email:${userId}:`]).catch(() => {})
   }
-  return { secret, next: () => pick(true), peek: () => pick(false), cleanup }
+  /** Forgets which codes were used, here and on the server, so a long test need not wait for the next period. */
+  const reset = async () => { used.clear(); await q(`delete from verification where starts_with(identifier,$1)`, [`noov:step-up-used:${userId}:`]) }
+  return { secret, next: () => pick(true), peek: () => pick(false), reset, cleanup }
 }
 
 test("v3 application branding and scope changes are capability-gated and preserve machine grants", async () => {
@@ -7364,11 +7366,12 @@ describe("F2A owner invariant", () => {
 describe("O2 agent clients: provisioning, loopback redirects, revocation, audit and SDK interop", () => {
   const host = new URL(ORIGIN).host
   const MCP_AUD = "https://mcp.o2.test/api"
-  let admin: Jar, mcp: Client
+  let admin: Jar, mcp: Client, su: Awaited<ReturnType<typeof enrollStepUp>> | undefined
   const call = (app: string, action: string, method: string, body: unknown, jar: Jar = admin) =>
     req(host, `/v1/engine/apps/${app}${action}`, { method, jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
+  const proof = async () => { await su!.reset(); return su!.next() }
   const createAgent = async (app: string, name: string, redirects: string[], status = 201) => {
-    const r = await call(app, "/agent-clients", "POST", { name, redirects })
+    const r = await call(app, "/agent-clients", "POST", { name, redirects, ...(await proof()) })
     expect([name, r.status, r.status === 201 ? "" : await r.text()]).toEqual([name, status, ""])
     return status === 201 ? (await r.json()) as { client_id: string; name: string; redirects: string[] } : undefined
   }
@@ -7404,6 +7407,7 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
     await qa(`update member set role='platform_owner' where "organizationId"=$1 and "userId"=$2`, [pin, ids["owner@noov.test"]])
     await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
     admin = await signIn(host, "owner@noov.test")
+    su = await enrollStepUp(host, admin, ids["owner@noov.test"]!)
     const created = JSON.parse(await cli("app", "create", "mcpagent", "--audience", MCP_AUD, "--redirect", "https://mcp.o2.test/cb"))
     mcp = { id: created.client_id, secret: created.client_secret, redirect: "https://mcp.o2.test/cb", aud: MCP_AUD }
     const machine = await token(mcp, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })
@@ -7412,6 +7416,57 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
     const siteManager = (await q<{ permission: string }>(`select permission from "organizationRole" where "organizationId"=$1 and role='site_manager'`, [agr]))[0]!
     await qa(`update "organizationRole" set permission=$2 where "organizationId"=$1 and role='site_manager'`, [agr, JSON.stringify({ ...JSON.parse(siteManager.permission), "mcpagent:box": ["read"] })])
   })
+  afterAll(async () => { await su?.cleanup() })
+
+  test("agent clients ask for the same confirmation as apps", async () => {
+    const redirects = ["http://127.0.0.1/confirm"], attempt = `noov:step-up-attempt:${ids["owner@noov.test"]}`
+    const outcome = async (r: Response) => [r.status, (await r.json()).code]
+    const rows = () => q(`select "clientId",name,"redirectUris","updatedAt" from "oauthClient" where metadata->>'noovAgentClient'='nexus' order by "clientId"`)
+    const made = (await createAgent("nexus", "Confirmed Agent", redirects))!
+    const one = `/agent-clients/${made.client_id}`, before = await rows()
+    const create = (extra: object = {}) => call("nexus", "/agent-clients", "POST", { name: "Second Agent", redirects, ...extra })
+    const change = (extra: object = {}) => call("nexus", one, "PATCH", { redirects: ["https://agent.example/changed"], ...extra })
+
+    // Both ask for a confirmation, and take neither a wrong code nor one that already confirmed something else.
+    for (const send of [create, change]) expect(await outcome(await send())).toEqual([403, "step_up_required"])
+    for (const send of [create, change]) expect(await outcome(await send({ method: "totp", code: wrongTotp(su!.secret) }))).toEqual([403, "step_up_failed"])
+    const spent = await proof()
+    expect((await call("nexus", "", "PATCH", { display_name: null, ...spent })).status).toBe(200)
+    for (const send of [create, change]) expect(await outcome(await send(spent))).toEqual([409, "step_up_replayed"])
+    expect(await rows()).toEqual(before)
+
+    // A request that is refused anyway costs no try, even with a good code.
+    await q(`delete from verification where identifier=$1`, [attempt])
+    await su!.reset()
+    const good = await su!.peek(), staff = await signIn(host, "staff@cendana.test")
+    expect(await outcome(await call("nexus", "/agent-clients", "POST", { name: "Second Agent", redirects, ...good }, staff))).toEqual([403, "forbidden"])
+    expect(await outcome(await call("nexus", one, "PATCH", { name: "Second Agent", ...good }, staff))).toEqual([403, "forbidden"])
+    expect(await outcome(await create({ redirects: ["http://localhost/cb"], ...good }))).toEqual([400, "invalid_redirect_uri"])
+    expect(await outcome(await change({ name: "", ...good }))).toEqual([400, "invalid_name"])
+    expect(await outcome(await call("nexus", one, "PATCH", good))).toEqual([400, "invalid_request"])
+    expect(await outcome(await call("no-such-app", "/agent-clients", "POST", { name: "Second Agent", redirects, ...good }))).toEqual([404, "not_found"])
+    expect(await outcome(await call("nexus", `/agent-clients/${randomUUID()}`, "PATCH", { name: "Second Agent", ...good }))).toEqual([404, "not_found"])
+    expect(await q(`select 1 from verification where identifier=$1`, [attempt])).toEqual([])
+    expect(await rows()).toEqual(before)
+
+    // The same code confirms, once, on either route, and a session that is due for renewal stays exactly as it is.
+    const sessions = () => q(`select id,"expiresAt","updatedAt" from session where "userId"=$1 order by id`, [ids["owner@noov.test"]])
+    await qa(`update session set "expiresAt"=clock_timestamp()+interval '6 days'-interval '1 minute' where "userId"=$1`, [ids["owner@noov.test"]])
+    const aged = await sessions(), changed = await change(good)
+    expect([changed.status, changed.headers.getSetCookie()]).toEqual([200, []])
+    expect(await outcome(await create(good))).toEqual([409, "step_up_replayed"])
+    const second = await proof(), added = await create(second)
+    expect([added.status, added.headers.getSetCookie()]).toEqual([201, []])
+    expect(await outcome(await change({ redirects, ...second }))).toEqual([409, "step_up_replayed"])
+    expect(await sessions()).toEqual(aged)
+    expect((await rows()).find((row) => row.clientId === made.client_id).redirectUris).toEqual(["https://agent.example/changed"])
+    expect((await call("nexus", `${one}/disable`, "POST", {})).status).toBe(200) // asks for none
+    await q(`delete from verification where identifier=$1`, [attempt])
+    await su!.reset()
+    expect(await outcome(await change(await su!.peek()))).toEqual([409, "client_disabled"])
+    expect(await q(`select 1 from verification where identifier=$1`, [attempt])).toEqual([])
+    await qa(`delete from "oauthClient" where "clientId"=any($1)`, [[made.client_id, (await added.json()).client_id]])
+  }, 90_000)
 
   test("C2/C10: the agent provisioner fixes a public native user-flow shape, rejects machine input and writes one correlated audited operation", async () => {
     for (const body of [
@@ -7424,7 +7479,8 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
       ["http://127.0.0.2/cb"], ["http://0x7f.1/cb"], ["http://0177.0.0.1/cb"], ["http://2130706433/cb"], ["http://[::ffff:127.0.0.1]/cb"], ["http://127.0.0.1./cb"], ["http://127.0.0.1:/cb"], ["http://127.0.0.1:0/cb"], ["http://127.0.0.1:65536/cb"], ["HTTP://127.0.0.1/cb"], ["http://127.0.0.1/cb "]])
       expect((await call("nexus", "/agent-clients", "POST", { name: "Bad redirect", redirects })).status).toBe(400)
     const staff = await signIn(host, "staff@cendana.test")
-    expect((await call("nexus", "/agent-clients", "POST", { name: "Forbidden", redirects: ["http://127.0.0.1/cb"] }, staff)).status).toBe(403)
+    const forbidden = await call("nexus", "/agent-clients", "POST", { name: "Forbidden", redirects: ["http://127.0.0.1/cb"] }, staff)
+    expect([forbidden.status, (await forbidden.json()).code]).toEqual([403, "forbidden"])
 
     const made = (await createAgent("nexus", "Noovoleum CLI", ["http://127.0.0.1/callback?x=1", "http://[::1]:4321/oauth/callback", "https://agent.example/cb"]))!
     expect(made).not.toHaveProperty("client_secret")
@@ -7455,15 +7511,15 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
     expect(await q(`select tbl,op,actor,operation from audit_event where xact=(select xact from audit_event where tbl='oauthClient' and row_id=$1 and operation='oauth.client.agent.created' order by id desc limit 1) order by tbl`, [made.client_id]))
       .toEqual([{ tbl: "oauthClient", op: "INSERT", actor: created.actor, operation: created.operation }, { tbl: "oauthClientResource", op: "INSERT", actor: created.actor, operation: created.operation }])
     const edited = ["http://127.0.0.1/callback?x=1", "https://agent.example/cb"]
-    expect((await call("nexus", `/agent-clients/${made.client_id}`, "PATCH", { name: "Noovoleum CLI renamed", redirects: edited })).status).toBe(200)
+    expect((await call("nexus", `/agent-clients/${made.client_id}`, "PATCH", { name: "Noovoleum CLI renamed", redirects: edited, ...(await proof()) })).status).toBe(200)
     const afterEdit = await (await req(host, "/v1/engine/apps/nexus", { jar: admin })).json()
     expect(afterEdit.agent_clients).toEqual([expect.objectContaining({ client_id: made.client_id, name: "Noovoleum CLI renamed", redirects: edited })])
     expect((await q(`select op,operation from audit_event where tbl='oauthClient' and row_id=$1 and operation='oauth.client.agent.updated' order by id desc limit 1`, [made.client_id]))).toEqual([{ op: "UPDATE", operation: "oauth.client.agent.updated" }])
 
     // Injected audit failure: insert privilege is absent only inside this try; the client and resource link roll back together.
-    const before = await q(`select count(*)::int n from "oauthClient" where metadata->>'noovAgentClient'='nexus'`)
+    const before = await q(`select count(*)::int n from "oauthClient" where metadata->>'noovAgentClient'='nexus'`), unsaved = await proof()
     await db.query(`revoke insert on audit_event from ${APP_ROLE}`)
-    try { expect((await call("nexus", "/agent-clients", "POST", { name: "Audit failure", redirects: ["http://127.0.0.1/cb"] })).status).toBe(503) }
+    try { expect((await call("nexus", "/agent-clients", "POST", { name: "Audit failure", redirects: ["http://127.0.0.1/cb"], ...unsaved })).status).toBe(503) }
     finally { await db.query(`grant insert on audit_event to ${APP_ROLE}`) }
     expect((await q(`select count(*)::int n from "oauthClient" where metadata->>'noovAgentClient'='nexus'`))[0].n).toBe(before[0].n)
     expect((await q(`select count(*)::int n from "oauthClientResource" link join "oauthClient" c on c."clientId"=link."clientId" where c.name='Audit failure'`))[0].n).toBe(0)
@@ -12001,7 +12057,7 @@ describe("app audience edit", () => {
       // Provision an agent client bound to the old audience, and mint an access + refresh token before the edit.
       const agentRes = await req(host, `/v1/engine/apps/${app}/agent-clients`, {
         jar: admin, method: "POST", headers: { ...json(0), origin: ORIGIN },
-        body: JSON.stringify({ name: "Brantika CLI", redirects: ["http://127.0.0.1/callback"] }),
+        body: JSON.stringify({ name: "Brantika CLI", redirects: ["http://127.0.0.1/callback"], ...(await su.next()) }),
       })
       expect(agentRes.status).toBe(201)
       const agent = (await agentRes.json()) as { client_id: string }
@@ -12151,9 +12207,10 @@ describe("app audience edit", () => {
 
       // (c) Negatives: rollback on invalid sibling field (m2), unknown keys (m3), non-HTTPS, issuer origin,
       // another app's audience, disabled target, and same-value no-op.
+      await su.reset()
       const agent2Res = await req(host, `/v1/engine/apps/${app}/agent-clients`, {
         jar: admin, method: "POST", headers: { ...json(0), origin: ORIGIN },
-        body: JSON.stringify({ name: "Brantika CLI v2", redirects: ["http://127.0.0.1/callback"] }),
+        body: JSON.stringify({ name: "Brantika CLI v2", redirects: ["http://127.0.0.1/callback"], ...(await su.next()) }),
       })
       expect(agent2Res.status).toBe(201)
       const agent2 = (await agent2Res.json()) as { client_id: string }

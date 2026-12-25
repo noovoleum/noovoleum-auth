@@ -69,7 +69,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             writes = []
             pending_registration = []
             register_probes = []
-            flags = {"load_error": False, "uncertain": False, "rotation_refresh_status": 0, "disable_replies": [503, 409]}
+            flags = {"load_error": False, "uncertain": False, "rotation_refresh_status": 0, "disable_replies": [503, 409], "agent_replies": [409, 503]}
             rotation_refreshes = []
             registry_pulls = []
             rotation_failure = {(1440, "light"): 503, (1440, "dark"): 401, (390, "light"): 403, (390, "dark"): 404}[width, theme]
@@ -120,12 +120,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     payload = r.request.post_data_json
                     writes.append((method, app, payload))
                     if method == "PATCH":
-                        if app == "partner-portal/agent-clients/fixture-agent-created":
-                            assert payload == {"name": "Noovoleum test CLI", "redirects": ["http://[::1]:4545/oauth/callback"]}
-                            apps["partner-portal"]["agent_clients"][0].update(payload)
-                            return r.fulfill(json={"ok": True})
                         if not payload.get("code"):
                             return r.fulfill(status=403, json={"code": "step_up_required"})
+                        if app == "partner-portal/agent-clients/fixture-agent-created":
+                            assert payload == {"name": "Noovoleum test CLI", "redirects": ["http://[::1]:4545/oauth/callback"], "method": "totp", "code": "000000"}
+                            apps["partner-portal"]["agent_clients"][0]["redirects"] = payload["redirects"]
+                            return r.fulfill(json={"ok": True})
                         assert payload.get("method") in ("totp", "email") and len(str(payload.get("code", ""))) == 6, payload
                         fields = {k: v for k, v in payload.items() if k not in ("method", "code")}
                         apps[app].update({k: v for k, v in fields.items() if k != "display_name"})
@@ -136,9 +136,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                             apps[app]["scopes"] = ["openid", "offline_access", *fields["scopes"]]
                         return r.fulfill(json={"ok": True})
                     if app == "partner-portal/agent-clients":
-                        assert method == "POST" and set(payload) == {"name", "redirects"}
-                        assert payload["name"] == "Noovoleum test CLI"
+                        assert method == "POST" and payload["name"] == "Noovoleum test CLI"
                         assert payload["redirects"] == ["http://127.0.0.1/callback", "http://[::1]:4545/oauth/callback"]
+                        if not payload.get("code"):
+                            return r.fulfill(status=403, json={"code": "step_up_required"})
+                        # The first confirmed try meets a refusal of the draft itself, the second gets no answer.
+                        if flags["agent_replies"]:
+                            return r.fulfill(status=flags["agent_replies"].pop(0), json={"code": "resource_disabled"})
+                        assert {k: v for k, v in payload.items() if k not in ("name", "redirects")} == {"method": "totp", "code": "000000"}, payload
                         created = {"client_id": "fixture-agent-created", "name": payload["name"], "redirects": payload["redirects"], "disabled": False, "created_at": "2026-11-25T10:00:00Z", "updated_at": "2026-11-25T10:00:00Z", "registered_by": "Ratna Wibowo"}
                         apps["partner-portal"]["agent_clients"].insert(0, created)
                         return r.fulfill(status=201, json={"client_id": created["client_id"], "name": created["name"], "redirects": created["redirects"]})
@@ -832,6 +837,24 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("any port is allowed and everything else must match exactly", exact=False)).to_be_visible()
             shot("agent-register")
             page.get_by_role("button", name="Register agent client", exact=True).click()
+            agent_step_up = page.get_by_role("dialog", name="Register Noovoleum test CLI")
+            expect(agent_step_up.get_by_text("Creates an agent client for Partner Portal.", exact=True)).to_be_visible()
+            shot("agent-register-step-up", allow_animations=True)
+            # Cancel writes nothing and keeps the draft; so does a refusal of the draft after the confirmation.
+            agent_step_up.get_by_role("button", name="Cancel", exact=True).click()
+            expect(agent_step_up).to_have_count(0)
+            expect(page.get_by_label("Name", exact=True)).to_have_value("Noovoleum test CLI")
+            page.get_by_role("button", name="Register agent client", exact=True).click()
+            agent_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
+            expect(agent_step_up).to_have_count(0)
+            expect(page.get_by_role("alert").filter(has_text="Check the name and redirect URIs")).to_be_visible()
+            expect(page.get_by_label("Name", exact=True)).to_have_value("Noovoleum test CLI")
+            page.get_by_role("button", name="Register agent client", exact=True).click()
+            agent_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
+            expect(agent_step_up).to_have_count(0)
+            expect(page.get_by_role("alert").filter(has_text="Look in the list before you try again")).to_be_visible()
+            page.get_by_role("button", name="Register agent client", exact=True).click()
+            agent_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
             expect(page.get_by_role("heading", name="Agent client registered", exact=True)).to_be_visible()
             expect(page.get_by_text("There is no secret to copy.", exact=False)).to_be_visible()
             verify_copy(page.get_by_role("button", name="Copy agent client ID", exact=True), "fixture-agent-created")
@@ -853,6 +876,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.wait_for_timeout(150)
             assert len(writes) == n, writes[n:]
             hold(save_agent)
+            save_step_up = page.get_by_role("dialog", name="Save Noovoleum test CLI")
+            shot("agent-save-step-up", allow_animations=True)
+            save_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
             expect(page.get_by_role("heading", name="Edit Noovoleum test CLI", exact=True)).to_have_count(0)
             expect(created_row.get_by_text("1 redirect", exact=False)).to_be_visible()
             created_row.get_by_role("button", name="Disable…", exact=True).click()
@@ -888,7 +914,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             disable_dialog.locator("input").fill("Noovoleum test CLI")
             disable_dialog.get_by_role("button", name="Confirm", exact=True).click()
             expect(created_row.get_by_text("Disabled", exact=True)).to_be_visible()
-            assert writes[-5:] == [("POST", "partner-portal/agent-clients", {"name": "Noovoleum test CLI", "redirects": ["http://127.0.0.1/callback", "http://[::1]:4545/oauth/callback"]}), ("PATCH", "partner-portal/agent-clients/fixture-agent-created", {"name": "Noovoleum test CLI", "redirects": ["http://[::1]:4545/oauth/callback"]}), ("POST", "partner-portal/agent-clients/fixture-agent-created/disable", {}), ("POST", "partner-portal/agent-clients/fixture-agent-created/disable", {}), ("POST", "partner-portal/agent-clients/fixture-agent-created/disable", {})]
+            draft = {"name": "Noovoleum test CLI", "redirects": ["http://127.0.0.1/callback", "http://[::1]:4545/oauth/callback"]}
+            saved, proof = {**draft, "redirects": ["http://[::1]:4545/oauth/callback"]}, {"method": "totp", "code": "000000"}
+            create, change = "partner-portal/agent-clients", "partner-portal/agent-clients/fixture-agent-created"
+            # Asked without a confirmation, cancelled; asked and refused; asked and no answer; asked and created. Then one edit, and disabling without one.
+            assert [w for w in writes if w[1].startswith(create)] == [
+                ("POST", create, draft), *[("POST", create, draft), ("POST", create, {**draft, **proof})] * 3,
+                ("PATCH", change, saved), ("PATCH", change, {**saved, **proof}), *[("POST", f"{change}/disable", {})] * 3], writes
             shot("agent-disabled")
             page.get_by_role("navigation", name="Breadcrumb").get_by_role("link", name="Applications", exact=True).click()
             expect(search).to_have_value("54f636a2")
@@ -1058,7 +1090,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(board.get_by_role("heading", name="Colors", exact=True)).to_be_visible()
             page.goto(origin + "/applications/clients/partner-portal")
             expect(page.get_by_text("You don’t have permission to view applications.")).to_be_visible()
-            assert len(writes) == (30 if theme == "light" else 29), writes  # +6: step-up preflight+confirm on audience, launch URL, scopes, add-only redirects, replace redirects; +4: preflight on rotate/register, preflight+confirm on revoke-old
+            assert len(writes) == (37 if theme == "light" else 36), writes  # +7: agent client confirmations; +6: step-up preflight+confirm on audience, launch URL, scopes, add-only redirects, replace redirects; +4: preflight on rotate/register, preflight+confirm on revoke-old
             assert not errors, errors
             page.close()
             print(f"PASS console {width}px {theme}: My apps, directories, scopes, registration and rotation clipboard, redirects and read-only access")

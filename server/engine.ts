@@ -631,8 +631,14 @@ const agentFields = `c."clientId" client_id,c.name,c."redirectUris" redirects,co
     from "user" u where u.id=c."userId") registered_by` // #76 owner decision: the display name; null once the user is gone, and null when the stored name is email-shaped or the id (R-pr84 B2)
 const agentClients = async (c: Reader, app: string) => (await c.query(
   `select ${agentFields} from "oauthClient" c where c.metadata->>'noovAgentClient'=$1 order by c."createdAt",c."clientId"`, [app])).rows
-const agentRow = async (c: Reader, app: string, clientId: string) => (await c.query(
-  `select ${agentFields} from "oauthClient" c where c.metadata->>'noovAgentClient'=$1 and c."clientId"=$2 for update`, [app, clientId])).rows[0]
+const agentRow = async (c: Reader, app: string, clientId: string, lock = true) => (await c.query(
+  `select ${agentFields} from "oauthClient" c where c.metadata->>'noovAgentClient'=$1 and c."clientId"=$2${lock ? " for update" : ""}`, [app, clientId])).rows[0]
+/** The agent client an edit changes: decided before step-up, and again under the write lock. */
+const liveAgent = async (c: Reader, app: string, clientId: string, lock = true) => {
+  const row = await agentRow(c, app, clientId, lock)
+  if (!row) return err(404,"not_found")
+  if (row.disabled) return err(409,"client_disabled")
+}
 const insertPublicClient = async (c: Reader, user: string | null, name: string, rs: string[], audience: string, scopes: string[], skipConsent: boolean, metadata: Record<string, unknown>) => {
   const id = randomUUID()
   await c.query(`insert into "oauthClient"(id,"clientId","clientSecret","userId",name,"redirectUris","postLogoutRedirectUris",scopes,"clientCredentialsScopes","grantTypes","responseTypes","tokenEndpointAuthMethod","requirePKCE","skipConsent","enableEndSession",disabled,"applicationType","dpopBoundAccessTokens",metadata,"createdAt","updatedAt")
@@ -661,11 +667,18 @@ export const setAppMcpUrlFromCLI = (app: unknown, value: string | null) => trans
 })
 export const disableMcpClientFromCLI = (id: unknown) => transaction(async (c) =>
   (await c.query(`update "oauthClient" set disabled=true,"updatedAt"=now() where "clientId"=$1 and metadata->>'noovMcpClient' is not null`, [id])).rowCount ? { ok: true } : err(404, "not_found"))
-/** Pre-approved public native client for a person-operated agent. Exactly one application resource; never a secret. */
-async function provisionAgentClient(c: Reader, user: string, app: string, audience: string, b: Record<string, any>) {
-  if (Object.keys(b).some((k) => !["name", "redirects"].includes(k))) return err(400, "invalid_request")
+/** An agent client's body shape and current state, decided before step-up and again under the write lock (see provisionCheck). */
+async function agentCheck(c: Reader, app: string, b: Record<string, any>, lock = false) {
+  if (Object.keys(b).some((k) => !["name", "redirects", "method", "code"].includes(k))) return err(400, "invalid_request")
   const name = agentName(b.name), rs = agentRedirects(b.redirects)
-  if (!(await c.query(`select 1 from "oauthResource" where identifier=$1 and not coalesce(disabled,false)`, [audience])).rowCount) return err(409, "resource_disabled")
+  const a = (await c.query<{ audience: string }>(`select audience from acl_app where app=$1 and client_id is not null${lock ? " for update" : ""}`, [app])).rows[0]
+  if (!a) return err(404,"not_found")
+  if (!(await c.query(`select 1 from "oauthResource" where identifier=$1 and not coalesce(disabled,false)`, [a.audience])).rowCount) return err(409, "resource_disabled")
+  return { name, rs, audience: a.audience }
+}
+/** Pre-approved public native client for a person-operated agent. Exactly one application resource; never a secret. */
+async function provisionAgentClient(c: Reader, user: string, app: string, b: Record<string, any>) {
+  const { name, rs, audience } = await agentCheck(c, app, b, true)
   return insertPublicClient(c, user, name, rs, audience, AGENT_SCOPES, true, { noovAgentClient: app })
 }
 
@@ -871,7 +884,8 @@ const stepUpRoute = (method: string, p: string[]) => (p[0] === "users" && ((meth
   || (p[0] === "sso" && p[1] === "connections" && method === "POST" && (p.length === 2 || p.length === 3 || p.length === 4))
   || (p[0] === "apps" && method === "PATCH" && p.length === 2)
   || (p[0] === "apps" && method === "POST" && (p.length === 2
-    || (p.length === 3 && ["rotate-secret", "revoke-old"].includes(p[2] ?? ""))))
+    || (p.length === 3 && ["rotate-secret", "revoke-old", "agent-clients"].includes(p[2] ?? ""))))
+  || (p[0] === "apps" && method === "PATCH" && p.length === 4 && p[2] === "agent-clients")
 
 
 type TreeRow = { id: string; parent: string | null; deleted_at: Date | null }
@@ -1478,24 +1492,27 @@ export async function engine(r: Request) {
         if (p[2] === "agent-clients") {
           const clientId = p[3]
           if (clientId !== undefined && !ID.test(clientId)) return err(400, "invalid_client")
+          // Creating and changing one ask for the same confirmation as the app itself. Disabling only takes access away.
           if (p.length === 3 && r.method === "POST") {
+            await readSnapshot((c) => agentCheck(c,app,b))
+            const verify = await stepUp(s.userId,s.id,"auth:app:manage",b.method,b.code)
             return asActor({ actor: `user:${s.userId}`, userId: s.userId, op: "oauth.client.agent.created" }, () => transaction(async (c) => {
               if (!await platform(s.userId,c)) return err(403,"forbidden")
-              const a = (await c.query(`select audience from acl_app where app=$1 and client_id is not null for update`, [app])).rows[0]
-              if (!a) return err(404,"not_found")
-              return reply(await provisionAgentClient(c,s.userId,app,a.audience,b),201)
+              await verify(c)
+              return reply(await provisionAgentClient(c,s.userId,app,b),201)
             }))
           }
           if (!clientId) return err(404,"not_found")
           if (p.length === 4 && r.method === "PATCH") {
-            if (Object.keys(b).some((k) => !["name","redirects"].includes(k)) || !Object.keys(b).length) return err(400,"invalid_request")
+            if (Object.keys(b).some((k) => !["name","redirects","method","code"].includes(k)) || !("name" in b || "redirects" in b)) return err(400,"invalid_request")
             const name = "name" in b ? agentName(b.name) : undefined
             const rs = "redirects" in b ? agentRedirects(b.redirects) : undefined
+            await readSnapshot((c) => liveAgent(c,app,clientId,false))
+            const verify = await stepUp(s.userId,s.id,"auth:app:manage",b.method,b.code)
             return asActor({ actor: `user:${s.userId}`, userId: s.userId, op: "oauth.client.agent.updated" }, () => transaction(async (c) => {
               if (!await platform(s.userId,c)) return err(403,"forbidden")
-              const row = await agentRow(c,app,clientId)
-              if (!row) return err(404,"not_found")
-              if (row.disabled) return err(409,"client_disabled")
+              await verify(c)
+              await liveAgent(c,app,clientId)
               await c.query(`update "oauthClient" set name=coalesce($3,name),"redirectUris"=coalesce($4,"redirectUris"),"updatedAt"=now() where "clientId"=$1 and metadata->>'noovAgentClient'=$2`,
                 [clientId,app,name ?? null,rs ? JSON.stringify(rs) : null])
               return reply({ ok:true })
@@ -1505,9 +1522,7 @@ export async function engine(r: Request) {
             if (Object.keys(b).length) return err(400,"invalid_request")
             return asActor({ actor: `user:${s.userId}`, userId: s.userId, op: "oauth.client.agent.disabled" }, () => transaction(async (c) => {
               if (!await platform(s.userId,c)) return err(403,"forbidden")
-              const row = await agentRow(c,app,clientId)
-              if (!row) return err(404,"not_found")
-              if (row.disabled) return err(409,"client_disabled")
+              await liveAgent(c,app,clientId)
               await c.query(`update "oauthClient" set disabled=true,"updatedAt"=now() where "clientId"=$1 and metadata->>'noovAgentClient'=$2`, [clientId,app])
               return reply({ ok:true })
             }))
