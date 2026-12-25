@@ -6,6 +6,7 @@ import { createHash } from "node:crypto"
 import { APIError, getSessionFromCtx } from "better-auth/api"
 import { activeUser, actorCtx, asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { migrateEngine } from "./engine-store.ts"
+import { migrateIdentity } from "./identity.ts"
 import { ManifestError } from "./manifest-error.ts"
 import { FLUSH_OUTBOX_NOW, migrateAudit, writeAudit, type AuditEvent } from "./audit-write.ts"
 import { migrateKeyRotationRequests } from "./key-rotation-requests.ts"
@@ -14,7 +15,7 @@ import { approvalOwnedWrite, platformOrgGrantable } from "../shared/grants.ts"
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
-export const MIGRATION_VERSION = 5
+export const MIGRATION_VERSION = 6
 
 // Better Auth checks role writes against ac.statements and authorizes builtin roles via role.statements.
 // Both are plain objects held by reference, so we mutate them in place when the catalog changes (no redeploy).
@@ -448,6 +449,7 @@ export async function migrate(backfillAudit = false) {
     await migrateKeyRotationRequests(client)
     await migrateElevationRequests(client)
     await asActor({ actor: "system:migration", op: "db.migrate" }, () => migrateEngine(client))
+    await migrateIdentity(client)
     await client.query(AUDIT_TRIGGERS)
     await migrateAudit(client, backfillAudit)
   // System-owned capabilities are code-defined, never an application-supplied manifest.

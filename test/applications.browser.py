@@ -98,13 +98,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.evaluate("navigator.clipboard.writeText('')")
                 assert page.evaluate("value => ![location.href, JSON.stringify(history.state), JSON.stringify(localStorage), JSON.stringify(sessionStorage)].some(s => s?.includes(value))", value)
 
-            def hold(button, ms=1600):
+            def hold(button):
                 # ConfirmButton fires after a 1.2 s press-and-hold; releasing early cancels.
-                button.scroll_into_view_if_needed()
-                box = button.bounding_box()
-                page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                button.hover()  # waits until the button stands still
                 page.mouse.down()
-                page.wait_for_timeout(ms)
+                expect(button.locator("span[aria-hidden].w-full")).to_have_count(0)  # the fill goes when the hold fires, however slow the machine
                 page.mouse.up()
 
             def engine(r):
@@ -440,7 +438,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("didn't confirm your email address as verified", exact=False)).to_be_visible()
             expect(page.get_by_text("Use an account with the same email address", exact=False)).to_have_count(0)
             page.goto(origin + "/account/security")
-            expect(page.get_by_role("heading", name="Account security", exact=True)).to_be_visible()
+            expect(page.get_by_role("heading", name="Security", exact=True)).to_be_visible()
             expect(page.get_by_text("Linking didn't finish", exact=False)).to_have_count(0)
             setup = page.get_by_role("button", name="Set up authenticator", exact=True)
             expect(setup).to_be_enabled()

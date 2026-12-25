@@ -7,6 +7,8 @@ import { Button } from "@/components/ui/button"
 import { Field, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { ConfirmButton } from "../confirm"
+import { CopyValue, SettingRow, SettingsCard } from "../components/setting-row"
+import { Picture } from "../components/picture"
 import { PageHeader, SectionHeader, useMe } from "../shell"
 import { meAtom, metaAtom } from "../data"
 import { Code, SOCIAL, passkeyCredential, passkeySupported, ssoDomain } from "../sign-in"
@@ -45,29 +47,39 @@ const Notes = ({ done, error }: { done: string; error: string }) => <>
   {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
 </>
 
-/** Your name. The email address is the sign-in identity and stays read-only. */
-function Profile() {
-  const me = useMe()
+/** Your profile in every Noovoleum app. The email address is the sign-in identity and stays read-only. */
+export function AccountGeneral() {
+  const { user } = useMe()
   const refreshMe = useAtomRefresh(meAtom)
   const { busy, done, error, run } = useAction()
-  return <form className="max-w-xl space-y-3 rounded-lg border bg-card p-4" onSubmit={(event) => {
-    event.preventDefault()
-    const name = String(new FormData(event.currentTarget).get("name") ?? "").trim()
-    void run(async () => {
-      if (!name || name.length > 120) throw new Error("Use 1 to 120 characters for the name.")
-      await call("/update-user", { name })
-      refreshMe()
-      return "Name saved."
-    })
-  }}>
-    <SectionHeader title="Profile" />
-    <fieldset disabled={busy} className="space-y-3">
-      <Field><FieldLabel>Display name</FieldLabel><Input key={me.user.name} name="name" defaultValue={me.user.name} maxLength={120} autoComplete="name" required /></Field>
-      <p className="text-sm text-muted-foreground">Your email address, <span className="text-foreground">{me.user.email}</span>, can't be changed here.</p>
-      <Button>{busy ? "Saving…" : "Save name"}</Button>
-    </fieldset>
-    <Notes done={done} error={error} />
-  </form>
+  const [name, setName] = useState(user.name), [username, setUsername] = useState(user.username ?? "")
+  const changed = name.trim() !== user.name || username !== (user.username ?? "")
+  return <>
+    <PageHeader title="General" description="Your profile in every Noovoleum app." />
+    <form onSubmit={(event) => {
+      event.preventDefault()
+      void run(async () => {
+        if (!name.trim()) throw new Error("Enter a name.")
+        if (username !== (user.username ?? "")) await json("/v1/engine/me", { method: "PATCH", body: JSON.stringify({ username }) })
+        if (name.trim() !== user.name) await call("/update-user", { name: name.trim() })
+        setName(name.trim())
+        refreshMe()
+        return "Saved."
+      })
+    }}>
+      <SettingsCard footer={<><Notes done={done} error={error} /><Button className="ml-auto" disabled={busy || !changed}>{busy ? "Saving…" : "Save changes"}</Button></>}>
+        <SettingRow label="Avatar" hint="Shown in Auth, cropped to a square">
+          <Picture image={user.image} name={user.name} url="/v1/engine/me/avatar" canEdit onSaved={refreshMe} />
+        </SettingRow>
+        <SettingRow label="Display name" htmlFor="account-name"><Input id="account-name" value={name} onChange={(e) => setName(e.target.value)} maxLength={120} autoComplete="name" required className="max-w-sm" /></SettingRow>
+        <SettingRow label="Username" htmlFor="account-username" hint="Lowercase letters, numbers and hyphens">
+          <Input id="account-username" value={username} onChange={(e) => setUsername(e.target.value.toLowerCase())} maxLength={39} autoCapitalize="none" spellCheck={false} className="max-w-sm font-mono text-sm" />
+        </SettingRow>
+        <SettingRow label="Email address" hint="You sign in with this, so it can’t be changed here"><span className="[overflow-wrap:anywhere]">{user.email}</span></SettingRow>
+        <SettingRow label="User ID" hint="For support and integrations"><CopyValue value={user.id} label="user ID" /></SettingRow>
+      </SettingsCard>
+    </form>
+  </>
 }
 
 const REGISTER = "/api/auth/passkey/generate-register-options"
@@ -140,7 +152,7 @@ function SignInMethods({ email }: { email: string }) {
   // With only the email code left there is nothing here to remove, so nothing to explain (R-pr69-r2 n1).
   const only = live[0] ? (live[0].providerId === "credential" ? "Your password" : SOCIAL[live[0].providerId]?.label ?? "Noovoleum SSO")
     : passkeys.data?.length ? "Your passkey" : undefined
-  return <section className="max-w-xl space-y-3 rounded-lg border bg-card p-4">
+  return <section className="max-w-3xl space-y-3 rounded-lg border bg-card p-4">
     <SectionHeader title="Sign-in methods" description={<>{emailCode && "Your email code always works. "}Linked accounts must use the same email address as this account.</>} />
     <ul className="divide-y rounded-md border">
       {providers.map(({ id, label, Mark }) => {
@@ -191,7 +203,7 @@ const device = (ua?: string | null) => {
 const when = (iso: string) => new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })
 
 /** Where you're signed in, with sign-out for one device or for all the others. The page never shows an IP address. */
-function Sessions() {
+export function AccountDevices() {
   const sessions = useQuery({
     queryKey: ["my-sessions"],
     queryFn: async () => {
@@ -204,8 +216,7 @@ function Sessions() {
   })
   const { busy, done, error, run } = useAction()
   const list = sessions.data?.list ?? []
-  return <section className="max-w-xl space-y-3 rounded-lg border bg-card p-4">
-    <SectionHeader title="Where you're signed in" />
+  return <><PageHeader title="Devices" description="Where you’re signed in. Sign out any you don’t recognize." /><section className="max-w-3xl space-y-3 rounded-lg border bg-card p-4">
     {sessions.isPending ? <p role="status" className="text-sm text-muted-foreground">Loading sessions…</p>
       : sessions.isError ? <p role="alert" className="text-sm text-destructive">{sessions.error instanceof Error ? sessions.error.message : "Could not load your sessions."}</p>
       : <ul className="divide-y rounded-md border">
@@ -225,7 +236,7 @@ function Sessions() {
       description="Every session except this one ends."
       onConfirm={() => run(async () => { await call("/revoke-other-sessions", {}); await sessions.refetch(); return "Other devices signed out." })} />}
     <Notes done={done} error={error} />
-  </section>
+  </section><ConnectedAgents /></>
 }
 
 /** Agents connected as you (MCP), what each was given, and a way to end it. Not shown while there are none. */
@@ -237,7 +248,7 @@ function ConnectedAgents() {
   })
   const { busy, done, error, run } = useAction()
   if (agents.isPending || (agents.isSuccess && !agents.data.length && !done)) return null
-  return <section className="max-w-xl space-y-3 rounded-lg border bg-card p-4">
+  return <section className="max-w-3xl space-y-3 rounded-lg border bg-card p-4">
     <SectionHeader title="Connected agents" description="They act as you, with only the access you gave them. To change it, connect the agent again." />
     {agents.isError ? <p role="alert" className="text-sm text-destructive">Could not load your connected agents.</p> : !!agents.data.length && <ul className="divide-y rounded-md border">
       {agents.data.map((a) => <li key={a.id} className="flex flex-wrap items-start gap-3 p-3 text-sm">
@@ -341,8 +352,8 @@ export function AccountSecurity() {
       }
       // An authenticator that is already set up is not this page's to replace: read the account again.
       const changed: Record<string, string> = {
-        totp_already_set_up: "This authenticator is already set up. Reload Account security to check it.",
-        TOTP_ALREADY_ENABLED: "This authenticator is already set up. Reload Account security to check it.",
+        totp_already_set_up: "This authenticator is already set up. Reload this page to check it.",
+        TOTP_ALREADY_ENABLED: "This authenticator is already set up. Reload this page to check it.",
       }
       const code = body.code ?? ""
       const startOver = emailed ? refusals[code] : undefined
@@ -351,7 +362,7 @@ export function AccountSecurity() {
       if (changed[code]) setSetup(undefined)
       if (!refusal && confirming && (res.status === 409 || (res.ok && res.headers.get("x-auth-enrollment-confirmed") !== "true"))) {
         setSetup(undefined); setEnrol("")
-        throw new Error("Could not confirm these backup codes. Reload Account security to check your setup before trying again.")
+        throw new Error("Could not confirm these backup codes. Reload this page to check your setup before trying again.")
       }
       if (!res.ok) throw new Error(refusal || (confirming ? "Could not verify that code. Check your authenticator and try again."
         : hasPassword ? "Could not start setup. Check your password and try again." : "Could not start setup. Try again."))
@@ -363,12 +374,9 @@ export function AccountSecurity() {
     } catch (e) { setError(e instanceof Error ? e.message : "Could not set up an authenticator.") }
     finally { setBusy(false) }
   }
-  return <><PageHeader title="Account security" description="How you sign in, and how you confirm sensitive changes." />
-    <Profile />
+  return <><PageHeader title="Security" description="How you sign in, and how you confirm sensitive changes." />
     <SignInMethods email={me.user.email} />
-    <Sessions />
-    <ConnectedAgents />
-    <section className="max-w-xl space-y-3 rounded-lg border bg-card p-4">
+    <section className="max-w-3xl space-y-3 rounded-lg border bg-card p-4">
     <SectionHeader title="Authenticator app" description="Critical actions ask for a code from this app instead of your password." />
     {confirmed ? <>
       <p role="status">Authenticator enabled. Keep these single-use backup codes somewhere safe. They cannot authorize System changes.</p>

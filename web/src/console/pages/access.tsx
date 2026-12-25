@@ -14,7 +14,7 @@ import { toast } from "@/components/ui/toast"
 import { Input } from "@/components/ui/input"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { QueryState } from "../components/query-state"
-import { PageHeader, SectionHeader, useMe } from "../shell"
+import { PageHeader, SectionHeader, useAddress, useMe } from "../shell"
 import { ConfirmButton } from "../confirm"
 import { metaAtom } from "../data"
 import { OrgAppsSection } from "./ceiling"
@@ -62,10 +62,10 @@ export function MyApps() {
           title="No accessible apps yet"
           description="Apps you can open appear here once your role in an organization includes app permissions."
           action={firstOrg
-            ? <Button asChild variant="outline"><Link to="/orgs/$orgId/overview" params={{ orgId: firstOrg.id }}>View organization</Link></Button>
+            ? <Button asChild variant="outline"><Link to="/orgs/$orgId/overview" params={{ orgId: firstOrg.slug }}>View organization</Link></Button>
             : me.appManage
               ? <Button asChild><Link to="/applications/register" search={{ q: "" }}><Plus aria-hidden />Register application</Link></Button>
-              : <Button asChild variant="outline"><Link to="/account/security">Account security</Link></Button>}
+              : <Button asChild variant="outline"><Link to="/account/security">Account settings</Link></Button>}
         />}
     </QueryState>
   </>
@@ -134,7 +134,7 @@ export function Directory({ kind }: { kind: "orgs" | "users" }) {
         <Button type="button" variant="outline" aria-pressed={showDeleted} className="aria-pressed:bg-accent" onClick={() => { setShowDeleted(!showDeleted); setAfter("") }}>Show deleted</Button></div>
       <QueryState pending={query.isPending} pendingLabel={`Loading ${title.toLowerCase()}`} error={query.error} errorTitle={`Could not load ${title.toLowerCase()}`} onRetry={() => void query.refetch()} retrying={query.isFetching}>
       {query.data?.items.length ? <ul className="divide-y overflow-hidden rounded-lg border bg-card">
-        {query.data.items.map((r) => <li key={r.id}><Link to={org ? "/system/organizations/$id" : "/system/users/$id"} params={{id:r.id}} className="flex min-h-12 flex-wrap items-center justify-between gap-x-3 px-4 py-2 text-sm hover:bg-muted/50">
+        {query.data.items.map((r) => <li key={r.id}><Link to={org ? "/system/organizations/$id" : "/system/users/$id"} params={{id:(org ? r.slug : r.username) ?? r.id}} className="flex min-h-12 flex-wrap items-center justify-between gap-x-3 px-4 py-2 text-sm hover:bg-muted/50">
           <span className="min-w-0 font-medium [overflow-wrap:anywhere]">{r.name} <span className="font-normal text-muted-foreground">{r.email ?? r.slug}</span></span>
           <span className="text-xs capitalize text-muted-foreground">{r.deleted_at ? "Deleted" : r.status ?? (r.suspended ? "Suspended" : "Active")}</span>
         </Link></li>)}
@@ -179,10 +179,10 @@ function OrgEdit({ item, onDone }: { item?: Detail; onDone: () => void }) {
     if (busy) return
     const fields = new FormData(event.currentTarget)
     const status = fields.get("status")
-    const name = String(fields.get("name")), slug = fields.get("slug")
+    const name = String(fields.get("name")), slug = String(fields.get("slug"))
     setBusy(true);setError("")
     try {
-      await json(path("orgs",item?.id), { method: item ? "PATCH" : "POST", body: JSON.stringify(item ? {name, ...(status && {status})} : {name,slug}) })
+      await json(path("orgs",item?.id), { method: item ? "PATCH" : "POST", body: JSON.stringify(item ? {name, ...(slug !== item.slug && {slug}), ...(status && {status})} : {name,slug}) })
       await refresh()
       onDone()
     } catch (e) { setError(e instanceof Error ? e.message : "Could not save organization.") }
@@ -191,7 +191,9 @@ function OrgEdit({ item, onDone }: { item?: Detail; onDone: () => void }) {
   return <form onSubmit={save} className="rounded-lg border bg-card p-4">
     <fieldset disabled={busy} className="max-w-xl space-y-4">
       <Field><FieldLabel>Organization name</FieldLabel><Input name="name" required maxLength={100} defaultValue={item?.name} /></Field>
-      {!item ? <Field><FieldLabel>Slug</FieldLabel><Input name="slug" required minLength={2} maxLength={63} pattern={String.raw`[a-z0-9][a-z0-9\-]{1,62}`} /></Field> :
+      <Field><FieldLabel>Slug</FieldLabel><Input name="slug" required minLength={2} maxLength={63} pattern={String.raw`[a-z0-9][a-z0-9\-]{1,62}`} defaultValue={item?.slug} />
+        <p className="text-xs text-muted-foreground">{item ? "Used in links. Links with the old slug keep working." : "Used in links: lowercase letters, numbers and hyphens."}</p></Field>
+      {item &&
         ["active","suspended"].includes(item.status ?? "") && <label className="grid gap-1.5 text-sm font-medium">Status<NativeSelect name="status" className="sm:max-w-48" defaultValue={item.status}><option value="active">Active</option><option value="suspended">Suspended</option></NativeSelect><span className="text-xs font-normal text-muted-foreground">Suspending also blocks access through descendants.</span></label>}
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       <div className="flex gap-2"><Button variant="outline" type="button" onClick={onDone}>Cancel</Button><Button>{busy ? "Saving…" : item ? "Save organization" : "Create organization"}</Button></div>
@@ -240,7 +242,7 @@ export function useMailedCode(purpose: "confirm" | "enroll" | "passkey") {
   }
   return { sent, wait, pending, send }
 }
-/** Where the mailed code goes and how to ask for it; the same words in the step-up dialog and Account security. */
+/** Where the mailed code goes and how to ask for it; the same words in the step-up dialog and account settings. */
 export function MailedCodePrompt({ email, mail, onSend }: { email: string; mail: ReturnType<typeof useMailedCode>; onSend: () => void }) {
   return <div className="space-y-2 text-sm">
     <p>{mail.sent ? <>We emailed a 6-digit code to <b className="font-medium text-foreground">{email}</b>.</>
@@ -362,7 +364,7 @@ export function ConfirmUserAction({ action, close, refresh, refreshConflict, blo
   return <Dialog open onOpenChange={(open) => { if (!open && !busy) close() }}><DialogContent>
     <DialogHeader><DialogTitle>{action.title}</DialogTitle><DialogDescription>{action.description}</DialogDescription></DialogHeader>
     <ConfirmIdentity busy={busy} blocked={blocked} error={error} setError={setError} attempt={attempt} onProof={(proof) => void confirm(proof)} onCancel={close} />
-    <Link to="/account/security" className="text-sm underline">Account security</Link>
+    <Link to="/account/security" className="text-sm underline">Account settings</Link>
   </DialogContent></Dialog>
 }
 function ReparentOrg({ item, begin }: { item: Detail; begin: (parentId: string | null) => void }) {
@@ -399,16 +401,19 @@ function StatusWord({ word }: { word?: string }) {
   return <span className="inline-flex items-center gap-1.5 whitespace-nowrap"><span aria-hidden className={cn("size-1.5 shrink-0 rounded-full", dot)} />{word ?? "Unknown"}</span>
 }
 
-export function DirectoryDetail({ kind,id }: {kind:"orgs"|"users"; id:string}) {
+/** `record` is what the address says: a slug, a username or an id. */
+export function DirectoryDetail({ kind,record }: {kind:"orgs"|"users"; record:string}) {
   const me = useMe(), org = kind==="orgs"
   const [editing,setEditing] = useState(false)
   const [action,setAction] = useState<UserAction>()
   const refresh = useRefreshAccess()
   const canRead = org ? me.orgRead : me.userRead
-  const query = useQuery({...directoryDetailQuery(kind, me.user.id, id), enabled: !!canRead})
+  const query = useQuery({...directoryDetailQuery(kind, me.user.id, record), enabled: !!canRead})
+  const moved = useAddress(record, org ? query.data?.slug : query.data?.username)
   if (!canRead) return <p role="alert">You don’t have access to this directory.</p>
+  if (moved) return <p role="status" className="text-sm text-muted-foreground">Loading…</p>
   if (query.isPending || query.isError) return <QueryState pending={query.isPending} pendingLabel="Loading" error={query.error} errorTitle={`Could not load this ${org ? "organization" : "user"}`} onRetry={() => void query.refetch()} retrying={query.isFetching}>{null}</QueryState>
-  const item=query.data
+  const item=query.data, id=item.id
   const status = org ? (item.deleted_at ? "Deleted" : item.status) : (item.deleted_at ? "Deleted" : item.suspended ? "Suspended" : "Active")
   const members = org ? item.members : item.memberships
   const memberEmpty = !members?.length
@@ -474,7 +479,7 @@ export function DirectoryDetail({ kind,id }: {kind:"orgs"|"users"; id:string}) {
           </div>
         </section>}
         {org && !me.orgs.some((o) => o.id === id) && <p className="text-xs text-muted-foreground">Viewing as an instance admin · not a member of this organization</p>}
-        {org && me.orgs.some((o) => o.id === id) && <Link to="/orgs/$orgId/members" params={{orgId:id}} className="text-sm underline underline-offset-4">Open member and role workspace</Link>}
+        {org && me.orgs.some((o) => o.id === id) && <Link to="/orgs/$orgId/members" params={{orgId:item.slug ?? id}} className="text-sm underline underline-offset-4">Open member and role workspace</Link>}
       </aside>
     </div>
   </>

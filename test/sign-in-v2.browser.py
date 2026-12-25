@@ -25,7 +25,7 @@ shots = os.environ.get("AUTH_SCREENSHOTS")
 assert (web / "index.html").is_file(), "Build the Auth web bundle first"
 META = {"issuer": "ISSUER", "sso": True, "ssoProvider": "authentik", "emailCode": True, "ssoDomains": ["noovoleum.example"], "social": ["google", "microsoft"],
         "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 3600}
-REFUSAL = "That sign-in method isn't linked to this account yet. Sign in another way. If SSO is available under Account security, link it there; if it is not, ask your administrator."
+REFUSAL = "That sign-in method isn't linked to this account yet. Sign in another way. If SSO is available in Account settings, under Security, link it there; if it is not, ask your administrator."
 
 with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) as server:
     Thread(target=server.serve_forever, daemon=True).start()

@@ -4,3 +4,4 @@ dist
 e2e/results
 # mutation-gate logs (contract/build/mutations.py)
 contract/review/clients-logs/
+__pycache__/

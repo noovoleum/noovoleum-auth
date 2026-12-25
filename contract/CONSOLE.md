@@ -147,13 +147,13 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
     spent by the one action that commits with it; at most ten requests per user in a minute. The server checks the challenge, the Auth origin and RP ID, user
     verification, that the key is the account's own, and that a key which counts its uses has moved forward. A passkey
     sign-in, or its challenge, is never a step-up. Tries share the same per-user limit as codes.
-  - Adding a passkey (Account security) takes a step-up of its own, because a passkey can then confirm critical actions: a
+  - Adding a passkey (Account settings, Security) takes a step-up of its own, because a passkey can then confirm critical actions: a
     session alone cannot add one. A passkey added before this rule existed confirms actions too, so check those with their
     owners when upgrading. `/api/auth/passkey/generate-register-options` takes the confirmation in an
     `x-auth-confirm` header (`{method, code}` as JSON). Any account can ask for its code with `purpose: "passkey"`. An
     account with no passkey, no authenticator and no emailed codes sets up an authenticator first.
     `GET /v1/me` carries an optional `passkey` boolean: true when the account has one.
-  - Adding an authenticator (Account security): accounts with a password send `{password}` to `/api/auth/two-factor/enable`.
+  - Adding an authenticator (Account settings, Security): accounts with a password send `{password}` to `/api/auth/two-factor/enable`.
     Accounts without one send `{}` and an `x-auth-enroll-code` header with a code mailed to that session (`purpose: "enroll"`).
     Both confirm with `{code}` (the authenticator code) at `/api/auth/two-factor/verify-totp`; the console sends an
     `x-auth-enrollment` acknowledgement of the setup it received. Passwordless accounts also resend the same mailed
@@ -166,7 +166,7 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
     slot is held through lock admission, transaction and cleanup; the five-second lock timeout and ten-second statement
     timeout apply inside the transaction. Queued post-commit work (revoking the ended session's tokens) uses its own
     checkout. While a setup is pending, wrong authenticator codes
-    are limited per account. Account security starts the setup once more by itself when the one it showed no
+    are limited per account. The Security page starts the setup once more by itself when the one it showed no
     longer matches (a password account is asked for its password again); a refusal that repeats, or an enabled
     flag with no usable authenticator, is a state the page cannot repair, so it says to contact support and
     deletes or replaces nothing. Repairing such an account is an operator's database action, not a route: with the
@@ -178,7 +178,9 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
     secret still decrypts or produces a valid code.
     The password sign-in of an account cannot be unlinked, and an account that already has an authenticator cannot
     verify a code through that route again.
-    Account security also lets a person rename themselves (`/update-user`, 1–120 characters, email read-only), remove
+    Account settings has three pages. General: name (`/update-user`, 1–120 characters), username
+    (`PATCH /v1/engine/me`, unique, 2–39 of `a-z0-9-`; everyone starts with one made from their name and keeps every one they have had, at most ten) and picture
+    (`PUT|DELETE /v1/engine/me/avatar`, PNG up to 256 × 256, re-encoded); the email address is read-only. Security and Devices let a person remove
     passkeys, unlink Google/Microsoft, list their sessions and sign out one or all others. `/unlink-account` and
     `/passkey/delete-passkey` refuse (`403 last_sign_in_method`) when nothing else would let the account sign in: another
     linked account, a passkey, a password, or the email code (only where `/v1/meta` `emailCode` is true). A linked account counts only while its provider
@@ -223,7 +225,7 @@ Auth, oauth-provider or `/v1` route has no mapping.
 | Sign-in | `auth.signup`, `auth.login.succeeded\|failed`, `auth.mfa.challenged\|failed`, `auth.password.reset_requested\|reset`, `auth.email.verified`, `auth.logout`, `auth.stepup` |
 | OAuth | `oauth.consent`, `oauth.code.issued`, `oauth.refresh.reuse_detected`, `oauth.refresh.failed`, `oauth.token.revoked`, `oauth.denied.no_app_access` (all unsampled). Token issuance counts are **metrics**, not audit events, and carry an explicit route-inventory exemption |
 | Sessions | `session.end_requested` (with the step-up spend), then `session.ended` or `session.end_failed`; `session.grant_revoked` |
-| Users | `user.created\|updated\|banned\|unbanned\|deleted\|restored` |
+| Users | `user.created\|updated\|banned\|unbanned\|deleted\|restored\|username_changed` |
 | Orgs | `org.created\|renamed\|reparented\|status_changed\|deleted\|restored`, `org.ceiling.updated` |
 | Members / roles | `member.added\|removed\|role_changed\|app_roles_changed`, `invitation.created\|accepted\|revoked\|expired`, `role.created\|updated\|deleted` |
 | Apps / clients | `app.registered\|audience\|permission_removed\|permission_restored`, `client.created\|updated\|secret_rotated\|disabled` |

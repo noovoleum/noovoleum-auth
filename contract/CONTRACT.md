@@ -49,7 +49,7 @@ Companion: `CONSOLE.md` (system console). §11 replaces `REGISTRATION.md`.
 | Thing | Rule |
 |---|---|
 | User id (`sub`), org id, client id | Opaque ASCII, 1–64 bytes, `[A-Za-z0-9_-]`. Never reused. Compared byte-for-byte; never trimmed, case-folded or parsed. Consumers key users by `sub`, never by email. |
-| Org slug | `^[a-z0-9][a-z0-9-]{1,62}$`. MAY change. For display and URLs only; **never** an authorization or data key. |
+| Org slug | `^[a-z0-9][a-z0-9-]{1,62}$`. MAY change (instance admins only); an organization keeps every slug it has had, so an old link still opens it and no other organization can take one. For display and URLs only; **never** an authorization or data key. |
 | App id | `^[a-z][a-z0-9_-]{1,31}$`. Never reassigned, even after deletion. |
 | Action | `^[a-z][a-z0-9_-]{0,31}$` |
 | Resource | One or more dot-separated segments, each `^[a-z][a-z0-9_-]{0,31}$` (`box`, `box.firmware`, `admin.menus`). Dots are a namespace only, never a wildcard. |
@@ -575,7 +575,7 @@ An unknown code keeps the meaning of its HTTP class. OAuth endpoints use RFC 674
    admins to apply manually.
 7. Staff SSO (the configured staff IdP: Authentik, or Zitadel in dev) creates the account on first login, with no memberships,
    and only for an address the IdP asserts as verified; another is refused and creates nothing.
-   An account that already exists is not merged by an email match: that user links SSO once from Account security, signed
+   An account that already exists is not merged by an email match: that user links SSO once from Account settings, signed
    in, with the same address asserted as verified by the IdP. A rule in the database marks an address which is not
    verified here yet as verified when that link's row is written, in the same commit and for the staff IdP only. The
    link changes neither the account's name nor its address. A staff link that predates that rule, on an account whose

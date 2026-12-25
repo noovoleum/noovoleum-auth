@@ -119,12 +119,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             page.route("**/v1/engine/sso/connections**", connections)
 
-            def hold(button, ms=1600):
+            def hold(button):
                 button.evaluate("e => e.scrollIntoView({ block: 'center' })")
-                box = button.bounding_box()
-                page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                button.hover()  # waits until the button stands still
                 page.mouse.down()
-                page.wait_for_timeout(ms)
+                expect(button.locator("span[aria-hidden].w-full")).to_have_count(0)  # the fill goes when the hold fires, however slow the machine
                 page.mouse.up()
 
             def shot(name):

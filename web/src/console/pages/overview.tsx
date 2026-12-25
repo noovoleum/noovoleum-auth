@@ -6,7 +6,7 @@ import { Boxes, Building2, ChartLine, Check, Fingerprint, KeyRound, Minus, Radio
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
-import { PageHeader, SectionHeader, useMe } from "../shell"
+import { orgRef, PageHeader, SectionHeader, useMe } from "../shell"
 import { appsAtom, splitPermission } from "../data"
 import { directoryDetailQuery, membersSource, orgMembersQuery, orgRole, orgRolesQuery, rolesSource } from "../directory-data"
 import { EmptyState } from "@/components/ui/empty-state"
@@ -95,5 +95,6 @@ function Stat({ icon: Icon, label, value, foot, to, orgId }: { icon: LucideIcon;
       </CardContent>
     </Card>
   )
-  return to && orgId ? <Link to={`/orgs/$orgId/${to}` as "/orgs/$orgId/members"} params={{ orgId }}>{body}</Link> : body
+  const me = useMe()
+  return to && orgId ? <Link to={`/orgs/$orgId/${to}` as "/orgs/$orgId/members"} params={{ orgId: orgRef(me, orgId) }}>{body}</Link> : body
 }

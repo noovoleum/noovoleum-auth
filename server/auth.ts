@@ -268,6 +268,7 @@ export const auth = betterAuth({
     // An existing password and session must not reveal or replace an enrolled second factor.
     "/two-factor/get-totp-uri", "/two-factor/disable", "/two-factor/generate-backup-codes",
     "/organization/delete",
+    "/organization/check-slug", // knows only slugs in use, not the ones kept for their earlier organization
     // Email codes are for sign-in only: no email verification, password reset or email change by code.
     "/email-otp/check-verification-otp", "/email-otp/verify-email", "/email-otp/request-password-reset",
     "/forget-password/email-otp", "/email-otp/reset-password", "/email-otp/request-email-change", "/email-otp/change-email",

@@ -251,12 +251,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 """An in-app navigation: the query cache and the browser history survive it, unlike page.goto."""
                 page.evaluate("path => history.pushState(null, '', path)", path)
 
-            def hold(button, ms=1600):
+            def hold(button, ms=None):
                 button.evaluate("e => e.scrollIntoView({ block: 'center' })")
-                box = button.bounding_box()
-                page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                button.hover()  # waits until the button stands still
                 page.mouse.down()
-                page.wait_for_timeout(ms)
+                if ms:
+                    page.wait_for_timeout(ms)
+                else:
+                    expect(button.locator("span[aria-hidden].w-full")).to_have_count(0)  # the fill goes when the hold fires, however slow the machine
                 page.mouse.up()
 
             def shot(name):
@@ -592,6 +594,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             down[0] = True
             page.goto(origin + "/orgs/nusantara/overview")
             expect(page.get_by_text("Could not load this organization", exact=True)).to_be_visible()
+            settled = len(reads)
+            page.wait_for_timeout(1500)
+            assert len(reads) == settled, f"a failed read is not repeated by itself: {len(reads) - settled} more"
             down[0] = False
             page.get_by_role("button", name="Retry", exact=True).click()
             expect(page.get_by_role("link").filter(has_text="Members").filter(has_text="4")).to_be_visible()

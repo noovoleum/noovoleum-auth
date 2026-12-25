@@ -11,6 +11,7 @@ import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata, ver
 import { Api, CurrentClient, CurrentUser, Forbidden, InvalidRequest, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
 import { auth, accessTokenTtl, emailFrom, refreshTokenTtl, seedResources, socialSignIn, ssoEnabled, ssoProvider, supportedClaims } from "./auth.ts"
 import { effectiveSsoDomains } from "./settings.ts"
+import { usernameOf } from "./identity.ts"
 import { ManifestError, getManifest, ceiling, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling, roleTokens, ELEVATION_REQUEST, ELEVATION_DECIDE } from "./acl.ts"
 import { activeUser, asActor, discoveryPool, pool, readSnapshot, type Actor } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
@@ -111,11 +112,13 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
         // apps (union of the token's org/subtree entries).
         return yield* db(() => readSnapshot(async (c) => {
           const entries = await orgAccess(user.id, null, c)
-          const { rows } = await c.query<{ id: string; slug: string; name: string; role: string }>(
-            `select o.id, o.slug, o.name, m.role from member m join organization o on o.id = m."organizationId" where m."userId" = $1 order by o.name`, [user.id])
+          const image = (path: string, at: Date | null) => at ? `/v1/engine/${path}/avatar?v=${at.getTime()}` : undefined
+          const mine = (await c.query<{ username: string | null; at: Date | null }>(`select ${usernameOf("$1")} username,(select updated_at from user_avatar where id=$1) at`,[user.id])).rows[0]!
+          const { rows } = await c.query<{ id: string; slug: string; aliases: string[]; name: string; role: string; at: Date | null }>(
+            `select o.id, o.slug, array(select a.slug from org_slug_alias a where a.org_id = o.id) aliases, (select updated_at from org_avatar v where v.id = o.id) at, o.name, m.role from member m join organization o on o.id = m."organizationId" where m."userId" = $1 order by o.name`, [user.id])
           const pin = await platformOrgId(c)
           const chain = await chains(rows.map((o) => o.id), c)
-          const orgs = rows.map((o) => ({ ...o, pinned: o.id === pin, eligible: chain.get(o.id)?.eligible === true, permissions: [...new Set(entries.filter((e) => e.id === o.id).flatMap((e) => e.permissions))].sort() }))
+          const orgs = rows.map(({ at, ...o }) => ({ ...o, image: image(`orgs/${o.id}`, at), pinned: o.id === pin, eligible: chain.get(o.id)?.eligible === true, permissions: [...new Set(entries.filter((e) => e.id === o.id).flatMap((e) => e.permissions))].sort() }))
           const platform = orgs.find((o) => o.id === pin)
           const permissions = new Set(await platformPermissions(user.id, c, entries))
           // Membership is a label, not an override for a restricted ceiling.
@@ -124,7 +127,7 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
           const mfaEnabled = !!(await c.query(`select 1 from "user" where id=$1 and "twoFactorEnabled" is true`,[user.id])).rowCount
           const authenticator = (await c.query(`select 1 from "twoFactor" where "userId"=$1 and verified is true limit 2`,[user.id])).rows.length === 1
           const passkey = !!(await c.query(`select 1 from passkey where "userId"=$1 limit 1`,[user.id])).rowCount
-          return { user, orgs, mfaEnabled, authenticator, passkey, platformOwner: platform ? roleTokens(platform.role).some((role) => role === "platform_owner") : false,
+          return { user: { ...user, username: mine.username ?? undefined, image: image("me", mine.at) }, orgs, mfaEnabled, authenticator, passkey, platformOwner: platform ? roleTokens(platform.role).some((role) => role === "platform_owner") : false,
             platformDeveloper: platform ? roleTokens(platform.role).some((role) => role === "platform_developer") : false,
             appRead: permissions.has("auth:app:read"), appManage: permissions.has("auth:app:manage"),
             settingsRead: permissions.has("auth:settings:read"), settingsManage: permissions.has("auth:settings:manage"), auditRead: permissions.has("auth:audit:read"),

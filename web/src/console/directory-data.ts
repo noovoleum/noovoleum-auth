@@ -4,7 +4,7 @@ import { meAtom, myAppsAtom } from "./data"
 import type { Me as MeSchema, PersonalApp } from "../../../shared/api.ts"
 
 type App = typeof PersonalApp.Type
-export type Row = { id: string; name: string; email?: string; slug?: string; kind?: string; status?: string; suspended?: boolean; parent_id?: string | null; deleted_at?: string | null }
+export type Row = { id: string; name: string; email?: string; username?: string | null; slug?: string; kind?: string; status?: string; suspended?: boolean; parent_id?: string | null; deleted_at?: string | null }
 export type Detail = Row & { protected_user?: boolean; developer?: boolean; developer_editable?: boolean; pinned?: boolean; eligible?: boolean; memberships?: (Row & {role: string})[]; members?: (Row & {member_id: string; role: string})[];
   more_members?: boolean; more_memberships?: boolean; roles?: string[]; apps?: App[]; sessions?: {id: string; created_at: string; expires_at: string}[] | null }
 export class ApiError extends Error {
@@ -45,6 +45,10 @@ export async function json<A>(url: string, options?: RequestInit): Promise<A> {
     if (code === "already_parent") throw fail("That organization is already there.")
     if (code === "already_deleted") throw fail("This row is already deleted.")
     if (code === "not_deleted") throw fail("This row is not deleted.")
+    if (code === "username_taken") throw fail("That username is taken. Try another.")
+    if (code === "username_limit") throw fail("You’ve had 10 usernames, which is the most. You can go back to one of them.")
+    if (code === "invalid_username") throw fail("Use 2 to 39 lowercase letters, numbers and hyphens, starting and ending with a letter or number.")
+    if (code === "slug_taken") throw fail("Another organization uses that slug, or used it before.")
     if (code === "email_taken") throw fail("A user with this email already exists.")
     if (code === "invalid_email") throw fail("Enter a valid email address (up to 254 characters).")
     if (code === "invalid_name") throw fail("Enter a name of 1 to 120 characters.")
