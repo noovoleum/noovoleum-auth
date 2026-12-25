@@ -23,7 +23,7 @@ class Site(SimpleHTTPRequestHandler):
 web = Path(os.environ.get("AUTH_WEB", "dist/web")).resolve()
 shots = os.environ.get("AUTH_SCREENSHOTS")
 assert (web / "index.html").is_file(), "Build the Auth web bundle first"
-META = {"issuer": "ISSUER", "sso": True, "ssoProvider": "authentik", "emailCode": True, "ssoDomains": ["noovoleum.com"], "social": ["google", "microsoft"],
+META = {"issuer": "ISSUER", "sso": True, "ssoProvider": "authentik", "emailCode": True, "ssoDomains": ["noovoleum.example"], "social": ["google", "microsoft"],
         "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 3600}
 REFUSAL = "That sign-in method isn't linked to this account yet. Sign in another way. If SSO is available in Account settings, under Security, link it there; if it is not, ask your administrator."
 
@@ -168,13 +168,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.goto(origin + "/sign-in?" + query)
 
                 # 2. SSO domain: the button appears and carries the email as a hint and the OAuth return.
-                email.fill("raisal.wardana@noovoleum.com")
+                email.fill("ratna.wibowo@noovoleum.example")
                 expect(sso).to_be_visible()
                 shot("sso-email")
                 with page.expect_request("**/api/auth/sign-in/social") as request:
                     sso.click()
                 assert request.value.post_data_json == {"provider": "authentik", "callbackURL": "/api/auth/oauth2/authorize?" + query,
-                                                        "errorCallbackURL": "/sign-in?" + query, "loginHint": "raisal.wardana@noovoleum.com", "oauth_query": query}, request.value.post_data_json
+                                                        "errorCallbackURL": "/sign-in?" + query, "loginHint": "ratna.wibowo@noovoleum.example", "oauth_query": query}, request.value.post_data_json
                 expect(page.get_by_text("Fixture response", exact=True)).to_be_visible()
                 assert page.evaluate("localStorage.getItem('noov.signin.profile')") is None
                 # The provider refused this account: it exists here but is not linked to SSO. The page says so and where to
@@ -188,7 +188,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # Without a mail sender the same refusal promises no method. The hint is one-use, so SSO starts again first.
                 meta["emailCode"] = False
                 page.goto(origin + "/sign-in?" + query)
-                email.fill("raisal.wardana@noovoleum.com")
+                email.fill("ratna.wibowo@noovoleum.example")
                 with page.expect_request("**/api/auth/sign-in/social"):
                     sso.click()
                 expect(page.get_by_text("Fixture response", exact=True)).to_be_visible()
@@ -349,13 +349,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(save).to_have_count(0)
                 expect(sso).to_be_visible()
                 expect(page.get_by_role("button", name="Google", exact=True)).to_have_count(0)
-                meta["ssoDomains"] = ["noovoleum.com"]
+                meta["ssoDomains"] = ["noovoleum.example"]
                 page.reload()
                 email.fill("devi@example.test")
                 expect(sso).to_have_count(0)
                 n = len(posts)
                 email.press("Enter")
-                email.fill("staff@noovoleum.com")
+                email.fill("staff@noovoleum.example")
                 expect(sso).to_be_enabled()
                 # An internationalized typed address matches the stored punycode A-label form (and vice versa never).
                 meta["ssoDomains"] = ["xn--bcher-kva.example"]
@@ -387,15 +387,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 for ip in ["staff@127.1", "staff@127.0.0.1"]:
                     email.fill(ip)
                     expect(sso).to_have_count(0)
-                meta["ssoDomains"] = ["noovoleum.com"]
+                meta["ssoDomains"] = ["noovoleum.example"]
                 page.reload()
-                email.fill("staff@noovoleum.com")
+                email.fill("staff@noovoleum.example")
                 expect(sso).to_be_enabled()
                 email.press("Enter")
                 expect(page.get_by_text("Fixture response", exact=True)).to_be_visible()
                 assert posts[n:] == [("/api/auth/sign-in/social", {
                     "provider": "authentik", "callbackURL": "/", "errorCallbackURL": "/sign-in",
-                    "loginHint": "staff@noovoleum.com",
+                    "loginHint": "staff@noovoleum.example",
                 })], posts[n:]
                 assert page.evaluate("localStorage.getItem('noov.signin.profile')") is None
                 # An unavailable saved method must not dispatch a different one.

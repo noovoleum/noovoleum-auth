@@ -36,26 +36,26 @@ ORGS = [
     {"id": "nusantara", "slug": "nusantara", "name": "Nusantara Energi", "role": "owner", "permissions": ["nexus:box:read"]},
     {"id": "brantika", "slug": "bpp-th", "name": "Brantika Partners", "role": "member", "permissions": []},
 ]
-ME = {"user": {"id": "raisal", "name": "Raisal Wardana", "email": "raisal@noovoleum.example", "platformAdmin": True}, "orgs": ORGS,
+ME = {"user": {"id": "ratna", "name": "Ratna Wibowo", "email": "ratna@noovoleum.example", "platformAdmin": True}, "orgs": ORGS,
       "platformOwner": True, "platformDeveloper": True, "appRead": True, "appManage": True, "settingsRead": True, "auditRead": True, "orgRead": True,
       "orgManage": True, "userRead": True, "sessionRead": True}
 MEMBERS = [{"id": f"m{i}", "role": role, "createdAt": "2026-10-01T03:00:00Z", "user": {"id": u, "name": n, "email": f"{u}@nusantara.example"}}
-           for i, (u, n, role) in enumerate([("raisal", "Raisal Wardana", "owner"), ("devi", "Devi Lestari", "admin"), ("budi", "Budi Santoso", "dispatcher"), ("sari", "Sari Wulandari", "member")])]
+           for i, (u, n, role) in enumerate([("ratna", "Ratna Wibowo", "owner"), ("devi", "Devi Lestari", "admin"), ("budi", "Budi Santoso", "dispatcher"), ("sari", "Sari Wulandari", "member")])]
 
 
 def audit_rows(org):
     return [
-        {"at": "2026-11-24T09:12:00Z", "actor": "user:raisal", "what": "member.role", "detail": {"orgId": org, "email": "budi@nusantara.example", "previousRole": "member", "role": "dispatcher"}},
-        {"at": "2026-11-24T08:40:00Z", "actor": "user:raisal", "what": "invitation.create", "detail": {"orgId": org, "email": "sari@nusantara.example", "role": "member"}},
+        {"at": "2026-11-24T09:12:00Z", "actor": "user:ratna", "what": "member.role", "detail": {"orgId": org, "email": "budi@nusantara.example", "previousRole": "member", "role": "dispatcher"}},
+        {"at": "2026-11-24T08:40:00Z", "actor": "user:ratna", "what": "invitation.create", "detail": {"orgId": org, "email": "sari@nusantara.example", "role": "member"}},
         {"at": "2026-11-23T16:05:00Z", "actor": "user:devi", "what": "member.add", "detail": {"orgId": org, "userId": "sari", "email": "sari@nusantara.example", "role": "member"}},
-        {"at": "2026-11-22T11:30:00Z", "actor": "raisal@noovoleum.example", "what": "role.create", "detail": {"orgId": org, "role": "dispatcher", "permission": {"nexus:box": ["read"]}}},
-        {"at": "2026-11-21T02:00:00Z", "actor": "user:raisal", "what": "ceiling", "detail": {"orgId": org, "permissions": {"nexus:box": ["read", "command"]}}},
+        {"at": "2026-11-22T11:30:00Z", "actor": "ratna@noovoleum.example", "what": "role.create", "detail": {"orgId": org, "role": "dispatcher", "permission": {"nexus:box": ["read"]}}},
+        {"at": "2026-11-21T02:00:00Z", "actor": "user:ratna", "what": "ceiling", "detail": {"orgId": org, "permissions": {"nexus:box": ["read", "command"]}}},
     ]
 
 
 SYSTEM_AUDIT = audit_rows("nusantara")[:2] + [
     {"at": "2026-11-24T07:00:00Z", "actor": "client:partner-portal", "what": "register", "detail": {"app": "partner-portal", "removed": [], "restored": []}},
-    {"at": "2026-11-20T00:00:00Z", "actor": "user:raisal", "what": "organization.status", "detail": {"orgId": "brantika", "previousStatus": "active", "status": "active"}},
+    {"at": "2026-11-20T00:00:00Z", "actor": "user:ratna", "what": "organization.status", "detail": {"orgId": "brantika", "previousStatus": "active", "status": "active"}},
     {"at": "2026-11-19T00:00:00Z", "actor": "system", "what": "boot", "detail": {"version": "0.2.0"}},
 ]
 
@@ -347,7 +347,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             if not phone:  # a phone's bar has no room for a single step, which the page heading repeats
                 expect(crumbs.locator("[aria-current=page]")).to_have_text("Overview")
             expect_org("Brantika Partners")
-            assert page.evaluate("localStorage.getItem('noov.auth.lastOrg.raisal')") == "brantika"
+            assert page.evaluate("localStorage.getItem('noov.auth.lastOrg.ratna')") == "brantika"
 
             # 3. Last org survives reload and drives My apps' Organization nav.
             page.goto(origin + "/")
@@ -359,7 +359,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             close_sidebar()
             shot("my-apps")
             # A stale or foreign remembered id falls back to the first membership.
-            page.evaluate("localStorage.setItem('noov.auth.lastOrg.raisal', 'not-a-member')")
+            page.evaluate("localStorage.setItem('noov.auth.lastOrg.ratna', 'not-a-member')")
             page.reload()
             expect_org("Nusantara Energi")
 
@@ -405,7 +405,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # 5. Account menu.
             page.get_by_role("button", name="Account menu", exact=True).click()
             menu = page.get_by_role("menu")
-            for text in ("Raisal Wardana", "raisal@noovoleum.example", "Instance owner"):
+            for text in ("Ratna Wibowo", "ratna@noovoleum.example", "Instance owner"):
                 expect(menu.get_by_text(text, exact=True)).to_be_visible()
             expect(menu.get_by_role("menuitem", name="Account settings")).to_be_visible()
             expect(menu.get_by_role("menuitem", name="Sign out")).to_be_visible()
@@ -609,7 +609,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_placeholder("Jump to an organisation or page…").fill("Brantika Partners audit")
             palette.get_by_role("option", name="Audit log", exact=True).click()
             expect(page).to_have_url(origin + "/orgs/bpp-th/audit")
-            assert page.evaluate("localStorage.getItem('noov.auth.lastOrg.raisal')") == "brantika"
+            assert page.evaluate("localStorage.getItem('noov.auth.lastOrg.ratna')") == "brantika"
             page.goto(origin + "/registered-apps")
             expect(page.get_by_role("heading", name="Applications", exact=True)).to_be_visible()
             assert urlsplit(page.url).path == "/applications", page.url

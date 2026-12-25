@@ -131,7 +131,7 @@ export function TextareaPage() {
         <Spec level="atom" title="States">
           <div className="space-y-3">
             <Specimen label="read-only"><Textarea readOnly className="resize-none bg-muted/50 font-mono text-xs md:text-xs" defaultValue={"client_id: tablet_sw-jk-00412\nscope: nexus:box openid"} aria-label="Read-only" /></Specimen>
-            <Specimen label="disabled"><Textarea disabled className="resize-none bg-muted" defaultValue="Locked while Raisal rotates the signing key." aria-label="Disabled" /></Specimen>
+            <Specimen label="disabled"><Textarea disabled className="resize-none bg-muted" defaultValue="Locked while Ratna rotates the signing key." aria-label="Disabled" /></Specimen>
             <Field data-invalid>
               <FieldLabel htmlFor="ta-inv" className="font-mono text-[10px] font-normal text-muted-foreground">aria-invalid + FieldError</FieldLabel>
               <Textarea id="ta-inv" aria-invalid defaultValue="Broken" />
@@ -182,7 +182,7 @@ export function TextareaPage() {
 // ---------- radio group (atom) ----------
 
 const ROTATIONS = [
-  { v: "30", t: "30 days", d: "Strict — Raisal's default for Noovoleum", tag: "recommended" },
+  { v: "30", t: "30 days", d: "Strict — Ratna's default for Noovoleum", tag: "recommended" },
   { v: "90", t: "90 days", d: "Partner orgs (Nusantara, Brantika)" },
   { v: "180", t: "180 days", d: "Legacy tablets only" },
   { v: "never", t: "Never", d: "Blocked by policy", disabled: true },
@@ -834,7 +834,7 @@ function PaletteDialog() {
                 <>
                   <CommandGroup heading="Actions">
                     <CommandItem onSelect={() => push("assign")}><Truck /> Assign station to member…<CommandShortcut>→</CommandShortcut></CommandItem>
-                    <CommandItem onSelect={() => close("Invite drafted", "Raisal → new member · Noovoleum")}><UserPlus /> Invite member<CommandShortcut>⌘I</CommandShortcut></CommandItem>
+                    <CommandItem onSelect={() => close("Invite drafted", "Ratna → new member · Noovoleum")}><UserPlus /> Invite member<CommandShortcut>⌘I</CommandShortcut></CommandItem>
                     <CommandItem onSelect={() => close("Export started", "noovoleum-members-2026-11-17.csv")}><FileSpreadsheet /> Export members<CommandShortcut>⌘E</CommandShortcut></CommandItem>
                   </CommandGroup>
                   <CommandSeparator />
