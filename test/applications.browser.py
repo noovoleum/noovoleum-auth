@@ -36,7 +36,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
     with sync_playwright() as pw, pw.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH")) as browser:
         for width, theme in [(1440, "light"), (1440, "dark"), (390, "light"), (390, "dark")]:
             page = browser.new_page(viewport={"width": width, "height": 900}, color_scheme=theme)
-            page.clock.install()  # time flows; hold() moves it on, so a slow machine can't cut a press short
             page.set_default_timeout(4000)
             page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
             errors = []
@@ -99,11 +98,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.evaluate("navigator.clipboard.writeText('')")
                 assert page.evaluate("value => ![location.href, JSON.stringify(history.state), JSON.stringify(localStorage), JSON.stringify(sessionStorage)].some(s => s?.includes(value))", value)
 
-            def hold(button, ms=1600):
+            def hold(button):
                 # ConfirmButton fires after a 1.2 s press-and-hold; releasing early cancels.
                 button.hover()  # waits until the button stands still
                 page.mouse.down()
-                page.clock.run_for(ms)
+                expect(button.locator("span[aria-hidden].w-full")).to_have_count(0)  # the fill goes when the hold fires, however slow the machine
                 page.mouse.up()
 
             def engine(r):

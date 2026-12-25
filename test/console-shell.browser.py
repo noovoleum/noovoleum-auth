@@ -67,7 +67,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             phone = width < 800
             context = browser.new_context(viewport={"width": width, "height": 900}, color_scheme=theme, has_touch=phone, is_mobile=phone)
             page = context.new_page()
-            page.clock.install()  # time flows; hold() moves it on, so a slow machine can't cut a press short
             page.set_default_timeout(5000)
             page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
             errors = []
@@ -144,11 +143,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             page.route("**/v1/engine/apps**", engine)
 
-            def hold(button, ms=1600):
+            def hold(button, ms=None):
                 # ConfirmButton fires after a 1.2 s press-and-hold; releasing early cancels.
                 button.hover()  # waits until the button stands still
                 page.mouse.down()
-                page.clock.run_for(ms)
+                if ms:
+                    page.wait_for_timeout(ms)
+                else:
+                    expect(button.locator("span[aria-hidden].w-full")).to_have_count(0)  # the fill goes when the hold fires, however slow the machine
                 page.mouse.up()
 
             def shot(name):
