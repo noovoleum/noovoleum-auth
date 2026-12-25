@@ -68,7 +68,7 @@ These roles are shown only in Instance settings, never on an organization's own 
    strict subset of the roles held) is allowed, with step-up and the owner invariant, so a sole owner who
    also holds `platform_security` drops it before adding a second owner.
 4. **Only listed mail domains.** An instance role can be given to, and used by, only an account whose verified address is on a
-   domain in `INSTANCE_ADMIN_DOMAINS`: the part after the last `@`, in lower case, equal to a listed domain.
+   domain in `INSTANCE_ADMIN_DOMAINS`: the part after its only `@`, in lower case, equal to a listed domain.
    - Signing in is the same for everyone. Instance admins use their own account and any sign-in method; the only difference is
      that they see Instance settings.
    - The list is deployment configuration. `cli migrate` stores it, the runtime role can only read it, and the console cannot
@@ -78,8 +78,10 @@ These roles are shown only in Instance settings, never on an organization's own 
      added: `409 instance_admin_domain`. Taking roles away is always possible.
    - An owner who fails it is not a usable owner (§1), so the last one who passes cannot be removed, suspended or moved to
      another address. A new list that leaves no usable owner stops
-     the deploy, and so does any migration that finds owners of whom none passes.
-   - No SSO connection can claim a listed domain.
+     the deploy, and so does any migration that finds owners of whom no active one passes. After a time on an older
+     version, an owner who passes but has no second factor adds a passkey first: that needs a mailed code, and nothing
+     else can be changed before it.
+   - No SSO connection can claim a listed domain, and a list naming a domain that a connection already has stops the deploy.
 5. **No flag in tokens.** Platform powers never appear as a token flag (contract §4.3.4, C03). Every
    `/v1/admin/*` request recomputes the caller's current permissions from the database. A missing
    membership, catalog entry or ceiling, or a lookup error, means deny.

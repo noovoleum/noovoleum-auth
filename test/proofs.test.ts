@@ -9808,7 +9808,28 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
         await state(false, enrolled)
         await expect(migrate(env.INSTANCE_ADMIN_DOMAINS)).rejects.toThrow("No instance owner would keep access")
       }
-    } finally { await state(true, owner_enrolled) }
+      // One owner off the list stops nothing while the other passes, unless that one is suspended (here without an end date).
+      await state(true, true)
+      await qaRepair(`update "user" set email=$2 where id=$1`, [keeperId, `f3b-${hex}-keeper@elsewhere.test`])
+      await migrate(env.INSTANCE_ADMIN_DOMAINS)
+      await qaRepair(`update "user" set banned=true,"banExpires"=null where id=$1`, [operatorId])
+      await expect(migrate(env.INSTANCE_ADMIN_DOMAINS)).rejects.toThrow("No instance owner would keep access")
+      await qaRepair(`update "user" set banned=false where id=$1`, [operatorId])
+      // Without a second factor only a changed list is refused.
+      await qaRepair(`update "user" set "twoFactorEnabled"=false where id=$1`, [operatorId])
+      expect(await q(`select owners,usable from noov_count_platform_owners($1)`, [pin])).toEqual([{ owners: 2, usable: 0 }])
+      await migrate(env.INSTANCE_ADMIN_DOMAINS)
+      await expect(migrate(`${env.INSTANCE_ADMIN_DOMAINS},added.test`)).rejects.toThrow("has a second factor")
+      // A listed domain that a connection already has.
+      await qaRepair(`insert into "ssoProvider" (id,issuer,"providerId",domain) values($1,'https://idp.example',$1,'noovoleum.test')`, [`f3b-${hex}-sso`])
+      await expect(migrate(env.INSTANCE_ADMIN_DOMAINS)).rejects.toThrow(`noovoleum.test (f3b-${hex}-sso)`)
+    } finally {
+      await qaRepair(`delete from "ssoProvider" where id=$1`, [`f3b-${hex}-sso`])
+      await qaRepair(`update "user" set banned=false,"twoFactorEnabled"=true where id=$1`, [operatorId])
+      await qaRepair(`update "user" set email=$2 where id=$1`, [keeperId, keeperEmail])
+      await state(true, owner_enrolled)
+    }
+    expect(await q(`select owners,usable from noov_count_platform_owners($1)`, [pin])).toEqual([{ owners: 2, usable: 2 }])
     await migrate(env.INSTANCE_ADMIN_DOMAINS)
     expect(await list()).toEqual(configured)
     // A server whose own list is not the stored one does not start.

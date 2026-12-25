@@ -52,13 +52,20 @@ export async function migrateInstanceAdminDomains(c: Reader) {
   const added = await c.query(`insert into instance_admin_domain(domain) select unnest($1::text[]) on conflict do nothing`, [domains])
   return !!(gone.rowCount || added.rowCount)
 }
-/** Runs after noov_count_platform_owners exists. Owners of whom none could use the role stop every migration, whatever left them so:
- *  an unverified first owner, a wrong list, a time on an older version. A new list must also leave one who can confirm actions now. */
+/** Runs after noov_count_platform_owners exists, on every migration, whatever led to the state: a new list, an unverified first owner,
+ *  a time on an older version. A new list must also leave an owner who can confirm actions now; under the same list a missing second
+ *  factor stops nothing, because that owner can still sign in and add a passkey. */
 export async function requireListedOwner(c: Reader, listChanged: boolean) {
-  if ((await c.query(`select 1 from member m join noov_platform p on p.org_id=m."organizationId" where 'platform_owner'=any(string_to_array(m.role,','))
-        group by p.org_id having not bool_or(noov_instance_admin(m."userId"))
-      union all select 1 from noov_platform p where $1 and p.owner_enrolled and (select usable from noov_count_platform_owners(p.org_id)) < 1`, [listChanged])).rowCount)
-    throw new Error("No instance owner would keep access: a current owner needs a verified address on a domain in INSTANCE_ADMIN_DOMAINS. If the domain is listed, that owner verifies the address by signing in with an email code on the version that is running now")
+  const claimed = (await c.query<{ id: string; domain: string }>(`select s."providerId" id, d.domain from "ssoProvider" s join instance_admin_domain d on d.domain=lower(s.domain) order by 1`)).rows
+  if (claimed.length)
+    throw new Error(`INSTANCE_ADMIN_DOMAINS lists a domain that an SSO connection uses: ${claimed.map((r) => `${r.domain} (${r.id})`).join(", ")}. Delete the connection or leave the domain off the list`)
+  // "is not true": a suspension without an end date compares to null.
+  if ((await c.query(`select 1 from member m join noov_platform p on p.org_id=m."organizationId" join "user" u on u.id=m."userId"
+      where 'platform_owner'=any(string_to_array(m.role,',')) group by p.org_id
+      having bool_or(noov_instance_admin(u.id) and u.deleted_at is null and (not coalesce(u.banned,false) or u."banExpires"<=clock_timestamp())) is not true`)).rowCount)
+    throw new Error("No instance owner would keep access: an active owner needs a verified address on a domain in INSTANCE_ADMIN_DOMAINS. If the domain is listed, that owner verifies the address by signing in with an email code or staff SSO on the version that is running now")
+  if (listChanged && (await c.query(`select 1 from noov_platform p where p.owner_enrolled and (select usable from noov_count_platform_owners(p.org_id)) < 1`)).rowCount)
+    throw new Error("No instance owner on the new INSTANCE_ADMIN_DOMAINS has a second factor: one of them adds a passkey or an authenticator before the list changes")
 }
 /** Boot: the runtime's own list must be the stored one, so a changed list is never half in force. */
 export async function requireInstanceAdminDomains() {
