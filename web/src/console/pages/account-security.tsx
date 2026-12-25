@@ -2,7 +2,7 @@ import { useState, type FormEvent } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
-import { Building2, Fingerprint, Monitor, Smartphone } from "lucide-react"
+import { Bot, Building2, Fingerprint, Monitor, Smartphone } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Field, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
@@ -12,6 +12,7 @@ import { meAtom, metaAtom } from "../data"
 import { Code, SOCIAL, passkeyCredential, passkeySupported, ssoDomain } from "../sign-in"
 import { ConfirmIdentity, MailedCodePrompt, useMailedCode, type Proof } from "./access"
 import { ApiError, json } from "../directory-data"
+import type { Grant } from "../components/grant-picker"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 
 const call = async <A,>(path: string, body?: unknown): Promise<A> => {
@@ -227,6 +228,36 @@ function Sessions() {
   </section>
 }
 
+/** Agents connected as you (MCP), what each was given, and a way to end it. Not shown while there are none. */
+function ConnectedAgents() {
+  const agents = useQuery({
+    queryKey: ["mcp-connections"], retry: false,
+    // 404: this installation has no MCP endpoint.
+    queryFn: () => json<{ id: string; name: string | null; created_at: string; grants: Grant[] }[]>("/v1/mcp/connections").catch((e) => { if (e instanceof ApiError && e.status === 404) return []; throw e }),
+  })
+  const { busy, done, error, run } = useAction()
+  if (agents.isPending || (agents.isSuccess && !agents.data.length && !done)) return null
+  return <section className="max-w-xl space-y-3 rounded-lg border bg-card p-4">
+    <SectionHeader title="Connected agents" description="They act as you, with only the access you gave them. To change it, connect the agent again." />
+    {agents.isError ? <p role="alert" className="text-sm text-destructive">Could not load your connected agents.</p> : !!agents.data.length && <ul className="divide-y rounded-md border">
+      {agents.data.map((a) => <li key={a.id} className="flex flex-wrap items-start gap-3 p-3 text-sm">
+        <Bot aria-hidden className="mt-0.5 size-4" />
+        <div className="min-w-0 flex-1">{a.name || "Agent"}
+          <span className="block text-xs text-muted-foreground">Connected {when(a.created_at)}</span>
+          {a.grants.map((g) => <dl key={g.app} className="mt-2 grid gap-1 text-xs">
+            <dt className="font-medium">{g.name}</dt>
+            {g.resources.map((r) => <dd key={r.name} className="text-muted-foreground">{r.name}: {r.actions.map((x) => x.label.toLowerCase()).join(", ")}</dd>)}
+          </dl>)}
+        </div>
+        <ConfirmButton size="sm" variant="outline" mode="double" label="Disconnect" aria-label={`Disconnect ${a.name || "agent"}`} disabled={busy}
+          description="It stops at once and has to ask you again."
+          onConfirm={() => run(async () => { await json(`/v1/mcp/connections/${a.id}`, { method: "DELETE" }); await agents.refetch(); return `${a.name || "Agent"} disconnected.` })} />
+      </li>)}
+    </ul>}
+    <Notes done={done} error={error} />
+  </section>
+}
+
 export function AccountSecurity() {
   const me = useMe()
   const meta = useAtomValue(metaAtom)
@@ -336,6 +367,7 @@ export function AccountSecurity() {
     <Profile />
     <SignInMethods email={me.user.email} />
     <Sessions />
+    <ConnectedAgents />
     <section className="max-w-xl space-y-3 rounded-lg border bg-card p-4">
     <SectionHeader title="Authenticator app" description="Critical actions ask for a code from this app instead of your password." />
     {confirmed ? <>

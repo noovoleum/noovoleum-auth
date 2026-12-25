@@ -11,6 +11,7 @@ import { approvalOwnedWrite, platformOrgGrantable, TEMPLATE_MAX } from "../share
 import { cleanRedirect, hashSecret, hasPassword, mailedCode, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { changelog } from "./changelog.ts"
 import { issuer, listKeys, origin, signNotification } from "./keys.ts"
+import { isMcpAudience, MCP_RESOURCE, MCP_SCOPES } from "./mcp-resource.ts"
 import { insertKeyRotationRequest, listKeyRotationRequests } from "./key-rotation-requests.ts"
 import type { ElevationRequestRow } from "./elevation-requests.ts"
 import { registryDiff, registryTarget, stageRegistry } from "./registry.ts"
@@ -34,7 +35,7 @@ const validInstantUs = (value: string) => {
     && t.getUTCHours() === hour && t.getUTCMinutes() === minute && t.getUTCSeconds() === second
 }
 const APP = /^[a-z][a-z0-9_-]{1,31}$/
-const PERM = /^[a-z][a-z0-9_-]{1,31}:[a-z][a-z0-9_-]{0,31}(\.[a-z][a-z0-9_-]{0,31})*:[a-z][a-z0-9_-]{0,31}$/
+export const PERM = /^[a-z][a-z0-9_-]{1,31}:[a-z][a-z0-9_-]{0,31}(\.[a-z][a-z0-9_-]{0,31})*:[a-z][a-z0-9_-]{0,31}$/
 const err = (s: number, code: string): never => { throw new ManifestError(s, code) }
 const reply = (body: unknown, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } })
 // §3 row 2 / §5: the signed-in link's own callback (a browser GET from the IdP) and where its outcome lands — the
@@ -43,7 +44,7 @@ const reply = (body: unknown, status = 200) => Response.json(body, { status, hea
 // main.ts routes to Better Auth, not here.
 const LINK_CALLBACK = `${origin}/v1/engine/sso/link/callback`
 const appRevision = async (c: Reader, app: string) => String((await c.query(`select coalesce(max(revision),0)::text r from acl_change where app=$1`, [app])).rows[0].r)
-const boundedBody = async (r: Request) => {
+export const boundedBody = async (r: Request, max = 256 * 1024) => {
   const reader = r.body?.getReader()
   const chunks: Uint8Array[] = []
   let size = 0
@@ -52,7 +53,7 @@ const boundedBody = async (r: Request) => {
       const { done, value } = await reader.read()
       if (done) break
       size += value.byteLength
-      if (size > 256 * 1024) { await reader.cancel(); return err(400, "body_limit") }
+      if (size > max) { await reader.cancel(); return err(400, "body_limit") }
       chunks.push(value)
     }
   } finally { reader.releaseLock() }
@@ -98,7 +99,7 @@ const withRegistryDiff = async (c: Reader, row: Record<string, any>) => {
   const { registry_candidate: staged, ...out } = row
   return { ...out, registry_diff: staged ? await registryDiff(c, row.app) : null }
 }
-const transaction = async <T>(f: (c: Reader) => Promise<T>) => {
+export const transaction = async <T>(f: (c: Reader) => Promise<T>) => {
   const c = await pool.connect()
   try { await c.query("begin"); await c.query(`select revision from acl_revision where one for update`); const r = await f(c); await c.query("commit"); return r }
   catch (e) { await c.query("rollback"); throw e } finally { c.release() }
@@ -573,6 +574,8 @@ const launchUrl = (v: unknown) => {
   if (typeof v !== "string" || !/^https:\/\/[^/?#]/i.test(v) || /[\\\s]/.test(v)) return err(400, "invalid_url")
   return safeURL(v)
 }
+/** Audiences no app may take: our own origin, and anything on the MCP host. */
+const reservedAudience = (aud: string) => new URL(aud).origin === new URL(issuer).origin || isMcpAudience(aud)
 const redirects = (v: unknown) => {
   if (!Array.isArray(v) || v.length > 32) return err(400, "invalid_redirects")
   return [...new Set(v.map(safeURL))]
@@ -604,25 +607,37 @@ const agentClients = async (c: Reader, app: string) => (await c.query(
   `select ${agentFields} from "oauthClient" c where c.metadata->>'noovAgentClient'=$1 order by c."createdAt",c."clientId"`, [app])).rows
 const agentRow = async (c: Reader, app: string, clientId: string) => (await c.query(
   `select ${agentFields} from "oauthClient" c where c.metadata->>'noovAgentClient'=$1 and c."clientId"=$2 for update`, [app, clientId])).rows[0]
+const insertPublicClient = async (c: Reader, user: string | null, name: string, rs: string[], audience: string, scopes: string[], skipConsent: boolean, metadata: Record<string, unknown>) => {
+  const id = randomUUID()
+  await c.query(`insert into "oauthClient"(id,"clientId","clientSecret","userId",name,"redirectUris","postLogoutRedirectUris",scopes,"clientCredentialsScopes","grantTypes","responseTypes","tokenEndpointAuthMethod","requirePKCE","skipConsent","enableEndSession",disabled,"applicationType","dpopBoundAccessTokens",metadata,"createdAt","updatedAt")
+    values($1,$1,null,$2,$3,$4,'[]',$5,'[]',$6,'["code"]','none',true,$8,true,false,'native',false,$7,now(),now())`,
+    [id,user,name,JSON.stringify(rs),JSON.stringify(scopes),JSON.stringify(["authorization_code","refresh_token"]),JSON.stringify(metadata),skipConsent])
+  await c.query(`insert into "oauthClientResource"(id,"clientId","resourceId","createdAt") values($1,$2,$3,now())`, [randomUUID(), id, audience])
+  return { client_id: id, name, redirects: rs }
+}
+/** The CLI's `mcp-client create` (contract/designs/auth-mcp.md rule 4): linked to the MCP resource alone, always asks for approval. */
+export const provisionMcpClientFromCLI = (name: unknown, uris: unknown) => transaction(async (c) => {
+  if (!MCP_RESOURCE) return err(400, "mcp_off")
+  const n = agentName(name), rs = agentRedirects(uris)
+  if (!(await c.query(`select 1 from "oauthResource" where identifier=$1 and not coalesce(disabled,false)`, [MCP_RESOURCE])).rowCount) return err(409, "resource_disabled")
+  return insertPublicClient(c, null, n, rs, MCP_RESOURCE, MCP_SCOPES, false, { noovMcpClient: "admin" })
+})
+export const disableMcpClientFromCLI = (id: unknown) => transaction(async (c) =>
+  (await c.query(`update "oauthClient" set disabled=true,"updatedAt"=now() where "clientId"=$1 and metadata->>'noovMcpClient' is not null`, [id])).rowCount ? { ok: true } : err(404, "not_found"))
 /** Pre-approved public native client for a person-operated agent. Exactly one application resource; never a secret. */
 async function provisionAgentClient(c: Reader, user: string, app: string, audience: string, b: Record<string, any>) {
   if (Object.keys(b).some((k) => !["name", "redirects"].includes(k))) return err(400, "invalid_request")
   const name = agentName(b.name), rs = agentRedirects(b.redirects)
   if (!(await c.query(`select 1 from "oauthResource" where identifier=$1 and not coalesce(disabled,false)`, [audience])).rowCount) return err(409, "resource_disabled")
-  const id = randomUUID()
-  await c.query(`insert into "oauthClient"(id,"clientId","clientSecret","userId",name,"redirectUris","postLogoutRedirectUris",scopes,"clientCredentialsScopes","grantTypes","responseTypes","tokenEndpointAuthMethod","requirePKCE","skipConsent","enableEndSession",disabled,"applicationType","dpopBoundAccessTokens",metadata,"createdAt","updatedAt")
-    values($1,$1,null,$2,$3,$4,'[]',$5,'[]',$6,'["code"]','none',true,true,true,false,'native',false,$7,now(),now())`,
-    [id,user,name,JSON.stringify(rs),JSON.stringify(AGENT_SCOPES),JSON.stringify(["authorization_code","refresh_token"]),JSON.stringify({noovAgentClient:app})])
-  await c.query(`insert into "oauthClientResource"(id,"clientId","resourceId","createdAt") values($1,$2,$3,now())`, [randomUUID(), id, audience])
-  return { client_id: id, name, redirects: rs }
+  return insertPublicClient(c, user, name, rs, audience, AGENT_SCOPES, true, { noovAgentClient: app })
 }
 
 /** A create's body shape and current state, decided before step-up so a malformed or conflicting create spends no
  *  code or attempt, and again under the write lock before any row is written (CONTRACT §8.1.2's rule for app writes). */
-async function provisionCheck(c: Reader, app: string, b: Record<string,any>) {
+export async function provisionCheck(c: Reader, app: string, b: Record<string,any>) {
   if (!APP.test(app) || ["auth","system","platform"].includes(app)) return err(400,"invalid_app")
   const aud = safeURL(b.audience), rs = redirects(b.redirects ?? [])
-  if (new URL(aud).origin === new URL(issuer).origin) return err(400,"invalid_audience")
+  if (reservedAudience(aud)) return err(400,"invalid_audience")
   if ((await c.query(`select 1 from acl_app where app=$1 or audience=$2`,[app,aud])).rowCount) return err(409,"conflict")
   const resource=(await c.query(`select disabled from "oauthResource" where identifier=$1`,[aud])).rows[0]
   // Reuse explicitly configured application resources, never silently adopt a disabled resource.
@@ -643,6 +658,7 @@ export async function provisionApp(c: Reader,user: string,app: string,b: Record<
   for (const resource of [aud,`${origin}/v1/apps`,`${origin}/v1/decisions`]) await c.query(`insert into "oauthClientResource"(id,"clientId","resourceId","createdAt") values($1,$2,$3,now())`,[randomUUID(),id,resource])
   await c.query(`insert into acl_app(app,audience,client_id,registry_url) values($1,$2,$3,$4)`,[app,aud,id,source])
   if (source) await c.query(`insert into acl_registry(app) values($1) on conflict do nothing`,[app])
+  await writeAudit(c,`user:${user}`,"app.created",{ app })
   return { app, audience:aud, client_id:id, client_secret:secret }
 }
 export const provisionAppFromCLI = (user: string,app: string,b: Record<string,any>) => transaction((c)=>provisionApp(c,user,app,b))
@@ -650,16 +666,16 @@ export const provisionAppFromCLI = (user: string,app: string,b: Record<string,an
 // Console actions that more than one caller runs. Each takes the caller's open transaction or snapshot and returns the
 // body, not a Response. The caller checks the shape of any ID it passes, and for listApps, readApp and readOrg also the
 // permission.
-const listApps = async (c: Reader) => {
+export const listApps = async (c: Reader) => {
   const rows = (await c.query(`select ${appFields} from ${appJoin} order by a.app`)).rows
   const items = []
   for (const row of rows) items.push(await withRegistryDiff(c, row))
   return { items }
 }
-const readApp = async (c: Reader, app: string) =>
+export const readApp = async (c: Reader, app: string) =>
   ({ ...(await withRegistryDiff(c,(await c.query(`select ${appFields} from ${appJoin} where a.app=$1`,[app])).rows[0])), agent_clients: await agentClients(c,app) })
 const ORG_FIELDS = `id,name,slug,kind,status,deleted_at,"parentId" parent_id`
-const readOrg = async (c: Reader, id: string) => {
+export const readOrg = async (c: Reader, id: string) => {
   const item = (await c.query(`select ${ORG_FIELDS} from organization where id=$1`,[id])).rows[0]
   if (!item) return err(404,"not_found")
   const members = (await c.query(`select u.id,u.name,u.email,m.id member_id,m.role from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 order by u.name,u.id limit 101`,[id])).rows
@@ -667,7 +683,7 @@ const readOrg = async (c: Reader, id: string) => {
   return { ...item, pinned: id===await platformOrgId(c), eligible: (await chains([id],c)).get(id)?.eligible ?? false,
     members: members.slice(0,100), more_members: members.length>100, roles: roles.slice(0,100).map((r) => r.role) }
 }
-const addMember = async (c: Reader, actor: string, org: string, b: Record<string,any>) => {
+export const addMember = async (c: Reader, actor: string, org: string, b: Record<string,any>) => {
   if (Object.keys(b).some((k) => !["email","role"].includes(k)) || typeof b.email !== "string" || b.email.length > 254 || /[\u0000-\u001f\u007f]/.test(b.email)) return err(400,"invalid_request")
   const email = b.email.trim().toLowerCase()
   if (!MEMBER_EMAIL.test(email)) return err(400,"invalid_request")
@@ -687,7 +703,7 @@ const addMember = async (c: Reader, actor: string, org: string, b: Record<string
   await auditMember(c,actor,"member.add",{ orgId:org, userId:target.id, role })
   return { id: member }
 }
-const changeMemberRoles = async (c: Reader, actor: string, org: string, member: string, b: Record<string,any>) => {
+export const changeMemberRoles = async (c: Reader, actor: string, org: string, member: string, b: Record<string,any>) => {
   const names = (v: unknown): string[] => v === undefined ? [] : Array.isArray(v) && v.length <= 64 && v.every((x) => typeof x === "string" && MEMBER_ROLE.test(x)) ? [...new Set(v as string[])] : err(400,"invalid_role")
   const add = names(b.add), remove = names(b.remove)
   if (Object.keys(b).some((k) => !["add","remove"].includes(k)) || !(add.length + remove.length) || add.some((x) => remove.includes(x))) return err(400,"invalid_request")
@@ -723,11 +739,11 @@ const changeMemberRoles = async (c: Reader, actor: string, org: string, member: 
   return { ok:true }
 }
 const APP_ROLE_ID = /^[a-z][a-z0-9_-]{0,47}$/
-const listAppRoles = async (c: Reader, actor: string, org: string) => {
+export const listAppRoles = async (c: Reader, actor: string, org: string) => {
   await policyAdmin(actor,org,c)
   return {items:(await c.query(`select id,name,permissions,version,array(select member_id from acl_attachment a where a.org_id=t.org_id and a.template_id=t.id order by member_id) members from acl_template t where org_id=$1 order by id`,[org])).rows}
 }
-const saveAppRole = async (c: Reader, actor: string, org: string, id: string, b: Record<string,any>) => {
+export const saveAppRole = async (c: Reader, actor: string, org: string, id: string, b: Record<string,any>) => {
   await policyAdmin(actor,org,c)
   if (!APP_ROLE_ID.test(id)) return err(400,"invalid_template")
   if (!Array.isArray(b.permissions) || b.permissions.length>TEMPLATE_MAX || !b.permissions.every((p: unknown) => typeof p === "string" && p.length<=128 && PERM.test(p) && !/^(auth|platform|system):/.test(p) && !approvalOwnedWrite(p))
@@ -1428,7 +1444,7 @@ export async function engine(r: Request) {
           // inputs never debit the shared 5-per-5-minute attempt counter (matching users/settings/staff step-up routes).
           if (Object.keys(b).some((k) => !["disabled","redirects","registry_url","launch_url","display_name","scopes","audience","method","code"].includes(k))) return err(400,"invalid_request")
           const nextAud = "audience" in b ? safeURL(b.audience) : undefined
-          if (nextAud !== undefined && new URL(nextAud).origin === new URL(issuer).origin) return err(400,"invalid_audience")
+          if (nextAud !== undefined && reservedAudience(nextAud)) return err(400,"invalid_audience")
           let nextDisplayName: string | null | undefined
           if ("display_name" in b) {
             const name: unknown = b.display_name

@@ -1,6 +1,6 @@
 import { isIP } from "node:net"
 import { isAuditIdentifier } from "./audit-log.ts"
-import type { Reader } from "./db.ts"
+import { actorCtx, type Reader } from "./db.ts"
 import { semanticAuditEvent, validateOutboxEvent } from "./outbox.ts"
 
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v)
@@ -82,7 +82,11 @@ const fields = {
   "session.end_failed": session,
   "settings.updated": { key: (v: unknown) => v === "signin.sso_email_domains" ? v : undefined, before: list, after: list },
   register: catalog,
+  "app.created": { app: id },
   "app.audience": { app: id, before: url, after: url },
+  "mcp.connected": { userId: id, permissions },
+  "mcp.disconnected": { userId: id },
+  "mcp.refused": { userId: id, error: identifier },
   "app.custom_permissions": { ...catalog, custom_permissions: custom },
   "registry.pull": registry,
   "registry.pull_error": { app: id, error: identifier },
@@ -187,6 +191,9 @@ end $flush$;`
  *  row, typed from the row change, so this writes the evidence only and the write is never counted twice. */
 export async function writeAudit(c: Reader, actor: string, what: AuditEvent, input: Record<string, unknown>, attribution?: { userId: string; email: string }, outbox = true) {
   const event = prepareAudit(what, input)
+  const mcp = actorCtx.getStore()?.mcp
+  if (mcp) for (const [key, value] of Object.entries({ mcpClient: id(mcp.client), mcpClientName: verbatim(mcp.name), mcpTool: identifier(mcp.tool) }))
+    if (value !== undefined) event.detail[key] = value
   const author = attribution && event.what === what ? subject(directPii({ email: attribution.email }), id(attribution.userId)) : null
   const orgPath = await storedOrgPath(c, event.detail.orgId)
   const row = semanticAuditEvent(event.what, event.detail)

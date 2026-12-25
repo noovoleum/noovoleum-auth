@@ -20,6 +20,7 @@ interface Unit {
 // proof asks for predicts. Anything not listed is weighed by its length. When one worker outlasts the others, update
 // this from the per-target seconds printed at the end of the run. Measured on 2026-12-21.
 const SLOW_SECONDS: Record<string, number> = {
+  "MCP admin tools act as the person": 240,
   "f6 soft delete and re-parent": 179,
   "separation_of_duties and an inactive subject are refused": 120,
   "deny and cancel each write one audit row": 90,
