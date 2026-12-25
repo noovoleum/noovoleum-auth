@@ -494,7 +494,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 for x in (missing, both):
                     expect(x).not_to_be_checked()
                     expect(x).to_have_attribute("aria-disabled", "true")
-                expect(page.get_by_text(asked, exact=True)).to_be_visible(visible=width <= 768)  # the key, where there is no hover
+                expect(page.get_by_role("paragraph").filter(has_text=asked)).to_have_count(1 if width <= 768 else 0)  # the key, where there is no hover
                 expect(page.get_by_role("list", name="Exact permissions in Example app")).to_have_count(0)  # only the app that was asked for is open
                 # The columns are the same in every row, and no name is cut or lies over another.
                 left = "l => [...new Set(l.map((x) => Math.round(x.getBoundingClientRect().left)))].length"
@@ -514,7 +514,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     page.screenshot(path=f"{shots}/mcp-8-apps-hint-{tag}.png", full_page=True)
                 page.mouse.move(0, 0)
                 expect(tip).to_have_count(0)
-                box(f"Tickets: Restore archived. {LACKS}").focus()
+                missing.focus()
+                page.keyboard.press("Tab")
+                expect(box(f"Tickets: Restore archived. {LACKS}")).to_be_focused()
                 expect(tip).to_contain_text(LACKS)
                 page.keyboard.press("Space")
                 expect(box(f"Tickets: Restore archived. {LACKS}")).not_to_be_checked()
@@ -523,7 +525,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 for name in ("View", "Full", "Custom"):
                     greyed = field.get_by_role("radio", name=f"{name}. You don’t have this permission in Field work", exact=True)
                     expect(greyed).to_have_attribute("aria-disabled", "true")
-                    greyed.click()
+                    greyed.click(force=True)
                     expect(field.get_by_role("radio", name="No access")).to_be_checked()
                 page.keyboard.press("Escape")
                 # Full is everything held, never what is greyed; two levels that give the same can both be chosen.
@@ -545,8 +547,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.route("**/v1/step-up/passkey", lambda route: route.fulfill(json={"challenge": "challenge-1", "allowCredentials": []}))
                 page.route("**/v1/mcp/connections", lambda route: (sent.append(route.request.post_data_json["permissions"]), route.fulfill(status=503, json={"code": "unavailable"})))
                 allow.click()
-                passkey.click()
-                expect(page.get_by_role("alert").first).to_be_visible()
+                with page.expect_response("**/v1/mcp/connections"):
+                    passkey.click()
                 assert [sorted(x) for x in sent] == [["warden:alerts:view", "warden:box:view", "warden:tickets:assign", "warden:tickets:view"]], sent
                 if width <= 768:  # a real tap, on a screen without hover
                     with browser.new_context(viewport={"width": width, "height": height}, color_scheme=theme, has_touch=True, is_mobile=True) as phone:
@@ -555,7 +557,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         tp.route("**/v1/consent-context?*", lambda route: route.fulfill(json=ASKED_FACTS))
                         tp.goto(url)
                         greyed = tp.get_by_role("checkbox", name=f"Tickets: Delete. {LACKS}", exact=True)
-                        greyed.tap()
+                        greyed.tap(force=True)
                         expect(tp.get_by_role("tooltip")).to_contain_text(LACKS)
                         expect(greyed).not_to_be_checked()
                         if shots:

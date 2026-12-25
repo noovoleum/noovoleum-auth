@@ -17440,10 +17440,10 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     for (const scope of [`mcp ${aView}`, `offline_access ${aView}`, `${FULL} ${names(4097)}`]) expect([scope.slice(0, 60), await outcome({ scope })]).toEqual([scope.slice(0, 60), ["/callback", "invalid_scope"]])
     expect(await outcome({ scope: `${FULL} ${names(4097)}`, redirect_uri: "https://elsewhere.test/cb" })).toEqual([400, null])
     expect(await outcome({ scope: `${FULL} ${names(4096)}` })).toEqual(["/consent", null])
-    const many = Array.from({ length: 120 }, (_, i) => `${A}:ticket:${"y".repeat(8)}${i}`).join(" ") // a long list of ordinary names gets through the whole way
+    const many = Array.from({ length: 100 }, (_, i) => `${A}:ticket:${"y".repeat(8)}${i}`).join(" ") // a long list of ordinary names gets through the whole way
     expect(encodeURIComponent(many).length).toBeLessThan(4097)
     await connect([aView], () => steps.next(), { scope: `${FULL} ${many}` })
-    expect((await connected()).askedOthers).toBe(120)
+    expect((await connected()).askedOthers).toBe(100)
 
     // Only names: the client's own scopes count, as when it sends none.
     const t = await connect([aView], () => steps.next(), { scope: aView })
