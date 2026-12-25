@@ -192,7 +192,7 @@ export function AccessRequests({ children }: { children: ReactNode }) {
     {notice && <p role="alert" className="text-sm text-destructive">{notice}</p>}
     {pending.length > 0 && <section aria-label="Pending access requests" className="space-y-3">
       <SectionHeader title="Waiting for a decision" description={me.elevationDecide === true
-        ? "Adding an instance owner needs a second owner’s approval. A request nobody decides closes at its deadline."
+        ? "Approving gives the person the roles asked for. A request nobody decides closes at its deadline."
         : "You can view requests. Approving or denying them needs the permission to decide."} />
       <DataTable table={pendingTable} columnCount={pendingColumns.length} tableClassName="w-full"
         rowAttrs={(row) => ({ "data-elevation-id": row.id, "data-elevation-status": row.status })} />

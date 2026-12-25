@@ -1,7 +1,7 @@
 // CONSOLE §2 page 6: instance admins and their roles (CONSOLE §0.3, §1). Role changes take a step-up code
 // (§3) and are checked against separation of duties and the owner invariant by the server; this page only explains
-// them. Any user can be given a role directly. Only adding an owner while two exist becomes an elevation request
-// (AUTH-47), decided by another owner on this same page.
+// them. Any user can be given any role directly, owner included. Elevation requests (AUTH-47) made through the API are
+// decided on this same page.
 import { useId, useState, type FormEvent } from "react"
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useAtomRefresh } from "@effect/atom-react"
@@ -12,7 +12,6 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
-import { toast } from "@/components/ui/toast"
 import { QueryState } from "../components/query-state"
 import { PageHeader, useMe } from "../shell"
 import { meAtom } from "../data"
@@ -35,23 +34,13 @@ const DESCRIPTION: Record<(typeof ROLES)[number], string> = {
 const REFUSED: Record<string, string> = {
   self_grant: "You can remove your own roles, not add one. Ask another instance owner.",
   separation_of_duties: "Not saved: choose Instance owner or Security manager for this person, not both.",
-  owner_approval_required: "A third owner needs another owner’s approval.",
   owner_invariant: "Keep at least one active owner with two-step verification and no more than three owners in total.",
   inactive_user: "This user is suspended. Reactivate them before granting a role.",
   invalid_roles: "Choose only the roles listed here.",
   forbidden: "You don’t have access to this action.",
-  request_pending: "This person already has a pending request.",
-  no_change: "This person already holds the requested roles.",
-  no_approval_needed: "With only one owner, the owner can add another directly.",
-  request_closed: "This request is already closed.",
-  request_expired: "This request has expired. Ask again for a new one.",
-  second_owner_required: "Another active owner with two-step verification must approve this owner addition.",
-  requester_ineligible: "The requester no longer holds the permission or owner status this request needs.",
 }
 /** Refusals about the chosen roles, which the server can also find only in the write transaction: they go back to the form. */
-const DRAFT_REFUSALS = ["self_grant", "separation_of_duties", "owner_approval_required", "owner_invariant", "inactive_user"]
-const REQUEST_REFUSALS = ["invalid_request", "invalid_roles", "request_pending", "no_change", "inactive_user", "no_approval_needed",
-  "requester_ineligible", "separation_of_duties", "forbidden", "request_closed", "request_expired", "second_owner_required", "owner_invariant"]
+const DRAFT_REFUSALS = ["self_grant", "separation_of_duties", "owner_invariant", "inactive_user"]
 
 export function PlatformStaff() {
   const me = useMe()
@@ -118,10 +107,8 @@ function StaffRow({ member, owners, canWrite, self }: { member: Member; owners: 
 /** Pick the roles, ask the server whether the change is allowed (no code spent), then confirm with a step-up code.
  *  A refusal about the change itself keeps the form and the draft, even one found only after the code; step-up,
  *  authority and throttle refusals stay in the confirm dialog. While the staff list refreshes (`canWrite` false) the
- *  draft stays but neither Save nor the confirm dialog can submit. Adding an owner
- *  while two exist becomes an elevation request (AUTH-47) instead: the same form. */
+ *  draft stays but neither Save nor the confirm dialog can submit. */
 function RoleForm({ member, owners, canWrite, self = false, onDone }: { member: Member; owners: number; canWrite: boolean; self?: boolean; onDone: () => void }) {
-  const me = useMe()
   const cache = useQueryClient()
   const refreshMe = useAtomRefresh(meAtom)
   // A self-removal can drop staff management; refresh Me too so the controls match the server.
@@ -131,31 +118,10 @@ function RoleForm({ member, owners, canWrite, self = false, onDone }: { member: 
   const hint = useId()
   const url = `/v1/engine/staff/${encodeURIComponent(member.id)}`
   const ordered = ROLES.filter((r) => roles.includes(r))
-  const added = ordered.filter((r) => !member.roles.includes(r))
-  const removed = member.roles.filter((r) => r in INSTANCE_ROLE && r !== "platform_developer" && !roles.includes(r))
-  const requestMode = owners >= 2 && added.includes("platform_owner") && me.elevationRequest === true
-  const requestApproval = () => {
-    if (added.length > 1) { setError("Request an owner addition on its own; other roles need their own change."); return }
-    // A request only grants roles; a removal is its own direct change. Refuse a draft that means both.
-    if (removed.length) { setError("Requesting approval only adds roles. To remove a role too, save the removal on its own first."); return }
-    setError("")
-    setAction({
-      title: `Request access for ${member.name}`,
-      description: `Asks for ${INSTANCE_ROLE.platform_owner}. Another active owner must approve it.`,
-      url: "/v1/engine/elevation-requests", method: "POST", fields: { user_id: member.id, roles: added },
-      back: (e) => {
-        const code = e.code ?? ""
-        if (code === "step_up_required") return false
-        if (REQUEST_REFUSALS.includes(code)) { setError(e.message); void cache.invalidateQueries({ queryKey: ["staff"] }); return true }
-        return false
-      },
-      onSuccess: () => { toast.success("Request sent for approval"); void cache.invalidateQueries({ queryKey: ["elevation-requests"] }); void settled() },
-    })
-  }
+  const addsOwner = ordered.includes("platform_owner") && !member.roles.includes("platform_owner")
   async function submit(event: FormEvent) {
     event.preventDefault()
     if (busy || !canWrite) return
-    if (requestMode) { requestApproval(); return }
     setBusy(true); setError("")
     try {
       const res = await fetch(url, { method: "PATCH", cache: "no-store", redirect: "error", headers: { accept: "application/json", "content-type": "application/json" }, body: JSON.stringify({ roles: ordered }) })
@@ -163,7 +129,7 @@ function RoleForm({ member, owners, canWrite, self = false, onDone }: { member: 
       if (res.ok) { await settled(); return }
       if (code === "step_up_required") {
         setAction({ title: `Change instance roles for ${member.name}`, url, method: "PATCH", fields: { roles: ordered },
-          description: ordered.length ? `New roles: ${ordered.map((r) => INSTANCE_ROLE[r]).join(", ")}.` : "Removes every role this page manages.",
+          description: ordered.length ? `New roles: ${ordered.map((r) => INSTANCE_ROLE[r]).join(", ")}.${addsOwner ? " Every owner is told by email." : ""}` : "Removes every role this page manages.",
           back: (e) => {
             if (!DRAFT_REFUSALS.includes(e.code ?? "")) return false
             setError(REFUSED[e.code!]!)
@@ -194,15 +160,13 @@ function RoleForm({ member, owners, canWrite, self = false, onDone }: { member: 
         })}
       </div>
       <p id={hint} className="text-xs text-muted-foreground">
-        {owners >= 2 ? "Instance owner and Security manager can’t be held together while there are two or more owners. " : ""}{requestMode
-          ? "Adding an instance owner needs another owner’s approval, so this sends a request."
-          : "Changes ask for a code from your authenticator app or email."}
+        {owners >= 2 ? "Instance owner and Security manager can’t be held together while there are two or more owners. " : ""}{addsOwner ? "Every owner is told by email when an owner is added. " : ""}Changes ask you to confirm it’s you.
       </p>
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       {!canWrite && <p id={`${hint}-wait`} role="status" className="text-sm text-muted-foreground">Checking the current list before you can save…</p>}
       <div className="flex flex-wrap gap-2">
         <Button type="button" variant="outline" onClick={onDone}>Cancel</Button>
-        <Button disabled={!canWrite} aria-describedby={canWrite ? undefined : `${hint}-wait`}>{busy ? "Checking…" : requestMode ? "Request approval" : "Save roles"}</Button>
+        <Button disabled={!canWrite} aria-describedby={canWrite ? undefined : `${hint}-wait`}>{busy ? "Checking…" : "Save roles"}</Button>
       </div>
     </fieldset>
   </form></>

@@ -39,10 +39,10 @@ export function codeEmail(otp: string, kind: CodeEmailKind) {
     expiry, "Do not share this code.", unexpected, text)
 }
 
-/** CONSOLE §1 alert: a sole platform owner added a second owner alone. Sent to every owner, including the new one. */
+/** CONSOLE §1 alert: an owner added another owner. Sent to every owner, including the new one. */
 export function ownerAddedEmail(name: string, email: string, by: string) {
   const html = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")
-  const subject = "A second Noovoleum instance owner was added"
+  const subject = "A Noovoleum instance owner was added"
   const instruction = `${by} added ${name} (${email}) as an instance owner.`
   const expiry = "Owners have full control of Noovoleum Auth."
   const unexpected = "If you didn't expect this change, check Instance admins and the audit log now."

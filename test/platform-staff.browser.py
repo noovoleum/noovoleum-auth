@@ -184,7 +184,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 shot("staff-roles")
                 expect(form.get_by_text("Instance owner and Security manager can’t be held together while there are two or more owners.", exact=False)).to_be_visible()
                 form.get_by_role("checkbox", name="Security manager").click()
-                # Only another owner needs approval: any other role is given directly.
+                # Every role is given directly.
                 expect(form.get_by_role("button", name="Request approval", exact=True)).to_have_count(0)
                 state["refuse"] = problem("separation_of_duties", 409)
                 form.get_by_role("button", name="Save roles").click()
@@ -242,6 +242,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 context.set_offline(True)
                 context.set_offline(False)
                 expect(confirm.get_by_text("Checking the current state before you can confirm…")).to_be_visible()
+                for _ in range(500):  # the page says so as the read starts, a moment before the request reaches this fixture
+                    if held:
+                        break
+                    page.wait_for_timeout(10)
                 assert len(held) == 1, held
                 count = len(patches)
                 expect(confirm.get_by_role("button", name="Verify and confirm")).to_be_disabled()
@@ -354,40 +358,28 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert len(patches) == count
                 shot("staff-reader")
 
-                # 6. Request mode (desktop only): another owner, while two exist, is asked for instead of saved; a draft
-                # mixing additions and removals is refused in plain words.
+                # 6. With two owners, a third is added directly: Save asks for a confirmation, never for an approval.
                 if not phone:
-                    # Sari holds Security. Budi becoming an owner needs the other owner; there is no direct save for it.
                     state["staff"] = [{"id": "raisal", "name": "Raisal Wardana", "email": EMAIL, "roles": ["platform_owner"], "suspended": False},
                                       {"id": "devi", "name": "Devi Lestari", "email": "devi@noovoleum.example", "roles": ["platform_owner"], "suspended": False},
-                                      {"id": "budi", "name": "Budi Santoso", "email": "budi@noovoleum.example", "roles": ["platform_admin"], "suspended": False},
-                                      {"id": "sari", "name": "Sari Wulandari", "email": "sari@nusantara.example", "roles": ["platform_security"], "suspended": False}]
+                                      {"id": "budi", "name": "Budi Santoso", "email": "budi@noovoleum.example", "roles": ["platform_admin"], "suspended": False}]
                     state["manage"] = True
                     page.goto(origin + "/system/staff")
                     row("Budi Santoso").get_by_role("button", name="Change roles").click()
-                    budi_form = row("Budi Santoso")
-                    budi_form.get_by_role("checkbox", name="Instance owner").click()
-                    expect(budi_form.get_by_text("Adding an instance owner needs another owner’s approval, so this sends a request.", exact=False)).to_be_visible()
-                    expect(budi_form.get_by_role("button", name="Save roles")).to_have_count(0)
-                    budi_form.get_by_role("button", name="Request approval", exact=True).click()
-                    dialog = page.get_by_role("dialog", name="Request access for Budi Santoso")
-                    expect(dialog.get_by_text("Asks for Instance owner. Another active owner must approve it.", exact=True)).to_be_visible()
-                    expect(dialog.get_by_label("Authenticator code", exact=True)).to_be_focused()
+                    budi = row("Budi Santoso")
+                    budi.get_by_role("checkbox", name="Instance owner").click()
+                    expect(budi.get_by_text("Every owner is told by email when an owner is added.", exact=False)).to_be_visible()
+                    expect(budi.get_by_role("button", name="Request approval", exact=True)).to_have_count(0)
+                    shot("staff-add-owner")
+                    budi.get_by_role("button", name="Save roles", exact=True).click()
+                    dialog = page.get_by_role("dialog", name="Change instance roles for Budi Santoso")
+                    expect(dialog.get_by_text("New roles: Instance owner, Instance manager. Every owner is told by email.", exact=True)).to_be_visible()
+                    shot("staff-add-owner-confirm")
                     dialog.get_by_label("Authenticator code", exact=True).press_sequentially(CODE)
                     expect(dialog).to_have_count(0)
-                    assert any(p["url"] == "/v1/engine/elevation-requests" and p["body"].get("roles") == ["platform_owner"]
-                               for p in elevation_posts), elevation_posts
-                    # A mixed draft: add Owner while removing Security (two owners exist). The request path refuses it
-                    # in plain words and posts nothing.
-                    row("Sari Wulandari").get_by_role("button", name="Change roles").click()
-                    sari_form = row("Sari Wulandari")
-                    sari_form.get_by_role("checkbox", name="Security manager").click()
-                    sari_form.get_by_role("checkbox", name="Instance owner").click()
-                    before = len(elevation_posts)
-                    sari_form.get_by_role("button", name="Request approval", exact=True).click()
-                    expect(sari_form.get_by_role("alert").filter(has_text="Requesting approval only adds roles. To remove a role too, save the removal on its own first.")).to_be_visible()
-                    assert len(elevation_posts) == before, elevation_posts
-                    sari_form.get_by_role("button", name="Cancel", exact=True).click()
+                    assert patches[-1] == {"roles": ["platform_owner", "platform_admin"], "method": "totp", "code": CODE}, patches
+                    assert elevation_posts == [], elevation_posts
+                    expect(page.get_by_text("3 of at most 3", exact=True)).to_be_visible()
 
                 assert not errors, errors
                 context.close()

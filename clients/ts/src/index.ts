@@ -3,7 +3,7 @@ import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 
 export type AppOnboarding = {audience:string;redirects:string[];registry_url?:string};
 /** PATCH /v1/engine/apps/:app requires a step-up proof for every edit; `audience` re-points the app's resource binding. */
-export type AppUpdate = {disabled?:boolean;redirects?:string[];registry_url?:string|null;audience?:string;method:"totp"|"email";code:string};
+export type AppUpdate = {disabled?:boolean;redirects?:string[];registry_url?:string|null;audience?:string;}&({method:"totp"|"email";code:string}|{method:"passkey";code:Record<string,unknown>});
 export type PolicyTemplate = {name:string;permissions:string[];version:number};
 export type Org = {id:string;slug:string;name:string;kind:string;parent_id:string|null;path:string[];scope:string;roles:string[];permissions:string[]};
 export type Claims = {iss:string;sub:string;aud:string|string[];azp:string;client_id:string;iat:number;exp:number;jti:string;nv:string;orgs?:Org[];orgs_overflow?:boolean;[key:string]:unknown};

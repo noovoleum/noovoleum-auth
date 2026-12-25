@@ -4038,7 +4038,14 @@ describe("P22 sign-in v2: email code sign-in (SIGNIN-V2 email-OTP slice)", () =>
     expect([r.status, (await r.json()).rpId]).toEqual([200, new URL(ISSUER).hostname])
     expect((await req(A_HOST, "/api/auth/passkey/generate-register-options")).status).toBe(401)
     const jar = await signIn(A_HOST, "staff@cendana.test")
-    const reg = await (await req(A_HOST, "/api/auth/passkey/generate-register-options", { jar })).json()
+    // A session alone is not enough: a passkey confirms critical actions, so adding one takes a confirmation of its own.
+    const bare = await req(A_HOST, "/api/auth/passkey/generate-register-options", { jar })
+    expect([bare.status, (await bare.json()).code]).toEqual([403, "step_up_required"])
+    const n = mail.length
+    expect((await req(A_HOST, "/v1/step-up/email-code", { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ purpose: "passkey" }) })).status).toBe(200)
+    const { user } = await (await req(A_HOST, "/api/auth/get-session", { jar })).json()
+    const confirm = JSON.stringify({ method: "email", code: await codeIn(user.email, n) })
+    const reg = await (await req(A_HOST, "/api/auth/passkey/generate-register-options", { jar, headers: { "x-auth-confirm": confirm } })).json()
     expect([reg.rp.id, reg.authenticatorSelection.userVerification, reg.authenticatorSelection.residentKey]).toEqual([new URL(ISSUER).hostname, "required", "required"])
     expect((await q(`select count(*)::int n from pg_trigger where tgrelid='passkey'::regclass and tgname='noov_audit'`))[0].n).toBe(1)
     // Alias hosts never serve passkey routes (WebAuthn is bound to the Auth host).
@@ -4278,6 +4285,161 @@ describe("P25 step-up v2: a critical action takes an authenticator code or an em
       await Promise.allSettled([correct, incorrect, turn])
       gate.release()
     }
+  })
+
+  /** A software passkey for an account: `answer` signs a challenge as the browser would, with whatever is overridden. */
+  const softPasskey = async (userId: string, counter = 0) => {
+    const id = randomBytes(32).toString("base64url")
+    const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" })
+    const jwk = publicKey.export({ format: "jwk" }) as { x: string; y: string }
+    const cose = Buffer.concat([Buffer.from([0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]),
+      Buffer.from(jwk.x, "base64url"), Buffer.from([0x22, 0x58, 0x20]), Buffer.from(jwk.y, "base64url")])
+    await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,$2,$3,$4,$5,'singleDevice',false,now())`,
+      [randomUUID(), cose.toString("base64"), userId, id, counter])
+    const answer = (challenge: string, { verified = true, from = ORIGIN, count = 0, rp = new URL(ISSUER).hostname, forged = false } = {}) => {
+      const clientData = Buffer.from(JSON.stringify({ type: "webauthn.get", challenge, origin: from, crossOrigin: false }))
+      const counted = Buffer.alloc(4); counted.writeUInt32BE(count)
+      const authData = Buffer.concat([createHash("sha256").update(rp).digest(), Buffer.from([verified ? 0x05 : 0x01]), counted])
+      const signature = signDer("sha256", forged ? randomBytes(69) : Buffer.concat([authData, createHash("sha256").update(clientData).digest()]), { key: privateKey, dsaEncoding: "der" })
+      return { id, rawId: id, type: "public-key", clientExtensionResults: {},
+        response: { clientDataJSON: clientData.toString("base64url"), authenticatorData: authData.toString("base64url"), signature: signature.toString("base64url") } }
+    }
+    return { id, answer, counter: async () => Number((await q<{ counter: number }>(`select counter from passkey where "credentialID"=$1`, [id]))[0]!.counter) }
+  }
+  const askPasskey = (who: Jar = jar, origin = ORIGIN) => req(A_HOST, "/v1/step-up/passkey", { method: "POST", jar: who, headers: { origin } })
+  const challengeFor = async (who: Jar = jar) => (await (await askPasskey(who)).json() as { challenge: string }).challenge
+  const dropPasskeys = () => qa(`delete from passkey where "userId"=any($1::text[])`, [[operatorId, secondId, codelessId]])
+
+  /** The same request twice, each past its check before either can spend the proof. The held fence stops both checks; the
+   *  table lock queued behind them lets both finish first and keeps both spends waiting (row locks are not a queue). */
+  const atOnce = async (send: () => Promise<Response>) => {
+    const fence = await db.connect(), gate = await db.connect()
+    let both: Promise<Response>[] = [], turn: Promise<unknown> | undefined
+    try {
+      await fence.query("begin")
+      await fence.query(`select revision from acl_revision where one for update`)
+      const { rows: [{ pid }] } = await fence.query("select pg_backend_pid() pid")
+      both = [send(), send()]
+      for (const p of both) void p.catch(() => {})
+      for (let n = 0; (await q(`select 1 from pg_stat_activity where datname=current_database() and wait_event_type='Lock' and query like 'select revision from acl_revision%'`)).length < 2; n++) {
+        if (n > 2000) throw new Error("the two requests never waited together")
+        await Bun.sleep(5)
+      }
+      turn = gate.query("begin; lock table acl_revision in exclusive mode; commit")
+      void turn.catch(() => {})
+      await blockedBy(pid, "begin; lock table acl_revision%")
+      await fence.query("rollback")
+      return await Promise.all(both.map((p) => p.then(outcome)))
+    } finally {
+      await fence.query("rollback").catch(() => {})
+      fence.release()
+      await Promise.allSettled([...both, turn])
+      gate.release()
+    }
+  }
+
+  test("a passkey confirms exactly one action: this session's challenge, user verification, the account's own key", async () => {
+    try {
+      expect(await outcome(await askPasskey())).toEqual([404, "step_up_passkey_unavailable"])
+      const key = await softPasskey(operatorId), other = await softPasskey(secondId)
+      expect((await (await req(A_HOST, "/v1/me", { jar })).json()).passkey).toBe(true)
+      expect(await outcome(await askPasskey(jar, "https://elsewhere.test"))).toEqual([403, "invalid_origin"])
+      expect(await outcome(await askPasskey({}))).toEqual([401, "unauthorized"])
+      const asked = await askPasskey(), options = await asked.json()
+      expect([asked.status, asked.headers.getSetCookie(), options]).toEqual([200, [], { challenge: options.challenge, rpId: new URL(ISSUER).hostname, timeout: 120_000,
+        userVerification: "required", allowCredentials: [{ type: "public-key", id: key.id }] }])
+      const confirm = (code: unknown, who: Jar = jar, suspended = true) => suspend({ suspended, method: "passkey", code }, who).then(outcome)
+      // Not an assertion at all: nothing to check, no try counted.
+      for (const code of [undefined, "123456", {}, { id: 1 }, { id: "a\u0000b" }]) expect(await confirm(code)).toEqual([403, "step_up_required"])
+      // Another account's key, another session of the same account: neither has a live challenge of its own.
+      expect(await confirm(other.answer(options.challenge))).toEqual([403, "step_up_passkey_failed"])
+      expect(await confirm(key.answer(options.challenge), await signIn(A_HOST, operator))).toEqual([403, "step_up_passkey_failed"])
+      // No user verification, another origin, and a passkey sign-in's own challenge.
+      expect(await confirm(key.answer(options.challenge, { verified: false }))).toEqual([403, "step_up_passkey_failed"])
+      expect(await confirm(key.answer(options.challenge, { from: "https://elsewhere.test" }))).toEqual([403, "step_up_passkey_failed"])
+      const signInChallenge = (await (await req(A_HOST, "/api/auth/passkey/generate-authenticate-options")).json()).challenge as string
+      expect(await confirm(key.answer(signInChallenge))).toEqual([403, "step_up_passkey_failed"])
+      expect(await banned()).toBe(false)
+      const good = key.answer(options.challenge)
+      expect(await confirm(good)).toEqual([200, undefined])
+      expect(await banned()).toBe(true)
+      // Spent with the action: the same answer confirms nothing else.
+      expect(await confirm(good, jar, false)).toEqual([403, "step_up_passkey_failed"])
+      expect(await banned()).toBe(true)
+    } finally { await dropPasskeys() }
+  })
+
+  test("a new passkey challenge replaces the old one, an expired one is refused, and a counting key must move forward", async () => {
+    try {
+      const key = await softPasskey(operatorId, 7)
+      const confirm = (code: unknown) => suspend({ suspended: true, method: "passkey", code }).then(outcome)
+      const old = await challengeFor(), current = await challengeFor()
+      expect(await confirm(key.answer(old, { count: 8 }))).toEqual([403, "step_up_passkey_failed"])
+      expect(await confirm(key.answer(current, { count: 7 }))).toEqual([403, "step_up_passkey_failed"]) // a copied key repeats a count
+      await q(`update verification set "expiresAt"=clock_timestamp()-interval '1 second' where identifier=$1`, [`noov:step-up-passkey:${operatorId}:${sid}`])
+      expect(await confirm(key.answer(current, { count: 8 }))).toEqual([403, "step_up_passkey_failed"])
+      expect([await banned(), await key.counter()]).toEqual([false, 7])
+      expect(await confirm(key.answer(await challengeFor(), { count: 8 }))).toEqual([200, undefined])
+      expect([await banned(), await key.counter()]).toEqual([true, 8])
+    } finally { await dropPasskeys() }
+  })
+
+  test("one passkey answer sent twice at once confirms exactly one action", async () => {
+    try {
+      const key = await softPasskey(operatorId), code = key.answer(await challengeFor())
+      const both = await atOnce(() => suspend({ suspended: true, method: "passkey", code }))
+      expect(both.sort(([a], [b]) => a - b)).toEqual([[200, undefined], [403, "step_up_required"]]) // refused where it is spent
+      expect([await banned(), (await q(`select 1 from verification where identifier=$1`, [`noov:step-up-passkey:${operatorId}:${sid}`])).length]).toEqual([true, 0])
+    } finally { await dropPasskeys() }
+  })
+
+  test("a wrong signature or another RP ID confirms nothing, and five wrong answers stop every way to confirm", async () => {
+    try {
+      const key = await softPasskey(operatorId), challenge = await challengeFor()
+      const confirm = (code: unknown, method = "passkey") => suspend({ suspended: true, method, code }).then(outcome)
+      await send()
+      expect(await confirm(key.answer(challenge, { rp: "elsewhere.test" }))).toEqual([403, "step_up_passkey_failed"])
+      for (let n = 0; n < 4; n++) expect(await confirm(key.answer(challenge, { forged: true }))).toEqual([403, "step_up_passkey_failed"])
+      expect(await confirm(key.answer(challenge))).toEqual([429, "step_up_rate_limit"])
+      expect(await confirm(codeIn(), "email")).toEqual([429, "step_up_rate_limit"])
+      expect(await banned()).toBe(false)
+    } finally { await dropPasskeys() }
+  })
+
+  test("at most ten passkey challenges a minute per user, and a refused request leaves the live one usable", async () => {
+    try {
+      const key = await softPasskey(operatorId)
+      let live = ""
+      for (let n = 0; n < 10; n++) live = await challengeFor()
+      expect(await outcome(await askPasskey())).toEqual([429, "step_up_passkey_limit"])
+      expect(await outcome(await askPasskey(await signIn(A_HOST, operator)))).toEqual([429, "step_up_passkey_limit"]) // the account's limit, not the session's
+      expect((await suspend({ suspended: true, method: "passkey", code: key.answer(live) })).status).toBe(200)
+    } finally { await dropPasskeys() }
+  })
+
+  test("adding a passkey takes a confirmation: a code for any account, the passkey it already has, each good once", async () => {
+    const register = (who: Jar, proof?: unknown) => req(A_HOST, "/api/auth/passkey/generate-register-options",
+      { jar: who, headers: proof === undefined ? {} : { "x-auth-confirm": typeof proof === "string" ? proof : JSON.stringify(proof) } })
+    try {
+      const who = await signIn(A_HOST, codeless) // no platform role: "confirm" codes are not for this account, this one is
+      for (const proof of [undefined, "not json", "null", {}, { method: "password", code: PW }]) expect(await outcome(await register(who, proof))).toEqual([403, "step_up_required"])
+      expect(await outcome(await send(who))).toEqual([403, "forbidden"])
+      expect((await send(who, { purpose: "passkey" })).status).toBe(200)
+      const proof = { method: "email", code: mailedTo(codeless) }
+      // A sign-in the provider would call too old is refused first, and the code survives it.
+      const session = await sessionOf(who)
+      await qa(`update session set "createdAt"=now()-interval '25 hours' where id=$1`, [session])
+      expect(await outcome(await register(who, proof))).toEqual([403, "SESSION_NOT_FRESH"])
+      await qa(`update session set "createdAt"=now() where id=$1`, [session])
+      const options = await register(who, proof)
+      expect([options.status, (await options.json()).authenticatorSelection.userVerification]).toEqual([200, "required"])
+      expect(await outcome(await register(who, proof))).toEqual([403, "step_up_required"]) // spent
+      const key = await softPasskey(codelessId)
+      const answer = { method: "passkey", code: key.answer(await challengeFor(who)) }
+      const both = await atOnce(() => register(who, answer)) // still good once
+      expect(both.sort(([a], [b]) => a - b)).toEqual([[200, undefined], [403, "step_up_required"]])
+      expect(await outcome(await register(who, answer))).toEqual([403, "step_up_passkey_failed"])
+    } finally { await dropPasskeys() }
   })
 
   test("a code belongs to the session that asked for it", async () => {
@@ -9498,7 +9660,7 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
     const operator = await user("operator")
     operatorId = operator.id
     await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, operatorId])
-    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:platform": ["read"], "auth:platform.staff": ["manage"] }))
+    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:platform": ["read"], "auth:platform.staff": ["manage"], "auth:remote.elevation": ["decide"] }))
     ceilingCaptured = true
     operatorJar = await signIn(host, operator.email)
     const write = (path: string, body: unknown) => req(host, path, { jar: operatorJar, method: "POST", headers: { ...json(0), origin: `http://${host}` }, body: JSON.stringify(body) })
@@ -9573,12 +9735,12 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
     expect([await roleOf(operatorId), await receipts()]).toEqual(["platform_owner", before])
   }, 90_000)
 
-  test("owner and security are refused together while two or more owners remain; a third owner needs approval", async () => {
+  test("owner and security are refused together while two or more owners remain; a third owner needs only step-up", async () => {
     const before = await receipts(), plain = await user("security")
     // The keeper is an owner and there are two: adding security to it is refused, before any code is asked for.
     expect(await outcome(await staff(operatorJar, keeperId, { roles: ["platform_owner", "platform_security"] }))).toEqual([409, "separation_of_duties"])
-    expect(await outcome(await staff(operatorJar, plain.id, { roles: ["platform_owner", "platform_security"] }))).toEqual([409, "owner_approval_required"])
-    expect(await outcome(await staff(operatorJar, plain.id, { roles: ["platform_owner"] }))).toEqual([409, "owner_approval_required"])
+    expect(await outcome(await staff(operatorJar, plain.id, { roles: ["platform_owner", "platform_security"] }))).toEqual([409, "separation_of_duties"])
+    expect(await outcome(await staff(operatorJar, plain.id, { roles: ["platform_owner"] }))).toEqual([403, "step_up_required"])
     expect([await roleOf(keeperId), await roleOf(plain.id), await receipts()]).toEqual(["platform_owner", null, before])
     // Security alone, on someone who is not an owner, is allowed.
     expect((await staff(operatorJar, plain.id, { roles: ["platform_security"], ...await fresh() })).status).toBe(200)
@@ -9610,7 +9772,7 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
     }
   }
 
-  test("a sole owner holding security drops it, then adds a second owner alone; the alert reaches every owner", async () => {
+  test("a sole owner holding security drops it, then adds owners directly and by an approved request; each alert reaches every owner", async () => {
     const at = await freePort(), base = `http://127.0.0.1:${at}`, mails: { to: string[]; subject: string; text: string }[] = []
     const ses = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(r) {
       if (r.method !== "POST" || new URL(r.url).pathname !== "/v2/email/outbound-emails") return new Response(null, { status: 404 })
@@ -9622,8 +9784,8 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
       AUTH_EMAIL_FROM: "noreply@auth.test", AWS_REGION: "ap-southeast-1", AWS_ENDPOINT_URL_SES_V2: `http://127.0.0.1:${ses.port}`,
       AWS_ENDPOINT_URL: `http://127.0.0.1:${ses.port}`, AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "false",
       AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture", AWS_SESSION_TOKEN: "" })
-    const second = await user("second-owner"), operatorEmail = `f3b-${hex}-operator@noov.test`
-    const was = reqBase
+    const second = await user("second-owner"), third = await user("third-owner"), fourth = await user("fourth-owner"), operatorEmail = `f3b-${hex}-operator@noov.test`
+    const was = reqBase, request = randomUUID()
     try {
       await waitHealthy(base, "the F3B alert server", own)
       reqBase = base
@@ -9650,16 +9812,35 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
         for (let n = 0; mails.length < 2 && n < 100; n++) await Bun.sleep(50)
         expect(mails.map((m) => m.to[0]).sort()).toEqual([operatorEmail, second.email].sort())
         for (const m of mails) {
-          expect(m.subject).toBe("A second Noovoleum instance owner was added")
+          expect(m.subject).toBe("A Noovoleum instance owner was added")
           expect(m.text).toContain(`F3B operator added F3B second-owner (${second.email}) as an instance owner.`)
         }
         const rows = await q(`select actor,detail from acl_audit where what='staff.roles' and detail->>'userId'=any($1) order by at desc`, [[second.id, operatorId]])
         expect(rows.map((r) => [r.actor, r.detail.userId, r.detail.previousRoles, r.detail.roles])).toEqual([
           [`user:${operatorId}`, second.id, [], ["platform_owner"]],
           [`user:${operatorId}`, operatorId, ["platform_owner", "platform_security"], ["platform_owner"]]])
+        // With two owners the third is added the same way: no approval, one step-up, and all three owners are told.
+        mails.length = 0
+        expect((await staff(operatorJar, third.id, { roles: ["platform_owner"], ...await fresh() })).status).toBe(200)
+        expect([await roleOf(third.id), await receipts()]).toEqual(["platform_owner", before + 3])
+        for (let n = 0; mails.length < 3 && n < 100; n++) await Bun.sleep(50)
+        expect(mails.map((m) => m.to[0]).sort()).toEqual([operatorEmail, second.email, third.email].sort())
+        // Three is the most there can be, and that is said before a code is asked for.
+        expect(await outcome(await staff(operatorJar, fourth.id, { roles: ["platform_owner"] }))).toEqual([409, "owner_invariant"])
+        // An owner added by an approved request raises the same alert. The second owner asks, so it needs a factor to be usable.
+        mails.length = 0
+        await qaRepair(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, third.id])
+        await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'fixture',$2,$3,0,'singleDevice',false,now())`, [randomUUID(), second.id, randomUUID()])
+        await qaRepair(`insert into elevation_request(id,subject_id,requester_id,roles,created_at,decision_deadline) values($1,$2,$3,array['platform_owner'],now(),now()+interval '24 hours')`, [request, fourth.id, second.id])
+        const approved = await req(host, `/v1/engine/elevation-requests/${request}/approve`, { jar: operatorJar, method: "POST", headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(await fresh()) })
+        expect([approved.status, await roleOf(fourth.id)]).toEqual([200, "platform_owner"])
+        for (let n = 0; mails.length < 3 && n < 100; n++) await Bun.sleep(50)
+        expect(mails.map((m) => m.to[0]).sort()).toEqual([operatorEmail, second.email, fourth.email].sort())
+        for (const m of mails) expect(m.text).toContain(`F3B operator added F3B fourth-owner (${fourth.email}) as an instance owner.`)
       })
     } finally {
-      await qaRepair(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, second.id])
+      await qaRepair(`delete from elevation_request where id=$1`, [request])
+      await qaRepair(`delete from member where "organizationId"=$1 and "userId"=any($2)`, [pin, [second.id, third.id, fourth.id]])
       reqBase = was
       await stopServer(own)
       ses.stop(true)
@@ -9695,6 +9876,33 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
         await qaRepair(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, target.id])
       }
     })
+  }, 120_000)
+
+  test("two owner additions at once cannot pass three: the one that commits second is refused", async () => {
+    const third = await user("cap-third"), fourth = await user("cap-fourth"), before = await receipts(), proof = await fresh()
+    // Same fence as above: two owners at the preflight, three once the other addition has committed.
+    const fence = await db.connect()
+    let pending: Promise<Response> | undefined
+    try {
+      await fence.query("begin")
+      await fence.query(`select revision from acl_revision where one for update`)
+      const { rows: [{ pid }] } = await fence.query("select pg_backend_pid() pid")
+      pending = staff(operatorJar, fourth.id, { roles: ["platform_owner"], ...proof })
+      for (let n = 0; !(await q(`select 1 from pg_stat_activity where datname=current_database() and $1=any(pg_blocking_pids(pid))`, [pid])).length; n++) {
+        if (n > 2000) throw new Error("the role change never waited for the ACL fence")
+        await Bun.sleep(5)
+      }
+      await fence.query("select set_config('noov.actor', 'test:fixture', true)")
+      await fence.query(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_owner',now())`, [randomUUID(), pin, third.id])
+      await fence.query("commit")
+      expect(await outcome(await pending)).toEqual([409, "owner_invariant"])
+      expect([await roleOf(third.id), await roleOf(fourth.id), await receipts()]).toEqual(["platform_owner", null, before])
+    } finally {
+      await fence.query("rollback").catch(() => {})
+      fence.release()
+      await pending?.catch(() => {})
+      await qaRepair(`delete from member where "organizationId"=$1 and "userId"=any($2)`, [pin, [third.id, fourth.id]])
+    }
   }, 120_000)
 
   // Last: it leaves the operator without a usable second factor.
@@ -12325,6 +12533,25 @@ describe("f7 one row per write: every audited write yields exactly one audit-cla
     })
     expect(rows.map((r) => r.type)).toEqual(["audit.organization.update"])
     expect(rows[0]!.data).toMatchObject({ table: "organization", operation: "update", row_id: org.id })
+  }, 30_000)
+
+  test("a passkey counter that moves first does not lend its audit id to the action's event", async () => {
+    const org = await newOrg("counter"), userId = await cli("user", `f7r-counter-${tag}@noov.test`, "F7 Counter"), id = `f7r-${tag}`
+    await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'none',$2,$1,1,'singleDevice',false,now())`, [id, userId])
+    try {
+      const rows = await added("sql.passkey-counter", () => forOrg(org.id), async () => {
+        const c = await db.connect()
+        try {
+          await c.query("begin"); await c.query("select set_config('noov.actor','test:f7',true)")
+          await c.query(`update passkey set counter=2 where id=$1`, [id])
+          await c.query(`update organization set name=name||'!' where id=$1`, [org.id])
+          await c.query(`select public.noov_stage(jsonb_build_object('k','semantic','t','org.updated','s',$1::text,'p','[]'::jsonb,'d',jsonb_build_object('org_id',$2::text)))`, [`org:${org.id}`, org.id])
+          await c.query("commit")
+        } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
+      })
+      expectOne(rows, "org.updated", { org_id: org.id })
+      expect(await q(`select tbl from audit_event where id=$1`, [rows[0]!.data.audit_event_id])).toEqual([{ tbl: "organization" }])
+    } finally { await qa(`delete from passkey where id=$1`, [id]) }
   }, 30_000)
 
   test("org role create and update (roleGuard runs on pool before the write): one row each", async () => {

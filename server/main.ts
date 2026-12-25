@@ -18,7 +18,7 @@ import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
 import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, offerRedirect, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { ENROLMENT_ROUTES } from "./enrollment.ts"
 import { chains, pathCeiling } from "./acl.ts"
-import { engine, stepUp, stepUpEmailCode } from "./engine.ts"
+import { confirmPasskeyEnrolment, engine, stepUp, stepUpEmailCode, stepUpPasskey } from "./engine.ts"
 import { auditActorError, auditCsv, auditFilters, auditReceipt, presentAudits, selectAuditExport, selectAuditPage } from "./audit-log.ts"
 import { writeAudit } from "./audit-write.ts"
 import { appOverview } from "./my-apps.ts"
@@ -124,7 +124,8 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
           // exactly one verified factor). The flag without one is a state the console cannot repair itself, so it says so.
           const mfaEnabled = !!(await c.query(`select 1 from "user" where id=$1 and "twoFactorEnabled" is true`,[user.id])).rowCount
           const authenticator = (await c.query(`select 1 from "twoFactor" where "userId"=$1 and verified is true limit 2`,[user.id])).rows.length === 1
-          return { user: { ...user, username: mine.username ?? undefined, image: image("me", mine.at) }, orgs, mfaEnabled, authenticator, platformOwner: platform ? roleTokens(platform.role).some((role) => role === "platform_owner") : false,
+          const passkey = !!(await c.query(`select 1 from passkey where "userId"=$1 limit 1`,[user.id])).rowCount
+          return { user: { ...user, username: mine.username ?? undefined, image: image("me", mine.at) }, orgs, mfaEnabled, authenticator, passkey, platformOwner: platform ? roleTokens(platform.role).some((role) => role === "platform_owner") : false,
             platformDeveloper: platform ? roleTokens(platform.role).some((role) => role === "platform_developer") : false,
             appRead: permissions.has("auth:app:read"), appManage: permissions.has("auth:app:manage"),
             settingsRead: permissions.has("auth:settings:read"), settingsManage: permissions.has("auth:settings:manage"), auditRead: permissions.has("auth:audit:read"),
@@ -353,7 +354,7 @@ const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
       }
       const enrollment = web.method === "POST" && ENROLMENT_ROUTES.has(url.pathname.replace(/^\/api\/auth/, ""))
       let enrollmentSession: Awaited<ReturnType<typeof auth.api.noovLiveSession>>["active"] | undefined
-      let uid: string | undefined
+      let uid: string | undefined, confirmPasskey: Actor["confirmPasskey"]
       if (enrollment) {
         // Origin before the single read-only session decision. An expired cookie is not a pre-session MFA challenge.
         const context = await auth.$context
@@ -365,7 +366,9 @@ const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
         enrollmentSession = active
         uid = active?.user.id
       } else {
-        uid = (await auth.api.getSession({ headers: web.headers, query: { disableRefresh: true } }))?.user.id
+        const live = await auth.api.getSession({ headers: web.headers, query: { disableRefresh: true } })
+        uid = live?.user.id
+        if (live) confirmPasskey = (proof) => confirmPasskeyEnrolment(live.user.id, live.session, proof)
       }
       if (uid && !enrollment && url.pathname !== "/api/auth/sign-out" && !await activeUser(uid)) {
         const headers = { "cache-control": "no-store" }
@@ -375,7 +378,7 @@ const betterAuth = (req: HttpServerRequest.HttpServerRequest) =>
       }
       // OIDC-PARITY §6 event map: an accepted consent's oauthConsent row carries the event name, not the raw route.
       const op = web.method === "POST" && url.pathname === "/api/auth/oauth2/consent" ? "oauth.consent" : `${web.method} ${url.pathname}`
-      const actor: Actor = { actor: uid ? `user:${uid}` : "", op, userId: uid, enrollmentSession }
+      const actor: Actor = { actor: uid ? `user:${uid}` : "", op, userId: uid, enrollmentSession, confirmPasskey }
       try {
         return await asActor(actor, async () => {
           const response = CONNECTION_SIGN_IN.test(url.pathname) ? await connectionSignIn(url, () => auth.handler(web)) : await auth.handler(web)
@@ -618,7 +621,7 @@ const smallJson = async (r: Request) => {
       const { done, value } = await reader.read()
       if (done) break
       size += value.byteLength
-      if (size > 4096) throw new ManifestError(400, "invalid_request")
+      if (size > 16_384) throw new ManifestError(400, "invalid_request") // a passkey's answer is a few KB
       chunks.push(value)
     }
   } finally { reader.releaseLock() }
@@ -712,6 +715,8 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
   // Same session and Origin rules as /v1/engine/* (engine.ts checks both itself).
   yield* router.add("POST", "/v1/step-up/email-code", (req) => db(async () =>
     HttpServerResponse.fromWeb(await stepUpEmailCode(new Request(await Effect.runPromise(HttpServerRequest.toWeb(req)))))))
+  yield* router.add("POST", "/v1/step-up/passkey", (req) => db(async () =>
+    HttpServerResponse.fromWeb(await stepUpPasskey(new Request(await Effect.runPromise(HttpServerRequest.toWeb(req)))))))
   yield* router.add("POST", "/v1/sessions/:sid/end", endSession) // server-only class: the ingress does not route it publicly
   yield* router.add("GET", "/v1/setup", (req) => (bootstrapEmail || setupPort) && req.headers.host === setupHost
     ? setupInfo(true) : Effect.sync(setupUnavailable))

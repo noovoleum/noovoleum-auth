@@ -181,9 +181,11 @@ export const socialSignIn = Object.keys(socialProviders)
 
 // Passkeys work on the canonical Auth host only (WebAuthn binds to one RP ID); service aliases fall back to email.
 const canonical = new URL(env.BETTER_AUTH_URL ?? "http://localhost")
+/** The same relying party for the passkey confirmation of a critical action (engine.ts). */
+export const passkeyRp = { id: canonical.hostname, origin: canonical.origin }
 // signInLock overrides the plugin's delete endpoint and /unlink-account: one transaction, per-user lock, check then delete.
 const passkeys = signInLock(passkey({
-  rpID: canonical.hostname, rpName: "Noovoleum", origin: canonical.origin,
+  rpID: passkeyRp.id, rpName: "Noovoleum", origin: passkeyRp.origin,
   authenticatorSelection: { residentKey: "required", userVerification: "required" },
 }))
 

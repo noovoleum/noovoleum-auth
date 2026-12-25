@@ -1,7 +1,8 @@
 // Noovoleum extensions: not CAEP/SSF, not a replacement grant token.
 import { createHmac, randomBytes, randomInt, randomUUID } from "node:crypto"
 import type { SAMLConfig } from "@better-auth/sso"
-import { auth, emailFrom, sendCode, sendMail, ssoEnabled } from "./auth.ts"
+import { verifyAuthenticationResponse, type AuthenticationResponseJSON } from "@simplewebauthn/server"
+import { auth, emailFrom, passkeyRp, sendCode, sendMail, ssoEnabled } from "./auth.ts"
 import { addressInUrl, writeAudit, type AuditEvent } from "./audit-write.ts"
 import { ownerAddedEmail } from "./code-email.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader } from "./db.ts"
@@ -117,9 +118,9 @@ const pinnedRole = async (c: Reader, user: string) => {
   return rows[0]
 }
 
-// One second factor for this request only (CONSOLE §3): the enrolled authenticator, or the code that
-// POST /v1/step-up/email-code mailed to this session. Never a password, a backup code, SSO freshness, a refreshable
-// step-up token or a trusted-device cookie.
+// One second factor for this request only (CONSOLE §3): a passkey's answer to the challenge that POST /v1/step-up/passkey
+// gave this session, the enrolled authenticator, or the code that POST /v1/step-up/email-code mailed to this session.
+// Never a password, a backup code, a passkey sign-in, SSO freshness, a refreshable step-up token or a trusted-device cookie.
 const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage", "auth:audit:export", "auth:settings:manage", "auth:system:manage", "auth:app:manage", "auth:org:manage", "sso:connection:manage", "auth:remote.elevation:request", "auth:remote.elevation:decide"]
 export async function stepUp(actor: string, sid: string, required: string | string[], method: unknown, code: unknown, authorized?: (c: Reader) => Promise<boolean>) {
   const permissions = Array.isArray(required) ? required : [required]
@@ -131,13 +132,24 @@ export async function stepUp(actor: string, sid: string, required: string | stri
     return permissions.every((permission) => actual.includes(permission))
   })
   if (!await readSnapshot(check)) return err(403,"forbidden")
-  if ((method !== "totp" && method !== "email") || typeof code !== "string" || !/^\d{6}$/.test(code)) return err(403,"step_up_required")
+  // A passkey's `code` is the browser's assertion object; the library judges the rest of its shape.
+  const credential = method === "passkey" ? (code as { id?: unknown } | null | undefined)?.id : undefined
+  const assertion = typeof credential === "string" && /^[\w-]{1,1400}$/.test(credential) ? code as AuthenticationResponseJSON : undefined
+  const digits = (method === "totp" || method === "email") && typeof code === "string" && /^\d{6}$/.test(code) ? code : undefined
+  if (!assertion && !digits) return err(403,"step_up_required")
   if (method === "email" && !emailFrom) return err(403,"step_up_email_unavailable")
-  const mailed = `noov:step-up-email:${actor}:${sid}`
-  // The row the code proves: the one enrolled authenticator, or the live mailed issuance (row id + keyed hash).
+  const mailed = `noov:step-up-email:${actor}:${sid}`, challenged = `noov:step-up-passkey:${actor}:${sid}`
+  // The row the code proves: the one enrolled authenticator, the live mailed issuance (row id + keyed hash), or this
+  // session's live challenge together with the account's own passkey that answered it.
   // Exactly one factor row, or none (r1 #1): the provider's own verifier picks any row for the user and can fall back to
   // the sign-in challenge, so the code is checked here against this row, which the transaction recheck binds again.
-  const factor = async (c: Reader, lock = false): Promise<{ proof: string; secret?: string }[]> => {
+  type Passkey = { challenge_id: string; challenge: string; passkey_id: string; public_key: string; counter: number }
+  const factor = async (c: Reader, lock = false): Promise<({ proof: string; secret?: string } & Partial<Passkey>)[]> => {
+    if (assertion) return (await c.query<{ proof: string } & Passkey>(`select v.id||':'||encode(sha256(convert_to(jsonb_build_array(p.id,p."publicKey")::text,'UTF8')),'hex') proof,
+        v.id challenge_id,v.value challenge,p.id passkey_id,p."publicKey" public_key,p.counter
+      from passkey p join verification v on v.identifier=$3 and v."expiresAt">clock_timestamp()
+      join session s on s."userId"=p."userId" and s.id=$2 and s."expiresAt">clock_timestamp()
+      where p."userId"=$1 and p."credentialID"=$4${lock ? " for update of p" : ""} limit 2`, [actor, sid, challenged, assertion.id])).rows
     if (method === "email") {
       const { rows } = await c.query<{ proof: string }>(`select v.id||':'||split_part(v.value,':',1) proof from verification v
         join session s on s."userId"=$2 and s.id=$3 and s."expiresAt">clock_timestamp()
@@ -153,23 +165,30 @@ export async function stepUp(actor: string, sid: string, required: string | stri
   /** The mailed code's row id and digest from its proof string `id:digest`. */
   const issuance = (proof: string) => { const id = proof.slice(0, proof.indexOf(":")); return { id, digest: proof.slice(id.length + 1) } }
   // A refusal returns, not throws, wherever a write must survive it (the counted try, the attempt limit).
-  type Checked = { proof: string } | { refused: "step_up_required" | "step_up_rate_limit" | "step_up_failed" | "step_up_locked" }
+  type Checked = { proof: string; counter?: number } | { refused: "step_up_required" | "step_up_rate_limit" | "step_up_failed" | "step_up_locked" | "step_up_passkey_failed" }
   const checked = await transaction(async (c): Promise<Checked> => {
     const [row, extra] = await factor(c)
-    if (!row || extra) return { refused: "step_up_required" }
+    // No live challenge, or a passkey that isn't this account's: asking again gives a new challenge.
+    if (!row || extra) return { refused: assertion ? "step_up_passkey_failed" : "step_up_required" }
     if (!await tick(c, attempt, 5, "5 minutes")) return { refused: "step_up_rate_limit" }
+    if (assertion) {
+      const answer = await verifyAuthenticationResponse({ response: assertion, expectedChallenge: row.challenge!, expectedOrigin: passkeyRp.origin, expectedRPID: passkeyRp.id,
+        credential: { id: assertion.id, publicKey: new Uint8Array(Buffer.from(row.public_key!, "base64")), counter: Number(row.counter) },
+        requireUserVerification: true }).catch(() => undefined) // every refusal is a throw; its text can quote the client's data
+      return answer?.verified ? { proof: row.proof, counter: answer.authenticationInfo.newCounter } : { refused: "step_up_passkey_failed" }
+    }
     if (method === "email") {
       const { id } = issuance(row.proof)
-      const verdict = await mailedCode(c, (await auth.$context).secret, id, code)
+      const verdict = await mailedCode(c, (await auth.$context).secret, id, digits!)
       if (verdict !== "ok") return { refused: verdict === "locked" ? "step_up_locked" : verdict === "gone" ? "step_up_required" : "step_up_failed" }
     } else {
       // The plugin's own encryption and verifier settings (totp/index.mjs): 6 digits, a 30 s period, ±1 period.
-      if (!await totpVerified((await auth.$context).secretConfig, row.secret!, code)) return { refused: "step_up_failed" }
+      if (!await totpVerified((await auth.$context).secretConfig, row.secret!, digits!)) return { refused: "step_up_failed" }
     }
     return { proof: row.proof }
   })
   if ("refused" in checked) return err(checked.refused==="step_up_rate_limit" ? 429 : 403, checked.refused)
-  const started = Date.now(), replay = `noov:step-up-used:${actor}:${createHmac("sha256",(await auth.$context).secret).update(code).digest("base64url")}`
+  const started = Date.now(), replay = `noov:step-up-used:${actor}:${createHmac("sha256",(await auth.$context).secret).update(digits ?? "").digest("base64url")}`
   return Object.assign(async (c: Reader) => {
     const [row, extra] = await factor(c,true)
     if (!row || extra || checked.proof!==row.proof || !await check(c)) return err(403,"step_up_required")
@@ -177,7 +196,14 @@ export async function stepUp(actor: string, sid: string, required: string | stri
       if (!(await c.query(`select 1 from session where id=$1 and "userId"=$2 and "expiresAt">clock_timestamp()`, [sid, actor])).rowCount
         || Date.now()-started>60_000) return err(403,"step_up_required")
     }
-    if (method === "email") {
+    if (assertion) {
+      // One challenge confirms one action: locked before it is spent, like the mailed code below.
+      if (!(await c.query(`select id from verification where id=$1 and identifier=$2 for update`, [row.challenge_id, challenged])).rowCount) return err(403,"step_up_required")
+      await fresh()
+      if ((await c.query(`delete from verification where id=$1 and identifier=$2 and "expiresAt">clock_timestamp() returning id`, [row.challenge_id, challenged])).rowCount !== 1) return err(403,"step_up_required")
+      // Passkeys that count their uses must move forward (a copied key does not); synced ones always say 0.
+      if (checked.counter && !(await c.query(`update passkey set counter=$2 where id=$1 and counter<$2`, [row.passkey_id, checked.counter])).rowCount) return err(403,"step_up_required")
+    } else if (method === "email") {
       // Lock before spending: the provider's expiry sweep is outside the ACL lock, and a DELETE that waits for a
       // lock-only holder need not re-evaluate its expiry predicate. Check expiry and the current attempt count in the
       // delete, under the row lock. An intervening miss below the limit doesn't change which issuance was checked.
@@ -195,11 +221,43 @@ export async function stepUp(actor: string, sid: string, required: string | stri
       await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'used',clock_timestamp()+interval '3 minutes',now(),now())`,[randomUUID(),replay])
     }
     await c.query(`delete from verification where identifier=$1`,[attempt])
-  }, { proof: method === "email" ? `email:${checked.proof}` : `totp:${replay}` })
+  }, { proof: assertion ? `passkey:${checked.proof}` : method === "email" ? `email:${checked.proof}` : `totp:${replay}` })
+}
+
+/** POST /v1/step-up/passkey: the WebAuthn request options for one confirmation by this session. One live challenge per
+ *  session, two minutes; a new one replaces the old. At most ten a minute per user: each is a write under the ACL lock.
+ *  It is not a sign-in challenge, and a sign-in's answer is not taken here. */
+async function passkeyChallenge(r: Request) {
+  if (r.headers.get("origin") !== origin) return err(403, "invalid_origin")
+  const { active: s } = await auth.api.noovLiveSession({ headers: r.headers })
+  if (!s || !await activeUser(s.user.id)) return err(401, "unauthorized")
+  const userId = s.user.id, identifier = `noov:step-up-passkey:${userId}:${s.session.id}`, challenge = randomBytes(32).toString("base64url")
+  return asActor({ actor: `user:${userId}`, userId, op: "step-up.passkey" }, () => transaction(async (c) => {
+    const { rows } = await c.query<{ id: string; transports: string | null }>(`select "credentialID" id,transports from passkey where "userId"=$1 order by "createdAt",id`, [userId])
+    if (!rows.length) return err(404,"step_up_passkey_unavailable")
+    if (!await tick(c, `noov:step-up-challenge:${userId}`, 10, "1 minute")) return err(429,"step_up_passkey_limit")
+    await c.query(`delete from verification where identifier=$1`, [identifier])
+    await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,$3,clock_timestamp()+interval '2 minutes',now(),now())`, [randomUUID(), identifier, challenge])
+    return reply({ challenge, rpId: passkeyRp.id, timeout: 120_000, userVerification: "required",
+      allowCredentials: rows.map(({ id, transports }) => ({ type: "public-key", id, ...(transports && { transports: transports.split(",") }) })) })
+  }))
+}
+
+/** A passkey confirms critical actions, so a session alone must not add one (CONSOLE §3): the request for registration
+ *  options carries a confirmation of its own in `x-auth-confirm` (`{method, code}` as JSON), spent here. The provider's
+ *  registration challenge, which only that request yields, then carries the permission to the write. */
+export async function confirmPasskeyEnrolment(userId: string, session: { id: string; createdAt: Date }, header: string | null) {
+  // The provider's own rule for this route, asked first: a sign-in it would call too old must not spend a code.
+  const { freshAge } = (await auth.$context).sessionConfig
+  if (freshAge && Date.now() - new Date(session.createdAt).getTime() >= freshAge * 1000) return err(403,"SESSION_NOT_FRESH")
+  let proof: { method?: unknown; code?: unknown } | null = null
+  try { proof = JSON.parse(header ?? "null") } catch { /* no proof */ }
+  await transaction(await stepUp(userId, session.id, [], proof?.method, proof?.code, async () => true))
 }
 
 /** POST /v1/step-up/email-code: mail a code to the signed-in user: to confirm one critical action, or (`purpose:`
- *  "enroll"`) to enrol an authenticator on an account with no password (enrollment.ts verifies it on the provider routes).
+ *  "enroll"`) to enrol an authenticator on an account with no password (enrollment.ts verifies it on the provider routes),
+ *  or (`"passkey"`) to add a passkey: the same code as "confirm", for every account and not only for operators.
  *  One live code per session and purpose, five minutes, three wrong tries; a new one replaces the old. At most five
  *  mails per user in the trailing 15 minutes, and one per session and purpose every 30 seconds: SES is shared with
  *  sign-in. Each send leaves its own record for both, so the cooldown outlives the code it mailed and the budget does
@@ -218,7 +276,7 @@ async function mailStepUpCode(r: Request) {
     if (!b || typeof b !== "object" || Array.isArray(b) || Object.keys(b).some((k) => k !== "purpose")) return err(400,"invalid_request")
     purpose = (b as Record<string, unknown>).purpose ?? "confirm"
   }
-  if (purpose !== "confirm" && purpose !== "enroll") return err(400,"invalid_request")
+  if (purpose !== "confirm" && purpose !== "enroll" && purpose !== "passkey") return err(400,"invalid_request")
   const enroll = purpose === "enroll", userId = s.user.id, sid = s.session.id
   const identifier = `noov:step-up-${enroll ? "enroll" : "email"}:${userId}:${sid}`
   const sends = `noov:step-up-send:${userId}`
@@ -231,7 +289,7 @@ async function mailStepUpCode(r: Request) {
       // operator who can perform a critical action can have the platform send a confirmation code.
       const allowed = enroll
         ? !await hasPassword(userId,c) && !(await c.query(`select 1 from "twoFactor" where "userId"=$1 and verified is true`,[userId])).rowCount
-        : (await platformPermissions(userId,c)).some((p) => STEP_UP_ACTIONS.includes(p))
+        : purpose === "passkey" || (await platformPermissions(userId,c)).some((p) => STEP_UP_ACTIONS.includes(p))
           || (await orgAccess(userId,null,c)).some((e) => e.permissions.includes("sso:connection:manage"))
       if (!allowed) return err(403,"forbidden")
       // Still this live session when it spends its budget (r2 C5): the lookup above ran before the body arrived.
@@ -366,14 +424,13 @@ const isPlatformRole = (role: string) => Object.hasOwn(PLATFORM_ROLES, role)
 const STAFF_ROLES = Object.keys(PLATFORM_ROLES).filter((role) => role !== "platform_developer")
 /** CONSOLE §0.3 for a staff role change, read in the caller's snapshot or transaction: the change's capability, an active
  *  target for any grant, nobody adding a role to themselves (removing one's own is allowed, so a sole owner who also holds
- *  security can drop it and add a second owner), a second owner's approval for a new owner while two exist (the direct
- *  path refuses; an approved elevation request lifts it), and owner and security never on one person while two or more
- *  owners remain. Returns the member row to write. */
+ *  security can drop it and add a second owner), at most three owners, and owner and security never on one person while
+ *  two or more owners remain. An owner adds another owner directly; every owner is told by email (CONSOLE §1).
+ *  Returns the member row to write. */
 const staffOwnerCounts = async (c: Reader, pin: string, id: string, role: string) => {
-  const { rows: [n] } = await c.query<{ before: number; after: number; both: number }>(`with m as (
+  const { rows: [n] } = await c.query<{ after: number; both: number }>(`with m as (
       select role from member where "organizationId"=$1 and "userId"<>$2 union all select $3::text where $3::text<>'')
-    select (select count(*) from member where "organizationId"=$1 and 'platform_owner'=any(string_to_array(role,',')))::int before,
-      count(*) filter (where 'platform_owner'=any(string_to_array(role,',')))::int after,
+    select count(*) filter (where 'platform_owner'=any(string_to_array(role,',')))::int after,
       count(*) filter (where string_to_array(role,',') @> array['platform_owner','platform_security'])::int both from m`,[pin,id,role])
   return n!
 }
@@ -390,10 +447,20 @@ async function staffChange(c: Reader, actor: string, id: string, roles: string[]
   if (added.length && !await activeUser(id,c)) return err(409,"inactive_user")
   const role = staffProjectedRole(target?.role, roles)
   const n = await staffOwnerCounts(c, pin, id, role)
-  if (!options.approvedRequest && added.includes("platform_owner") && n.before >= 2) return err(409,"owner_approval_required")
+  if (added.includes("platform_owner") && n.after > 3) return err(409,"owner_invariant") // the database's own rule, before a code is spent
   // Only a change that touches owner or security answers for the pair, so an older state never blocks unrelated roles.
   if (n.after >= 2 && n.both && [...added, ...removed].some((r) => r === "platform_owner" || r === "platform_security")) return err(409,"separation_of_duties")
-  return { pin, target, role, current, changed: added.length + removed.length > 0, secondOwner: added.includes("platform_owner") && n.before === 1 }
+  return { pin, target, role, current, changed: added.length + removed.length > 0, ownerAdded: added.includes("platform_owner") }
+}
+/** CONSOLE §1: adding an owner, directly or by an approved request, raises an external alert to every owner. Reads who is
+ *  told, and about whom, in the transaction that adds the owner, so a later change cannot shorten it; call the result after commit.
+ *  ponytail: fire-and-forget like sign-in codes; a pod stopping mid-send drops it, the audit row stays. */
+async function ownerAlert(c: Reader, pin: string, addedId: string, actor: string) {
+  if (!emailFrom) return () => console.error("Owner alert skipped: no email sender configured")
+  const { rows: owners } = await c.query<{email: string; name: string; added: boolean; actor: boolean}>(`select u.email,u.name,u.id=$2 added,u.id=$3 actor
+      from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and 'platform_owner'=any(string_to_array(m.role,','))`,[pin,addedId,actor])
+  const added = owners.find((o) => o.added), by = owners.find((o) => o.actor)
+  return () => { for (const o of owners) void sendMail(o.email, () => ownerAddedEmail(added?.name ?? "", added?.email ?? "", by?.name ?? "")) }
 }
 /** §6 step 3: the F2b usability predicate plus platform ownership, one row per user. */
 const isUsableOwner = async (c: Reader, userId: string) => !!(await c.query(
@@ -1635,7 +1702,7 @@ export async function engine(r: Request) {
         // State refusals also come first (read-only), so the console can return to the form before asking for a code.
         await readSnapshot((c) => staffChange(c,actor,id,next))
         const verify = await stepUp(actor,s.id,"auth:platform.staff:manage",b.method,b.code)
-        const change = await transaction(async (c) => {
+        const alert = await transaction(async (c) => {
           await verify(c)
           const change = await staffChange(c,actor,id,next)
           if (change.changed) {
@@ -1649,16 +1716,9 @@ export async function engine(r: Request) {
             // CONSOLE §1 through the F2a invariant: the owner quorum is checked after the write and before commit.
             await assertPlatformOwners(c)
           }
-          return change
+          return change.ownerAdded ? ownerAlert(c, change.pin, id, actor) : undefined
         })
-        // CONSOLE §1: a sole owner adding a second one alone raises an external alert, after commit, to every owner.
-        // ponytail: fire-and-forget like sign-in codes; a pod stopping mid-send drops it, the staff.roles audit row stays.
-        if (change.secondOwner && !emailFrom) console.error("Owner alert skipped: no email sender configured")
-        if (change.secondOwner && emailFrom) void readSnapshot(async (c) => (await c.query<{email: string; name: string; added: boolean; actor: boolean}>(`select u.email,u.name,u.id=$2 added,u.id=$3 actor
-            from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and 'platform_owner'=any(string_to_array(m.role,','))`,[change.pin,id,actor])).rows)
-          .then((owners) => { const added = owners.find((o) => o.added), by = owners.find((o) => o.actor)
-            for (const o of owners) void sendMail(o.email, () => ownerAddedEmail(added?.name ?? "", added?.email ?? "", by?.name ?? "")) })
-          .catch(() => console.error("Owner alert failed"))
+        alert?.()
         return reply({ok:true})
       }
       if (p[0] === "elevation-requests" && p.length === 1 && r.method === "GET") return readSnapshot(async (c) => {
@@ -1698,7 +1758,7 @@ export async function engine(r: Request) {
           await elevationDecideCheck(c, actor, row)
         })
         const verify = await stepUp(actor, s.id, ELEVATION_DECIDE, b.method, b.code)
-        return transaction(async (c) => {
+        const alert = await transaction(async (c) => {
           await verify(c)
           const row = (await c.query<ElevationRequestRow>(`select * from elevation_request where id=$1 for update`, [id])).rows[0]
           if (!row) return err(404, "not_found")
@@ -1725,8 +1785,10 @@ export async function engine(r: Request) {
             { requestId: row.id, orgId: change.pin, userId: row.subject_id, roles: requested, previousRoles: change.current })
           // CONSOLE §1 through the F2a invariant: the owner quorum is checked after the write and before commit.
           await assertPlatformOwners(c)
-          return reply({ ok: true })
+          return change.ownerAdded ? ownerAlert(c, change.pin, row.subject_id, actor) : undefined
         })
+        alert?.()
+        return reply({ ok: true })
       }
       if (p[0] === "elevation-requests" && p.length === 3 && p[2] === "deny" && r.method === "POST") {
         const id = p[1]!, actor = s.userId
@@ -1981,10 +2043,9 @@ export async function engine(r: Request) {
     return respond(failure(e))
   }
 }
-/** POST /v1/step-up/email-code (routed by main.ts). */
-export async function stepUpEmailCode(r: Request) {
-  try { return await mailStepUpCode(r) } catch (e) { return failure(e) }
-}
+/** POST /v1/step-up/email-code and /v1/step-up/passkey (routed by main.ts). */
+export const stepUpEmailCode = (r: Request) => mailStepUpCode(r).catch(failure)
+export const stepUpPasskey = (r: Request) => passkeyChallenge(r).catch(failure)
 function failure(e: unknown) {
   if (e instanceof ManifestError) return Response.json({ type:"about:blank",title:e.code,status:e.status,code:e.code,detail:e.message,...e.extra },{ status:e.status,headers:{ "content-type":"application/problem+json","cache-control":"no-store",...(e.status===401?{"www-authenticate":"Bearer"}:{}) } })
   if ((e as {code?:string})?.code==="NO001") return reply({code:"owner_invariant"},409)

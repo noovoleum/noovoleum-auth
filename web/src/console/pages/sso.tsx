@@ -46,7 +46,7 @@ const REFUSALS: Record<string, string> = {
   discovery_failed: "We couldn’t fetch the discovery URL. Check the address and that the identity provider is reachable.",
   discovery_incomplete: "The discovery document is missing endpoints we need (authorization, token or signing keys). Use the identity provider’s OpenID Connect discovery URL.",
   confirm_required: "Use the press-and-hold button to confirm, then try again.",
-  step_up_required: "This needs a fresh code from your authenticator app or email. Try again.",
+  step_up_required: "That confirmation is no longer valid. Confirm it’s you again.",
   invalid_request: "The request was incomplete. Check every field and try again.",
   endpoint_not_allowed: "The discovery document names an address we can’t use. Every endpoint must be a public https:// address.",
   invalid_discovery_url: "Enter the discovery URL starting with https://.",
@@ -69,8 +69,6 @@ const REFUSALS: Record<string, string> = {
   account_stranded: "Some accounts would keep no way to sign in.",
   forbidden: "You don’t have permission to change this connection.",
   not_found: "This connection no longer exists.",
-  step_up_replayed: "That code was already used. Wait for the next one and enter it fresh.",
-  step_up_rate_limit: "Too many attempts. Wait a few minutes, then request a new code.",
 }
 
 function refusal(e: Refused) {
@@ -90,7 +88,7 @@ function refusal(e: Refused) {
  *  which words it itself and lets the operator retry. */
 const take = (show: (message: string) => void, refresh?: () => void) => (e: Refused) => {
   const code = e.code ?? ""
-  if (code === "step_up_required" || !Object.hasOwn(REFUSALS, code)) return false
+  if (!Object.hasOwn(REFUSALS, code)) return false
   show(refusal(e))
   refresh?.()
   return true
@@ -179,7 +177,7 @@ function ConnectionDialog({ orgId, existing, close, refresh }: { orgId: string; 
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>{existing ? `Edit ${existing.providerId}` : "Add connection"}</DialogTitle>
-          <DialogDescription>An identity provider (OpenID Connect or SAML) for this organization’s email domain. Press and hold to continue; you’ll confirm with a code next.</DialogDescription>
+          <DialogDescription>An identity provider (OpenID Connect or SAML) for this organization’s email domain. Press and hold to continue; you’ll confirm it’s you next.</DialogDescription>
         </DialogHeader>
         <form className="grid gap-4" onSubmit={(e) => e.preventDefault()}>
           {field("provider", "Provider ID", providerId, (v) => setProviderId(v.toLowerCase()), { disabled: existing !== undefined,
@@ -215,7 +213,7 @@ function ConnectionDialog({ orgId, existing, close, refresh }: { orgId: string; 
           {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
           <DialogFooter>
             <Button type="button" variant="outline" onClick={close}>Cancel</Button>
-            <ConfirmButton mode="hold" label={label} disabled={!valid} description="Then confirm with a code." onConfirm={begin} />
+            <ConfirmButton mode="hold" label={label} disabled={!valid} description="Then confirm it’s you." onConfirm={begin} />
           </DialogFooter>
         </form>
       </DialogContent>
@@ -316,16 +314,16 @@ export function SsoPage({ orgId }: { orgId: string }) {
             {canManage && pending && c.domainVerificationToken && <TxtPanel c={c} />}
             {canManage && <div className="flex flex-wrap items-center gap-2 border-t px-4 py-3">
               {pending && <ConfirmButton mode="hold" size="sm" variant="outline" label="Challenge domain" aria-label={`Challenge domain for ${c.providerId}`}
-                description="Then confirm with a code."
+                description="Then confirm it’s you."
                 onConfirm={() => act("Challenge domain", `Issue a new TXT record to prove you control ${c.domain}. Any earlier challenge stops working.`, c, "/challenge", { confirm: true }, "Challenge issued. Add the TXT record shown.")} />}
               {pending && c.domainVerificationToken && <ConfirmButton mode="hold" size="sm" variant="outline" label="Verify domain" aria-label={`Verify domain for ${c.providerId}`}
-                description="Then confirm with a code."
+                description="Then confirm it’s you."
                 onConfirm={() => act("Verify domain", `Look for the TXT record on ${c.domain}. Nobody can sign in through this connection before it is found.`, c, "/verify", {}, "Domain verified")} />}
               <Button type="button" variant="outline" size="sm" aria-label={`Edit ${c.providerId}`} onClick={() => { setNotice(""); setDialog(c) }}>Edit</Button>
               {org && <ConfirmButton mode="type" size="sm" destructive label="Delete" aria-label={`Delete ${c.providerId}`}
                 title={`Delete ${c.providerId}`} confirmText={org.name}
                 description={`This removes the connection and its ${c.links} linked account${c.links === 1 ? "" : "s"}’ links. They stop working for new sign-ins; nobody is signed out and no user is deleted. Accounts that would keep no other way to sign in block the deletion.`}
-                onConfirm={() => act(`Delete ${c.providerId}`, "Confirm with a code to remove this connection and its links.", c, "/delete", { confirm: org.name }, "Connection deleted")} />}
+                onConfirm={() => act(`Delete ${c.providerId}`, "Removes this connection and its links.", c, "/delete", { confirm: org.name }, "Connection deleted")} />}
             </div>}
           </li>
         })}

@@ -87,7 +87,7 @@ flowchart LR
 |---|---|---|
 | `key_rotation_request.requester` | `user.id` | informational only; no foreign key. A user deletion must not erase rotation evidence. |
 | `key_rotation_request.kid` | `signing_key.kid` or `signing_key_rsa.kid` according to `alg` | informational only; key rows are never deleted in the current design. The CLI writes both values in one transaction. |
-| `key_rotation_request.step_up_proof` | method-qualified opaque reference to the spent TOTP replay marker or emailed issuance | correlation only; never a secret and never a reusable authorization. |
+| `key_rotation_request.step_up_proof` | method-qualified opaque reference to the spent TOTP replay marker, emailed issuance or passkey challenge | correlation only; never a secret and never a reusable authorization. |
 | System read `rotation_requests[]` | `key_rotation_request` newest first, bounded to 20 | read-only projection; `step_up_proof` omitted. |
 | Completion audit `requestId` | `key_rotation_request.id` | stable evidence key. |
 

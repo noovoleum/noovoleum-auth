@@ -534,7 +534,8 @@ const AUDIT_TRIGGERS = `
     end loop;
     -- Today's writers stage at most one semantic row per transaction, so the transaction-wide minimum identifies that row's write.
     -- If a multi-semantic writer appears, attach the per-entry audit id instead of this shared first_audit.
-    select min((x.v->>'a')::bigint) into first_audit from jsonb_array_elements(st) as x(v) where x.v->>'k' = 'audit';
+    -- A passkey's use counter moves before the action it confirms, and no semantic event describes a passkey row.
+    select min((x.v->>'a')::bigint) into first_audit from jsonb_array_elements(st) as x(v) where x.v->>'k' = 'audit' and x.v->>'tbl' is distinct from 'passkey';
     claimed := exists (select 1 from jsonb_array_elements(st) as x(v) where x.v->>'k' = 'semantic');
     -- A semantic event claims the write. Otherwise a typed row noov_audit derived claims only the raw row it was derived
     -- from (same table and row id); raw rows of other rows and other audited tables in the same transaction still stand.

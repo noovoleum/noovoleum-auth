@@ -1328,5 +1328,10 @@
     "method": "POST",
     "path": "/v1/step-up/email-code",
     "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/step-up/passkey",
+    "class": "public-v1"
   }
 ]

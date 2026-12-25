@@ -1,26 +1,21 @@
-import { useAtomValue } from "@effect/atom-react"
 import { useInfiniteQuery } from "@tanstack/react-query"
 import {
   createColumnHelper, rowSortingFeature, tableFeatures, useTable,
 } from "@tanstack/react-table"
-import { AsyncResult } from "effect/reactivity"
 import { ChevronDown, Download, Eraser, FileClock, Search, SearchX } from "lucide-react"
 import { useMemo, useState, type ChangeEvent } from "react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { EmptyState } from "@/components/ui/empty-state"
 import { Input } from "@/components/ui/input"
 import { Field, FieldLabel } from "@/components/ui/field"
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { DataTable } from "../components/data-table"
 import { QueryState } from "../components/query-state"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { MailedCodePrompt, useMailedCode } from "./access"
-import { Code } from "../sign-in"
+import { ConfirmIdentity, type Proof } from "./access"
 import { PageHeader, useMe } from "../shell"
 import { json } from "../directory-data"
-import { metaAtom } from "../data"
 import { cn } from "@/lib/utils"
 type AuditRow = { at: string; actor: string; what: string; type?: string; class?: string; subject?: string; detail: unknown }
 type AuditPageData = { items: AuditRow[]; next: string | null }
@@ -70,28 +65,18 @@ const auditFeatures = tableFeatures({ rowSortingFeature, columnMeta: {} as { cla
 const auditHelper = createColumnHelper<typeof auditFeatures, AuditRow>()
 
 function ExportDialog({ path, close }: { path: string; close: () => void }) {
-  const me = useMe()
-  const meta = useAtomValue(metaAtom)
-  const methods = ([["totp", !!me?.mfaEnabled && !!me?.authenticator], ["email", AsyncResult.isSuccess(meta) && !!meta.value.emailCode]] as const)
-    .filter(([, on]) => on).map(([m]) => m)
-  const [chosen, setChosen] = useState<"totp" | "email" | undefined>(methods[0])
-  const method = chosen && methods.includes(chosen) ? chosen : methods[0]
-  const mail = useMailedCode("confirm")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const [attempt, setAttempt] = useState(0)
-  const choose = async (m: "totp" | "email") => {
-    setChosen(m); setError(""); setAttempt((n) => n + 1)
-    if (m === "email") await mail.send().catch(() => setError("Could not send the confirmation email."))
-  }
-  const download = async (code: string) => {
-    if (!method || busy) return
+  const download = async (proof: Proof) => {
+    if (busy) return
     setBusy(true); setError("")
     try {
-      const res = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ method, code }) })
+      const res = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(proof) })
       if (!res.ok) {
         const body = await res.json().catch(() => ({}))
         throw new Error(body.code === "step_up_failed" || body.code === "step_up_invalid" ? "That confirmation code was not accepted. Try again."
+          : body.code === "step_up_passkey_failed" ? "That passkey didn’t confirm this. Try again, or use another way."
           : body.code === "step_up_required" ? "Confirm this action first."
           : body.code === "forbidden" ? "You are not allowed to export this audit log."
           : body.code === "step_up_rate_limit" ? "Too many attempts. Try again in five minutes."
@@ -107,7 +92,7 @@ function ExportDialog({ path, close }: { path: string; close: () => void }) {
       a.click()
       URL.revokeObjectURL(href)
       close()
-    } catch (e) { setError(e instanceof Error ? e.message : "The export could not be prepared.") }
+    } catch (e) { setError(e instanceof Error ? e.message : "The export could not be prepared."); setAttempt((n) => n + 1) }
     finally { setBusy(false) }
   }
   return <Dialog open onOpenChange={(open) => { if (!open && !busy) close() }}><DialogContent>
@@ -115,19 +100,7 @@ function ExportDialog({ path, close }: { path: string; close: () => void }) {
       <DialogTitle>Confirm export</DialogTitle>
       <DialogDescription>The CSV keeps the filters on this page. Its download is recorded in the audit log.</DialogDescription>
     </DialogHeader>
-    {!method ? <p className="text-sm">This action needs an authenticator code or an emailed code, and neither is available for your account.</p> : <>
-      {methods.length > 1 && <ToggleGroup type="single" variant="outline" size="sm" value={method} aria-label="Confirm with" onValueChange={(next) => { if (next) void choose(next as "totp" | "email") }}>
-        <ToggleGroupItem value="totp">Authenticator app</ToggleGroupItem>
-        <ToggleGroupItem value="email">Email me a code</ToggleGroupItem>
-      </ToggleGroup>}
-      <div className="space-y-3">
-        {method === "totp" ? <p className="text-sm text-muted-foreground">Enter the 6-digit code from your authenticator app.</p>
-          : me && <MailedCodePrompt email={me.user.email} mail={mail} onSend={() => void choose("email")} />}
-        <Code key={attempt} label={method === "email" ? "Email code" : "Authenticator code"} busy={busy} onCommit={(code) => void download(code)} />
-      </div>
-    </>}
-    {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-    <DialogFooter>{busy && <span role="status" className="self-center text-sm text-muted-foreground">Preparing…</span>}<Button variant="outline" onClick={close}>Cancel</Button></DialogFooter>
+    <ConfirmIdentity busy={busy} error={error} setError={setError} attempt={attempt} submit="Verify and export" onProof={(proof) => void download(proof)} onCancel={close} />
   </DialogContent></Dialog>
 }
 
