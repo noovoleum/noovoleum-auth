@@ -12,6 +12,7 @@ import { Api, CurrentClient, CurrentUser, Forbidden, InvalidRequest, Registratio
 import { auth, accessTokenTtl, emailFrom, refreshTokenTtl, seedResources, socialSignIn, ssoEnabled, ssoProvider, supportedClaims } from "./auth.ts"
 import { effectiveSsoDomains } from "./settings.ts"
 import { ManifestError, getManifest, ceiling, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling, roleTokens, ELEVATION_REQUEST, ELEVATION_DECIDE } from "./acl.ts"
+import { instanceAdmin, requireInstanceAdminDomains } from "./instance-admin.ts"
 import { activeUser, asActor, discoveryPool, pool, readSnapshot, type Actor } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
 import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, offerRedirect, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
@@ -115,6 +116,7 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
           const chain = await chains(rows.map((o) => o.id), c)
           const orgs = rows.map((o) => ({ ...o, pinned: o.id === pin, eligible: chain.get(o.id)?.eligible === true, permissions: [...new Set(entries.filter((e) => e.id === o.id).flatMap((e) => e.permissions))].sort() }))
           const platform = orgs.find((o) => o.id === pin)
+          const instanceRoles = platform && await instanceAdmin(user.id, c) ? roleTokens(platform.role) : []
           const permissions = new Set(await platformPermissions(user.id, c, entries))
           // Membership is a label, not an override for a restricted ceiling.
           // `mfaEnabled` is the account's flag. `authenticator` is what an authenticator step-up needs besides it (engine.ts:
@@ -122,8 +124,8 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
           const mfaEnabled = !!(await c.query(`select 1 from "user" where id=$1 and "twoFactorEnabled" is true`,[user.id])).rowCount
           const authenticator = (await c.query(`select 1 from "twoFactor" where "userId"=$1 and verified is true limit 2`,[user.id])).rows.length === 1
           const passkey = !!(await c.query(`select 1 from passkey where "userId"=$1 limit 1`,[user.id])).rowCount
-          return { user, orgs, mfaEnabled, authenticator, passkey, platformOwner: platform ? roleTokens(platform.role).some((role) => role === "platform_owner") : false,
-            platformDeveloper: platform ? roleTokens(platform.role).some((role) => role === "platform_developer") : false,
+          return { user, orgs, mfaEnabled, authenticator, passkey, platformOwner: instanceRoles.includes("platform_owner"),
+            platformDeveloper: instanceRoles.includes("platform_developer"),
             appRead: permissions.has("auth:app:read"), appManage: permissions.has("auth:app:manage"),
             settingsRead: permissions.has("auth:settings:read"), settingsManage: permissions.has("auth:settings:manage"), auditRead: permissions.has("auth:audit:read"),
             auditExport: permissions.has("auth:audit:export"), auditPiiRead: permissions.has("auth:audit.pii:read"),
@@ -818,6 +820,7 @@ const boot = Effect.promise(async () => {
     if (ddl) { await migrate(); await prepareInstallation(); await migrateKeys(); await seedResources() }
     await requireRestrictedRole()
     await requirePlatformOrg()
+    await requireInstanceAdminDomains()
     await requireIdTokenKey()
     await warnPlatformCeiling()
     await loadCatalog()

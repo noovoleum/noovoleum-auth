@@ -102,6 +102,7 @@ try {
   const env = { ...process.env, DATABASE_URL: dsn("postgres", DB_PASSWORD), APP_DB_ROLE: APP_ROLE, ALLOW_DB_OWNER: "0", PORT, PASSWORD,
     BETTER_AUTH_URL: ORIGIN, ISSUER: `${ORIGIN}/api/auth`, BETTER_AUTH_SECRET: randomBytes(32).toString("base64"), RESOURCES: `${NEXUS},https://dispatch.example`,
     AUTHENTIK_ISSUER: IDP, AUTHENTIK_CLIENT_ID: "e2e", AUTHENTIK_CLIENT_SECRET: randomBytes(16).toString("hex"), ZITADEL_ISSUER: "", SSO_EMAIL_DOMAINS: "",
+    INSTANCE_ADMIN_DOMAINS: PEOPLE.raisal.email.split("@")[1]!,
     ALLOWED_HOSTS: "", COOKIE_DOMAIN: "", AUTH_EMAIL_FROM: "", BOOTSTRAP_EMAIL: "", SETUP_PORT: "0", REGISTRY_REFRESH: "off", OUTBOX_WORKER: "off", AUDIT_SINKS: "",
     ADMIN_EMAIL: PEOPLE.raisal.email, WEB_ROOT: pathToFileURL(resolve(process.env.WEB_ROOT ?? "dist/web")).href }
   const cli = (...args: string[]) => run([NODE, "dist/server/server/cli.js", ...args], env)

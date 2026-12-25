@@ -57,6 +57,7 @@ export async function json<A>(url: string, options?: RequestInit): Promise<A> {
     if (code === "no_change") throw fail("This person already holds the requested roles.")
     if (code === "no_approval_needed") throw fail("With only one owner, the owner can add another directly.")
     if (code === "separation_of_duties") throw fail("Owner and Security can’t be held by one person while there are two or more owners.")
+    if (code === "instance_admin_domain") throw fail("This person’s address isn’t verified or isn’t on an allowed domain, so they can’t be an instance admin.")
     if (code === "inactive_user") throw fail("This user is suspended or deleted. Reactivate them before granting a role.")
     if (code === "user_not_found") throw fail("No user account exists for that email address. Ask an administrator to create one first.")
     if (code === "member_exists") throw fail("That user is already a member of this organization.")

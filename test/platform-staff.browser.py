@@ -48,9 +48,9 @@ def problem(code, status):
 
 def staff_fixture():
     return [
-        {"id": "raisal", "name": "Raisal Wardana", "email": EMAIL, "roles": ["platform_owner"], "suspended": False},
-        {"id": "devi", "name": "Devi Lestari", "email": "devi@noovoleum.example", "roles": ["platform_owner"], "suspended": False},
-        {"id": "budi", "name": "Budi Santoso", "email": "budi@noovoleum.example", "roles": ["platform_admin", "platform_developer"], "suspended": False},
+        {"id": "raisal", "name": "Raisal Wardana", "email": EMAIL, "roles": ["platform_owner"], "suspended": False, "eligible": True},
+        {"id": "devi", "name": "Devi Lestari", "email": "devi@noovoleum.example", "roles": ["platform_owner"], "suspended": False, "eligible": True},
+        {"id": "budi", "name": "Budi Santoso", "email": "budi@noovoleum.example", "roles": ["platform_admin", "platform_developer"], "suspended": False, "eligible": True},
     ]
 
 
@@ -86,7 +86,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.route("**/v1/me/apps", lambda r: r.fulfill(json=[]))
                 page.route("**/v1/me/apps/overview", lambda r: r.fulfill(json=[]))
                 page.route("**/v1/engine/users?*", lambda r: r.fulfill(**problem("unavailable", 503)) if state["users_down"] else r.fulfill(json={"items": [
-                    {"id": "tono", "name": "Tono Hartono", "email": "tono@cedar.example", "suspended": False}], "next": None} if "after=devi-a" in r.request.url else {"items": [
+                    {"id": "tono", "name": "Tono Hartono", "email": "tono@cedar.example", "suspended": False},
+                    {"id": "wulan", "name": "Wulan Pertiwi", "email": "wulan@cedar.example", "suspended": False}], "next": None} if "after=devi-a" in r.request.url else {"items": [
                     {"id": "sari", "name": "Sari Wulandari", "email": "sari@nusantara.example", "suspended": False},
                     {"id": "rina", "name": "Rina Putri", "email": "rina@cedar.example", "suspended": True},
                     {"id": "devi", "name": "Devi Lestari", "email": "devi@noovoleum.example", "suspended": False},
@@ -96,7 +97,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     if state["hold"]:
                         return held.append(r)
                     return r.fulfill(json={"items": state["staff"], "more": state["more"],
-                                           "owners": sum("platform_owner" in m["roles"] for m in state["staff"]), "usable_owners": 2})
+                                           "owners": sum("platform_owner" in m["roles"] for m in state["staff"]), "usable_owners": 2, "domains": ["noovoleum.example", "nusantara.example", "cendana.example"]})
 
                 page.route("**/v1/engine/staff", staff_read)
 
@@ -112,7 +113,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     uid = urlsplit(r.request.url).path.rsplit("/", 1)[1]
                     row = next((m for m in state["staff"] if m["id"] == uid), None)
                     if row is None:
-                        row = {"id": uid, "name": "Sari Wulandari", "email": "sari@nusantara.example", "roles": [], "suspended": False}
+                        row = {"id": uid, "name": "Sari Wulandari", "email": "sari@nusantara.example", "roles": [], "suspended": False, "eligible": True}
                         state["staff"].append(row)
                     row["roles"] = body["roles"] + [x for x in row["roles"] if x == "platform_developer"]
                     if uid == "raisal" and "platform_owner" not in row["roles"]:
@@ -153,6 +154,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.goto(origin + "/system/staff")
                 expect(page.get_by_role("heading", name="Instance admins", exact=True)).to_be_visible()
                 expect(page.get_by_text("2 of at most 3", exact=True)).to_be_visible()
+                expect(page.get_by_text("noovoleum.example, nusantara.example, cendana.example", exact=True)).to_be_visible()
                 expect(row("Budi Santoso").get_by_text("Developer", exact=True)).to_be_visible()
                 own = row("Raisal Wardana").get_by_role("button", name="Remove my roles")
                 expect(page.get_by_text("You can remove your own roles, not add one. Ask another instance owner to add one.")).to_be_visible()
@@ -194,6 +196,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_role("dialog")).to_have_count(0)
                 assert patches[-1] == {"roles": ["platform_owner", "platform_security"]}, patches
                 shot("staff-refused")
+                state["refuse"] = problem("instance_admin_domain", 409)
+                form.get_by_role("button", name="Save roles").click()
+                expect(form.get_by_role("alert").filter(has_text="Not saved: this person’s address isn’t verified or isn’t on an allowed domain")).to_be_visible()
                 state["refuse"] = None
                 form.get_by_role("button", name="Cancel").click()
 
@@ -257,7 +262,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 shot("staff-refreshing")
                 assert len(patches) == count, patches
                 state["hold"] = False
-                held.pop().fulfill(json={"items": state["staff"], "more": False, "owners": 2, "usable_owners": 2})
+                held.pop().fulfill(json={"items": state["staff"], "more": False, "owners": 2, "usable_owners": 2, "domains": ["noovoleum.example", "nusantara.example", "cendana.example"]})
                 expect(confirm.get_by_role("button", name="Verify and confirm")).to_be_enabled()
                 confirm.get_by_label("Authenticator code", exact=True).press_sequentially(CODE)
                 expect(confirm).to_have_count(0)
@@ -268,7 +273,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # Every user is listed before anything is typed, and says why someone cannot be picked.
                 open_picker = page.get_by_role("button", name="Add instance admin", exact=True)
                 # Tono got a role elsewhere since this page read its list: opening the picker reads it again.
-                state["staff"].append({"id": "tono", "name": "Tono Hartono", "email": "tono@cedar.example", "roles": ["platform_support"], "suspended": False})
+                state["staff"].append({"id": "tono", "name": "Tono Hartono", "email": "tono@cedar.example", "roles": ["platform_support"], "suspended": False, "eligible": False})
                 open_picker.click()
                 picker = page.get_by_role("dialog", name="Add instance admin")
                 users = picker.get_by_role("list", name="Users").get_by_role("listitem")
@@ -279,8 +284,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     expect(picker.get_by_role("button", name=f"Add {taken}")).to_have_count(0)
                 shot("staff-pick")
                 picker.get_by_role("button", name="Load more", exact=True).click()
-                expect(users).to_have_count(5)
+                expect(users).to_have_count(6)
                 expect(users.filter(has_text="Tono Hartono")).to_contain_text("Already an instance admin")
+                # Only an address on a listed domain can be picked.
+                expect(users.filter(has_text="Wulan Pertiwi")).to_contain_text("Not on an allowed domain")
+                expect(picker.get_by_role("button", name="Add Wulan Pertiwi")).to_have_count(0)
                 expect(picker.get_by_role("button", name="Load more", exact=True)).to_have_count(0)
                 with page.expect_request(lambda r: "/v1/engine/users?" in r.url and "q=devi" in r.url):
                     picker.get_by_label("Search users").fill("devi")
@@ -290,6 +298,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 open_picker.click()
                 picker.get_by_role("button", name="Add Sari Wulandari").click()
                 expect(page.get_by_text("sari@nusantara.example", exact=True)).to_be_visible()
+                # Tono holds a role from before the list: the page says it does nothing.
+                expect(row("Tono Hartono").get_by_text("No access", exact=True)).to_be_visible()
+                expect(row("Tono Hartono").get_by_text("These roles do nothing", exact=False)).to_be_visible()
+                expect(row("Budi Santoso").get_by_text("No access", exact=True)).to_have_count(0)
                 expect(page.get_by_role("checkbox", name="Auditor")).not_to_be_checked()
                 page.get_by_role("checkbox", name="Auditor").click()
                 shot("staff-add")

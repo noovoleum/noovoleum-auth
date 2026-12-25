@@ -19,8 +19,9 @@ import { INSTANCE_ROLE, json, path, type Row } from "../directory-data"
 import { AccessRequests } from "./approvals"
 import { ConfirmUserAction, type UserAction } from "./access"
 
-type Member = { id: string; name: string; email: string; roles: string[]; suspended: boolean }
-type Staff = { items: Member[]; more: boolean; owners: number; usable_owners: number }
+/** `eligible`: a verified address on an allowed domain. Without one the roles do nothing (CONSOLE §0.4). */
+type Member = { id: string; name: string; email: string; roles: string[]; suspended: boolean; eligible: boolean }
+type Staff = { items: Member[]; more: boolean; owners: number; usable_owners: number; domains: string[] }
 /** The roles this page assigns, in the server's order. Developer access has its own toggle on the user page. */
 const ROLES = ["platform_owner", "platform_admin", "platform_security", "platform_auditor", "platform_support"] as const
 /** Plain-language role summaries from CONSOLE §0 (table at :33-40); Developer has its own toggle on the user page. */
@@ -36,11 +37,12 @@ const REFUSED: Record<string, string> = {
   separation_of_duties: "Not saved: choose Instance owner or Security manager for this person, not both.",
   owner_invariant: "Keep at least one active owner with two-step verification and no more than three owners in total.",
   inactive_user: "This user is suspended. Reactivate them before granting a role.",
+  instance_admin_domain: "Not saved: this person’s address isn’t verified or isn’t on an allowed domain, so they can’t be an instance admin.",
   invalid_roles: "Choose only the roles listed here.",
   forbidden: "You don’t have access to this action.",
 }
 /** Refusals about the chosen roles, which the server can also find only in the write transaction: they go back to the form. */
-const DRAFT_REFUSALS = ["self_grant", "separation_of_duties", "owner_invariant", "inactive_user"]
+const DRAFT_REFUSALS = ["self_grant", "separation_of_duties", "owner_invariant", "inactive_user", "instance_admin_domain"]
 
 export function PlatformStaff() {
   const me = useMe()
@@ -57,19 +59,20 @@ export function PlatformStaff() {
   return <>
     <PageHeader title="Instance admins" description="People who run Auth for every organization. What someone can do inside one organization is set there."
       actions={!!query.data?.items.length && addButton} />
-    {picking && query.data && <PickUser staff={query.data.items} ready={canWrite && !truncated} close={() => setPicking(false)} onPick={(user) => { setPicking(false); setAdding(user) }} />}
+    {picking && query.data && <PickUser staff={query.data.items} domains={query.data.domains} ready={canWrite && !truncated} close={() => setPicking(false)} onPick={(user) => { setPicking(false); setAdding(user) }} />}
     {me.platformRead !== true ? <p role="alert">You don’t have access to instance admins.</p>
       : <AccessRequests><QueryState pending={query.isPending} pendingLabel="Loading instance admins" error={query.error} errorTitle="Could not load instance admins" onRetry={() => void query.refetch()} retrying={query.isFetching}>{query.data && <>
         <dl className="flex flex-wrap gap-x-6 gap-y-1 text-sm text-muted-foreground">
           <div className="flex gap-1.5"><dt>Owners</dt><dd className="font-medium text-foreground">{query.data.owners} of at most 3</dd></div>
           <div className="flex gap-1.5"><dt>Active owners with two-step verification</dt><dd className="font-medium text-foreground">{query.data.usable_owners}</dd></div>
+          <div className="flex gap-1.5"><dt>Allowed addresses</dt><dd className="font-medium text-foreground [overflow-wrap:anywhere]">{query.data.domains.join(", ")}</dd></div>
         </dl>
         {me.staffManage !== true && <p className="text-sm text-muted-foreground">You can view this list. Only an instance owner can change it.</p>}
         {me.staffManage === true && !me.userRead && <p className="text-sm text-muted-foreground">Adding someone needs access to Users.</p>}
         {truncated && me.staffManage === true && <p id={hint} className="text-sm text-muted-foreground">Adding is off while only the first 200 are shown: someone you pick may already hold a role.</p>}
         {/* Kept through a refresh with its draft; RoleForm disables saving until the read settles. */}
         {adding && me.staffManage === true && <div className="rounded-lg border bg-card p-4 text-sm"><p className="font-medium [overflow-wrap:anywhere]">{adding.name}</p><p className="mb-3 text-muted-foreground [overflow-wrap:anywhere]">{adding.email}</p>
-          <RoleForm key={adding.id} member={{ id: adding.id, name: adding.name, email: adding.email ?? "", roles: [], suspended: !!adding.suspended }} owners={query.data.owners} canWrite={canWrite} onDone={() => setAdding(undefined)} /></div>}
+          <RoleForm key={adding.id} member={{ id: adding.id, name: adding.name, email: adding.email ?? "", roles: [], suspended: !!adding.suspended, eligible: true }} owners={query.data.owners} canWrite={canWrite} onDone={() => setAdding(undefined)} /></div>}
         {query.data.items.length ? <ul aria-label="Instance admins" className="divide-y rounded-lg border bg-card">
           {query.data.items.map((m) => <StaffRow key={m.id} member={m} owners={query.data.owners} canWrite={canWrite} self={m.id === me.user.id} />)}
         </ul> : <EmptyState
@@ -95,10 +98,12 @@ function StaffRow({ member, owners, canWrite, self }: { member: Member; owners: 
       </div>
       <div className="flex flex-wrap items-center gap-1.5">
         {member.suspended && <Badge variant="destructive">Suspended</Badge>}
+        {!member.eligible && <Badge variant="destructive">No access</Badge>}
         {member.roles.map((r) => <Badge key={r} variant={r === "platform_owner" ? "default" : "outline"}>{INSTANCE_ROLE[r] ?? r}</Badge>)}
         {canWrite && !editing && <Button size="sm" variant="outline" aria-describedby={self ? hint : undefined} onClick={() => setEditing(true)}>{self ? "Remove my roles" : "Change roles"}</Button>}
       </div>
     </div>
+    {!member.eligible && <p className="text-xs text-muted-foreground">These roles do nothing: the address isn’t verified or isn’t on an allowed domain.</p>}
     {canWrite && self && <p id={hint} className="text-xs text-muted-foreground">You can remove your own roles, not add one. Ask another instance owner to add one.</p>}
     {editing && <RoleForm member={member} owners={owners} canWrite={canWrite} self={self} onDone={() => setEditing(false)} />}
   </li>
@@ -174,7 +179,7 @@ function RoleForm({ member, owners, canWrite, self = false, onDone }: { member: 
 
 /** Every user of this installation, to pick from. Listed at once, searched on the server, 50 at a time. `ready` once the staff
  *  list was read again: saving replaces someone's roles, so nobody who got one meanwhile may be picked as if they had none. */
-function PickUser({ staff, ready, close, onPick }: { staff: Member[]; ready: boolean; close: () => void; onPick: (row: Row) => void }) {
+function PickUser({ staff, domains, ready, close, onPick }: { staff: Member[]; domains: string[]; ready: boolean; close: () => void; onPick: (row: Row) => void }) {
   const [q, setQ] = useState("")
   const term = q.trim()
   const query = useInfiniteQuery({ queryKey: ["directory", "users", "staff-add", term], retry: false, initialPageParam: "",
@@ -184,14 +189,15 @@ function PickUser({ staff, ready, close, onPick }: { staff: Member[]; ready: boo
   return <Dialog open onOpenChange={(open) => { if (!open) close() }}><DialogContent className="sm:max-w-lg">
     <DialogHeader>
       <DialogTitle>Add instance admin</DialogTitle>
-      <DialogDescription>Pick any user, then choose their roles. Someone without an account is added under Users first.</DialogDescription>
+      <DialogDescription>Pick a user with a verified address on {domains.join(" or ")}, then choose their roles. Someone without an account is added under Users first.</DialogDescription>
     </DialogHeader>
     <Input type="search" aria-label="Search users" placeholder="Search name or email" maxLength={100} value={q} onChange={(e) => setQ(e.target.value)} />
     <div className="h-[50svh] space-y-3 overflow-y-auto">
       {query.isPending ? <p role="status" className="text-sm">Loading users…</p>
         : !users.length && !query.isError ? <p role="status" className="text-sm text-muted-foreground">No users match.</p>
         : <ul aria-label="Users" className="divide-y rounded-lg border bg-card">{users.map((u) => {
-            const why = staff.some((m) => m.id === u.id) ? "Already an instance admin" : u.suspended ? "Suspended" : undefined
+            const why = staff.some((m) => m.id === u.id) ? "Already an instance admin" : u.suspended ? "Suspended"
+              : !domains.includes(u.email?.split("@").at(-1)?.toLowerCase() ?? "") ? "Not on an allowed domain" : undefined
             return <li key={u.id} className="flex min-h-12 items-center justify-between gap-3 px-4 py-2 text-sm">
               <span className="min-w-0 [overflow-wrap:anywhere]"><span className="block font-medium">{u.name}</span><span className="text-muted-foreground">{u.email}</span></span>
               {why ? <span className="shrink-0 text-xs text-muted-foreground">{why}</span>

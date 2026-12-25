@@ -6,6 +6,7 @@ import { createHash } from "node:crypto"
 import { APIError, getSessionFromCtx } from "better-auth/api"
 import { activeUser, actorCtx, asActor, pool, readSnapshot, type Reader } from "./db.ts"
 import { migrateEngine } from "./engine-store.ts"
+import { instanceAdmin } from "./instance-admin.ts"
 import { ManifestError } from "./manifest-error.ts"
 import { FLUSH_OUTBOX_NOW, migrateAudit, writeAudit, type AuditEvent } from "./audit-write.ts"
 import { migrateKeyRotationRequests } from "./key-rotation-requests.ts"
@@ -14,7 +15,7 @@ import { approvalOwnedWrite, platformOrgGrantable } from "../shared/grants.ts"
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
-export const MIGRATION_VERSION = 4
+export const MIGRATION_VERSION = 5
 
 // Better Auth checks role writes against ac.statements and authorizes builtin roles via role.statements.
 // Both are plain objects held by reference, so we mutate them in place when the catalog changes (no redeploy).
@@ -704,7 +705,7 @@ export async function grantRuntime(c: Reader = pool) {
     revoke insert, delete, truncate on acl_revision from ${role};
     revoke update, delete, truncate on key_rotation_request from ${role};
     revoke delete, truncate on elevation_request from ${role};
-    revoke insert, update, delete, truncate on noov_platform, signing_key, signing_key_rsa, noov_schema_version from ${role};
+    revoke insert, update, delete, truncate on noov_platform, instance_admin_domain, signing_key, signing_key_rsa, noov_schema_version from ${role};
     revoke update, delete, truncate on event_outbox from ${role};
     revoke all on outbox_counter, outbox_cursor, outbox_sink_hold, outbox_storage_reserve from ${role};
     grant select on outbox_counter, outbox_cursor, outbox_sink_hold, outbox_storage_reserve to ${role};
@@ -1057,9 +1058,11 @@ export async function orgAccess(userId: string, audiences: string[] | null, c?: 
     if (m.id === pid) {
       // B1: in the platform org only code-defined platform roles count (they carry no applies_to_descendants flag), plus
       // app permissions from linked templates. Tenant and custom roles still grant nothing here. Each is listed only where
-      // it grants something, so an app never learns who administers Auth.
+      // it grants something, so an app never learns who administers Auth. They count only for an account that may be an
+      // instance admin now (CONSOLE §0.4): this is where every use of one is decided, whatever wrote the role.
       const grant = (role: string, perms: string[]) => { const mine = perms.filter((p) => known.has(p) && prefixes.some((x) => p.startsWith(x)) && allowed(p)); if (mine.length) add("org", role, mine) }
-      for (const n of names) if (Object.hasOwn(PLATFORM_ROLES, n)) grant(n, PLATFORM_ROLES[n]!)
+      const held = names.filter((n) => Object.hasOwn(PLATFORM_ROLES, n))
+      if (held.length && await instanceAdmin(userId, c)) for (const n of held) grant(n, PLATFORM_ROLES[n]!)
       for (const t of linked) grant(`template_${t.id}`, t.permissions.filter(platformOrgGrantable))
     } else {
       const { rows: dyn } = await c.query<{ role: string; permission: string; sub: boolean | null }>(

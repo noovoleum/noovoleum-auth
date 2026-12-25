@@ -81,6 +81,7 @@ const env: Record<string, string> = {
   ALLOWED_HOSTS: `auth.localhost:${PORT},a.localhost:${PORT},b.localhost:${PORT}`, BASE_PROTOCOL: "https", AUDIT_SINKS: "", OUTBOX_WORKER: "off", OUTBOX_DETECTIONS: "off",
   // The main server has no mail sender, whatever the shell exports; lanes that need one set it.
   SETUP_PORT: "0", BOOTSTRAP_EMAIL: "", AUTH_EMAIL_FROM: "", COOKIE_DOMAIN: "localhost", ADMIN_EMAIL: "admin@noov.test", DB_POOL_MAX: "2", APP_DB_ROLE: APP_ROLE, ALLOW_DB_OWNER: "0", REGISTRY_REFRESH: "off",
+  INSTANCE_ADMIN_DOMAINS: "noov.test,noovoleum.test,noovoleum.example",
 }
 const appUrl = () => env.DATABASE_URL!.replace(/\/\/[^@]+@/, `//${APP_ROLE}:${APP_ROLE}-pw@`)
 const sh = async (cmd: string[], extra: Record<string, string | undefined> = {}) => {
@@ -91,7 +92,12 @@ const sh = async (cmd: string[], extra: Record<string, string | undefined> = {})
 }
 // The deployed runtime is node 24 (Dockerfile); NODE_BIN pins it where the PATH node differs.
 const NODE = process.env.NODE_BIN ?? "node"
-const cli = (...args: string[]) => sh([NODE, "dist/server/server/cli.js", ...args])
+/** Fixture people on an INSTANCE_ADMIN_DOMAINS address count as verified, as if they had signed in with an email code (CONSOLE §0.4). */
+const cli = async (...args: string[]) => {
+  const out = await sh([NODE, "dist/server/server/cli.js", ...args])
+  if (args[0] === "user") await qa(`update "user" set "emailVerified"=true where id=$1 and split_part(email,'@',2)=any($2)`, [out, env.INSTANCE_ADMIN_DOMAINS!.split(",")])
+  return out
+}
 type Child = ReturnType<typeof Bun.spawn>
 const serverTail = new WeakMap<Child, { tail: { out: string; err: string }; stdoutFile?: string }>(), serverDrained = new WeakMap<Child, Promise<void>>()
 /** Every proof that runs a server spawns it here: stderr stays visible in the run log, and the last 4 KB of stdout and of stderr are
@@ -445,7 +451,7 @@ test("first-owner bootstrap in the browser is atomic and grants real platform ac
     const [winner] = await users()
     expect(await users()).toHaveLength(1)
     expect(await platformConfig()).toEqual(configured)
-    expect(winner).toMatchObject({ role: "user", emailVerified: false })
+    expect(winner).toMatchObject({ role: "user", emailVerified: true }) // the operator on the loopback listener vouches for it
     const [membership] = await q(`select id,role from member where "organizationId"=$1 and "userId"=$2`, [platform,winner!.id])
     expect(membership.role).toBe("platform_owner")
     const jar = await signIn(host, winner!.email)
@@ -9635,6 +9641,75 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
     const body = await list.json()
     expect(body.items.find((i: { id: string }) => i.id === target.id)).toMatchObject({ roles: ["platform_admin", "platform_support"], suspended: false })
     expect([body.owners, body.usable_owners]).toEqual([2, 2])
+  }, 120_000)
+
+  test("instance roles go only to verified addresses on an allowed domain, and only work while that holds", async () => {
+    const make = async (address: string, verified: boolean) => {
+      const id = await cli("user", address, "F3B domain")
+      createdUsers.add(id)
+      await qa(`update "user" set "emailVerified"=$2 where id=$1`, [id, verified])
+      return id
+    }
+    const refused: Record<string, string> = {
+      unverified: await make(`f3b-${hex}-unverified@noov.test`, false),
+      outside: await make(`f3b-${hex}-outside@elsewhere.test`, true),
+      subdomain: await make(`f3b-${hex}-sub@mail.noov.test`, true),
+      suffix: await make(`f3b-${hex}-suffix@notnoov.test`, true),
+      longer: await make(`f3b-${hex}-longer@noov.test.elsewhere.test`, true),
+    }
+    const before = await receipts()
+    for (const [why, id] of Object.entries(refused)) {
+      // Refused before a code is asked for, and by the database whichever way the role is written.
+      expect([why, ...await outcome(await staff(operatorJar, id, { roles: ["platform_support"] }))]).toEqual([why, 409, "instance_admin_domain"])
+      await expect(qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_support',now())`, [randomUUID(), pin, id])).rejects.toThrow("instance_admin_domain")
+    }
+    await expect(cli("member", "noovoleum", `f3b-${hex}-outside@elsewhere.test`, "platform_support")).rejects.toThrow("instance_admin_domain")
+    expect([await roleOf(refused.outside!), await receipts()]).toEqual([null, before])
+
+    // The same person, session and row: the role works, stops with the verified flag, and comes back with it.
+    const admin = await user("on-list")
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_support,platform_developer',now())`, [randomUUID(), pin, admin.id])
+    await qaRepair(`insert into acl_org_ceiling(org_id,resource,action) values($1,'auth:user','read') on conflict do nothing`, [pin])
+    const jar = await signIn(host, admin.email)
+    const powers = async () => { const me = await (await req(host, "/v1/me", { jar })).json(); return [me.userRead, me.platformDeveloper, (await req(host, "/v1/engine/users", { jar })).status] }
+    try {
+      expect(await powers()).toEqual([true, true, 200])
+      await qa(`update "user" set "emailVerified"=false where id=$1`, [admin.id])
+      expect(await powers()).toEqual([false, false, 403])
+      const items = (await (await req(host, "/v1/engine/staff", { jar: operatorJar })).json()).items as { id: string; eligible: boolean }[]
+      expect([items.find((i) => i.id === admin.id)?.eligible, items.find((i) => i.id === operatorId)?.eligible]).toEqual([false, true])
+      await qa(`update "user" set "emailVerified"=true,email=$2 where id=$1`, [admin.id, `f3b-${hex}-moved@elsewhere.test`])
+      expect(await powers()).toEqual([false, false, 403])
+      // Taking a role away always works; adding one to the same person does not.
+      expect(await outcome(await staff(operatorJar, admin.id, { roles: ["platform_support", "platform_auditor"] }))).toEqual([409, "instance_admin_domain"])
+      expect((await staff(operatorJar, admin.id, { roles: [], ...await fresh() })).status).toBe(200)
+      expect(await roleOf(admin.id)).toBe("platform_developer")
+    } finally { await qaRepair(`delete from acl_org_ceiling where org_id=$1 and resource='auth:user' and action='read'`, [pin]) }
+  }, 120_000)
+
+  test("the last usable owner cannot leave the list, and only a deploy changes the list", async () => {
+    const keeperEmail = (await q<{ email: string }>(`select email from "user" where id=$1`, [keeperId]))[0]!.email
+    const both = [keeperId, operatorId]
+    await expect(qa(`update "user" set "emailVerified"=false where id=any($1)`, [both])).rejects.toThrow("owner_invariant")
+    await expect(qa(`update "user" set email=split_part(email,'@',1)||'@elsewhere.test' where id=any($1)`, [both])).rejects.toThrow("owner_invariant")
+    // One of two may: the other still counts, and the one off the list no longer does.
+    await qa(`update "user" set email=$2 where id=$1`, [keeperId, `f3b-${hex}-keeper@elsewhere.test`])
+    try { expect(await q(`select owners,usable from noov_count_platform_owners($1)`, [pin])).toEqual([{ owners: 2, usable: 1 }]) }
+    finally { await qa(`update "user" set email=$2 where id=$1`, [keeperId, keeperEmail]) }
+
+    const list = async () => (await q<{ domain: string }>(`select domain from instance_admin_domain order by domain`)).map((r) => r.domain)
+    const configured = env.INSTANCE_ADMIN_DOMAINS!.split(",").sort()
+    expect(await list()).toEqual(configured)
+    const app = new pg.Pool({ connectionString: appUrl(), max: 1 })
+    try { await expect(app.query(`insert into instance_admin_domain values('elsewhere.test')`)).rejects.toThrow("permission denied") } finally { await app.end() }
+    const migrate = (INSTANCE_ADMIN_DOMAINS: string | undefined) => sh([NODE, "dist/server/server/cli.js", "migrate"], { INSTANCE_ADMIN_DOMAINS })
+    for (const bad of [undefined, "", "Noov.test", "noov.test,", "@noov.test", "*.noov.test", "noov"]) await expect(migrate(bad)).rejects.toThrow("INSTANCE_ADMIN_DOMAINS must list")
+    await expect(migrate("elsewhere.test")).rejects.toThrow("leaves no instance owner")
+    expect(await list()).toEqual(configured)
+    // A server whose own list is not the stored one does not start.
+    const port = await freePort()
+    const drifted = spawnServer([NODE, "dist/server/server/main.js"], { ...env, PORT: String(port), DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", INSTANCE_ADMIN_DOMAINS: "noov.test" })
+    try { await expect(waitHealthy(`http://127.0.0.1:${port}`, "drifted list", drifted)).rejects.toThrow("differs from the list the migration stored") } finally { await stopServer(drifted) }
   }, 120_000)
 
   test("a role change without step-up is refused and changes nothing", async () => {
