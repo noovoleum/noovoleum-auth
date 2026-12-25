@@ -61,6 +61,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             phone = width < 800
             context = browser.new_context(viewport={"width": width, "height": 900}, color_scheme=theme, has_touch=phone, is_mobile=phone)
             page = context.new_page()
+            page.clock.install()  # time flows; hold() moves it on, so a slow machine can't cut a press short
             page.set_default_timeout(5000)
             page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
             errors = []
@@ -134,10 +135,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             def hold(button, ms=1600):
                 button.evaluate("e => e.scrollIntoView({ block: 'center' })")
-                box = button.bounding_box()
-                page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                button.hover()  # waits until the button stands still
                 page.mouse.down()
-                page.wait_for_timeout(ms)
+                page.clock.run_for(ms)
                 page.mouse.up()
 
             def shot(name):
