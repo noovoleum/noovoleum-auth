@@ -52,9 +52,9 @@ jobs:
           ! cmp -s "$TMPDIR/fixed.ts" "$TMPDIR/old.ts"
           run() { rc=0; timeout 600 bun test test/proofs.test.ts --timeout 60000 -t "$2" > "$TMPDIR/out.log" 2>&1 || rc=$?; echo "== $1 rc=$rc"; grep -E '\((pass|fail)\) f7 detections|\(unnamed\)|PROBE|outbox detections:|^ *[0-9]+ (pass|fail)$|Expected:|Received:|sinkLag|proofs.test.ts:[0-9]+:' "$TMPDIR/out.log" || true; }
           two='^f7 (outbox follow-ups|detections)'
-          run fixed "$two"
-          cp "$TMPDIR/old.ts" server/detections.ts; run old "$two"
           python3 probe.py
+          run fixed "$two"
+          cp "$TMPDIR/old.ts" server/detections.ts; run old "$two"; run old-again "$two"; run old-alone '^f7 detections'
           PROBE_PAD=1 run old-padded "$two"
           cp "$TMPDIR/fixed.ts" server/detections.ts; PROBE_PAD=1 run fixed-padded "$two"
   natural:
