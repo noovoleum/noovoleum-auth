@@ -160,7 +160,7 @@ export const TOOLS: Record<string, Tool> = {
   app_roles_list: { description: "List the app roles of the Noovoleum organization, with their permissions, version and members.", permission: "auth:org:manage", input: none,
     run: (c, actor, org) => listAppRoles(c, actor, org) },
   app_role_save: { description: "Create an app role (version 1), or replace one: send its current version plus 1.", permission: "auth:org:manage", write: true,
-    input: z.strictObject({ role: roleId, name: z.string().min(1).max(128), permissions: z.array(z.string().max(128)).max(1000).describe("Full names, for example warden-erp:app:open"), version: z.int().min(1) }),
+    input: z.strictObject({ role: roleId, name: z.string().min(1).max(128), permissions: z.array(z.string().max(128)).max(1000).describe("Full names, for example warden:tickets:view"), version: z.int().min(1) }),
     run: (c, actor, org, { role, ...b }) => saveAppRole(c, actor, org, role, b) },
   member_add: { description: "Add an existing user to the Noovoleum organization as a plain member.", permission: "auth:org:manage", write: true, input: z.strictObject({ email: z.string().max(254) }),
     run: (c, actor, org, a) => addMember(c, actor, org, { email: a.email, role: "member" }) },
