@@ -17469,7 +17469,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
   const decide = async (id: string, body: object, more: { jar?: Jar; headers?: Record<string, string> } = { jar }) => {
     const r = await req(host, `/v1/mcp/proposals/${id}`, { method: "POST", ...more, headers: { ...json(0), origin: ORIGIN, ...more.headers }, body: JSON.stringify(body) })
     const b = await r.json() as { status?: string; code?: string }
-    return [r.status, b.status ?? b.code] as [number, string]
+    return [r.status, b.code ?? b.status] as [number, string] // a refusal also has its number in `status`
   }
   const digestOf = async (id: string) => (await proposals()).find((p) => p.id === id)!.digest!
   const approve = async (id: string, proof: object) => decide(id, { decision: "approve", digest: await digestOf(id), ...proof })
