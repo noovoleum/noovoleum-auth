@@ -1115,6 +1115,12 @@ export async function orgReach(userId: string, audiences: string[], c: Reader): 
   return [...out].sort()
 }
 
+/** The permissions a linked app role gives somebody in the platform organization. One rule for `orgAccess` and for the list an app
+ *  reads (the app directory), so the two cannot drift apart: allowed in the platform organization, published, from one of `apps`,
+ *  and inside every limit on the organization's path. A template whose result is empty is left out. */
+export const platformRoleGrants = (templates: readonly { id: string; permissions: string[] }[], apps: readonly string[], known: ReadonlySet<string>, allowed: (p: string) => boolean) =>
+  templates.flatMap((t) => { const mine = t.permissions.filter((p) => platformOrgGrantable(p) && known.has(p) && apps.some((x) => p.startsWith(`${x}:`)) && allowed(p)); return mine.length ? [{ id: t.id, permissions: mine }] : [] })
+
 /** §4.3.2 / §4.4 org entries for one user: one per (org, scope) with >= 1 effective permission for `audiences`' apps
  *  (null = every app), only when the org and every org on its path are `active`; permissions = role grants ∩ catalog ∩
  *  every ceiling on the path. Sorted by (id, scope). One query resolves every membership's ancestor chain (depth cap 8);
@@ -1156,10 +1162,10 @@ export async function orgAccess(userId: string, audiences: string[] | null, c?: 
       // app permissions from linked templates. Tenant and custom roles still grant nothing here. Each is listed only where
       // it grants something, so an app never learns who administers Auth. They count only for an account that may be an
       // instance admin now (CONSOLE §0.4): this is where every use of one is decided, whatever wrote the role.
-      const grant = (role: string, perms: string[]) => { const mine = perms.filter((p) => known.has(p) && prefixes.some((x) => p.startsWith(x)) && allowed(p)); if (mine.length) add("org", role, mine) }
+      const grant = (role: string, perms: string[]) => { if (perms.length) add("org", role, perms) }
       const held = names.filter((n) => Object.hasOwn(PLATFORM_ROLES, n))
-      if (held.length && await instanceAdmin(userId, c)) for (const n of held) grant(n, PLATFORM_ROLES[n]!)
-      for (const t of linked) grant(`template_${t.id}`, t.permissions.filter(platformOrgGrantable))
+      if (held.length && await instanceAdmin(userId, c)) for (const n of held) grant(n, PLATFORM_ROLES[n]!.filter((p) => known.has(p) && prefixes.some((x) => p.startsWith(x)) && allowed(p)))
+      for (const t of platformRoleGrants(linked, apps.map((a) => a.app), known, allowed)) grant(`template_${t.id}`, t.permissions)
     } else {
       const { rows: dyn } = await c.query<{ role: string; permission: string; sub: boolean | null }>(
         `select role, permission, "appliesToDescendants" sub from "organizationRole" where "organizationId" = $1 and role = any($2)`, [m.id, names])
