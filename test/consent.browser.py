@@ -108,7 +108,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
              "&ba_param=ba_iat&ba_param=exp&sig=fixture-signature")
     try:
         with sync_playwright() as pw, pw.chromium.launch() as browser:
-            for width, height, theme in [(1440, 900, "light"), (1440, 900, "dark"), (390, 844, "light"), (390, 844, "dark")]:
+            for width, height, theme in [(1440, 900, "light"), (1440, 900, "dark"), (390, 844, "light"), (390, 844, "dark"), (375, 667, "light"), (375, 667, "dark")]:
                 tag = f"{width}-{theme}"
                 page = browser.new_page(viewport={"width": width, "height": height}, color_scheme=theme)
                 page.set_default_timeout(3500)
@@ -497,7 +497,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 for x in (missing, both):
                     expect(x).not_to_be_checked()
                     expect(x).to_have_attribute("aria-disabled", "true")
-                expect(page.get_by_role("paragraph").filter(has_text=asked)).to_have_count(1 if width <= 768 else 0)  # the key, where there is no hover
+                # No key and no open hint: the words are the hint alone. (A closed hint stays in the page, hidden.)
+                assert page.get_by_text(asked).locator("visible=true").count() == 0
                 expect(page.get_by_role("list", name="Exact permissions in Example app")).to_have_count(0)  # only the app that was asked for is open
                 if width > 768:  # Allow stays below who is asking, however long the list gets
                     returns = page.get_by_text("Returns to").bounding_box()
@@ -511,19 +512,55 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                 if shots:
                     page.screenshot(path=f"{shots}/mcp-7-apps-asked-{tag}.png", full_page=True)
+                if width <= 768:  # on every phone width the longest name still fits on one line
+                    assert box("Tickets: Approve transfers").bounding_box()["height"] == 32
                 # The hint: on hover, on focus and on a press of what cannot be chosen, which stays unchosen.
                 tip = page.get_by_role("tooltip")
+                square = lambda x: x.locator("[aria-hidden] > span")
+                middle = lambda x: (lambda b: b["x"] + b["width"] / 2)(x.bounding_box())
                 both.hover()
                 expect(tip).to_contain_text(f"{asked}. {LACKS}")
                 page.wait_for_timeout(300)
+                assert abs(middle(tip.locator("> :last-child")) - middle(square(both))) < 2  # it points at the box, not at the word
                 if shots:
                     page.screenshot(path=f"{shots}/mcp-8-apps-hint-{tag}.png", full_page=True)
                 page.mouse.move(0, 0)
                 expect(tip).to_have_count(0)
-                missing.focus()
+                # A box looks the same whoever asked for it; what was asked has an outline around it, also unticked and greyed.
+                look = lambda x: square(x).evaluate("e => [getComputedStyle(e.firstElementChild).backgroundColor, getComputedStyle(e.firstElementChild).borderColor, e.querySelectorAll('svg').length]")
+                outlined = lambda x: square(x).evaluate("e => { const s = getComputedStyle(e); return s.outlineStyle === 'dashed' && s.outlineOffset === '2px' && s.outlineColor !== getComputedStyle(e.firstElementChild).borderColor }")
+                ticked = look(box("Tickets: View"))
+                box("Tickets: Assign").click()
+                box("Tickets: Create").click()
+                assert look(box("Tickets: Assign")) == ticked != look(box("Tickets: Create")) == look(box("Boxes: Edit"))
+                assert look(both) == look(missing)
+                assert [outlined(box(x)) for x in ("Tickets: View", "Tickets: Create", "Alerts: Manage", "Tickets: Assign", "Boxes: Edit", "Tickets: Delete")] == [True] * 3 + [False] * 3
+                box("Tickets: View").hover()
+                expect(tip).to_have_text(asked)
+                page.wait_for_timeout(300)
+                assert abs(middle(tip.locator("> :last-child")) - middle(square(box("Tickets: View")))) < 2
+                if shots:
+                    page.screenshot(path=f"{shots}/mcp-10-apps-asked-changed-{tag}.png", full_page=True)
+                page.mouse.move(0, 0)
+                expect(tip).to_have_count(0)
+                box("Tickets: Assign").click()
+                box("Tickets: Create").click()
+                # With the keyboard, as a person does: Tab to the greyed box, its hint opens; Tab on to the next, that hint closes
+                # and the next opens. Focus moved by a script is not keyboard input, and Tabbing on at once leaves the first
+                # hint's opening delay running, so it opened after focus had moved on.
+                for n in range(6):
+                    if box("Tickets: Delete").evaluate("e => e === document.activeElement"):
+                        break
+                    page.keyboard.press("Tab")
+                expect(box("Tickets: Delete")).to_be_focused()
+                expect(tip).to_have_count(1)
+                expect(tip).to_contain_text(LACKS)
                 page.keyboard.press("Tab")
                 expect(box("Tickets: Restore archived")).to_be_focused()
+                page.wait_for_timeout(700)  # longer than the close delay of the hint that lost focus
+                expect(tip).to_have_count(1)
                 expect(tip).to_contain_text(LACKS)
+                assert abs(middle(tip.locator("> :last-child")) - middle(square(box("Tickets: Restore archived")))) < 2  # on focus too
                 page.keyboard.press("Space")
                 expect(box("Tickets: Restore archived")).not_to_be_checked()
                 page.keyboard.press("Escape")
