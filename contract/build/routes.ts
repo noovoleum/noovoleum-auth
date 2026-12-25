@@ -96,6 +96,8 @@ const OURS: Record<string, Class> = {
   "POST /mcp": "public-canonical", "GET /.well-known/oauth-protected-resource/mcp": "public-canonical",
   "POST /v1/mcp/connections": "public-v1", // the consent page's one confirmation: session + step-up proof
   "GET /v1/mcp/connections": "public-v1", "DELETE /v1/mcp/connections/:id": "public-v1", // the caller's own connections: session
+  "GET /v1/mcp/proposals": "public-v1", // what agents ask the caller to approve: session
+  "POST /v1/mcp/proposals/:id": "public-v1", // the caller's yes or no: session, and a step-up proof for a yes
   "GET /docs": "public-canonical", // 302 to the developer docs
   "GET /healthz": "server-only", // kubelet probe
   // Cookie-session console routes.

@@ -1266,6 +1266,16 @@
   },
   {
     "method": "GET",
+    "path": "/v1/mcp/proposals",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/mcp/proposals/:id",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
     "path": "/v1/me",
     "class": "public-v1"
   },
