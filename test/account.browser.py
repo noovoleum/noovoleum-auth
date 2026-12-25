@@ -1,6 +1,6 @@
 """Account self-service against the built SPA with synthetic HTTP fixtures (no live accounts or secrets).
 
-Account security lets a signed-in person rename themselves, remove a passkey, unlink Google or Microsoft, see where they
+Account security lets a signed-in person rename themselves, add a passkey (after confirming it is them), remove one, unlink Google or Microsoft, see where they
 are signed in and sign other devices out, and refuses to remove the last way to sign in.
 Set AUTH_SCREENSHOTS=<dir> for 1440 and 390 captures, light and dark, of each state."""
 import json
@@ -70,11 +70,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 context = browser.new_context(viewport={"width": width, "height": 900}, color_scheme=theme, has_touch=phone, is_mobile=phone)
                 page = context.new_page()
                 page.set_default_timeout(5000)
+                page.add_init_script("""PublicKeyCredential.parseRequestOptionsFromJSON = PublicKeyCredential.parseCreationOptionsFromJSON = (o) => o
+                    navigator.credentials.create = async ({ publicKey }) => ({ toJSON: () => ({ id: 'new-key', challenge: publicKey.challenge }) })""")
                 page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
                 errors = []
                 page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
                 state = fresh_state()
-                posts = []  # every write the page made: (path, body)
+                posts, confirms = [], []  # every write the page made: (path, body); the proof each "add passkey" request carried
 
                 page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "raisal", "name": state["name"], "email": EMAIL, "platformAdmin": False}, "orgs": [ORG],
                                                                   "mfaEnabled": True, "authenticator": True}))
@@ -98,6 +100,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         return r.fulfill(**problem("SESSION_NOT_FRESH", "Session is not fresh", 403))
                     if path == "/list-accounts":
                         return r.fulfill(json=state["accounts"])
+                    if path == "/passkey/generate-register-options":
+                        proof = r.request.headers.get("x-auth-confirm")
+                        confirms.append(proof and json.loads(proof))
+                        if state["stale"]:
+                            return r.fulfill(**problem("SESSION_NOT_FRESH", "Session is not fresh", 403))
+                        return r.fulfill(json={"challenge": "register-1"}) if proof else r.fulfill(**problem("step_up_required", "step_up_required", 403))
+                    if path == "/passkey/verify-registration":
+                        state["passkeys"] = state["passkeys"] + [{"id": "pk-new", "name": None, "createdAt": "2026-12-24T08:00:00Z"}]
+                        return r.fulfill(json={"id": "pk-new"})
                     if path == "/passkey/list-user-passkeys":
                         return r.fulfill(json=state["passkeys"])
                     if path == "/list-sessions":
@@ -282,7 +293,29 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 twice(page.get_by_role("button", name="Unlink Google"))
                 expect(page.get_by_role("alert").filter(has_text=stale)).to_have_count(2)  # and the unlink
                 expect(page.get_by_role("button", name="Unlink Google")).to_be_visible()
+                page.get_by_role("button", name="Add passkey", exact=True).click()
+                expect(page.get_by_role("alert").filter(has_text=stale)).to_have_count(2)  # said in the same place, before any code
+                expect(page.get_by_role("dialog")).to_have_count(0)
                 state["stale"] = False
+
+                # 9. Add a passkey: confirm it is you first, then the browser creates it on a click of its own.
+                confirms.clear()
+                load()
+                page.get_by_role("button", name="Add passkey", exact=True).click()
+                dialog = page.get_by_role("dialog", name="Add a passkey")
+                expect(dialog.get_by_text("Confirm it’s you", exact=True)).to_be_visible()
+                assert confirms == [None], confirms
+                shot("account-passkey-confirm")
+                dialog.get_by_label("Authenticator code", exact=True).press_sequentially("481207")
+                create = dialog.get_by_role("button", name="Create passkey", exact=True)
+                expect(create).to_be_focused()
+                assert confirms == [None, {"method": "totp", "code": "481207"}], confirms
+                shot("account-passkey-create")
+                create.click()
+                expect(dialog).to_have_count(0)
+                expect(page.get_by_role("status").filter(has_text="Passkey added.")).to_be_visible()
+                assert last_post() == ("/passkey/verify-registration", {"response": {"id": "new-key", "challenge": "register-1"}}), posts
+                expect(page.get_by_text("Passkeys · 1 added")).to_be_visible()
 
                 assert not errors, errors
                 context.close()

@@ -255,6 +255,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("heading", name="Confirm export", exact=True)).to_be_visible()
             expect(page.get_by_text("The CSV keeps the filters on this page.", exact=False)).to_be_visible()
             page.get_by_role("button", name="Send code", exact=True).click()
+            # The code field is read-only while the send is in flight; type once it has landed.
+            expect(page.get_by_text("We emailed a 6-digit code to", exact=False)).to_be_visible()
             assert mailed == ["POST"]
             with page.expect_download() as download_info:
                 page.get_by_label("Email code", exact=True).press_sequentially(CODE)

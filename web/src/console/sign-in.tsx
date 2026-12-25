@@ -48,11 +48,11 @@ type JsonCredentialApi = typeof PublicKeyCredential & {
   parseCreationOptionsFromJSON?: (o: unknown) => PublicKeyCredentialCreationOptions
 }
 export const passkeySupported = () => typeof PublicKeyCredential !== "undefined" && !!(PublicKeyCredential as JsonCredentialApi).parseRequestOptionsFromJSON
-export async function passkeyCredential(kind: "get" | "create", options: unknown) {
+export async function passkeyCredential(kind: "get" | "create", options: unknown, signal?: AbortSignal) {
   const api = PublicKeyCredential as JsonCredentialApi
   const cred = kind === "get"
-    ? await navigator.credentials.get({ publicKey: api.parseRequestOptionsFromJSON!(options) })
-    : await navigator.credentials.create({ publicKey: api.parseCreationOptionsFromJSON!(options) })
+    ? await navigator.credentials.get({ publicKey: api.parseRequestOptionsFromJSON!(options), signal })
+    : await navigator.credentials.create({ publicKey: api.parseCreationOptionsFromJSON!(options), signal })
   if (!cred) throw new Error("No passkey was used.")
   return (cred as PublicKeyCredential).toJSON()
 }

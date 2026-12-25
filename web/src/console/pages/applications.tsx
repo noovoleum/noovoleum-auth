@@ -433,7 +433,7 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchA
     await cache.cancelQueries({ queryKey: [...registryKey, client.app], exact: true })
     const out = await postApp("/rotate-secret", Rotation, {
       title: `Rotate the secret for ${client.display_name ?? client.app}`,
-      description: "A confirmation code is needed to issue a new client secret. The previous secret stays valid until you revoke it.",
+      description: "Issues a new client secret. The previous secret stays valid until you revoke it.",
       onSuccess: (result) => { if (typeof result.client_secret === "string") setSecret(result.client_secret) },
     })
     return "stepUp" in out ? "step_up" : out.result
@@ -442,7 +442,7 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchA
   const revoke = () => run(async () => {
     const out = await postApp("/revoke-old", Saved, {
       title: `Revoke the previous secret for ${client.display_name ?? client.app}`,
-      description: "A confirmation code is needed to revoke the previous client secret. Integrations still using it will stop authenticating.",
+      description: "Revokes the previous client secret. Integrations still using it will stop authenticating.",
       onSuccess: () => toast.success("Previous secret revoked"),
     })
     if ("stepUp" in out) return "step_up"
@@ -1001,7 +1001,7 @@ export function RegisterApplication({ q }: { q: string }) {
         // The create needs a code: the dialog retries this exact body and takes over any refusal it can name. The
         // pending state stays on through the dialog so the blocker still guards the in-flight registration.
         handedOff = true
-        setStepUp({ title: `Register ${app}`, description: "Creating a client and its secret needs a confirmation code.", url: engineUrl(app),
+        setStepUp({ title: `Register ${app}`, description: "Creates a client and its secret.", url: engineUrl(app),
           method: "POST", fields: { audience, redirects }, onSuccess: (result) => finish(result as IssuedClient),
           back: (err) => {
             const code = err.code ?? ""

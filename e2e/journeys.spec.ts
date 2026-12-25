@@ -230,7 +230,7 @@ test("register an application", async ({ page, context }) => {
   await expect(page.getByText("https://fieldops.example/callback", { exact: true })).toBeVisible()
 })
 
-test("make a user an instance admin, and an owner with another owner's approval", async ({ page, browser }) => {
+test("make a user an instance admin, and approve a role asked for through the API", async ({ page, browser }) => {
   await signIn(page, PEOPLE.raisal)
   await openPlatform(page, "Instance admins")
   const staff = page.getByRole("list", { name: "Instance admins" }).getByRole("listitem")
@@ -243,11 +243,12 @@ test("make a user an instance admin, and an owner with another owner's approval"
   await stepUp(page, `Change instance roles for ${PEOPLE.sari.name}`, PEOPLE.raisal)
   await expect(sari).toHaveText(`${PEOPLE.sari.name}${PEOPLE.sari.email}SupportChange roles`)
 
-  // Another owner, while two exist, has to be approved; a request grants nothing by itself.
-  await sari.getByRole("button", { name: "Change roles" }).click()
-  await page.getByRole("checkbox", { name: "Instance owner", exact: true }).click()
-  await button(page, "Request approval").click()
-  await stepUp(page, `Request access for ${PEOPLE.sari.name}`, PEOPLE.raisal)
+  // A request grants nothing by itself.
+  const users = await (await page.request.get(`/v1/engine/users?q=${encodeURIComponent(PEOPLE.sari.email)}`)).json()
+  const code = await (await fetch(`${IDP}/totp?email=${encodeURIComponent(PEOPLE.raisal.email)}`)).text()
+  const asked = await page.request.post("/v1/engine/elevation-requests", { headers: { origin: new URL(page.url()).origin },
+    data: { user_id: users.items[0].id, roles: ["platform_auditor"], method: "totp", code } })
+  expect(asked.ok(), await asked.text()).toBe(true)
   await page.reload()
   await expect(sari).toHaveText(`${PEOPLE.sari.name}${PEOPLE.sari.email}SupportChange roles`)
 
@@ -260,14 +261,14 @@ test("make a user an instance admin, and an owner with another owner's approval"
   // Status, subject, roles, requester, decider: who asked and who decided are both on record.
   const cells = approver.getByRole("region", { name: "Recent access requests" }).getByRole("row", { name: new RegExp(PEOPLE.sari.name) }).getByRole("cell")
   await expect(cells.nth(0)).toHaveText("Approved")
-  await expect(cells.nth(2)).toHaveText("Instance owner")
+  await expect(cells.nth(2)).toHaveText("Auditor")
   await expect(cells.nth(3)).toHaveText(PEOPLE.raisal.name)
   await expect(cells.nth(4)).toHaveText(PEOPLE.dewi.name)
   await context.close()
 
   await page.reload()
   // Exactly the role that was asked for.
-  await expect(sari).toHaveText(`${PEOPLE.sari.name}${PEOPLE.sari.email}Instance ownerSupportChange roles`)
+  await expect(sari).toHaveText(`${PEOPLE.sari.name}${PEOPLE.sari.email}AuditorSupportChange roles`)
 })
 
 test("filter the audit log", async ({ page }) => {
@@ -286,4 +287,33 @@ test("filter the audit log", async ({ page }) => {
   await expect(page.getByText("No matching audit events", { exact: true })).toBeVisible()
   await button(page, "Clear filters").click()
   await expect(rows).toHaveCount(all)
+})
+
+test("add a passkey, then add a third owner with it: no approval, no code", async ({ page }) => {
+  // A real WebAuthn ceremony on both sides: Chromium's virtual authenticator answers the prompts.
+  const cdp = await page.context().newCDPSession(page)
+  await cdp.send("WebAuthn.enable")
+  await cdp.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", transport: "internal", hasResidentKey: true,
+    hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } })
+  await signIn(page, PEOPLE.raisal)
+  await page.goto("/account/security")
+  await button(page, "Add passkey").click()
+  const adding = page.getByRole("dialog", { name: "Add a passkey" })
+  const code = await (await fetch(`${IDP}/totp?email=${encodeURIComponent(PEOPLE.raisal.email)}`)).text()
+  await adding.getByLabel("Authenticator code", { exact: true }).pressSequentially(code)
+  await button(adding, "Create passkey").click()
+  await expect(adding).toBeHidden()
+  await expect(page.getByText("Passkeys · 1 added")).toBeVisible()
+
+  await page.goto("/system/staff")
+  await button(page, "Add instance admin").click()
+  await button(page, `Add ${PEOPLE.budi.name}`).click()
+  await page.getByRole("checkbox", { name: "Instance owner", exact: true }).click()
+  await button(page, "Save roles").click()
+  const confirm = page.getByRole("dialog", { name: `Change instance roles for ${PEOPLE.budi.name}` })
+  await button(confirm, "Use passkey").click()
+  await expect(confirm).toBeHidden()
+  await page.reload()
+  await expect(page.getByRole("list", { name: "Instance admins" }).getByRole("listitem").filter({ hasText: PEOPLE.budi.email })).toContainText("Instance owner")
+  await expect(page.getByText("3 of at most 3", { exact: true })).toBeVisible()
 })

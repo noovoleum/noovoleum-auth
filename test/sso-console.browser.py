@@ -96,7 +96,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     assert set(body) == CREATE_KEYS, body
                     # Table-driven refusal pass (review F10): one code per loop iteration, answered here.
                     if state.get("refusal"):
-                        return r.fulfill(**problem(409, state.pop("refusal")))
+                        return r.fulfill(**problem(state.pop("refusal_status", 409), state.pop("refusal")))
                     if not state["claimable"]:
                         return r.fulfill(**problem(409, "domain_unclaimable"))
                     conns.append({"providerId": body["providerId"], "organizationId": "nusantara", "domain": body["domain"], "domainVerified": False,
@@ -330,6 +330,23 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert fragment in text and code not in text, (code, text)
                 loop_form.get_by_role("button", name="Cancel", exact=True).click()
                 expect(loop_form).to_have_count(0)
+
+            # A refused confirmation stays in its own dialog, in the shared words, and the same draft can be confirmed again.
+            for code, status, text in (("step_up_rate_limit", 429, "Too many attempts. Try again in five minutes."),
+                                       ("step_up_replayed", 409, "That authenticator code was already used. Wait for the next one.")):
+                state.update(refusal=code, refusal_status=status)
+                page.get_by_role("button", name="Add connection", exact=True).click()
+                form = page.get_by_role("dialog", name="Add connection", exact=True)
+                fill_create(form)
+                hold(form.get_by_role("button", name="Create connection", exact=True))
+                confirm = enter_code("Create connection")
+                expect(confirm.get_by_role("alert").filter(has_text=text)).to_be_visible()
+                state["refusal"] = "conflict"
+                enter_code("Create connection")
+                expect(confirm).to_have_count(0)
+                expect(form.get_by_role("alert").filter(has_text="already has a connection")).to_be_visible()
+                form.get_by_role("button", name="Cancel", exact=True).click()
+                expect(form).to_have_count(0)
 
             assert not errors, errors
             context.close()

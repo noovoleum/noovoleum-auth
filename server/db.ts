@@ -4,8 +4,9 @@ import type { AuthContext } from "better-auth"
 import { APIError } from "better-auth/api"
 
 /** Who is writing (CONSOLE §4.2). Set per request / CLI run; written into each mutation's own transaction.
- *  `enrollmentSession`: the one read-only session decision of an enrolment request (enrollment.ts); null = sign-in MFA. */
-export type Actor = { actor: string; op: string; userId?: string; system?: boolean; enrollmentSession?: AuthContext["session"] | null; databaseConflict?: string }
+ *  `enrollmentSession`: the one read-only session decision of an enrolment request (enrollment.ts); null = sign-in MFA.
+ *  `confirmPasskey`: spends the confirmation that adding a passkey needs (guards.ts calls it); absent = no session. */
+export type Actor = { actor: string; op: string; userId?: string; system?: boolean; enrollmentSession?: AuthContext["session"] | null; databaseConflict?: string; confirmPasskey?: (proof: string | null) => Promise<void> }
 export const actorCtx = new AsyncLocalStorage<Actor>()
 export const asActor = <A>(a: Actor, f: () => Promise<A>) => actorCtx.run(a, f)
 
