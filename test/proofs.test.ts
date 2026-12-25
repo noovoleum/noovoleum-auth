@@ -7595,6 +7595,33 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
     // ...and that late replay revoked the family: the rotated token is dead too.
     expect((await refresh(c, rotated.body.refresh_token)).status).toBe(400)
 
+    // CONTRACT §7.2: a client without a secret is one program on many computers, so a spent token ends only the sign-in it
+    // came from, wherever it is shown. Another client that shows it ends nothing.
+    const other = agentClient((await createAgent("nexus", "Other Agent", ["http://127.0.0.1/cb"]))!.client_id, "http://127.0.0.1:50123/cb")
+    const revoke = (by: Client, token: string, more = {}) => req(host, "/api/auth/oauth2/revoke", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: by.id, token, ...more }) })
+    let beside = (await agentLogin(await signIn(A_HOST, "staff@cendana.test"), c)).refresh_token
+    const besideWorks = async () => { const r = await refresh(c, beside); beside = r.body.refresh_token; return r.status }
+    for (const show of [(t: string) => refresh(c, t), (t: string) => revoke(c, t), (t: string) => revoke(c, t, { token_type_hint: "refresh_token" }), (t: string) => revoke(c, `Bearer ${t}`)]) {
+      const spent = (await agentLogin(replayJar, c)).refresh_token, now = (await refresh(c, spent)).body.refresh_token as string
+      await qa(`update "oauthRefreshToken" set "rotatedAt"=now()-interval '11 seconds', "rotationReplayExpiresAt"=now()-interval '1 second' where token=$1`, [createHash("sha256").update(spent).digest("base64url")])
+      await refresh(other, spent); await revoke(other, spent)
+      const next = await refresh(c, now)
+      expect(next.status).toBe(200)
+      await show(spent)
+      expect([(await refresh(c, next.body.refresh_token)).status, await besideWorks()]).toEqual([400, 200])
+    }
+    // A token that does not say which sign-in it came from ends all of them.
+    const unknown = (await agentLogin(replayJar, c)).refresh_token
+    await refresh(c, unknown)
+    await qa(`update "oauthRefreshToken" set "authorizationCodeId"=null,"rotatedAt"=now()-interval '11 seconds', "rotationReplayExpiresAt"=now()-interval '1 second' where token=$1`, [createHash("sha256").update(unknown).digest("base64url")])
+    expect([(await refresh(c, unknown)).status, await besideWorks()]).toEqual([400, 400])
+    // A client with a secret keeps the wide rule: there a spent token means that the one place holding them all leaked.
+    const [here, there] = [await login(replayJar, nexus), await login(await signIn(A_HOST, "staff@cendana.test"), nexus)]
+    const again = (refresh_token: string) => token(nexus, { grant_type: "refresh_token", refresh_token, resource: AUD })
+    expect((await again(here.refresh_token)).status).toBe(200)
+    await qa(`update "oauthRefreshToken" set "rotatedAt"=now()-interval '11 seconds', "rotationReplayExpiresAt"=now()-interval '1 second' where token=$1`, [createHash("sha256").update(here.refresh_token).digest("base64url")])
+    expect([(await again(here.refresh_token)).status, (await again(there.refresh_token)).status]).toEqual([400, 400])
+
     // Disable is terminal. A code issued before disable cannot be redeemed afterwards; refresh is dead; PATCH cannot re-enable.
     const disabledJar = await signIn(A_HOST, "staff@cendana.test")
     const live = await agentLogin(disabledJar, c)
@@ -8510,8 +8537,9 @@ describe("F3C sessions", () => {
       // The accepted window holds three codes; a proof needing more waits for the next period instead of failing.
       const freshCode = async (): Promise<string> => {
         for (let tries = 0; tries < 3; tries++) {
-          const period = Math.floor(Date.now() / 30_000)
-          for (const offset of [0, 1, -1]) {
+          // The previous period's code dies when this one ends, so it is given out only with time left to use it.
+          const now = Date.now(), period = Math.floor(now / 30_000)
+          for (const offset of now % 30_000 < 20_000 ? [0, 1, -1] : [0, 1]) {
             const candidate = totp(period + offset)
             if (!usedCodes.has(candidate)) {
               usedCodes.add(candidate)
@@ -12300,8 +12328,9 @@ describe("f6 soft delete and re-parent", () => {
   const spent = new Set<string>()
   const fresh = async (encoded: string) => {
     for (let tries = 0; tries < 3; tries++) {
+      // The previous period's code dies when this one ends, so it is given out only with time left to use it.
       const now = Date.now()
-      for (const offset of [0, 1, -1]) {
+      for (const offset of now % 30_000 < 20_000 ? [0, 1, -1] : [0, 1]) {
         const code = totp(encoded, Math.floor(now / 30_000) + offset)
         if (!spent.has(code)) { spent.add(code); return code }
       }
@@ -17072,13 +17101,13 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     await fresh()
     beside = await connect(ALL, second)
     expect([await both(beside.access_token), await listed()]).toEqual([[200, 200], 2])
-    // A spent refresh token, used again after the ten seconds: the provider ends this client for the person in every session.
+    // A spent refresh token, used again after the ten seconds, ends the connection it came from and not the other session's (CONTRACT §7.2).
     const spent = t.refresh_token
     t = (await post({ grant_type: "refresh_token", refresh_token: spent })).body as typeof t
     expect([await both(beside.access_token), await listed()]).toEqual([[200, 200], 2])
     await qa(`update "oauthRefreshToken" set "rotationReplayExpiresAt"=now()-interval '1 second' where "clientId"=$1 and "rotatedAt" is not null`, [client])
     expect((await post({ grant_type: "refresh_token", refresh_token: spent })).status).toBe(400)
-    expect([await both(beside.access_token), await listed()]).toEqual([[401, 401], 0])
+    expect([await both(beside.access_token), await listed()]).toEqual([[401, 200], 1])
     await fresh()
     t = await connect()
     beside = await connect(ALL, second)
@@ -17669,13 +17698,27 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect(await inServer(`await sweepProposals(); console.log(${read("Date.now() / 1000 + 60")}, ${read("1")})`)).toBe("open not_connected")
     expect([(await newest(stuck))!.status, (await newest(finished))!.result, await newest(ancient), (await newest(waits))!.status]).toEqual(["unknown", null, undefined, "cancelled"])
     expect(await status(stuck)).toBe("unknown")
+    // Nor while the agent renews its token: the old one is spent just before the new one is there. A minute ahead, so that a slow run still sees it.
+    const renewed = await qa(`update "oauthRefreshToken" set revoked=now(),"rotatedAt"=now()+interval '1 minute' where "authorizationCodeId"=$1 and revoked is null returning id`, [open.code])
+    expect(await inServer(`await sweepProposals(); console.log("swept")`)).toBe("swept")
+    const key = await softPasskey(me), again = async () => approve(mine[7]!, await withPasskey(key, mine[7]!, await digestOf(mine[7]!)))
+    expect([(await newest(mine[5]!))!.status, await again(), (await newest(mine[7]!))!.status, deleted()]).toEqual(["open", [503, "agent_renewing"], "open", []])
+    await qa(`update "oauthRefreshToken" set revoked=null,"rotatedAt"=null where id=any($1)`, [renewed.map((r) => r.id)])
+    expect([await again(), deleted().map((s) => s.args)]).toEqual([[200, "done"], [{ n: 3 }]]) // with a new passkey prompt
     // Nor does a server that has MCP switched off end it, as during a rollout.
     expect(await inServer(`await sweepProposals(); console.log("swept")`, { MCP_RESOURCE: "" })).toBe("swept")
     expect((await newest(mine[5]!))!.status).toBe("open")
+    // A lost permission ends it, also when the agent renewed its token a moment ago and has the new one.
+    await qa(`insert into "oauthRefreshToken" select (jsonb_populate_record(t,jsonb_build_object('id',$2::text,'token',$2::text,'revoked',now(),'rotatedAt',now()+interval '1 minute'))).* from "oauthRefreshToken" t where t.id=$1`, [renewed[0]!.id, randomUUID()])
     await holds([bView])
     try { expect(await inServer(`await sweepProposals(); console.log("swept")`)).toBe("swept") } finally { await holds([aView, aEdit, bView]) }
     expect((await newest(mine[5]!))!.status).toBe("cancelled") // its connection is still there
-    expect(deleted()).toEqual([])
+    // And a token spent 11 seconds ago with none after it is no renewal any more.
+    await qa(`update mcp_proposal set status='open',finished_at=null where id=$1`, [mine[5]])
+    await qa(`update "oauthRefreshToken" set revoked=now(),"rotatedAt"=now()-interval '11 seconds' where "authorizationCodeId"=$1`, [open.code])
+    expect(await inServer(`await sweepProposals(); console.log("swept")`)).toBe("swept")
+    expect((await newest(mine[5]!))!.status).toBe("cancelled")
+    expect(deleted().length).toBe(1)
     await qa(`delete from mcp_proposal where user_id=$1`, [me])
   }), 180_000)
 })

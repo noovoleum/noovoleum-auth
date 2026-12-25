@@ -14,7 +14,7 @@ import { activeUser, pool } from "./db.ts"
 import { ac, roles, orgAccess, providerCapability } from "./acl.ts"
 import { ID_TOKEN_ALG, issuer, origin, sign as signWithKeyTable } from "./keys.ts"
 import { MCP_RESOURCE } from "./mcp-resource.ts"
-import { afterHook, beforeHook, codeIssuance, hashSecret, organizationHooks, sessionAuthMethod, verifySecret } from "./guards.ts"
+import { afterHook, beforeHook, codeIssuance, hashSecret, oneSignIn, organizationHooks, sessionAuthMethod, verifySecret } from "./guards.ts"
 import { authenticator } from "./enrollment.ts"
 import { signInLock } from "./signin-lock.ts"
 import { microsoftSignIn } from "./microsoft.ts"
@@ -391,5 +391,17 @@ if (adapter?.create) {
   adapter.create = async (input: { model: string; data: Record<string, unknown> }) => {
     if (input.model === "verification" && await codeIssuance(input.data, tryGetCurrentAuthEndpointContext())) return { ...input.data }
     return create(input)
+  }
+  // CONTRACT §7.2: which refresh token this request showed, for the delete that may follow in the same request.
+  const shown = new WeakMap<object, Record<string, unknown>>()
+  const findOne = adapter.findOne.bind(adapter), deleteMany = adapter.deleteMany.bind(adapter)
+  adapter.findOne = async (input: { model: string }) => {
+    const row = await findOne(input), ctx = input.model === "oauthRefreshToken" ? tryGetCurrentAuthEndpointContext() : undefined
+    if (ctx && row) shown.set(ctx, row)
+    return row
+  }
+  adapter.deleteMany = async (input: { model: string; where: { field: string; value: unknown; operator?: string }[] }) => {
+    const ctx = input.model === "oauthRefreshToken" || input.model === "oauthAccessToken" ? tryGetCurrentAuthEndpointContext() : undefined
+    return deleteMany(ctx ? { ...input, where: await oneSignIn(input.where, shown.get(ctx)) } : input)
   }
 }

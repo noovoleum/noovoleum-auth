@@ -94,8 +94,8 @@ sequenceDiagram
    gets a 401 and the client tries again. The 10 second reuse window never counts as live.
 8. **What ends a connection:** signing out or ending that session, disabling or unlinking the client, suspending or deleting
    the person, revoking the token, or losing the permission. The next call is refused. Devices lists only connections that
-   still have a working refresh token, and those whose approved code can still be exchanged (10 minutes), so a person can end them. A spent refresh token used again after the 10 seconds ends this client for the person
-   in every session, because the provider deletes by person and client.
+   still have a working refresh token, and those whose approved code can still be exchanged (10 minutes), so a person can end them. A spent refresh token used again after the 10 seconds ends only the connection it
+   came from (CONTRACT §7.2); the person's other computers stay connected.
 9. **No rule twice, and no bypass flag.** The code behind each console action is moved, unchanged, into a function that takes
    the open transaction and the acting person. The console route and the tool both call it. It returns data, not a response, which the
    route checker accepts. `setCeiling` opens its own transaction, so its body is such a function (`replaceCeiling`). Nothing about step-up changes in

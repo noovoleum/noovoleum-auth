@@ -85,6 +85,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 def decide(r):
                     body, id = r.request.post_data_json, urlsplit(r.request.url).path.split("/")[-1]
                     posts.append((id, body))
+                    if state.pop("renewing", False):
+                        return r.fulfill(status=503, json={"code": "agent_renewing"})
                     if body.get("code") == "000000":
                         return r.fulfill(status=403, json={"code": "step_up_failed"})
                     status = "denied" if body["decision"] == "deny" else "done"
@@ -150,6 +152,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(card.get_by_role("status").first).to_have_text("Done")
                 assert asked == [{"proposal": "p-later", "digest": "digest-p-later"}], asked
                 assert posts[-1] == ("p-later", {"decision": "approve", "method": "passkey", "code": {"id": "key-1", "challenge": "challenge-1"}, "digest": "digest-p-later"}), posts
+
+                # While the agent renews its sign-in: said in words, and the next try asks the passkey again.
+                state["items"], state["renewing"] = proposals(), True
+                page.reload()
+                card.get_by_role("button", name="Approve").click()
+                card.get_by_role("button", name="Use passkey", exact=True).click()
+                expect(card.get_by_role("alert")).to_have_text("The agent is just renewing its sign-in. Nothing was sent. Try again.")
+                card.get_by_role("button", name="Use passkey", exact=True).click()
+                expect(card.get_by_role("status").first).to_have_text("Done")
+                assert len(asked) == 3, asked
 
                 # Or with a code, once the person asks for one: for this proposal and digest only. A wrong one changes nothing.
                 state["items"] = proposals()
