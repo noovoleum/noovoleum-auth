@@ -205,7 +205,7 @@ export function Consent() {
               <div className="flex min-w-0 flex-col gap-3 border-y bg-muted/40 p-4 md:col-start-2 md:row-span-2 md:row-start-1 md:rounded-r-lg md:border-y-0 md:border-l md:p-6">
                 <h2 className="text-sm font-semibold">Choose what it can use</h2>
                 <GrantPicker grants={ctx.grants} selected={granted} onChange={setGranted} />
-                <p className="text-[13px] text-pretty text-muted-foreground">{ctx.kind === "admin" ? "It can’t delete apps or remove people." : "Destructive changes are blocked."}<br />
+                <p className="text-[13px] text-pretty text-muted-foreground">{ctx.kind === "admin" ? "It can’t delete apps or remove people." : "Destructive changes ask you first."}<br />
                   Stays connected until you sign out here or disconnect it in Account › Devices.</p>
               </div>
               <div className="flex flex-col gap-3 p-4 md:p-6 md:pt-0">{decision}</div>

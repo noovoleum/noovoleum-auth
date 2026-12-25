@@ -4,12 +4,13 @@ import { Link, Navigate, Outlet, useNavigate, useParams, useLocation, type LinkP
 import { useAtomValue } from "@effect/atom-react"
 import { useQuery } from "@tanstack/react-query"
 import { AsyncResult, Atom } from "effect/reactivity"
-import { AppWindow, ArrowLeft, Boxes, BookOpen, Building2, FileCode2, Fingerprint, Gauge, History, KeyRound, LayoutGrid, Lock, MonitorSmartphone, Palette, Plug, ScrollText, ServerCog, Settings, UserCog, UserRound, Users, type LucideIcon } from "lucide-react"
+import { AppWindow, ArrowLeft, Boxes, BookOpen, Building2, FileCode2, Fingerprint, Gauge, History, KeyRound, LayoutGrid, Lock, MonitorSmartphone, Palette, Plug, ScrollText, ServerCog, Settings, ShieldCheck, UserCog, UserRound, Users, type LucideIcon } from "lucide-react"
 import { AppShell, ScopeSelector, type Crumb, type NavGroup, type ShellAccount, type ShellApp } from "@noovoleum/ui"
 import { Skeleton } from "@/components/ui/skeleton"
 import { CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command"
 import { meAtom, myAppsAtom } from "./data"
 import { directoryDetailQuery, INSTANCE_ROLE, orgRole } from "./directory-data"
+import { proposalsQuery, waiting } from "./proposals-data"
 import type { Me as MeSchema } from "../../../shared/api.ts"
 import type { SystemSection } from "./pages/system"
 
@@ -106,7 +107,7 @@ const platformEntries = (me: Me): Entry[] => [
 ]
 const PLATFORM = "Instance settings"
 export const APPS_AND_FEATURES = "Apps and features"
-const isPlatform = (pathname: string) => /^\/(system|applications|approvals|audit)(\/|$)/.test(pathname)
+const isPlatform = (pathname: string) => /^\/(system|applications|audit)(\/|$)/.test(pathname)
 
 /** The Developer pages. They have a sidebar of their own (`developerNav`); the console's only links to the first. */
 export const developerEntries = (me: Me | undefined): Entry[] => [
@@ -120,6 +121,8 @@ export const developerEntries = (me: Me | undefined): Entry[] => [
 const personalEntries: Entry[] = [
   { title: "My apps", icon: LayoutGrid, at: "/", exact: true, link: { to: "/" }, show: true },
 ]
+/** There only while Auth has an MCP address; without one the server answers 404, which the query gives as null. */
+const approvalsEntry: Entry = { title: "Approvals", icon: ShieldCheck, at: "/approvals", link: { to: "/approvals", search: { id: undefined } }, show: true, keywords: ["agents", "proposals"] }
 const ACCOUNT = "Account settings"
 /** What is about the signed-in person, wherever they work. An area of its own, opened from the account menu. */
 const accountEntries: Entry[] = [
@@ -174,7 +177,7 @@ function backLink(me: Me | undefined, from: Place | undefined): LinkProps {
   const { pathname, link } = from
   const orgId = /^\/orgs\/([^/]+)/.exec(pathname)?.[1]
   const org = findOrg(me, orgId) ?? (orgId && me.orgRead ? outsideOrg(orgId) : undefined)
-  const entries = [...personalEntries, ...accountEntries, ...platformEntries(me), ...(org ? orgEntries(me, org) : [])]
+  const entries = [...personalEntries, approvalsEntry, ...accountEntries, ...platformEntries(me), ...(org ? orgEntries(me, org) : [])]
   if (!entries.some((e) => canOpen(me, e, pathname))) return { to: "/" }
   const { section } = link.search as { section?: SystemSection }
   return pathname === "/system/settings" && section && !canOpenSection(me, section) ? { to: "/system/settings", search: { section: undefined } } : link
@@ -259,7 +262,7 @@ function Frame() {
   const trail = (): Crumb[] => {
     const orgPage = inUrl ? inOrg.find((e) => isAt(e, pathname)) : undefined
     if (orgPage) return [...sectionStep(inOrg, orgPage), { label: orgPage.title }]
-    const own = personalEntries.find((e) => isAt(e, pathname))
+    const own = [...personalEntries, approvalsEntry].find((e) => isAt(e, pathname))
     if (own) return [{ label: own.title }]
     const mine = accountEntries.find((e) => isAt(e, pathname))
     if (mine) return [{ label: ACCOUNT, link: linkTo(accountEntries[0]!.link) }, { label: mine.title }]
@@ -287,6 +290,7 @@ function Frame() {
     const same = here < 0 ? undefined : pages.find((e) => e.title === inOrg[here]!.title)
     void navigate((same ?? pages[0]!).link as { to: "/" })
   }
+  const proposals = useQuery(proposalsQuery(me.user.id))
   const role = (o: Org) => orgRole(o.role) || "No organization role"
 
   return (
@@ -300,6 +304,7 @@ function Frame() {
         )}
         // My apps is in the app selector; Account settings are in the account menu.
         nav={platform ? [backNav(me, left.app), { name: PLATFORM, items: toNav(inPlatform, pathname) }] : account ? [backNav(me, left.app), { name: ACCOUNT, items: toNav(accountEntries, pathname) }] : [
+          ...(proposals.data ? [{ name: "Personal", items: toNav([approvalsEntry], pathname).map((n) => ({ ...n, count: waiting(proposals.data!).length })) }] : []),
           { name: "Organization", items: toNav(inOrg.filter((e) => !e.settings), pathname) },
           { name: "Settings", label: "Settings", items: toNav(inOrg.filter((e) => e.settings), pathname) },
           { name: "More", bottom: true, items: [
@@ -318,8 +323,9 @@ function Frame() {
 export function Jump({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
   const me = useMe()
   const navigate = useNavigate()
+  const proposals = useQuery(proposalsQuery(me.user.id))
   const groups: { key: string; heading: string; orgId?: string; entries: Entry[] }[] = [
-    { key: "personal", heading: "Personal", entries: personalEntries },
+    { key: "personal", heading: "Personal", entries: proposals.data ? [...personalEntries, approvalsEntry] : personalEntries },
     { key: "account", heading: ACCOUNT, entries: accountEntries },
     ...me.orgs.map((o) => ({ key: o.id, heading: o.name, orgId: o.id, entries: orgEntries(me, o) })),
     { key: "developer", heading: "Developer", entries: developerEntries(me) },

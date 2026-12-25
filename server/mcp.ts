@@ -17,6 +17,7 @@ import { assertOffer, byResource, mayUseMcp, mcpConfirmation, mcpConnection, mcp
 import { origin } from "./keys.ts"
 import { appGrants, appsOf, openApp } from "./mcp-apps.ts"
 import { MCP_RESOURCE, mcpMetadataUrl, MCP_SCOPES, onMcpHost } from "./mcp-resource.ts"
+import { decideProposal, listProposals } from "./proposals.ts"
 
 const refuse = (status: number, code: string): never => { throw new ManifestError(status, code) }
 const noStore = { "cache-control": "no-store" }
@@ -77,6 +78,10 @@ export const endMcpConnection = (r: Request, connection: string) => consoleReque
   }))
   return Response.json({ ok: true }, { headers: noStore })
 })
+
+/** GET /v1/mcp/proposals and POST /v1/mcp/proposals/:id: what agents ask this person to approve, and the answer. */
+export const listMcpProposals = (r: Request) => consoleRequest(r, listProposals)
+export const decideMcpProposal = (r: Request, proposal: string) => consoleRequest(r, (s) => decideProposal(s, r, proposal, runApproved))
 
 // ---- the one confirmation (rule 6) --------------------------------------------------------------------------------------
 /** POST /v1/mcp/connections, from the consent page: {oauth_query, permissions, method, code}. Spends one step-up proof and
