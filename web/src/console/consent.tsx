@@ -1,6 +1,8 @@
 // OAuth consent page (OIDC-PARITY §2.5). The provider redirects here with a signed offer; every fact shown comes from
 // GET /v1/consent-context, which verifies that offer. Allow/Deny post the offer back unchanged and follow the reply.
 import { useCallback, useEffect, useRef, useState } from "react"
+import { useAtomValue } from "@effect/atom-react"
+import { AsyncResult } from "effect/reactivity"
 import { KeyRound, LayoutGrid, Mail, RefreshCw, TriangleAlert, User, type LucideIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card"
@@ -8,6 +10,11 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { FieldDescription } from "@/components/ui/field"
 import { Logo } from "./logo"
+import { meAtom } from "./data"
+import { json } from "./directory-data"
+import { MeContext } from "./shell"
+import { ConfirmIdentity, type Proof } from "./pages/access"
+import { GrantPicker, viewOnly, type Grant } from "./components/grant-picker"
 
 type Context = {
   client: string
@@ -16,6 +23,10 @@ type Context = {
   /** The account the facts were read for; sent back so a decision never applies to a different account. */
   binding: string
   permissions: { scope: string; title: string; detail: string }[]
+  /** An MCP client: the person picks what to grant, and Allow asks for one confirmation first (the server refuses the code
+   *  without it). "admin" reaches Auth's own tools, "app" the person's apps; never both. */
+  kind?: "admin" | "app"
+  grants?: Grant[]
 }
 const ICONS: Record<string, LucideIcon> = { profile: User, email: Mail, resource: LayoutGrid, offline_access: RefreshCw }
 const initials = (s: string) => s.split(/[\s@.]+/).filter(Boolean).slice(0, 2).map((x) => x[0]!.toUpperCase()).join("")
@@ -35,10 +46,32 @@ const navigable = (u: unknown) => {
 }
 const TITLE = "text-xl leading-none font-semibold outline-none"
 
+/** Step two for an MCP client. The proof is sent with the signed request, then `onConfirmed` allows it. */
+function ConfirmConnection({ client, binding, permissions, busy, onBack, onConfirmed }: { client: string; binding: string; permissions: string[]; busy: boolean; onBack: () => void; onConfirmed: () => void }) {
+  const me = useAtomValue(meAtom)
+  const [sending, setSending] = useState(false), [error, setError] = useState(""), [attempt, setAttempt] = useState(0)
+  const send = async (proof: Proof) => {
+    if (sending || busy) return
+    setSending(true); setError("")
+    try {
+      await json("/v1/mcp/connections", { method: "POST", headers: { "x-noov-consent-user": binding }, body: JSON.stringify({ oauth_query: signedQuery(), permissions, ...proof }) })
+      onConfirmed()
+    } catch (e) { setAttempt((n) => n + 1); setError(e instanceof Error ? e.message : "Could not confirm. Try again.") } finally { setSending(false) }
+  }
+  return <CardContent className="flex flex-col gap-5">
+    <p className="text-center text-sm text-balance text-muted-foreground">{client} won’t ask again each time, so confirm this once.</p>
+    {AsyncResult.isSuccess(me) ? <MeContext.Provider value={me.value}>
+      <ConfirmIdentity busy={sending || busy} error={error} setError={setError} attempt={attempt} onProof={(p) => void send(p)} onCancel={onBack} cancel="Back" />
+    </MeContext.Provider> : <p aria-busy="true" className="text-center text-sm text-muted-foreground">Loading…</p>}
+  </CardContent>
+}
+
 export function Consent() {
   const [ctx, setCtx] = useState<Context | "expired">()
   const [busy, setBusy] = useState<"allow" | "deny" | "sign-out">()
   const [error, setError] = useState<string>()
+  const [confirming, setConfirming] = useState(false)
+  const [granted, setGranted] = useState<ReadonlySet<string>>(new Set())
   const title = useRef<HTMLHeadingElement>(null)
   // One in-flight guard for Allow, Deny and Not you? (a ref, so two clicks before a re-render still send one request).
   const inflight = useRef(false)
@@ -53,7 +86,9 @@ export function Consent() {
   const load = useCallback((signal?: AbortSignal) => {
     fetch(`/v1/consent-context?${signedQuery()}`, { signal, headers: { accept: "application/json" } }).then(async (r) => {
       if (r.status === 401) return location.replace(`/sign-in?${signedQuery()}`)
-      setCtx(r.ok ? await r.json() as Context : "expired")
+      const next = r.ok ? await r.json() as Context : "expired"
+      if (next !== "expired") setGranted(viewOnly(next.grants ?? []))
+      setCtx(next)
     }).catch(() => { if (!signal?.aborted) setCtx("expired") })
   }, [])
   useEffect(() => {
@@ -62,7 +97,7 @@ export function Consent() {
     return () => controller.abort()
   }, [load])
   // Every state change (loaded, expired, reloaded for another account) moves focus to the new heading.
-  useEffect(() => { title.current?.focus() }, [ctx])
+  useEffect(() => { title.current?.focus() }, [ctx, confirming])
 
   const decide = async (accept: boolean) => {
     if (!ctx || ctx === "expired" || !begin(accept ? "allow" : "deny")) return
@@ -78,6 +113,7 @@ export function Consent() {
       if (j.error === "account_changed") {
         // The signed-in account changed in another tab: show who is signed in now and ask again.
         setCtx(undefined)
+        setConfirming(false)
         end()
         load()
         return
@@ -117,10 +153,14 @@ export function Consent() {
             </CardContent>
           </> : !ctx ? (
             <CardHeader className="text-center"><CardDescription aria-busy="true">Loading…</CardDescription></CardHeader>
-          ) : <>
+          ) : confirming ? <>
+            <CardHeader className="text-center"><h1 ref={title} tabIndex={-1} className={TITLE}>Allow {ctx.client}</h1></CardHeader>
+            <ConfirmConnection client={ctx.client} binding={ctx.binding} permissions={[...granted]} busy={!!busy} onBack={() => setConfirming(false)} onConfirmed={() => void decide(true)} />
+            {error && <CardContent><Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert></CardContent>}
+          </> : <>
             <CardHeader className="text-center text-balance">
-              <h1 ref={title} tabIndex={-1} className={TITLE}>Allow {ctx.client}?</h1>
-              <CardDescription>It is asking to use your Noovoleum account.</CardDescription>
+              <h1 ref={title} tabIndex={-1} className={TITLE}>{ctx.kind === "admin" ? `Allow ${ctx.client} to manage Noovoleum Auth?` : ctx.kind ? `Allow ${ctx.client} to use your apps?` : `Allow ${ctx.client}?`}</h1>
+              <CardDescription>{ctx.kind ? "It will act as you, with only the access you choose." : "It is asking to use your Noovoleum account."}</CardDescription>
             </CardHeader>
             <CardContent className="flex flex-col gap-5">
               <div className="flex items-center gap-3 rounded-lg border p-3">
@@ -133,6 +173,12 @@ export function Consent() {
                   className="ml-auto inline-flex min-h-11 items-center px-1 text-sm whitespace-nowrap underline disabled:opacity-50">Not you?</button>}
               </div>
               {busy !== "allow" && busy !== "deny" && <>
+                {ctx.grants && <div>
+                  <h3 className="mb-2 text-xs font-medium text-muted-foreground">Access</h3>
+                  <GrantPicker grants={ctx.grants} selected={granted} onChange={setGranted} />
+                  {ctx.kind === "app" && <p className="mt-2 text-xs text-pretty text-muted-foreground">
+                    {ctx.grants.length > 1 && `Text in one app could mislead ${ctx.client} in another, so leave out what it doesn’t need. `}Access you get later isn’t included.</p>}
+                </div>}
                 <div>
                   <h3 className="mb-1 text-xs font-medium text-muted-foreground">It will be able to</h3>
                   <ul className="flex flex-col">
@@ -147,6 +193,11 @@ export function Consent() {
                     })}
                   </ul>
                 </div>
+                {ctx.kind && <div>
+                  <h3 className="mb-1 text-xs font-medium text-muted-foreground">It can’t</h3>
+                  <p className="text-sm text-pretty text-muted-foreground">{ctx.kind === "admin" ? "Delete apps or remove people, or change owners, instance admins, sign-in security or signing keys."
+                    : "Do anything an app marks as destructive, or manage Noovoleum Auth."}</p>
+                </div>}
                 <dl className="grid grid-cols-[auto_1fr] items-baseline gap-x-3 gap-y-1.5 rounded-lg bg-muted p-3 text-[13px]">
                   <dt className="text-muted-foreground">Returns to</dt><dd className="font-semibold break-words">{breakable(ctx.redirectHost)}</dd>
                   <dt className="text-muted-foreground">Registered by</dt><dd>Noovoleum administrators</dd>
@@ -156,7 +207,7 @@ export function Consent() {
               <div className="flex gap-3">
                 <Button variant="outline" className="flex-1 max-sm:h-11" disabled={!!busy} onClick={() => decide(false)}>Deny</Button>
                 <Button className="flex-1 max-sm:h-11 aria-busy:cursor-progress aria-busy:opacity-85" aria-busy={busy === "allow"}
-                  disabled={busy === "deny" || busy === "sign-out"} onClick={() => void decide(true)}>{busy === "allow" ? "Returning…" : "Allow"}</Button>
+                  disabled={busy === "deny" || busy === "sign-out" || (!!ctx.grants && !granted.size)} onClick={() => ctx.grants ? setConfirming(true) : void decide(true)}>{busy === "allow" ? "Returning…" : "Allow"}</Button>
               </div>
             </CardContent>
           </>}

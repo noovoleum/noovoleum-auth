@@ -255,9 +255,9 @@ const INSTEAD = { passkey: "Use passkey instead", totp: "Use authenticator OTP i
 /** "Confirm it’s you" (CONSOLE §3), the one form behind every critical action: a passkey first where the account has one,
  *  then an authenticator code, then a code mailed to the account's own address. There is no password. The proof goes to
  *  `onProof`, which sends it inside the action's own request. `attempt` empties the code boxes when it changes. */
-export function ConfirmIdentity({ busy, blocked = false, error, setError, attempt, onProof, onCancel, submit = "Verify and confirm", purpose = "confirm", back }: {
+export function ConfirmIdentity({ busy, blocked = false, error, setError, attempt, onProof, onCancel, submit = "Verify and confirm", purpose = "confirm", back, cancel = "Cancel" }: {
   busy: boolean; blocked?: boolean; error: string; setError: (error: string) => void; attempt: number; onProof: (proof: Proof) => void; onCancel: () => void
-  submit?: string; purpose?: "confirm" | "passkey"; back?: ReactNode
+  submit?: string; purpose?: "confirm" | "passkey"; back?: ReactNode; cancel?: string
 }) {
   const me = useMe()
   const meta = useAtomValue(metaAtom)
@@ -313,7 +313,7 @@ export function ConfirmIdentity({ busy, blocked = false, error, setError, attemp
       <Code key={`${way}-${attempt}`} label={way === "email" ? "Email code" : "Authenticator code"} busy={busy || blocked || working} onCommit={(code) => onProof({ method: way, code })} />
     </>}
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-    <DialogFooter>{back}<Button variant="outline" type="button" onClick={onCancel}>Cancel</Button>{way !== "passkey" && <Button disabled={blocked}>{busy ? "Verifying…" : submit}</Button>}</DialogFooter>
+    <DialogFooter>{back}<Button variant="outline" type="button" onClick={onCancel}>{cancel}</Button>{way !== "passkey" && <Button disabled={blocked}>{busy ? "Verifying…" : submit}</Button>}</DialogFooter>
     {ways.length > 1 && <div className="flex flex-col items-center border-t pt-2">{ways.filter((w) => w !== way).map((w) =>
       <Button key={w} type="button" variant="link" size="sm" onClick={() => { prompt.current?.abort(); setWorking(false); setError(""); setChosen(w) }}>{INSTEAD[w]}</Button>)}</div>}
   </fieldset></form>

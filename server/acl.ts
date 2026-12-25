@@ -14,7 +14,7 @@ import { approvalOwnedWrite, platformOrgGrantable } from "../shared/grants.ts"
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
-export const MIGRATION_VERSION = 4
+export const MIGRATION_VERSION = 5
 
 // Better Auth checks role writes against ac.statements and authorizes builtin roles via role.statements.
 // Both are plain objects held by reference, so we mutate them in place when the catalog changes (no redeploy).
@@ -121,6 +121,10 @@ export async function migrate(backfillAudit = false) {
     alter table acl_app add column if not exists display_name_override text;
     alter table acl_app add column if not exists icon_png bytea;
     alter table acl_app add column if not exists custom_permissions jsonb;
+    -- One confirmed approval by one person for one MCP client, inside one browser session (contract/designs/auth-mcp.md rule 6).
+    create table if not exists mcp_connection (id text primary key, user_id text not null references "user"(id) on delete cascade,
+      session_id text not null references session(id) on delete cascade, client_id text not null references "oauthClient"("clientId") on delete cascade,
+      code_identifier text not null, permissions text[] not null, created_at timestamptz not null default clock_timestamp(), unique (session_id, client_id));
     create table if not exists acl_tombstone (app text not null references acl_app, permission text not null, primary key (app, permission));
     -- SSO §2: the connection table itself is Better Auth's (runMigrations creates it from the mounted sso plugin,
     -- before this block, with providerId unique). These are the house constraints: one connection per organization,
@@ -481,7 +485,7 @@ const AUDITED: Record<string, "privileged" | "open"> = {
   acl_template: "privileged", acl_attachment: "privileged", auth_settings: "privileged",
   acl_app: "privileged", acl_permission: "privileged", acl_tombstone: "privileged", acl_org_ceiling: "privileged", acl_registry: "privileged",
   ssoProvider: "privileged",
-  passkey: "open",
+  passkey: "open", mcp_connection: "open",
 }
 const AUDIT_TRIGGERS = `
   -- ALTER TABLE refuses while a deferred noov_outbox_flush event is pending on the table: flush what an earlier step of this
@@ -919,6 +923,13 @@ export async function setCustomPermissions(app: string, userId: string, body: un
   } catch (e) { await c.query("rollback"); throw e } finally { c.release() }
 }
 
+/** The write alone: the caller's transaction holds the ACL lock and has checked the capability. */
+export async function replaceCeiling(c: Reader, orgId: string, permissions: Perms, actor: string, attribution?: { userId: string; email: string }) {
+  await c.query(`delete from acl_org_ceiling where org_id = $1`, [orgId])
+  for (const [r, acts] of Object.entries(permissions)) for (const a of acts) await c.query(`insert into acl_org_ceiling values ($1,$2,$3)`, [orgId, r, a])
+  await writeAudit(c, actor, "ceiling", { orgId, permissions }, attribution)
+}
+
 /** Returns why it was refused, or nothing. A person (`attribution`) can never take from the platform org what its admins act
  *  by: that would lock all of them out at once. The operator CLI can. */
 export async function setCeiling(orgId: string, permissions: Perms, actor: string, attribution?: { userId: string; email: string }) {
@@ -928,14 +939,12 @@ export async function setCeiling(orgId: string, permissions: Perms, actor: strin
     await c.query(`select revision from acl_revision where one for update`)
     if (attribution && !await platformCapability(attribution.userId,"auth:org.ceiling:manage",c)) { await c.query("rollback");return "Current ceiling capability required" }
     const before = attribution && orgId === await platformOrgId(c) ? await ceiling(orgId, c) : undefined
-    await c.query(`delete from acl_org_ceiling where org_id = $1`, [orgId])
-    for (const [r, acts] of Object.entries(permissions)) for (const a of acts) await c.query(`insert into acl_org_ceiling values ($1,$2,$3)`, [orgId, r, a])
+    await replaceCeiling(c, orgId, permissions, actor, attribution)
     const after = before && await ceiling(orgId, c)
     if (before && after && PLATFORM_ROLES.platform_owner!.some((p) => before.allowed(...split(p)) && !after.allowed(...split(p)))) {
       await c.query("rollback")
       return "This would remove access from the people who run Auth"
     }
-    await writeAudit(c, actor, "ceiling", { orgId, permissions }, attribution)
     await c.query("commit")
   } catch (e) {
     await c.query("rollback")

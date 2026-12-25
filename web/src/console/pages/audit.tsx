@@ -26,7 +26,7 @@ const LABEL: Record<string, string> = {
   "permission.updated": "Permission updated", "permission.added": "Permission added", "permission.removed": "Permission removed",
   "app.merged": "App merged", "app.registered": "App registered", "launch.updated": "Launch settings updated",
   "audit.exported": "Audit exported", "member.role": "Member role changed", "member.app_roles": "Member roles changed", "invitation.create": "Invitation sent",
-  "member.add": "Member added", "role.create": "Role created", "ceiling": "Apps and features changed",
+  "app.created": "App registered", "mcp.connected": "Agent connected", "mcp.disconnected": "Agent disconnected", "mcp.refused": "Agent call refused", "member.add": "Member added", "role.create": "Role created", "ceiling": "Apps and features changed",
   "register": "App permissions registered", "organization.status": "Organization status changed", "oauth.consent.granted": "OAuth consent granted",
   "platform.elevation.requested": "Access requested", "platform.elevation.approved": "Access request approved",
   "platform.elevation.self_approved": "Access request approved (Self Approved)", "platform.elevation.denied": "Access request denied",

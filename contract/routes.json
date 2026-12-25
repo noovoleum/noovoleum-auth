@@ -6,6 +6,11 @@
   },
   {
     "method": "GET",
+    "path": "/.well-known/oauth-protected-resource/mcp",
+    "class": "public-canonical"
+  },
+  {
+    "method": "GET",
     "path": "/.well-known/openid-configuration",
     "class": "public-canonical"
   },
@@ -820,6 +825,11 @@
     "class": "server-only"
   },
   {
+    "method": "POST",
+    "path": "/mcp",
+    "class": "public-canonical"
+  },
+  {
     "method": "GET",
     "path": "/v1/admin/overview",
     "class": "public-v1"
@@ -1202,6 +1212,21 @@
   {
     "method": "POST",
     "path": "/v1/engine/users/:id/sessions/:sid",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/mcp/connections",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/mcp/connections",
+    "class": "public-v1"
+  },
+  {
+    "method": "DELETE",
+    "path": "/v1/mcp/connections/:id",
     "class": "public-v1"
   },
   {
