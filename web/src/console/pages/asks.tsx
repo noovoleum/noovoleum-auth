@@ -117,7 +117,7 @@ export function AsksPage({ app }: { app?: string }) {
           <nav aria-label="Apps" className={cn((!several || chosen) && "max-md:hidden")}>
             <h2 className="mb-2 text-xs font-medium text-muted-foreground">Apps</h2>
             <ul className="divide-y overflow-hidden rounded-lg border bg-card">{all.map((a) => <li key={a.app}><Link to="/approvals/settings" search={{ app: a.app }}
-              className={cn("flex min-h-10 items-center border-l-[3px] border-transparent px-3.5 py-2.5 text-sm font-medium outline-none [overflow-wrap:anywhere] hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset touch:min-h-11", a.app === shown.app && "md:border-primary md:bg-muted")}>{plain(a.name)}</Link></li>)}</ul>
+              className={cn("flex min-h-10 items-center px-3.5 py-2.5 text-sm font-medium outline-none [overflow-wrap:anywhere] hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset touch:min-h-11", a.app === shown.app && "md:bg-accent md:hover:bg-accent")}>{plain(a.name)}</Link></li>)}</ul>
           </nav>
           <div className={cn(several && !chosen && "max-md:hidden")}>
             {several && <Link to="/approvals/settings" search={{ app: undefined }} className="mb-2 inline-flex min-h-11 items-center gap-1 text-sm text-muted-foreground md:hidden"><ChevronLeft aria-hidden className="size-4" />Apps</Link>}

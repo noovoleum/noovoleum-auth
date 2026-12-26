@@ -49,7 +49,7 @@ function Items({ title, items, selected }: { title: string; items: Proposal[]; s
       {items.map((p) => { const { label, tone } = stateOf(p); return <li key={p.id}>
         {/* Marked by class: the router sets aria-current itself, and only for the request named in the address. */}
         <Link to="/approvals" search={{ id: p.id }}
-          className={cn("block border-l-[3px] border-transparent px-3.5 py-2.5 text-sm outline-none hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset", p.id === selected && "md:border-primary md:bg-muted")}>
+          className={cn("block px-3.5 py-2.5 text-sm outline-none hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset", p.id === selected && "md:bg-accent md:hover:bg-accent")}>
           <span className="flex justify-between gap-3"><span className="min-w-0 font-medium [overflow-wrap:anywhere]">{plain(p.title)}</span><span className={cn("shrink-0 text-xs leading-5 font-semibold", tone)}>{label}</span></span>
           <span className="flex justify-between gap-3 text-[13px] text-muted-foreground"><span className="min-w-0 [overflow-wrap:anywhere]">{appOf(p)} · {agentOf(p)}</span>
             {/* The waiting ones have their minutes left; the others would often read the same without it. */}

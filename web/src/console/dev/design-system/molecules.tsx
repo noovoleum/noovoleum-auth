@@ -611,12 +611,11 @@ export function ToastRecipesPage() {
     <Page title="Toast recipes" description="Toasts report what just happened. Never put a form error, a permanent state, or the only copy of an id in a toast."
       composes={["ui-sdk toast()", "Button", "Card"]}>
       <div className="space-y-6">
-        <Spec level="molecule" title="Types — tinted surface, 4px accent edge, tinted icon (toggle the theme and compare)">
+        <Spec level="molecule" title="Types — neutral surface, tinted icon (toggle the theme and compare)">
           <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
             {TOAST_TYPES.map((t) => (
               <button key={t.type} type="button" onClick={t.fire}
-                className="flex flex-col items-start gap-1 rounded-lg border border-l-4 p-3 text-left transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                style={{ borderLeftColor: `var(--tone-${t.type})` }}>
+                className="flex flex-col items-start gap-1 rounded-lg border p-3 text-left transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none">
                 <span className="flex items-center gap-2 text-sm font-medium"><span className={cn("size-2 rounded-full", TONE_DOT[t.type])} /> toast.{t.type}()</span>
                 <span className="text-xs text-muted-foreground">{t.when}</span>
               </button>
@@ -625,7 +624,7 @@ export function ToastRecipesPage() {
           <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" onClick={fireAll}>Fire all four</Button>
             <Button size="sm" variant="outline" onClick={() => toast("Draft saved", { description: "Plain toast — no status tint. Use for neutral confirmations." })}>Default (no type)</Button>
-            <span className="text-xs text-muted-foreground">Hover the stack to expand. Title = popover-foreground · description = popover-foreground/85 (≥12:1) · icon tone ≥4.5:1 on its tinted surface in both themes.</span>
+            <span className="text-xs text-muted-foreground">Hover the stack to expand. Title = popover-foreground · description = popover-foreground/85 (≥12:1) · icon tone ≥4.5:1 on the popover surface in both themes.</span>
           </div>
         </Spec>
         <Spec level="molecule" title="Recipes — click to fire (bottom-right)">
