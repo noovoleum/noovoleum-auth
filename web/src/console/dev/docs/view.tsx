@@ -9,12 +9,6 @@ type Props = { docs: DocEntry[]; doc?: string; href: (slug: string) => string; g
 type Heading = { id: string; text: string; level: 2 | 3 }
 const same = (a: Heading[], b: Heading[]) => a.length === b.length && a.every((h, i) => h.id === b[i]!.id && h.text === b[i]!.text && h.level === b[i]!.level)
 
-/** Mounts beside the document (keyed by document), so its effect runs each time a document is in the page. */
-function Rendered({ on }: { on: () => void }) {
-  useLayoutEffect(() => on(), [on])
-  return null
-}
-
 export function DocsView({ docs, doc, href, go }: Props) {
   const listed = docs.filter((d) => d.listed !== false)
   const active = docs.find((d) => d.slug === doc) ?? listed[0]!
@@ -28,6 +22,9 @@ export function DocsView({ docs, doc, href, go }: Props) {
     const part = decodeURIComponent(location.hash.slice(1))
     if (part) document.getElementById(part)?.scrollIntoView()
   }, [])
+  // Each time a document is in the page. It must be this component's own effect: a parent's runs after its children
+  // are attached, a sibling's would run before the article's ref is set.
+  useLayoutEffect(rendered, [rendered, active.slug])
   const components = useMemo(() => docComponents(active, docs, href, go), [active, docs, href, go])
   const item = (d: DocEntry, pill: boolean) => (
     <a href={href(d.slug)} aria-current={d.slug === active.slug ? "page" : undefined} onClick={follow(() => go(d.slug))}
@@ -49,7 +46,6 @@ export function DocsView({ docs, doc, href, go }: Props) {
       </nav>
       <article ref={article} className="doc-text min-w-0 text-sm leading-relaxed break-words">
         <active.content components={components} />
-        <Rendered key={active.slug} on={rendered} />
       </article>
       <aside aria-label="On this page" className="hidden xl:block min-w-0">
         <p className="mb-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">On this page</p>
