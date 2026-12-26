@@ -171,7 +171,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                             assert href.startswith("https://"), (slug, href)
                     for heading_id, tag, linked in article.evaluate(HEADINGS):
                         assert linked, (slug, heading_id)
-                        assert re.fullmatch(r"[a-z0-9_]+(?:-[a-z0-9_]+)*", heading_id), (slug, heading_id)
+                        # github-slugger's shape: letters, digits, underscores and runs of hyphens (a removed slash leaves two).
+                        assert re.fullmatch(r"[a-z0-9_]+(?:-+[a-z0-9_]+)*", heading_id), (slug, heading_id)
                     assert page.evaluate("document.documentElement.scrollWidth - innerWidth") <= 1, (slug, "scrolls sideways")
                     assert page.evaluate("document.documentElement.classList.contains('dark')") == (theme == "dark")
                     if slug == "contract":
