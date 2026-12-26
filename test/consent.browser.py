@@ -545,6 +545,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(tip).to_have_count(0)
                 box("Tickets: Assign").click()
                 box("Tickets: Create").click()
+                # Tabbing scrolls the page, and a pointer left on a box then opens the hint of whatever box comes under it.
+                page.mouse.move(0, 0)
+                expect(tip).to_have_count(0)
                 # With the keyboard, as a person does: Tab to the greyed box, its hint opens; Tab on to the next, that hint closes
                 # and the next opens. Focus moved by a script is not keyboard input, and Tabbing on at once leaves the first
                 # hint's opening delay running, so it opened after focus had moved on.
@@ -560,6 +563,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.wait_for_timeout(700)  # longer than the close delay of the hint that lost focus
                 expect(tip).to_have_count(1)
                 expect(tip).to_contain_text(LACKS)
+                assert tip.get_attribute("id") == box("Tickets: Restore archived").get_attribute("aria-describedby")  # its own hint: the neighbour's has the same words
                 assert abs(middle(tip.locator("> :last-child")) - middle(square(box("Tickets: Restore archived")))) < 2  # on focus too
                 page.keyboard.press("Space")
                 expect(box("Tickets: Restore archived")).not_to_be_checked()
