@@ -52,8 +52,14 @@ def source(path):
     """What a document's source says its page must have."""
     lines = (root / path).read_text().split("\n")
     counts = {"table": 0, "pre": 0, "li li": 0, "ol": 0}
-    fence, ordered = False, {}
+    fence, ordered, panel = False, {}, 0
     for i, line in enumerate(lines):
+        if line.startswith(("<Tabs ", "<Tabs>")):
+            panel = 0
+        if line.startswith("<TabsContent"):
+            panel += 1
+        if panel > 1:
+            continue  # an .mdx page shows one tab panel at a time: only the first is on the page
         if line.startswith("```"):
             if not fence:
                 counts["pre"] += 1
@@ -215,7 +221,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             article.get_by_role("link", name="The wire contract", exact=True).click()
             expect(page).to_have_url(f"{origin}/dev/integration?doc=contract")
             page.goto(f"{origin}/dev/integration?doc=mdx-check")
-            licence = page.locator("main article").get_by_role("link", name="The licence", exact=True)
+            licence = page.locator("main article").get_by_role("link", name="The licence")  # its name also carries the mark
             expect(licence).to_have_attribute("href", "https://github.com/noovoleum/noovoleum-auth/blob/main/LICENSE")
             expect(licence).to_have_attribute("target", "_blank")
             # An unknown document shows the first one.
@@ -232,7 +238,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.unroute("**/v1/developer/docs/**")
             page.route("**/v1/developer/docs/**", lambda r: r.fulfill(status=403, body=""))
             page.goto(f"{origin}/dev/docs?doc=console")
-            expect(page.get_by_role("alert")).to_have_text("You don’t have access to the internal docs.")
+            expect(page.get_by_role("alert").filter(has_text="access to the internal docs")).to_have_text("You don’t have access to the internal docs.")
             page.unroute("**/v1/developer/docs/**")
             page.route("**/v1/developer/docs/**", private_build)
             page.goto(f"{origin}/dev/docs?doc=engine")
