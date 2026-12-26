@@ -2,10 +2,9 @@
 // what they lack is shown greyed, and what the agent asked for is marked (mcp-gateway.md rule 17).
 import { useId, useState, type ReactNode } from "react"
 import { Check, ChevronDown } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { cn } from "@/lib/utils"
+import {
+  Button, Collapsible, CollapsibleContent, CollapsibleTrigger, Tooltip, TooltipContent, TooltipTrigger, cn,
+} from "@noovoleum/ui"
 import { AccessIcon } from "../pages/access"
 
 type Action = { permission: string; label: string; view: boolean; lacking?: true }

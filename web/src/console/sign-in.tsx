@@ -5,12 +5,9 @@ import { useEffect, useRef, useState, type ReactNode } from "react"
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { ArrowRight, Building2, Fingerprint, KeyRound, Mail, TriangleAlert, X } from "lucide-react"
-import { OTPInput, OTPInputGroup, OTPInputSeparator, OTPInputSlot } from "@ui-sdk/react/otp-input"
-import { AppIcon } from "@noovoleum/ui"
-import { Button } from "@/components/ui/button"
-import { Checkbox } from "@/components/ui/checkbox"
-import { Input } from "@/components/ui/input"
-import { cn } from "@/lib/utils"
+import {
+  AppIcon, Button, Checkbox, Input, OTPInput, OTPInputGroup, OTPInputSeparator, OTPInputSlot, cn,
+} from "@noovoleum/ui"
 import { getSetup } from "./setup"
 import { metaAtom } from "./data"
 

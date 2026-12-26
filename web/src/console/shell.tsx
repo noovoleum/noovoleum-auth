@@ -5,9 +5,10 @@ import { useAtomValue } from "@effect/atom-react"
 import { useQuery } from "@tanstack/react-query"
 import { AsyncResult, Atom } from "effect/reactivity"
 import { AppWindow, ArrowLeft, Boxes, BookOpen, Building2, FileCode2, Fingerprint, Gauge, History, KeyRound, LayoutGrid, Lock, MonitorSmartphone, Palette, Plug, ScrollText, ServerCog, Settings, ShieldCheck, UserCog, UserRound, Users, type LucideIcon } from "lucide-react"
-import { AppShell, ScopeSelector, type Crumb, type NavGroup, type ShellAccount, type ShellApp } from "@noovoleum/ui"
-import { Skeleton } from "@/components/ui/skeleton"
-import { CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command"
+import {
+  AppShell, CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList, type Crumb,
+  type NavGroup, ScopeSelector, type ShellAccount, type ShellApp, Skeleton,
+} from "@noovoleum/ui"
 import { meAtom, myAppsAtom } from "./data"
 import { directoryDetailQuery, INSTANCE_ROLE, orgRole } from "./directory-data"
 import { proposalsQuery, waiting } from "./proposals-data"

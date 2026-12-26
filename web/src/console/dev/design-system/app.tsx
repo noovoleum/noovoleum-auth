@@ -4,15 +4,13 @@ import {
   Activity, AppWindow, Bell, Compass, FileCode2, FlaskConical, Gauge, Hourglass, Inbox, Keyboard, LayoutDashboard, LogIn,
   Menu, MousePointerClick, Palette, PanelLeft, Search, Settings2, Shapes, ShieldAlert, Table, Tag, TextCursor,
   TextCursorInput, TrendingUp, Type, Megaphone, ClipboardList, ChartSpline,
-  CircleDot, CommandIcon, ListOrdered, MapPinned, TextQuote, ToggleRight, PanelTop,
+  CircleDot, CommandIcon, IdCard, ListOrdered, MapPinned, TextQuote, ToggleRight, PanelTop,
 } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
-import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet"
 import {
-  Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList,
-} from "@/components/ui/command"
+  Button, Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList, Dialog, DialogContent,
+  DialogTitle, Sheet, SheetContent, SheetTitle, SheetTrigger,
+} from "@noovoleum/ui"
 import {
   ColorsPage, IconsPage, TypographyPage,
 } from "./foundations"
@@ -26,7 +24,7 @@ import {
   ConfirmButtonPage, ConfirmRecipesPage, EmptyStatesPage, FormPatternsPage, PaginationPage, StatCardsPage, ToastRecipesPage,
 } from "./molecules"
 import {
-  CommandMenuPage, RadioGroupPage, TextareaPage, ToggleGroupPage,
+  CommandMenuPage, HoverCardPage, RadioGroupPage, TextareaPage, ToggleGroupPage,
 } from "./primitives"
 import { MapTemplatePage } from "./map"
 import { AppShellPage } from "./app-shell"
@@ -72,6 +70,7 @@ const PAGES: DsPage[] = [
   { id: "textarea", title: "Textarea", group: "Atoms", icon: TextQuote, keywords: ["textarea", "multiline", "note", "comment", "composer", "counter", "autosize", "atom"], render: () => <TextareaPage /> },
   { id: "radio-group", title: "Radio group", group: "Atoms", icon: CircleDot, keywords: ["radio", "option", "choice", "single select", "card radio", "atom"], render: () => <RadioGroupPage /> },
   { id: "toggle-group", title: "Toggle & toggle group", group: "Atoms", icon: ToggleRight, keywords: ["toggle", "pressed", "segmented", "view switcher", "filter chips", "toolbar", "bold", "atom"], render: () => <ToggleGroupPage /> },
+  { id: "hover-card", title: "Hover card", group: "Atoms", icon: IdCard, keywords: ["hover", "preview", "mention", "profile card", "peek", "atom"], render: () => <HoverCardPage /> },
   { id: "command-menu", title: "Command menu", group: "Atoms", icon: CommandIcon, keywords: ["cmdk", "command", "palette", "cmd k", "search", "picker", "combobox", "shortcut", "atom"], render: () => <CommandMenuPage /> },
   { id: "meters", title: "Meters & progress", group: "Atoms", icon: Gauge, keywords: ["meter", "progress", "bar", "ring", "gauge", "fill", "quota", "segmented", "stacked", "atom"], render: () => <MetersPage /> },
   // Molecules

@@ -3,14 +3,10 @@ import { useQuery } from "@tanstack/react-query"
 import { useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { KeyRound, Plus } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { Card } from "@/components/ui/card"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { EmptyState } from "@/components/ui/empty-state"
-import { Field, FieldLabel } from "@/components/ui/field"
-import { Input } from "@/components/ui/input"
-import { ScrollArea } from "@/components/ui/scroll-area"
-import { toast } from "@/components/ui/toast"
+import {
+  Button, Card, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, EmptyState, Field,
+  FieldLabel, Input, ScrollArea, toast,
+} from "@noovoleum/ui"
 import { platformOrgGrantable, TEMPLATE_MAX } from "../../../../shared/grants.ts"
 import { AssignPicker } from "../components/assign-picker"
 import { QueryState } from "../components/query-state"

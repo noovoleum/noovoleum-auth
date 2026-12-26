@@ -1,8 +1,5 @@
 import { useRef, useState } from "react"
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
-import { Button } from "@/components/ui/button"
-import { toast } from "@/components/ui/toast"
-import { cn } from "@/lib/utils"
+import { Avatar, AvatarFallback, AvatarImage, Button, cn, toast } from "@noovoleum/ui"
 
 const SIDE = 256 // what the server accepts at most
 

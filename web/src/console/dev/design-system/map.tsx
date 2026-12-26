@@ -1,17 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react"
-import { toast } from "@/components/ui/toast"
+import {
+  Badge, Button, Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle, Input, ToggleGroup,
+  ToggleGroupItem, cn, toast,
+} from "@noovoleum/ui"
 import {
   ChevronUp, Clock3, Droplets, Fuel, Gauge, Layers, LocateFixed, Minus, Navigation, Plus, Search, TriangleAlert, Truck, WifiOff,
   Wrench, X,
 } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { Badge } from "@/components/ui/badge"
-import { Input } from "@/components/ui/input"
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { cn } from "@/lib/utils"
 import { Page, Panel, Spec } from "./shared"
 
 // Map tile template for the ucollect appadmin fleet map — hand-rolled, no map dependency.

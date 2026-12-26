@@ -1,9 +1,6 @@
 import { useEffect, useState } from "react"
 import type { ReactNode } from "react"
-import { toast } from "@/components/ui/toast"
-import { Badge } from "@/components/ui/badge"
-import { Skeleton } from "@/components/ui/skeleton"
-import { cn } from "@/lib/utils"
+import { Badge, Skeleton, cn, toast } from "@noovoleum/ui"
 
 // Shared helpers for the design-system board pages.
 

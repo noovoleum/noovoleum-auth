@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { renderToStaticMarkup } from "react-dom/server"
-import { AppIcon, AppShell } from "../packages/ui/src/index"
+import { AppIcon, AppShell } from "@noovoleum/ui"
 
 test("shared app marks resolve by ID and the app selector keeps an explicit icon", () => {
   const icon = (appId: string) => renderToStaticMarkup(<AppIcon appId={appId} />)

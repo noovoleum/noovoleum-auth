@@ -3,12 +3,10 @@ import type { ReactNode } from "react"
 import {
   Bold, Copy, Download, Eye, EyeOff, Fuel, Globe, Hash, Mail, Paperclip, RefreshCw, Search, Trash2, Upload,
 } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
-import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field"
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
-import { Separator } from "@/components/ui/separator"
-import { cn } from "@/lib/utils"
+import {
+  Button, Field, FieldDescription, FieldError, FieldLabel, Input, Separator, Tooltip, TooltipContent,
+  TooltipProvider, TooltipTrigger, cn,
+} from "@noovoleum/ui"
 import { copyText, Kbd, Meter, Page, Panel, Spec, STATIONS } from "./shared"
 
 // ---------- input groups (atom) ----------

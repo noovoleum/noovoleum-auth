@@ -1,7 +1,6 @@
 import { useId, useState } from "react"
 import type { KeyboardEvent, PointerEvent } from "react"
-import { cn } from "@/lib/utils"
-import { Badge } from "@/components/ui/badge"
+import { Badge, cn } from "@noovoleum/ui"
 import { Page, Panel, Spec, STATIONS, Sub } from "./shared"
 
 // Chart specimens — hand-rolled SVG + React state, no chart dependency (TanStack ships none).

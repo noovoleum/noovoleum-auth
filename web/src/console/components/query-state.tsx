@@ -1,11 +1,8 @@
 import type { ReactNode } from "react"
 import { AlertTriangle, Copy, RefreshCw } from "lucide-react"
 
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import { Button } from "@/components/ui/button"
-import { Skeleton } from "@/components/ui/skeleton"
+import { Alert, AlertDescription, AlertTitle, Button, Skeleton, cn } from "@noovoleum/ui"
 
-import { cn } from "@/lib/utils"
 
 // One pending/error/empty/data wrapper for console queries. The real page owns
 // the data branch; QueryState owns the transient branches so their look and

@@ -1,10 +1,8 @@
 import { useState } from "react"
-import { AppIcon } from "@noovoleum/ui"
-import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field"
-import { Input } from "@/components/ui/input"
-import { Alert, AlertDescription } from "@/components/ui/alert"
+import {
+  Alert, AlertDescription, AppIcon, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Field,
+  FieldDescription, FieldGroup, FieldLabel, Input,
+} from "@noovoleum/ui"
 
 // Fragments aren't sent to the server. Strip the invite before the router captures the URL.
 let setupToken: string | null = null

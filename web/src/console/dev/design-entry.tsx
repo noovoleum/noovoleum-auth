@@ -1,8 +1,7 @@
 import "../../styles.css"
 import { createRoot, type Root } from "react-dom/client"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { Toaster } from "@/components/ui/toast"
-import { TooltipProvider } from "@/components/ui/tooltip"
+import { Toaster, TooltipProvider } from "@noovoleum/ui"
 import { DesignSystemApp } from "./design-system/app"
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { staleTime: 30_000, retry: 1, refetchOnWindowFocus: false } } })

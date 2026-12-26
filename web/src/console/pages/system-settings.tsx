@@ -1,13 +1,10 @@
 import {useState, type ReactNode, useId} from "react"
 import { useAtomRefresh } from "@effect/atom-react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Field, FieldLabel } from "@/components/ui/field"
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { Textarea } from "@/components/ui/textarea"
-import { toast } from "@/components/ui/toast"
+import {
+  Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, Field,
+  FieldLabel, Table, TableBody, TableCell, TableHead, TableHeader, TableRow, Textarea, toast,
+} from "@noovoleum/ui"
 import { QueryState } from "../components/query-state"
 import { ConfirmIdentity, type Proof } from "./access"
 import { metaAtom } from "../data"

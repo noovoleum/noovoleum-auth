@@ -1,26 +1,18 @@
 import { Fragment, useEffect, useMemo, useState } from "react"
 import type { FormEvent, ReactNode } from "react"
-import { toast } from "@/components/ui/toast"
 import {
-  ArrowLeft, AtSign, Bell, BellOff, Bold, Check, Columns3, CornerDownLeft,
-  Eye, FileSpreadsheet, Italic, KeyRound, LayoutGrid, List, LogOut, MapIcon, MapPin, Paperclip,
-  Pin, RotateCcw, Rows3, Search, SearchX, SendHorizontal, Settings2, Star, Strikethrough,
-  Truck, Underline, UserPlus,
+  Badge, Button, Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList, CommandSeparator,
+  CommandShortcut, Dialog, DialogContent, DialogTitle, Field, FieldDescription, FieldError, FieldLabel, HoverCard,
+  HoverCardContent, HoverCardTrigger, Label, RadioGroup, RadioGroupItem, Textarea, Toggle, ToggleGroup,
+  ToggleGroupItem, cn, toast,
+} from "@noovoleum/ui"
+import {
+  ArrowLeft, AtSign, Bell, BellOff, Bold, Building2, Check, CircleAlert, Clock3, Columns3, CornerDownLeft,
+  Eye, FileSpreadsheet, Fuel, Italic, KeyRound, LayoutGrid, List, LogOut, MapIcon, MapPin, Paperclip,
+  Pin, RotateCcw, Rows3, Search, SearchX, SendHorizontal, Settings2, ShieldCheck, Star, Strikethrough,
+  Truck, Underline, UserPlus, Users,
 } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { Badge } from "@/components/ui/badge"
-import { Label } from "@/components/ui/label"
-import { Textarea } from "@/components/ui/textarea"
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
-import { Toggle } from "@/components/ui/toggle"
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field"
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
-import {
-  Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList, CommandSeparator, CommandShortcut,
-} from "@/components/ui/command"
-import { cn } from "@/lib/utils"
 import { Initials, Kbd, Page, Panel, Spec } from "./shared"
 
 // Atom pages for the primitives vendored in this batch + the command menu.
@@ -363,6 +355,133 @@ export function ToggleGroupPage() {
             </p>
           </div>
           <p className="font-mono text-[11px] text-muted-foreground">value = [{marks.map((x) => `"${x}"`).join(", ")}]</p>
+        </Spec>
+      </div>
+    </Page>
+  )
+}
+
+// ---------- hover card (atom) ----------
+
+function MemberCard({ p }: { p: (typeof PEOPLE)[number] }) {
+  return (
+    <div className="space-y-3">
+      <div className="flex items-start gap-3">
+        <Initials name={p.name} className="size-10 text-xs" />
+        <div className="min-w-0 space-y-0.5">
+          <p className="text-sm font-semibold">{p.name}</p>
+          <p className="truncate text-xs text-muted-foreground">{p.email}</p>
+          <div className="flex flex-wrap gap-1 pt-1">
+            <Badge variant="outline" className="h-5 gap-1 text-[10px]"><Building2 className="size-3" />{p.org}</Badge>
+            <Badge variant="secondary" className="h-5 text-[10px] capitalize">{p.role}</Badge>
+          </div>
+        </div>
+      </div>
+      <div className="grid grid-cols-2 gap-2 border-t pt-2 text-[11px]">
+        <span className="flex items-center gap-1 text-muted-foreground"><Clock3 className="size-3" /> seen {p.seen}</span>
+        <span className={cn("flex items-center gap-1", p.mfa ? "text-tone-success" : "text-tone-warning")}>
+          {p.mfa ? <ShieldCheck className="size-3" /> : <CircleAlert className="size-3" />} {p.mfa ? "MFA enrolled" : "MFA missing"}
+        </span>
+      </div>
+    </div>
+  )
+}
+
+function Mention({ p, side }: { p: (typeof PEOPLE)[number]; side?: "top" | "bottom" | "left" | "right" }) {
+  return (
+    <HoverCard openDelay={250} closeDelay={120}>
+      <HoverCardTrigger asChild>
+        <a href={`#member-${p.id}`} onClick={(e) => e.preventDefault()} className="font-medium text-primary underline decoration-primary/40 decoration-dotted underline-offset-4 hover:decoration-solid">@{p.name.split(" ")[0]}</a>
+      </HoverCardTrigger>
+      <HoverCardContent side={side} className="w-72"><MemberCard p={p} /></HoverCardContent>
+    </HoverCard>
+  )
+}
+
+function StationCardBody({ station }: { station: (typeof FLEET)[number] }) {
+  return (
+    <>
+              <div className="space-y-2 p-3">
+                <div className="flex items-center justify-between">
+                  <span className="font-mono text-xs text-muted-foreground">{station.id}</span>
+                  <Badge variant="outline" className="h-5 gap-1 border-tone-warning/40 text-[10px] text-tone-warning"><Dot status={station.status} />{station.status}</Badge>
+                </div>
+                <p className="text-sm font-semibold">{station.name}</p>
+                <div className="space-y-1">
+                  <div className="flex justify-between text-[11px]"><span className="flex items-center gap-1"><Fuel className="size-3" /> Tank fill</span><span className="tabular-nums">{station.fill}% · 1,440 / 1,500 L</span></div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 border-t bg-muted/40 px-3 py-2 text-[11px] text-muted-foreground">
+                <Truck className="size-3" /> Next pickup 14:00 · Devi's route
+              </div>
+    </>
+  )
+}
+
+export function HoverCardPage() {
+  const [open, setOpen] = useState(false)
+  const [delay, setDelay] = useState("250")
+  const station = FLEET[1]!
+  return (
+    <Page title="Hover card" description="Preview on hover/focus for sighted mouse users. Never the only path to information — the link still navigates. Not for actions · atom">
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Spec level="atom" title="Inline mentions in prose">
+          <Panel className="text-sm leading-7">
+            <Mention p={PEOPLE[1]!} /> scheduled the pickup, <Mention p={PEOPLE[2]!} /> runs the Nusantara crew, and <Mention p={PEOPLE[3]!} side="top" /> (Brantika) only has viewer access. Escalations go to <Mention p={PEOPLE[0]!} side="right" />.
+          </Panel>
+        </Spec>
+
+        <Spec level="atom" title="Station preview — status, fill meter, footer">
+          <HoverCard openDelay={150}>
+            <HoverCardTrigger asChild>
+              <Button variant="outline" size="sm" className="gap-2 font-mono"><Dot status={station.status} /> {station.id}</Button>
+            </HoverCardTrigger>
+            <HoverCardContent align="start" className="w-80 p-0"><StationCardBody station={station} /></HoverCardContent>
+          </HoverCard>
+          <p className="text-xs text-muted-foreground">Hover the chip. The same body renders inline below so both themes can be reviewed without hovering.</p>
+        </Spec>
+
+        <Spec level="atom" title="Controlled open + delay">
+          <div className="flex flex-wrap items-center gap-3">
+            <HoverCard open={open} onOpenChange={setOpen} openDelay={Number(delay)} closeDelay={100}>
+              <HoverCardTrigger asChild>
+                <Button size="sm" variant="secondary"><Users /> Nusantara members</Button>
+              </HoverCardTrigger>
+              <HoverCardContent className="w-64 space-y-1.5">
+                {PEOPLE.filter((p) => p.org !== "Noovoleum").map((p) => (
+                  <div key={p.id} className="flex items-center gap-2 text-sm"><Initials name={p.name} className="size-6" />{p.name}<span className="ml-auto text-[10px] text-muted-foreground">{p.org}</span></div>
+                ))}
+              </HoverCardContent>
+            </HoverCard>
+            <ToggleGroup type="single" size="sm" variant="outline" value={delay} onValueChange={(v) => v && setDelay(v)} aria-label="Open delay">
+              {["0", "250", "700"].map((d) => <ToggleGroupItem key={d} value={d} className="px-2 font-mono text-[11px]">{d}ms</ToggleGroupItem>)}
+            </ToggleGroup>
+            <Toggle size="sm" variant="outline" pressed={open} onPressedChange={setOpen} className="h-8 px-2.5 text-xs">{open ? "Forced open" : "Force open"}</Toggle>
+            <span className="font-mono text-[11px] text-muted-foreground">open={String(open)}</span>
+          </div>
+        </Spec>
+
+        <Spec level="atom" title="Placement — side × align">
+          <div className="grid grid-cols-4 gap-2">
+            {(["top", "right", "bottom", "left"] as const).map((side) => (
+              <HoverCard key={side} openDelay={100}>
+                <HoverCardTrigger asChild><Button size="sm" variant="outline" className="font-mono text-xs">{side}</Button></HoverCardTrigger>
+                <HoverCardContent side={side} className="w-56 text-xs">
+                  <p className="font-medium">side="{side}"</p>
+                  <p className="text-muted-foreground">Flips automatically when it would collide with the viewport.</p>
+                </HoverCardContent>
+              </HoverCard>
+            ))}
+          </div>
+        </Spec>
+
+        <Spec level="atom" title="Contents — rendered inline (static review)" className="lg:col-span-2">
+          <div className="grid gap-3 md:grid-cols-3">
+            {PEOPLE.slice(1, 3).map((p) => (
+              <div key={p.id} className="rounded-md border bg-popover p-4 text-popover-foreground shadow-md"><MemberCard p={p} /></div>
+            ))}
+            <div className="rounded-md border bg-popover text-popover-foreground shadow-md"><StationCardBody station={station} /></div>
+          </div>
         </Spec>
       </div>
     </Page>

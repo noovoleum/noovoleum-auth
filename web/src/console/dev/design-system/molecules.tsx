@@ -1,37 +1,17 @@
 import { useState } from "react"
 import type { FormEvent, MouseEvent as ReactMouseEvent } from "react"
-import { toast } from "@/components/ui/toast"
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
+  AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger, Badge, Button, Card, CardAction, CardContent,
+  CardDescription, CardFooter, CardHeader, CardTitle, Checkbox, EmptyState, Field, FieldDescription, FieldError,
+  FieldGroup, FieldLabel, Input, Label, Pagination, PaginationContent, PaginationEllipsis, PaginationItem,
+  PaginationLink, PaginationNext, PaginationPrevious, Popover, PopoverContent, PopoverDescription, PopoverHeader,
+  PopoverTitle, PopoverTrigger, Select, SelectContent, SelectItem, SelectTrigger, SelectValue, Separator, cn, toast,
+} from "@noovoleum/ui"
 import {
   Building2, Fuel, Inbox, Loader2, Minus, Plus, Search, SearchX, ServerCrash, ShieldCheck, Trash2,
   TrendingDown, TrendingUp, Undo2, UserPlus, Users, X,
 } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { EmptyState } from "@/components/ui/empty-state"
-import { Badge } from "@/components/ui/badge"
-import { Input } from "@/components/ui/input"
-import { Checkbox } from "@/components/ui/checkbox"
-import { Label } from "@/components/ui/label"
-import { Separator } from "@/components/ui/separator"
-import {
-  Card, CardAction, CardContent, CardDescription, CardFooter, CardHeader, CardTitle,
-} from "@/components/ui/card"
-import {
-  Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
-} from "@/components/ui/select"
-import {
-  Field, FieldDescription, FieldError, FieldGroup, FieldLabel,
-} from "@/components/ui/field"
-import {
-  Popover, PopoverContent, PopoverDescription, PopoverHeader, PopoverTitle, PopoverTrigger,
-} from "@/components/ui/popover"
-import {
-  Pagination, PaginationContent, PaginationEllipsis, PaginationItem, PaginationLink, PaginationNext, PaginationPrevious,
-} from "@/components/ui/pagination"
-import {
-  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
-  AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
-} from "@/components/ui/alert-dialog"
-import { cn } from "@/lib/utils"
 import { ConfirmButton } from "../../confirm"
 import { Kbd, MEMBERS, Page, Spec, STATIONS, StatusBadge } from "./shared"
 
