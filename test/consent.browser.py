@@ -321,6 +321,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                                                                         route.fulfill(json={"redirect": True, "url": "https://rp.test/cb?code=mcp"})))
                 page.goto(url)
                 expect(page.get_by_role("heading", level=1, name="Allow Hermes to manage Noovoleum Auth?")).to_be_focused()
+                # An admin client's connection lasts only this sign-in: the page says so, and where it can be ended.
+                expect(page.get_by_text("Stays connected until you sign out here or disconnect it in Account › Connections.")).to_be_visible()
+                expect(page.get_by_text("Stays connected after you sign out")).to_have_count(0)
                 expect(page.get_by_text("Returns to this computer")).to_be_visible()
                 expect(page.get_by_text("127.0.0.1:43110")).to_be_visible()
                 lines = "e => { const r = document.createRange(); r.selectNodeContents(e); return new Set([...r.getClientRects()].map((x) => Math.round(x.top))).size }"
@@ -623,7 +626,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 # Where the person chose that an action runs without asking, the page says so by the app's name.
                 expect(page.get_by_text("Changes that can’t be undone always ask you first.")).to_be_visible()
-                expect(page.get_by_text("Stays connected after you sign out, until March 24 at the latest. Disconnect it any time in Account › Devices.")).to_be_visible()
+                expect(page.get_by_text("Stays connected after you sign out, until March 24 at the latest. Disconnect it any time in Account › Connections.")).to_be_visible()
                 expect(page.get_by_text("until you sign out here")).to_have_count(0)
                 expect(page.get_by_text("run without asking")).to_have_count(0)
                 page.unroute("**/v1/consent-context?*")

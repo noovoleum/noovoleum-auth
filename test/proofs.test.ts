@@ -18718,7 +18718,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await qa(`update mcp_connection set session_id=approved_in,approved_in=null where user_id=$1`, [me])
     const after = await agentIn(jar)
     expect([await goesOn(before), await goesOn(after), (await agents()).length]).toEqual([ENDED, GOES_ON, 1])
-    // Approved once more in that sign-in, from another browser: Devices shows that one and its time, not the earlier ones.
+    // Approved once more in that sign-in, from another browser: Connections shows that one and its time, not the earlier ones.
     await qa(`update mcp_connection set approved_on='the earlier browser',created_at=now()-interval '1 day' where user_id=$1`, [me])
     expect((await agents()).map((a) => a.browser)).toEqual(["the earlier browser"])
     Object.assign(after, await agentIn(jar))

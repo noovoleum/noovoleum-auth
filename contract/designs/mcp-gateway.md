@@ -95,7 +95,7 @@ Sessionless only: older revisions keep sessions in memory without expiry. Hermes
     - **What does not:** signing out of Auth or of an app, and a session that runs out.
     - **The order:** where Auth ends the sessions itself, the agents end in the same transaction. Around the provider's own routes they end just before, so that a failure leaves less access, and once more after, for one approved in between. A password change revokes their tokens in the provider's own transaction. Setting up an authenticator replaces the session; `approved_in` moves along. A confirmation counts only while its session is live, checked under the lock.
     - **The sign-in may be 30 days old at most** when an app agent is approved, so an agent in use lasts at least 60 days. Someone whose sign-in is older signs in again first, in any way they can.
-    - **Devices** shows for each agent when and in which browser it was approved (`approved_on`) and when it was last used, also when that sign-in is gone: someone who approves an agent in a stolen session and then signs out leaves no device to remove.
+    - **Connections** (Account settings) shows for each agent when and in which browser it was approved (`approved_on`) and when it was last used, also when that sign-in is gone: someone who approves an agent in a stolen session and then signs out leaves no device to remove.
     - **Going back a release:** the older server refuses these connections but does not end them. Before going forward again: `delete from mcp_connection where session_id is null`. The same when a rollout ends, if somebody ended sessions or was suspended while both servers ran, and after `MCP_RESOURCE` was unset to stop agents in an emergency.
 
 ## Proposals

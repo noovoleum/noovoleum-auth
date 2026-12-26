@@ -128,8 +128,13 @@ const ACCOUNT = "Account settings"
 const accountEntries: Entry[] = [
   { title: "General", icon: UserRound, at: "/account", exact: true, link: { to: "/account" }, show: true, keywords: ["profile", "name", "username", "avatar"] },
   { title: "Security", icon: Lock, at: "/account/security", link: { to: "/account/security" }, show: true, keywords: ["passkey", "authenticator", "sign-in"] },
-  { title: "Devices", icon: MonitorSmartphone, at: "/account/devices", link: { to: "/account/devices" }, show: true, keywords: ["sessions", "sign out", "agents", "mcp"] },
+  { title: "Devices", icon: MonitorSmartphone, at: "/account/devices", link: { to: "/account/devices" }, show: true, keywords: ["sessions", "sign out"] },
 ]
+/** There only where Auth has an MCP address, exactly like Approvals: the entry goes with `proposals.data`. Both addresses
+ *  answer 404 from the same place when there is none, so one question is enough, and the shell asks no second one. */
+const connectionsEntry: Entry = { title: "Connections", icon: Plug, at: "/account/connections", link: { to: "/account/connections" }, show: true, keywords: ["agents", "mcp", "apps", "automations", "oauth"] }
+/** Account settings as they are shown: Connections after Devices, only where Auth has an MCP address. */
+const accountShown = (withConnections: boolean) => [...accountEntries, connectionsEntry].filter((e) => e !== connectionsEntry || withConnections)
 const isAccount = (pathname: string) => /^\/account(\/|$)/.test(pathname)
 /** Developer is for people whose role includes it; its public pages stay reachable by address. */
 const isDeveloper = (me: Me) => !!(me.platformDeveloper || me.devDesignRead || me.devDocsRead)
@@ -251,6 +256,9 @@ function Frame() {
 
   const inOrg = org ? orgEntries(me, org) : []
   const inPlatform = platformEntries(me)
+  // One request for two menu entries: Approvals and Connections both appear only when this has an answer.
+  const proposals = useQuery(proposalsQuery(me.user.id))
+  const inAccount = accountShown(!!proposals.data)
   const platformHome = inPlatform.find((e) => e.show)
   const platform = isPlatform(pathname), account = isAccount(pathname)
 
@@ -264,8 +272,8 @@ function Frame() {
     if (orgPage) return [...sectionStep(inOrg, orgPage), { label: orgPage.title }]
     const own = [...personalEntries, approvalsEntry].find((e) => isAt(e, pathname))
     if (own) return [{ label: own.title }]
-    const mine = accountEntries.find((e) => isAt(e, pathname))
-    if (mine) return [{ label: ACCOUNT, link: linkTo(accountEntries[0]!.link) }, { label: mine.title }]
+    const settings = inAccount.find((e) => isAt(e, pathname))
+    if (settings) return [{ label: ACCOUNT, link: linkTo(accountEntries[0]!.link) }, { label: settings.title }]
     const page = inPlatform.find((e) => isAt(e, pathname))
     if (!page) return []
     const client = /^\/applications\/clients\/([^/]+)/.exec(pathname)?.[1]
@@ -290,7 +298,6 @@ function Frame() {
     const same = here < 0 ? undefined : pages.find((e) => e.title === inOrg[here]!.title)
     void navigate((same ?? pages[0]!).link as { to: "/" })
   }
-  const proposals = useQuery(proposalsQuery(me.user.id))
   const role = (o: Org) => orgRole(o.role) || "No organization role"
 
   return (
@@ -303,7 +310,7 @@ function Frame() {
             current={org && { id: org.id, name: orgName!, image: org.image, detail: member ? role(org) : me.orgRead ? "Viewing as instance admin" : "Not a member" }} />
         )}
         // My apps is in the app selector; Account settings are in the account menu.
-        nav={platform ? [backNav(me, left.app), { name: PLATFORM, items: toNav(inPlatform, pathname) }] : account ? [backNav(me, left.app), { name: ACCOUNT, items: toNav(accountEntries, pathname) }] : [
+        nav={platform ? [backNav(me, left.app), { name: PLATFORM, items: toNav(inPlatform, pathname) }] : account ? [backNav(me, left.app), { name: ACCOUNT, items: toNav(inAccount, pathname) }] : [
           ...(proposals.data ? [{ name: "Personal", items: toNav([approvalsEntry], pathname).map((n) => ({ ...n, count: waiting(proposals.data!).length })) }] : []),
           { name: "Organization", items: toNav(inOrg.filter((e) => !e.settings), pathname) },
           { name: "Settings", label: "Settings", items: toNav(inOrg.filter((e) => e.settings), pathname) },
@@ -326,7 +333,7 @@ export function Jump({ open, onOpenChange }: { open: boolean; onOpenChange: (ope
   const proposals = useQuery(proposalsQuery(me.user.id))
   const groups: { key: string; heading: string; orgId?: string; entries: Entry[] }[] = [
     { key: "personal", heading: "Personal", entries: proposals.data ? [...personalEntries, approvalsEntry] : personalEntries },
-    { key: "account", heading: ACCOUNT, entries: accountEntries },
+    { key: "account", heading: ACCOUNT, entries: accountShown(!!proposals.data) },
     ...me.orgs.map((o) => ({ key: o.id, heading: o.name, orgId: o.id, entries: orgEntries(me, o) })),
     { key: "developer", heading: "Developer", entries: developerEntries(me) },
     { key: "platform", heading: PLATFORM, entries: platformEntries(me) },
