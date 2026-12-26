@@ -177,11 +177,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                             assert b.bounding_box()["height"] >= 44, (b, b.bounding_box())
 
                 def sidebar():
-                    """The page list. On a phone it sits in a drawer: opened first if it is shut, and left as it was."""
+                    """Open the page list on phones; on desktop it is always visible."""
                     if phone:
-                        toggle = page.get_by_role("button", name="Toggle sidebar", exact=True)
-                        if toggle.get_attribute("aria-expanded") != "true":
-                            toggle.click()
+                        page.get_by_role("button", name="Toggle sidebar", exact=True).click()
                         drawer = page.get_by_role("dialog", name="Sidebar")
                         expect(drawer).to_be_visible()
                         return drawer
@@ -363,8 +361,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # page list, exactly as there is no Approvals. Devices stays.
                 state["no_mcp"] = True
                 load("Devices")
-                expect(sidebar().get_by_role("link", name="Connections", exact=True)).to_have_count(0)
-                expect(sidebar().get_by_role("link", name="Approvals", exact=True)).to_have_count(0)
+                nav = sidebar()
+                expect(nav.get_by_role("link", name="Devices", exact=True)).to_be_visible()
+                expect(nav.get_by_role("link", name="Connections", exact=True)).to_have_count(0)
+                expect(nav.get_by_role("link", name="Approvals", exact=True)).to_have_count(0)
                 close_sidebar()
                 # Still on Devices: on a phone its entry lives only in the (now shut) drawer, so the page's own heading proves it.
                 expect(page.get_by_role("heading", level=1, name="Devices", exact=True)).to_be_visible()
