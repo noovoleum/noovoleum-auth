@@ -17722,6 +17722,92 @@ describe("maple wiring: OTLP traces from the shipping runtime reach the collecto
   }, 60_000)
 })
 
+describe("App directory", () => {
+  const host = new URL(ORIGIN).host, app = "sync_app", aud = "https://sync-app.test", resource = `${ORIGIN}/v1/apps`
+  const view = `${app}:items:view`, edit = `${app}:items:edit`, blocked = `${app}:items:remove`, restricted = `${app}:stations:edit`
+  const read = (bearer: string, target = app) => req(host, `/v1/apps/${target}/directory`, { headers: { authorization: `Bearer ${bearer}` } })
+  const access = (on: boolean) => cli("app", "directory", app, on ? "on" : "off")
+  let pin: string, client: { id: string; secret: string }, bearer: string
+  const issue = (scope = "directory:read") => token(client, { grant_type: "client_credentials", scope, resource })
+  const saved: Record<string, string[]> = {}
+  const people: string[] = []
+  const join = async (user: string, role = "member", org = pin) => {
+    const id = randomUUID()
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`, [id, org, user, role])
+    return id
+  }
+  const person = async (label: string) => {
+    const id = await cli("user", `directory-${label}@noov.test`, `Directory ${label}`)
+    people.push(id)
+    return id
+  }
+  const role = (word: string, permissions: string[], org = pin) => qa(`insert into acl_template(org_id,id,name,permissions,version) values($1,$2,$2,$3,1)`, [org, word, JSON.stringify(permissions)])
+  const link = (id: string, word: string, org = pin) => qa(`insert into acl_attachment(org_id,template_id,member_id) values($1,$2,$3)`, [org, word, id])
+  const list = async () => {
+    const res = await read(bearer)
+    expect(res.status).toBe(200)
+    expect(res.headers.get("cache-control")).toBe("no-store")
+    return await res.json() as { app: string; organization: { id: string; name: string }; revision: string
+      members: { id: string; user_id: string; name: string; email: string; roles: string[] }[]
+      roles: { id: string; name: string; permissions: string[] }[] }
+  }
+  beforeAll(async () => {
+    pin = await ORG("noovoleum")
+    for (const x of await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])) (saved[x.resource] ??= []).push(x.action)
+    const made = JSON.parse(await cli("app", "create", app, "--audience", aud))
+    client = { id: made.client_id, secret: made.client_secret }
+    expect((await issue()).status).not.toBe(200)
+    await access(true)
+    const issued = await issue()
+    expect(issued.status).toBe(200)
+    bearer = issued.body.access_token
+    expect((await read(bearer)).status).toBe(409)
+    for (const p of [view, edit, blocked, restricted]) await qa(`insert into acl_permission(app,resource,action) values($1,$2,$3)`, [app, p.slice(0,p.lastIndexOf(":")), p.split(":")[2]])
+    await cli("ceiling", "noovoleum", JSON.stringify({ [`${app}:items`]: ["view", "edit"], [`${app}:stations`]: ["edit"], "nexus:box": ["read"] }))
+    await role("dir_view", [view, "nexus:box:read", restricted, blocked, `${app}:items:withdrawn`])
+    await role("dir_edit", [edit, view]); await role("dir_unused", [view]); await role("dir_none", [blocked, restricted])
+  }, 120_000)
+  afterAll(async () => {
+    await qa(`delete from member where "userId"=any($1)`, [people])
+    await qa(`delete from acl_template where org_id=$1 and starts_with(id,'dir_')`, [pin])
+    await cli("ceiling", "noovoleum", JSON.stringify(saved))
+  })
+
+  test("members, role words and effective permissions agree with normal access for every user", async () => {
+    const { orgAccess, loadCatalog } = await import("../server/acl.ts"), { activeUser } = await import("../server/db.ts")
+    const reader = await join(await person("reader")), editor = await join(await person("editor"))
+    await link(reader, "dir_view"); await link(editor, "dir_edit"); await link(editor, "dir_view")
+    await link(await join(await person("empty")), "dir_none")
+    await join(await person("staff"), "platform_auditor")
+    const suspended = await person("suspended")
+    await link(await join(suspended), "dir_view")
+    await qa(`update "user" set banned=true where id=$1`, [suspended])
+    const other = randomUUID(), outside = await person("outside")
+    await qa(`insert into organization(id,name,slug,"createdAt",kind,status) values($1,'Outside','directory-outside',now(),'partner','active')`, [other])
+    await cli("ceiling", "directory-outside", JSON.stringify({ "*": ["*"] }))
+    await role("dir_outside", [view], other); await link(await join(outside, "member", other), "dir_outside", other)
+    const result = await list()
+    expect(result.app).toBe(app)
+    expect(result.organization).toEqual((await q(`select id,name from organization where id=$1`, [pin]))[0])
+    expect(result.revision).toBe((await q(`select max(revision)::text r from acl_change where app=$1`, [app]))[0].r)
+    expect(result.members.map(m => m.id).sort()).toEqual([reader, editor].sort())
+    const words = new Map<string,string>((await q(`select uid,id from acl_template where org_id=$1`, [pin])).map(t => [t.uid, `template_${t.id}`]))
+    await loadCatalog(db)
+    for (const user of await q(`select id,name,email from "user"`)) {
+      const entries = await orgAccess(user.id, [aud], db)
+      if (user.id === outside) expect(entries.some(e => e.id === other)).toBe(true)
+      const entry = entries.find(e => e.id === pin)
+      const member = result.members.find(m => m.user_id === user.id)
+      if (!entry || !await activeUser(user.id, db)) { expect(member).toBeUndefined(); continue }
+      expect(member).toMatchObject({ name: user.name, email: user.email })
+      expect(member!.roles.map(id => words.get(id)).sort()).toEqual(entry.roles)
+      const permissions = member!.roles.flatMap(id => result.roles.find(role => role.id === id)!.permissions)
+      expect([...new Set(permissions)].sort()).toEqual(entry.permissions)
+    }
+    expect(result.roles.map(r => [r.name, r.permissions]).sort()).toEqual([["dir_edit", [edit,view]], ["dir_unused", [view]], ["dir_view", [view]]])
+  }, 120_000)
+})
+
 // ---- MCP gateway: a person's apps through one address (contract/designs/mcp-gateway.md) --------------------------------
 describe("MCP gateway: an agent reaches the granted apps as its person, and stops with them", () => {
   const host = new URL(ORIGIN).host, MCP_HOST = "mcp.localhost", RES = `https://${MCP_HOST}/mcp`, REDIRECT = "http://127.0.0.1:43111/callback"
