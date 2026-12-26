@@ -2,9 +2,10 @@ import { useRef, useState, type ComponentProps, type MouseEvent, type ReactNode 
 import { Check, Copy, ExternalLink, Info, Link as LinkIcon, TriangleAlert } from "lucide-react"
 import { Button, Table, TableBody, TableCell, TableHead, TableHeader, TableRow, Tabs, TabsContent, TabsList, TabsTrigger, cn } from "@noovoleum/ui"
 import { REPOSITORY, resolve, type DocEntry } from "./entry"
-import "./docs.css"
 
 // The map from Markdown elements to our own parts, for .md and .mdx alike (passed to every compiled document).
+// Its two style rules (code colours, line length) are in docs.css, imported by the console's stylesheet: the private
+// documents build brings no stylesheet, so it must not be only this file's importer.
 // A page owns its address: it gives `href` for a link and `go` for a click.
 export type Go = (slug: string, hash?: string) => void
 export type DocComponents = (doc: DocEntry, docs: DocEntry[], href: (slug: string) => string, go: Go) => MDXComponents

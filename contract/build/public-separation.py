@@ -5,7 +5,7 @@ Usage: public-separation.py <dist>   (the folder that holds web/ and developer/<
 runs it on the image's dist, the Docker build could run it on its own). The internal documents are the ones
 web/src/console/dev/internal-docs.ts lists. Every sentence is first looked for in the private docs build, so a marker that
 no longer exists cannot pass by accident; it must then be absent from every file of dist/web, and no private file may be
-a public one (the fonts and the element map's stylesheet excepted: both builds emit the same ones).
+a public one (the fonts excepted: both builds emit the same ones).
 Exit 0 prints "public asset separation verified"; exit 1 names the first leak.
 """
 import json
@@ -37,9 +37,8 @@ def sentences(path):
 
 
 def files(section):
-    """A private build's files, less the ones both builds emit on purpose: the Inter fonts and the element map's stylesheet
-    (docs.css; a sentence check still covers every public file, stylesheets included)."""
-    return [p for p in (dist / "developer" / section).rglob("*") if p.is_file() and p.suffix not in (".woff", ".woff2", ".css")]
+    """A private build's files, less the Inter fonts: both builds emit the same ones on purpose."""
+    return [p for p in (dist / "developer" / section).rglob("*") if p.is_file() and p.suffix not in (".woff", ".woff2")]
 
 
 private = {section: files(section) for section in ("docs", "design")}

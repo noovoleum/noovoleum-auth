@@ -4,3 +4,6 @@
 /* Design tokens live in @noovoleum/ui (packages/ui) — noovoleum-auth owns the Noovoleum standard and
    this console consumes it exactly like any other frontend would. Edit tokens there, not here. */
 @import "../../packages/ui/src/styles.css";
+/* The document element map's styles (web/src/console/dev/docs): both document pages use them, and the internal
+   documents are a separate build that brings no stylesheet of its own. */
+@import "./console/dev/docs/docs.css";
