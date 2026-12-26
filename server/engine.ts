@@ -701,6 +701,21 @@ export const provisionMcpClientFromCLI = (name: unknown, uris: unknown, kind: "a
   if (!(await c.query(`select 1 from "oauthResource" where identifier=$1 and not coalesce(disabled,false)`, [MCP_RESOURCE])).rowCount) return err(409, "resource_disabled")
   return insertPublicClient(c, null, n, rs, MCP_RESOURCE, MCP_SCOPES, false, { noovMcpClient: kind })
 })
+/** Only the operator can change this machine scope. Keep all other client settings as they are. */
+export const setAppDirectoryFromCLI = (app: string, on: boolean) => transaction(async (c) => {
+  if (app === "auth") return err(403, "forbidden")
+  const { rows: [row] } = await c.query<{ client_id: string; scopes: string[] | null }>(
+    `select a.client_id,cl."clientCredentialsScopes" scopes from acl_app a join "oauthClient" cl on cl."clientId"=a.client_id where a.app=$1 for update`, [app])
+  if (!row) return err(404, "not_found")
+  if (!Array.isArray(row.scopes)) return err(409, "scope_policy_unset")
+  const before = row.scopes.includes("directory:read")
+  if (before !== on) {
+    const next = on ? [...row.scopes, "directory:read"] : row.scopes.filter(s => s !== "directory:read")
+    await c.query(`update "oauthClient" set "clientCredentialsScopes"=$2,"updatedAt"=now() where "clientId"=$1`, [row.client_id, JSON.stringify(next)])
+    await writeAudit(c, "system:cli", "app.directory", { app, before, after: on })
+  }
+  return { app, directory: on }
+})
 /** The CLI's `app mcp-url`: where the gateway reaches an app (contract/designs/mcp-gateway.md rule 1), or null to stop. Whoever
  *  answers there gets people's tokens for the app, so no tool and nothing the app publishes can set it. */
 export const setAppMcpUrlFromCLI = (app: unknown, value: string | null) => transaction(async (c) => {

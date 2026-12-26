@@ -22,7 +22,7 @@ import { eraseAuditPii, eraseAuditPiiByEmail, writeAudit } from "./audit-write.t
 import { addKey, migrateKeys, origin } from "./keys.ts"
 import { serveOldestKeyRotationRequest } from "./key-rotation-requests.ts"
 import { hashSecret } from "./guards.ts"
-import { disableMcpClientFromCLI, provisionAppFromCLI, provisionMcpClientFromCLI, setAppMcpUrlFromCLI } from "./engine.ts"
+import { disableMcpClientFromCLI, provisionAppFromCLI, provisionMcpClientFromCLI, setAppDirectoryFromCLI, setAppMcpUrlFromCLI } from "./engine.ts"
 import { prepareInstallation, sendOwnerInvite, SetupError } from "./bootstrap-owner.ts"
 
 const [cmd, ...a] = process.argv.slice(2)
@@ -109,6 +109,9 @@ await asActor({ actor: "cli:operator", op: `cli ${cmd ?? ""}${["app", "audit", "
     console.log(JSON.stringify(await provisionMcpClientFromCLI(a[1], flag("--redirect"), a.includes("--admin") ? "admin" : "app")))
   } else if (cmd === "mcp-client" && a[0] === "disable") {
     console.log(JSON.stringify(await disableMcpClientFromCLI(a[1])))
+  } else if (cmd === "app" && a[0] === "directory") {
+    if (a.length !== 3 || (a[2] !== "on" && a[2] !== "off")) throw new Error("usage: cli app directory <app> on|off")
+    console.log(JSON.stringify(await setAppDirectoryFromCLI(a[1]!, a[2] === "on")))
   } else if (cmd === "app" && a[0] === "mcp-url") {
     if (a.length !== 3) throw new Error("usage: cli app mcp-url <app> <https url> | --off")
     console.log(JSON.stringify(await setAppMcpUrlFromCLI(a[1], a[2] === "--off" ? null : a[2]!)))
@@ -259,6 +262,6 @@ await asActor({ actor: "cli:operator", op: `cli ${cmd ?? ""}${["app", "audit", "
     if (pid !== id) throw new Error(`platform org already pinned: ${pid}`)
     console.log(pid) // idempotent for the same org
   } else {
-    console.log("commands: migrate | setup-email | user | client | app create | app rotate-secret | app revoke-old | app mcp-url <app> <https url> | app mcp-url <app> --off | mcp-client create <name> --redirect <uri> [--admin] | mcp-client disable <client-id> | key rotate | key rotate --requests | org | member | ceiling | audit erase --user <id> | audit erase --email <addr> | audit sink-reconciled")
+    console.log("commands: migrate | setup-email | user | client | app create | app rotate-secret | app revoke-old | app directory <app> on|off | app mcp-url <app> <https url> | app mcp-url <app> --off | mcp-client create <name> --redirect <uri> [--admin] | mcp-client disable <client-id> | key rotate | key rotate --requests | org | member | ceiling | audit erase --user <id> | audit erase --email <addr> | audit sink-reconciled")
   }
 }).finally(() => pool.end())
