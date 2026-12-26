@@ -61,7 +61,7 @@ def source(path):
             continue
         if fence:
             continue
-        if line.startswith("|") and i + 1 < len(lines) and re.fullmatch(r"\|[\s:|-]+\|", lines[i + 1].strip()):
+        if line.lstrip().startswith("|") and i + 1 < len(lines) and re.fullmatch(r"\|[\s:|-]+\|", lines[i + 1].strip()):
             counts["table"] += 1
         if re.match(r"^\s{2,}(?:[-*+]|\d+[.)])\s", line):
             counts["li li"] += 1
