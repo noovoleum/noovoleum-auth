@@ -1,6 +1,6 @@
-// What needs approval (contract/designs/mcp-gateway.md, P11 to P16): for one app at a time, what this person's agents ask before they do it.
+// Approval Settings (contract/designs/mcp-gateway.md, P11 to P16): for one app at a time, what this person's agents ask before they do it.
 // Titles and names come from the app, so they are shown as plain text. The server decides again on every call; this only shows and saves.
-import { useId, useState } from "react"
+import { useEffect, useId, useState } from "react"
 import { queryOptions, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
 import { ChevronLeft, Lock, ShieldCheck } from "lucide-react"
@@ -8,7 +8,7 @@ import { Button, EmptyState, RadioGroup, RadioGroupItem, Switch, cn } from "@noo
 import { idUnlessSame } from "../components/grant-picker"
 import { QueryState } from "../components/query-state"
 import { ApiError, json } from "../directory-data"
-import { useMe } from "../shell"
+import { APPROVAL_SETTINGS, useMe } from "../shell"
 import { ConfirmIdentity, type AskChange, type Proof } from "./access"
 import { ApprovalsHeader, plain } from "./proposals"
 
@@ -105,11 +105,16 @@ function AppChoices({ choices }: { choices: Choices }) {
 
 export function AsksPage({ app }: { app?: string }) {
   const me = useMe(), query = useQuery(choicesQuery(me.user.id)), all = query.data ?? []
+  useEffect(() => {
+    const previous = document.title
+    document.title = APPROVAL_SETTINGS
+    return () => { document.title = previous }
+  }, [])
   // The first app is open already; on a phone the list comes first when there is more than one.
   const chosen = all.find((a) => a.app === app), shown = chosen ?? all[0], several = all.length > 1
   return <>
     <ApprovalsHeader />
-    <QueryState pending={query.isPending} pendingLabel="Loading what needs approval" error={query.data ? null : query.error} errorTitle="Could not load what needs approval" onRetry={() => void query.refetch()} retrying={query.isRefetching}>
+    <QueryState pending={query.isPending} pendingLabel="Loading the approval settings" error={query.data ? null : query.error} errorTitle="Could not load the approval settings" onRetry={() => void query.refetch()} retrying={query.isRefetching}>
       {query.data && query.error && <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-sm text-muted-foreground"><p role="status">Could not check for newer settings.</p>
         <Button size="sm" variant="outline" className="touch:h-11" disabled={query.isRefetching} onClick={() => void query.refetch()}>Try again</Button></div>}
       {!shown ? <EmptyState icon={ShieldCheck} title="No apps yet" description="Here you choose what agents ask you before they change something in your apps." />

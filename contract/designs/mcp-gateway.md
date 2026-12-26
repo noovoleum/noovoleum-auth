@@ -114,7 +114,7 @@ Owner's decision, 25 December 2026: an agent may propose a destructive change, a
 - **P9. One inbox.** The list is the Approvals page (O1 in `APPROVALS.md`). It shows a person their own proposals only.
 - **P10. Auth's own tools.** Removing a person from the organization becomes a tool that only proposes. So does switching an app off: Auth has no way to delete an app today. Owners, instance admins, sign-in security and signing keys stay in the console.
 
-### What needs approval
+### Approval Settings
 
 Owner's decision, 25 December 2026: the person chooses what asks them, except for what cannot be undone. The choice is for one app and counts for all their agents.
 

@@ -5,7 +5,7 @@ shown. Approve goes out first with no proof: a change marked as undoable goes th
 confirmation takes the passkey first or the PIN; no code is ever mailed (CONSOLE §3). Either goes out with the digest. An ended proposal has no
 buttons and no arguments; one with an unknown outcome says so and still shows what was asked. Ended ones show their time. Without the MCP address there is no entry in the sidebar.
 What cannot be undone says so and has the red button. "Don't ask again" is part of the one confirmation, and never of a mailed code.
-What needs approval: the app's actions with what they do now, one Save for all changes that goes out first with no proof and asks
+Approval Settings: the app's actions with what they do now, one Save for all changes that goes out first with no proof and asks
 only when it asks less, and the saved choices also without an answer from the app.
 Set AUTH_SCREENSHOTS=<dir> for 1440 and 390 captures, light and dark."""
 import json
@@ -122,7 +122,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.route("**/v1/step-up/passkey", lambda r: (asked.append(r.request.post_data), r.fulfill(json={"challenge": "challenge-1", "allowCredentials": []})))  # what the challenge was asked for: nothing
                 page.route("**/v1/mcp/proposals/*", decide)
 
-                # What needs approval: the saved choices, and what the app answers about its actions.
+                # Approval Settings: the saved choices, and what the app answers about its actions.
                 asks, saves = {"apps": [{"app": "warden", "name": "Warden", "every": False, "settings": []}], "tools": {"connected": True, "error": None, "tools": TOOLS}, "refuse": None, "down": False}, []
 
                 def choose(r):
@@ -305,12 +305,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(card.get_by_role("status").first).to_have_text("Denied")
                 assert posts[-1] == ("p-rename", {"decision": "deny", "digest": "digest-p-rename"}), posts[-1]
 
-                # 7. What needs approval: everything as it is now, and nothing to save.
+                # 7. Approval Settings: everything as it is now, and nothing to save.
                 state["items"] = rename()
                 page.goto(origin + "/approvals")
-                page.get_by_role("navigation", name="Approvals pages").get_by_role("link", name="What needs approval").click()
+                page.get_by_role("navigation", name="Approvals pages").get_by_role("link", name="Approval Settings").click()
                 expect(page).to_have_url(origin + "/approvals/settings")
-                expect(page.get_by_role("navigation", name="Approvals pages").locator("[aria-current=page]")).to_have_text("What needs approval")
+                expect(page).to_have_title("Approval Settings")
+                expect(page.get_by_role("heading", name="Approval Settings", exact=True)).to_be_visible()
+                expect(page.get_by_role("navigation", name="Approvals pages").locator("[aria-current=page]")).to_have_text("Approval Settings")
                 app, save = page.get_by_role("article", name="Warden"), page.get_by_role("button", name="Save", exact=True)
                 switch = lambda title: app.get_by_role("switch", name=f"Ask before: {title}", exact=True)
                 expect(app.get_by_role("region", name="You decide").get_by_role("listitem")).to_have_text([f"{t}{'Asks first' if k == 'asks' else 'Runs'}" for t, _, k in ACTIONS])
@@ -420,7 +422,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 shot("settings-no-answer")
                 asks["tools"] = {"connected": False, "error": None, "tools": []}
                 asks["apps"] = [{"app": "field", "name": "Field \u202ework", "every": True, "settings": []}, {"app": "warden", "name": "Warden", "every": False, "settings": []}]
-                page.goto(origin + "/approvals/settings")
+                page.goto(origin + "/approvals")
+                expect(page.get_by_role("heading", name="Approvals", exact=True)).to_be_visible()
+                page.keyboard.press("Control+k")
+                page.get_by_role("option", name="Approval Settings", exact=True).click()
+                expect(page).to_have_url(origin + "/approvals/settings")
                 apps = page.get_by_role("navigation", name="Apps", exact=True).get_by_role("link")
                 expect(apps).to_have_text(["Field ⟨U+202E⟩work", "Warden"])
                 if phone:
@@ -444,4 +450,4 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 context.close()
     finally:
         server.shutdown()
-print("proposals page: list order, full plain text, passkey first, PIN, deny, unknown outcome, other people's IDs, what needs approval, off without MCP")
+print("proposals page: list order, full plain text, passkey first, PIN, deny, unknown outcome, other people's IDs, Approval Settings, off without MCP")

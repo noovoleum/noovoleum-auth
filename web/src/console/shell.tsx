@@ -124,6 +124,8 @@ const personalEntries: Entry[] = [
 ]
 /** There only while Auth has an MCP address; without one the server answers 404, which the query gives as null. */
 const approvalsEntry: Entry = { title: "Approvals", icon: ShieldCheck, at: "/approvals", link: { to: "/approvals", search: { id: undefined } }, show: true, keywords: ["agents", "proposals"] }
+export const APPROVAL_SETTINGS = "Approval Settings"
+const approvalSettingsEntry: Entry = { title: APPROVAL_SETTINGS, icon: Settings, at: "/approvals/settings", link: { to: "/approvals/settings", search: { app: undefined } }, show: true, keywords: ["agents", "actions"] }
 const ACCOUNT = "Account settings"
 /** What is about the signed-in person, wherever they work. An area of its own, opened from the account menu. */
 const accountEntries: Entry[] = [
@@ -263,7 +265,7 @@ function Frame() {
   const trail = (): Crumb[] => {
     const orgPage = inUrl ? inOrg.find((e) => isAt(e, pathname)) : undefined
     if (orgPage) return [...sectionStep(inOrg, orgPage), { label: orgPage.title }]
-    const own = [...personalEntries, approvalsEntry].find((e) => isAt(e, pathname))
+    const own = [...personalEntries, approvalSettingsEntry, approvalsEntry].find((e) => isAt(e, pathname))
     if (own) return [{ label: own.title }]
     const mine = accountEntries.find((e) => isAt(e, pathname))
     if (mine) return [{ label: ACCOUNT, link: linkTo(accountEntries[0]!.link) }, { label: mine.title }]
@@ -326,7 +328,7 @@ export function Jump({ open, onOpenChange }: { open: boolean; onOpenChange: (ope
   const navigate = useNavigate()
   const proposals = useQuery(proposalsQuery(me.user.id))
   const groups: { key: string; heading: string; orgId?: string; entries: Entry[] }[] = [
-    { key: "personal", heading: "Personal", entries: proposals.data ? [...personalEntries, approvalsEntry] : personalEntries },
+    { key: "personal", heading: "Personal", entries: proposals.data ? [...personalEntries, approvalsEntry, approvalSettingsEntry] : personalEntries },
     { key: "account", heading: ACCOUNT, entries: accountEntries },
     ...me.orgs.map((o) => ({ key: o.id, heading: o.name, orgId: o.id, entries: orgEntries(me, o) })),
     { key: "developer", heading: "Developer", entries: developerEntries(me) },

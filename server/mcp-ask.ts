@@ -1,4 +1,4 @@
-// What a person chose to be asked about (contract/designs/mcp-gateway.md, "What needs approval"). Read and changed only in their own
+// What a person chose to be asked about (contract/designs/mcp-gateway.md, "Approval Settings"). Read and changed only in their own
 // browser session; an agent only ever meets the effect. No row here can unlock a tool that always asks: gateway.ts never looks then.
 import { createHmac, randomUUID } from "node:crypto"
 import { isIP } from "node:net"
