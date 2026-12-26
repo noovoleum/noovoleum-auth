@@ -293,7 +293,7 @@ type Turn = <T>(f: (leave: () => void) => Promise<T>, busy: () => T) => Promise<
 const inTurn: Turn = async (f, busy) => {
   if (free > 0) free--
   else {
-    if (queue.length >= 32) return busy()
+    if (queue.length >= 160) return busy() // room for the gateway’s 32 active requests and 128 waiting
     await new Promise<void>((go) => queue.push(go))
   }
   let left = false

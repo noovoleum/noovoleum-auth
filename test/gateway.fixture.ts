@@ -261,24 +261,17 @@ check("rule P13: a destructive call by choice uses a fresh list, and is settled 
   apps.settle = plain(() => [{ name: "rename", inputSchema: schema, annotations: { destructiveHint: true }, _meta: { "com.noovoleum/undoable": undoable } }], (m, res, s) => reply(m, res, s))
   // `before`: what happens between the list and the call, and where the app is by then.
   let before = async () => "settle"
-  const h = held(); apps.filling = h.app
-  const p = person(["settle", "filling"], { open: async (app, kind, _tool, change) => ({ ...to(app === "settle" && kind === "call" ? await before() : app), ...(change?.asks && { mark: "its-own" }) }) }), settled = () => p.log.filter((l) => l === "settled its-own").length
+  const p = person(["settle"], { open: async (app, kind, _tool, change) => ({ ...to(app === "settle" && kind === "call" ? await before() : app), ...(change?.asks && { mark: "its-own" }) }) }), settled = () => p.log.filter((l) => l === "settled its-own").length
   for (const [want, clear, app] of [["ok", 1, reply], ["ok", 1, (m, res) => send(res, answer(m, { ...ok, isError: true }))], ["app_refused", 1, (_, res) => send(res, "", 403)],
     ["app_response_invalid", 0, (_, res) => send(res, "no")]] as [string, number, App][]) {
     const had = settled(); reply = app
     assert.deepEqual([want, await p.call("settle", "rename"), settled() - had], [want, want, clear])
   }
-  // Nothing was sent: the app moved, or this person has no place left.
+  // Nothing was sent: the app moved.
   const had = settled(), sent = asked("settle", "tools/call")
   before = async () => "elsewhere"
   assert.equal(await p.call("settle", "rename"), "app_address_changed")
-  await p.describe("filling", "show")
-  let two: Promise<string>[] = []
-  before = async () => { two = [p.call("filling"), p.call("filling")]; await until(() => h.waiting.length === 2); return "settle" }
-  assert.equal(await p.call("settle", "rename"), "busy")
-  h.release(); await Promise.all(two)
-  before = async () => "settle"
-  assert.deepEqual([settled() - had, asked("settle", "tools/call") - sent], [2, 0])
+  assert.deepEqual([settled() - had, asked("settle", "tools/call") - sent], [1, 0])
   const lists = asked("settle", "tools/list"), calls = asked("settle", "tools/call")
   undoable = false
   assert.deepEqual([await p.call("settle", "rename"), asked("settle", "tools/list") - lists, asked("settle", "tools/call") - calls], ["waiting_for_approval", 1, 0])
@@ -365,7 +358,7 @@ check("an approved call has places of its own, which no agent's calls can use up
   for (const o of others) await o.describe("crowded", "show")
   const eight = [p, ...others.slice(1)].flatMap((o) => [o.call("crowded"), o.call("crowded")]) // all the app has, and both of this person's
   await until(() => h.waiting.length === 8)
-  assert.deepEqual([await p.call("crowded"), await others[0]!.call("crowded"), await run()], ["busy", "busy", "done"])
+  assert.equal(await run(), "done")
   h.release()
   assert.deepEqual(new Set(await Promise.all(eight)), new Set(["ok"]))
   // While one waits, another keeps its place between its list and its call: a third cannot take it.
@@ -411,16 +404,106 @@ check("an app the person did not grant is unknown, and too much input never leav
   assert.equal(await p.call("granted", "show", { a: "x".repeat(64 * 1024 - 8) }), "ok")
 })
 
+check("rule 7: six calls finish in order, two at a time", async () => {
+  const h = held(), p = person(["six"])
+  apps.six = h.app
+  await p.describe("six", "show")
+  const calls = Array.from({ length: 6 }, (_, i) => p.call("six", "show", { i }))
+  await until(() => h.waiting.length === 2)
+  apps.six = plain(one)
+  h.waiting.shift()!()
+  await Promise.all(calls.slice(2))
+  h.release()
+  assert.deepEqual(await Promise.all(calls), Array(6).fill("ok"))
+  assert.deepEqual(seen.six!.slice(3).map((s) => s.message.params.arguments?.i), [2, 3, 4, 5])
+})
+
+check("rule 7: a waiting call sees a lost grant or a new approval setting, a waiting list sees a closed connection", async () => {
+  const h = held(), opened: string[] = []
+  apps.hold = h.app
+  apps.live = plain([...one, { name: "edit", inputSchema: schema, annotations: { destructiveHint: false } }])
+  apps.later = plain(one)
+  let changed = false
+  const p = person(["hold", "live", "later"], { open: async (app, kind, tool, change) => {
+    opened.push(`${app} ${kind}`)
+    if (changed && app === "later") throw new ManifestError(401, "not_connected")
+    if (changed && tool === "show") throw new ManifestError(403, "app_not_granted")
+    if (changed && change) throw new ManifestError(409, "needs_approval")
+    return to(app)
+  } })
+  await p.describe("live", "show")
+  const two = [p.call("hold"), p.call("hold")]
+  await until(() => h.waiting.length === 2)
+  opened.length = 0
+  const pending = [p.call("live"), p.call("live", "edit"), p.describe("later", "show")]
+  await sleep(0)
+  changed = true; h.release(); await Promise.all(two)
+  assert.deepEqual(await Promise.all(pending), ["app_not_granted", "waiting_for_approval", { error: "not_connected" }])
+  assert.deepEqual([opened.length, asked("live", "tools/call"), asked("later", "tools/list")], [3, 0, 0])
+  changed = false
+  assert.deepEqual(await Promise.all([p.call("live"), p.call("live", "edit")]), ["ok", "ok"])
+})
+
+check("rule 7: cancellation and the ten second deadline remove calls and lists before open", async () => {
+  const h = held(), p = person(["block", "cold"]), gone = new AbortController()
+  apps.block = h.app; apps.cold = plain(one)
+  const two = [p.call("block"), p.call("block")]
+  await until(() => h.waiting.length === 2)
+  p.log.length = 0
+  const call = (signal?: AbortSignal) => p.call("block", "show", {}, signal)
+  const cancelled = [call(gone.signal), p.call("cold", "show", {}, gone.signal)]
+  await sleep(0); gone.abort(); await sleep(0)
+  const beforeRelease = p.log.slice().sort()
+  hurry = true
+  try { assert.equal(await call(), "busy") } finally { hurry = false }
+  const expired = [call(), p.describe("cold", "show")]
+  await sleep(0); skipped += 10_000
+  apps.block = plain(one); h.release()
+  assert.deepEqual(await Promise.all([...cancelled, ...expired]), ["cancelled", "cancelled", "busy", { error: "busy" }])
+  await Promise.all(two)
+  assert.deepEqual(beforeRelease, ["done block call show cancelled", "done cold call show cancelled"])
+  assert.deepEqual(p.log.filter((l) => l.startsWith("open")), [])
+  assert.equal(await p.call("cold"), "ok")
+})
+
+check("rule 7: 32 waiting per person, 128 in all; a full app takes no places from another", async () => {
+  const h = held(), group = Array.from({ length: 5 }, () => person(["packed", "free"]))
+  apps.packed = h.app; apps.free = plain(one)
+  for (const p of group) await p.describe("packed", "show")
+  const eight = Array.from({ length: 4 }, () => person(["packed"])).flatMap((p) => [p.call("packed"), p.call("packed")])
+  await until(() => h.waiting.length === 8)
+  const gone: AbortController[] = [], pending: Promise<string>[] = []
+  const fill = (i: number) => {
+    for (let n = 0; n < 32; n++) {
+      const c = new AbortController(); gone.push(c)
+      pending.push(group[i]!.call("packed", "show", {}, c.signal))
+    }
+  }
+  fill(0)
+  const perPerson = group[0]!.call("packed")
+  await sleep(0)
+  const other = await group[0]!.call("free")
+  fill(1); fill(2); fill(3)
+  const all = group[4]!.call("packed")
+  await sleep(0)
+  for (const c of gone) c.abort()
+  apps.packed = plain(one); h.release()
+  assert.deepEqual(await Promise.all([perPerson, all, other]), ["busy", "busy", "ok"])
+  assert.deepEqual(new Set(await Promise.all(pending)), new Set(["cancelled"]))
+  assert.deepEqual(new Set(await Promise.all(eight)), new Set(["ok"]))
+})
+
 check("rule 7: two requests per person, given back after success, refusal, error and cancelling", async () => {
   const h = held(), p = person(["busy"])
   apps.busy = h.app
   await p.describe("busy", "show")
   const two = [p.call("busy"), p.call("busy")]
   await until(() => h.waiting.length === 2)
-  assert.equal(await p.call("busy"), "busy")
+  const third = p.call("busy")
   assert.equal(await person(["granted"]).call("granted"), "ok") // somebody else is not held up
+  apps.busy = plain(one)
   h.release()
-  assert.deepEqual(await Promise.all(two), ["ok", "ok"])
+  assert.deepEqual(await Promise.all([...two, third]), ["ok", "ok", "ok"])
   for (const app of [((_, res) => send(res, "no")) as App, ((_, res) => send(res, "", 401)) as App, ((_, res) => res.destroy()) as App]) {
     apps.busy = app
     for (let i = 0; i < 3; i++) assert.notEqual(await p.call("busy"), "busy")
@@ -445,17 +528,18 @@ check("rule 7: eight requests per app and 32 in all, given back afterwards", asy
   for (let i = 0; i < 4; i++) {
     for (const p of crowd[i]!.slice(0, 4)) calls.push(p.call(names[i]!), p.call(names[i]!))
     await until(() => h[i]!.waiting.length === 8)
-    assert.equal(await crowd[i]![4]!.call(names[i]!), "busy")
-    if (i < 3) assert.equal(await person(["granted"]).call("granted"), "ok")
+    calls.push(crowd[i]![4]!.call(names[i]!)) // a ninth of an app waits for its place, and gets one afterwards
   }
-  assert.equal(await crowd[4]![0]!.call(names[4]!), "busy") // 32 at work, none of them in this app or for this person
+  const last = crowd[4]![0]!, gone = new AbortController()
+  const extra = last.call(names[4]!, "show", {}, gone.signal)
+  await sleep(0); gone.abort()
+  for (let i = 0; i < 4; i++) apps[names[i]!] = plain(one)
   h.forEach((x) => x.release())
   assert.deepEqual(new Set(await Promise.all(calls)), new Set(["ok"]))
+  assert.deepEqual([await extra, last.log.slice(-1), last.log.length], ["cancelled", ["done load4 call show cancelled"], 3])
   assert.deepEqual(h.map((x) => x.most()), [8, 8, 8, 8, 0])
-  const last = crowd[4]![0]!.call(names[4]!)
-  await until(() => h[4]!.waiting.length === 1)
-  h[4]!.release()
-  assert.equal(await last, "ok")
+  apps.load4 = plain(one)
+  assert.equal(await last.call(names[4]!), "ok")
 })
 
 check("a list is shared by equal requests, kept 30 seconds for that caller only, and a failure is not kept", async () => {

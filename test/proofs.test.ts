@@ -17895,14 +17895,14 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     let done = 0, burst: ReturnType<typeof call>[] = []
     try {
       await c.query("begin"); await c.query(`select revision from acl_revision where one for update`)
-      burst = Array.from({ length: 40 }, () => call().then((r) => { done++; return r }))
+      burst = Array.from({ length: 168 }, () => call().then((r) => { done++; return r }))
       for (let i = 0; i < 600 && done < 6; i++) await Bun.sleep(50)
-      expect(done).toBe(6) // two at work and 32 waiting; the rest hear so at once
+      expect(done).toBe(6) // two at work and 160 waiting; the rest hear so at once
       await c.query("commit")
       const all = await Promise.all(burst)
-      expect([all.filter(([s]) => s === 200).length, all.filter(([s, after]) => s === 503 && after === "1").length]).toEqual([34, 6])
+      expect([all.filter(([s]) => s === 200).length, all.filter(([s, after]) => s === 503 && after === "1").length,
+        all.filter(([s, after]) => s === 429 && after === "60").length]).toEqual([60, 6, 102])
     } finally { await c.query("rollback").catch(() => {}); c.release(); await Promise.allSettled(burst) } // none may count against the next test
-    for (let i = 0; i < 26; i++) expect((await call())[0]).toBe(200)
     expect(await call()).toEqual([429, "60"])
     await fresh()
   }), 120_000)
@@ -18728,7 +18728,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await fresh()
     const t = await connect([aEdit, bView]) // a set of its own, so no list is kept yet
     expect((await rpc(t.access_token, "tools/list")).status).toBe(200)
-    await q(`update verification set value='59' where identifier=$1`, [`noov:mcp:${me}:${client}`])
+    await q(`update verification set value='119' where identifier=$1`, [`noov:mcp:${me}:${client}`])
     const found = JSON.parse((await use(t.access_token, "search", { query: "ticket" })).text!) // one call left, two apps to ask
     expect(found.did_not_answer.map((x: any) => x.error)).toEqual(["rate_limited"])
     await fresh()
@@ -19303,11 +19303,11 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     } finally { end(); onCall = async () => {} }
     // The rate ends between two pages of the list: the app was asked, so that is recorded.
     await q(`delete from verification where identifier=$1`, [`noov:mcp:${me}:${client}`])
-    await q(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'59',now()+interval '1 minute',now(),now())`, [randomUUID(), `noov:mcp:${me}:${client}`])
+    await q(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'119',now()+interval '1 minute',now(),now())`, [randomUUID(), `noov:mcp:${me}:${client}`])
     paged = true
     try { expect([await readActions(), await reads()]).toEqual([200, before + 1]) } finally { paged = false }
     await q(`delete from verification where identifier=$1`, [`noov:mcp:${me}:${client}`])
-    await q(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'60',now()+interval '1 minute',now(),now())`, [randomUUID(), `noov:mcp:${me}:${client}`])
+    await q(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'120',now()+interval '1 minute',now(),now())`, [randomUUID(), `noov:mcp:${me}:${client}`])
     expect([await readActions(), await reads()]).toEqual([429, before + 1])
     expect((await change({ tool: "10.0.0.1", from: null, to: true }))[0]).toBe(400)
   }), 180_000)

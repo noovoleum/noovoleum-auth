@@ -42,13 +42,45 @@ function refusal(e: unknown): ManifestError {
 
 // ---- limits (rule 7) ----------------------------------------------------------------------------------------------------
 const running = new Map<string, number>()
-/** Requests to apps at one moment. Nobody waits for a place: a check made before the wait would be old after it. */
-async function limited<T>(person: string, app: string, f: () => Promise<T>): Promise<T> {
+const waiting = new Set<{ person: string; tryStart: () => void }>()
+/** Only agent requests queue. Take all places before open() so the check and token are fresh when the request leaves. */
+async function limited<T>(person: string, app: string, f: () => Promise<T>, wait?: { signal?: AbortSignal }): Promise<T> {
   const places: [string, number][] = [[`person ${person}`, 2], [`app ${app}`, 8], ["all", 32]]
-  if (places.some(([k, most]) => (running.get(k) ?? 0) >= most)) return refuse(503, "busy")
-  for (const [k] of places) running.set(k, (running.get(k) ?? 0) + 1)
-  try { return await f() } finally {
+  const take = () => {
+    if (places.some(([k, most]) => (running.get(k) ?? 0) >= most)) return false
+    for (const [k] of places) running.set(k, (running.get(k) ?? 0) + 1)
+    return true
+  }
+  const signal = wait?.signal
+  if (signal?.aborted) return refuse(499, "cancelled")
+  if (!take()) {
+    if (!wait || waiting.size >= 128 || [...waiting].filter((w) => w.person === person).length >= 32) return refuse(503, "busy")
+    await new Promise<void>((resolve, reject) => {
+      const until = performance.now() + 10_000
+      const finish = (error?: ManifestError) => {
+        waiting.delete(entry)
+        clearTimeout(timer)
+        signal?.removeEventListener("abort", cancel)
+        if (error) reject(error); else resolve()
+      }
+      const cancel = () => finish(new ManifestError(499, "cancelled"))
+      const expire = () => finish(new ManifestError(503, "busy"))
+      const timer = setTimeout(expire, 10_000)
+      const entry = { person, tryStart() {
+        if (performance.now() >= until) expire()
+        else if (take()) finish()
+      } }
+      waiting.add(entry)
+      signal?.addEventListener("abort", cancel)
+    })
+  }
+  try {
+    if (signal?.aborted) return refuse(499, "cancelled")
+    return await f()
+  } finally {
     for (const [k] of places) if (running.get(k) === 1) running.delete(k); else running.set(k, running.get(k)! - 1)
+    // In arrival order, skipping only requests that still lack a place.
+    for (const w of waiting) w.tryStart()
   }
 }
 
@@ -109,13 +141,20 @@ const drop = (key: string) => { listBytes -= lists.get(key)?.bytes ?? 0; lists.d
 
 /** One app's tools as this caller sees them, at most 30 seconds old. The app is asked only when there is no such list and nobody is
  *  fetching it; that is not stopped when its caller goes away, because others may be waiting for it. */
-async function listed(caller: GatewayCaller, app: string): Promise<List> {
+async function listed(caller: GatewayCaller, app: string, signal?: AbortSignal): Promise<List> {
   const key = keyOf(caller, app), at = performance.now(), kept = lists.get(key), shared = loading.get(key)
   if (kept && at - kept.at < LIST_MS) return kept
   // A refusal of its own for everyone who waited: each request leaves its own record.
-  if (shared) return shared.catch((e) => { const { status, code } = refusal(e); throw new ManifestError(status, code) })
+  if (shared) return shared.catch((e) => {
+    const { status, code } = refusal(e)
+    // The first caller left before the fetch started. Another caller can still ask.
+    if (code === "cancelled" && !signal?.aborted) return listed(caller, app, signal)
+    throw new ManifestError(status, code)
+  })
   const turn = ++turns
-  const fetching = opened(caller, app, "list", null, async (to) => ({ url: to.url, raw: await limited(caller.person, app, () => listTools(to, () => caller.open(app, "list", null))) })).then(({ url, raw }) => {
+  const fetching = limited(caller.person, app, () => opened(caller, app, "list", null, async (to) => ({
+    url: to.url, raw: await listTools(to, () => caller.open(app, "list", null)),
+  })), { signal }).then(({ url, raw }) => {
     const tools = usable(raw), bytes = Buffer.byteLength(JSON.stringify(tools))
     drop(key)
     lists.set(key, { at, bytes, url, tools, turn })
@@ -163,7 +202,7 @@ async function search(caller: GatewayCaller, query: string, only: string | undef
   const found: { score: number; app: string; tool: string; description: string; read_only: boolean }[] = [], did_not_answer: { app: string; error: string }[] = []
   const ask = async () => {
     for (let a; !signal?.aborted && (a = waiting.shift());) try {
-      for (const t of (await listed(caller, a.app)).tools) {
+      for (const t of (await listed(caller, a.app, signal)).tools) {
         const parts: [string, number][] = [[`${a.app} ${a.name} ${t.name}`, 4], [t.title, 2], [t.description, 1]]
         const score = words.reduce((sum, w) => sum + parts.reduce((s, [part, weight]) => s + (part.toLowerCase().includes(w) ? weight : 0), 0), 0)
         if (score) found.push({ score, app: a.app, tool: t.name, description: t.description, read_only: t.hints.readOnlyHint === true })
@@ -179,8 +218,8 @@ async function search(caller: GatewayCaller, query: string, only: string | undef
   return labelled(apps, { tools, did_not_answer })
 }
 
-async function describe(caller: GatewayCaller, name: string, toolName: string) {
-  const from = appOf(caller, name), t = toolIn((await listed(caller, name)).tools, toolName), kind = kindOf(t)
+async function describe(caller: GatewayCaller, name: string, toolName: string, signal?: AbortSignal) {
+  const from = appOf(caller, name), t = toolIn((await listed(caller, name, signal)).tools, toolName), kind = kindOf(t)
   const needs_approval = kind === "always" || (kind !== "reads" && await caller.asks(name, toolName, kind === "asks"))
   return labelled([from], { app: name, tool: t.name, title: t.title, description: t.description, input_schema: JSON.parse(t.schema), hints: t.hints, needs_approval })
 }
@@ -190,22 +229,23 @@ async function call(caller: GatewayCaller, name: string, toolName: string, args:
   if (Buffer.byteLength(JSON.stringify(args)) > 64 * 1024) return refuse(413, "arguments_too_large")
   // The list first, with its own gate: fetching it can take 30 seconds, and the call's check must be the last thing before it.
   const began = ++turns
-  let list: List = await listed(caller, name), t = toolIn(list.tools, toolName), kind = kindOf(t)
+  let list: List = await listed(caller, name, signal), t = toolIn(list.tools, toolName), kind = kindOf(t)
   // What may destroy something never runs by choice on what the app said before this call, as an approved call does not. That is a kept
   // list, and also one that somebody else was fetching already.
-  if (kind === "asks" && list.turn < began) { drop(keyOf(caller, name)); list = await listed(caller, name); t = toolIn(list.tools, toolName); kind = kindOf(t) }
+  if (kind === "asks" && list.turn < began) { drop(keyOf(caller, name)); list = await listed(caller, name, signal); t = toolIn(list.tools, toolName); kind = kindOf(t) }
   const sent = JSON.stringify(args)
   if (kind !== "always") try {
-    return await opened(caller, name, "call", toolName, async (to) => {
+    return await limited(caller.person, name, () => opened(caller, name, "call", toolName, async (to) => {
       let unclear = false
       try {
         if (to.url !== list.url) { drop(keyOf(caller, name)); throw moved() }
-        const r = await limited(caller.person, name, () => { unclear = true; return callTool(to, toolName, args, signal) })
+        unclear = true
+        const r = await callTool(to, toolName, args, signal)
         unclear = false
         return cleaned(from, r)
       } catch (e) { if (answeredNo(e)) unclear = false; throw e }
       finally { if (to.mark && !unclear) await caller.settled(to.mark) }
-    }, kind === "reads" ? undefined : { asks: kind === "asks", args: sent })
+    }, kind === "reads" ? undefined : { asks: kind === "asks", args: sent }), { signal })
   } catch (e) { if (!(e instanceof ManifestError && e.code === "needs_approval")) throw e } // nothing was sent
   const answer = await caller.propose({ app: name, tool: toolName, title: t.title, definition: definitionOf(list.url, t), args: sent, locked: kind === "always" })
   await caller.done(name, "call", toolName, "needs_approval")
@@ -223,8 +263,7 @@ async function outcome(caller: GatewayCaller, proposal: string) {
 
 /** Rule P16, for the person's own page: the app's actions as `open` lets it be asked. */
 export const toolsOf = async (person: string, app: string, open: () => Promise<{ url: string; token: string }>) => {
-  const to = await open()
-  return usable(await limited(person, app, () => listTools(to, open))).map((t) => {
+  return usable(await limited(person, app, async () => listTools(await open(), open))).map((t) => {
     const title = [...t.title.replace(/\s+/g, " ").trim() || t.name]
     return { tool: t.name, title: title.length > 80 ? `${title.slice(0, 79).join("")}…` : title.join(""), kind: kindOf(t) }
   })
@@ -258,7 +297,7 @@ const TOOLS: Record<string, Tool> = {
   search: { description: "Find tools in the connected apps by words. Returns at most 20, best first, and names the apps that did not answer.", readOnly: true,
     input: z.strictObject({ query: z.string().min(1).max(500), app: app.optional() }), run: (caller, a, signal) => search(caller, a.query, a.app, signal) },
   describe: { description: "Show one tool of an app: its description, input schema and hints. Read it before the first call.", readOnly: true,
-    input: z.strictObject({ app, tool }), run: (caller, a) => describe(caller, a.app, a.tool) },
+    input: z.strictObject({ app, tool }), run: (caller, a, signal) => describe(caller, a.app, a.tool, signal) },
   call: { description: "Call one tool of an app as the signed-in person. A tool that needs approval does not run: you get a proposal and a link. Give the person the link, then read the outcome with proposal_get. After denied_recently, stop: the person said no, and the same call is refused for 15 minutes. After already_ran, read the outcome with proposal_get and the proposal it names: the person approved this same call, it ran less than 15 minutes ago and is not repeated.", readOnly: false,
     input: z.strictObject({ app, tool, arguments: z.record(z.string(), z.unknown()).optional().describe("Fits the tool's input schema") }),
     run: (caller, a, signal) => call(caller, a.app, a.tool, a.arguments ?? {}, signal) },
