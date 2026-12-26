@@ -1,0 +1,54 @@
+# Writing a page
+
+Every page in this section is compiled when the service is built. A `.md` file is plain Markdown. An `.mdx` file may also use the two parts below. Nothing is parsed or evaluated in the browser.
+
+## Links
+
+[The wire contract](../../../../../contract/CONTRACT.md) is in the list, so it opens here. [The licence](../../../../../LICENSE) is a file of the repository, so it opens on GitHub. [The changelog convention](https://keepachangelog.com/en/1.1.0/) is outside, and the mark says so.
+
+A heading has a link to itself, and `#part` in the address opens the page at that heading.
+
+<Callout kind="note" title="Note">Keep a page short: link to the contract instead of copying it.</Callout>
+
+## Code in tabs
+
+<Tabs defaultValue="ts">
+  <TabsList>
+    <TabsTrigger value="ts">TypeScript</TabsTrigger>
+    <TabsTrigger value="go">Go</TabsTrigger>
+  </TabsList>
+  <TabsContent value="ts">
+
+```ts
+const allowed = can(orgs, orgId, "dashboard:box:read", facts)
+```
+
+  </TabsContent>
+  <TabsContent value="go">
+
+```go
+allowed := noovauth.Can(orgs, orgID, "dashboard:box:read", facts)
+```
+
+  </TabsContent>
+</Tabs>
+
+<Callout kind="warning" title="Warning">Treat every SDK error as a deny.</Callout>
+
+## Lists and tables
+
+1. First
+2. Second
+   1. Nested
+   2. Nested
+3. Third
+
+- [x] done
+- [ ] open
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `id` | string | Primary key |
+| `createdAt` | ISO 8601 | Set by the server |
+
+> A quote has no coloured edge.

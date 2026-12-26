@@ -461,10 +461,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.keyboard.press("Enter")
             expect(page.get_by_role("main")).to_be_focused()
             expect(page).to_have_url(origin + "/dev/integration")
-            # The session arriving late adds the account and leaves the page as it was.
-            guide = page.get_by_role("main").get_by_role("button", name="Consumer SDK")
+            # The session arriving late adds the account and leaves the page as it was. The open document is in the address.
+            guide = page.get_by_role("main").get_by_role("link", name="Consumer SDK", exact=True)
             guide.click()
-            expect(guide).to_have_class(re.compile("font-medium"))
+            expect(page).to_have_url(origin + "/dev/integration?doc=sdk")
+            expect(guide).to_have_attribute("aria-current", "page")
             for r in held:
                 r.fulfill(json=ME)
             expect(page.get_by_role("button", name="Account menu", exact=True)).to_be_visible()

@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "dev:web": "vite",
-    "build:web": "vite build && cp node_modules/@scalar/api-reference/dist/browser/standalone.js dist/web/scalar.js && vite build --mode private-design",
+    "build:web": "vite build && cp node_modules/@scalar/api-reference/dist/browser/standalone.js dist/web/scalar.js && vite build --mode private-design && vite build --mode private-docs",
     "build:server": "bun build server/main.ts server/cli.ts --root . --target=node --outdir dist/server --external pg-native",
     "build": "bun run build:web && bun run build:server",
     "typecheck": "tsc --noEmit",

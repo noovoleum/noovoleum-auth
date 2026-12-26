@@ -7,10 +7,12 @@ import struct
 import zlib
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import urllib.error
 import urllib.parse
+from pathlib import Path
 
 
 def run(*args, **kwargs):
@@ -96,34 +98,21 @@ def check_console(base, origin, app):
     assert headers.get_content_type() == 'text/javascript' and headers['Cache-Control'] == 'private, no-store'
     playground_marker = 'Find a section'
     assert playground_marker.encode() in script
-    request('/v1/developer/docs', 401)
-    _, docs = request('/v1/developer/docs', 200, cookie=cookie)
-    protected = {entry['title']: entry['content'] for entry in json.loads(docs)}
-    assert 'Console contract' in protected
-    doc_markers = {'Authorization engine': '# Authorization engine implementation',
-                   'App control draft': '# App control and live authorization'}
-    for title, marker in doc_markers.items():
-        assert marker in protected[title], f'Protected document marker missing: {title}'
-    public_bundle = run('docker', 'exec', app, 'node', '-e', r'''
-        const fs = require("node:fs");
-        const paths = require("node:path");
-        const files = root => fs.readdirSync(root, { recursive: true, withFileTypes: true })
-            .filter(entry => entry.isFile()).map(entry => paths.relative(root, paths.join(entry.parentPath, entry.name)));
-        const read = (root, file) => fs.readFileSync(paths.join(root, file));
-        const pub = "dist/web", priv = "dist/developer/design";
-        // The same public Inter font files are intentionally emitted by both builds.
-        const restricted = files(priv).filter(f => !f.endsWith(".woff2") && !f.endsWith(".woff"));
-        const privateNames = new Set(restricted.map(f => paths.basename(f)));
-        const privateBytes = restricted.map(f => read(priv, f));
-        const markers = process.argv.slice(1).map(value => Buffer.from(value));
-        for (const file of files(pub)) {
-            if (file.endsWith(".map") || privateNames.has(paths.basename(file))) process.exit(1);
-            const bytes = read(pub, file);
-            if (markers.some(marker => bytes.includes(marker)) || privateBytes.some(asset => bytes.equals(asset))) process.exit(1);
-        }
-        console.log("public asset separation verified");
-        ''', playground_marker, *doc_markers.values())
-    assert public_bundle == 'public asset separation verified'
+    request('/v1/developer/docs', 404)  # the text route is gone; the documents are a private build now
+    docs = '/v1/developer/docs/'
+    request(docs + 'index.html', 401)
+    headers, page = request(docs + 'index.html', 200, cookie=cookie)
+    assert headers.get_content_type() == 'text/html' and headers['Cache-Control'] == 'private, no-store'
+    docs_asset = docs + re.search(rb'\bsrc="\./(assets/[^" ]+\.js)"', page)[1].decode('ascii')
+    request(docs_asset, 401)
+    headers, script = request(docs_asset, 200, cookie=cookie)
+    assert headers.get_content_type() == 'text/javascript' and headers['Cache-Control'] == 'private, no-store'
+    # No sentence of an internal document is in the public build, and no private file is a public one (the same
+    # check runs on a built tree: python3 contract/build/public-separation.py dist).
+    with tempfile.TemporaryDirectory() as folder:
+        run('docker', 'cp', f'{app}:/app/dist', folder)
+        separated = run(sys.executable, str(Path(__file__).with_name('public-separation.py')), f'{folder}/dist')
+    assert separated.startswith('public asset separation verified: '), separated
 
 
 def check(image, platform):
