@@ -10,7 +10,6 @@ export type Go = (slug: string, hash?: string) => void
 export type DocComponents = (doc: DocEntry, docs: DocEntry[], href: (slug: string) => string, go: Go) => MDXComponents
 
 const LINK = "font-medium text-foreground underline underline-offset-2 decoration-border hover:decoration-foreground"
-const TEXT = "max-w-[75ch]"
 const HEADING = "group scroll-mt-24 font-semibold tracking-tight"
 const SIZES = { h1: "text-2xl", h2: "mt-8 text-lg", h3: "mt-6 text-base", h4: "mt-4 text-sm" } as const
 const external = (href: string) => !href.startsWith("#") && /^[a-z][a-z0-9+.-]*:/i.test(href)
@@ -21,7 +20,7 @@ export const follow = (fn: () => void) => (e: MouseEvent<HTMLAnchorElement>) => 
 
 export function Heading({ as: Tag = "h2", id, children }: { as?: "h1" | "h2" | "h3" | "h4"; id?: string; children?: ReactNode }) {
   return (
-    <Tag id={id} className={cn(HEADING, SIZES[Tag], TEXT)}>
+    <Tag id={id} className={cn(HEADING, SIZES[Tag])}>
       {children}
       {id && (
         <a href={`#${id}`} aria-label="Link to this section" className="ml-1.5 inline-flex align-baseline text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:text-foreground">
@@ -60,7 +59,7 @@ function CodeBlock({ children, className, style, ...props }: ComponentProps<"pre
 export function Callout({ kind = "note", title, children }: { kind?: "note" | "warning"; title?: string; children?: ReactNode }) {
   const Icon = kind === "warning" ? TriangleAlert : Info
   return (
-    <aside className={cn("my-4 flex gap-3 rounded-lg border bg-card p-4", TEXT)}>
+    <aside className="my-4 flex gap-3 rounded-lg border bg-card p-4">
       <Icon aria-hidden className={cn("mt-0.5 size-4 shrink-0", kind === "warning" ? "text-tone-warning" : "text-tone-info")} />
       <div className="min-w-0 text-sm [&_p]:my-1 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0">
         {title && <p className="font-medium">{title}</p>}
@@ -92,13 +91,13 @@ export const docComponents: DocComponents = (doc, docs, href, go) => {
     h2: ({ id, children }) => <Heading as="h2" id={id}>{children}</Heading>,
     h3: ({ id, children }) => <Heading as="h3" id={id}>{children}</Heading>,
     h4: ({ id, children }) => <Heading as="h4" id={id}>{children}</Heading>,
-    p: ({ children }) => <p className={cn("my-3", TEXT)}>{children}</p>,
+    p: ({ children }) => <p className="my-3">{children}</p>,
     a: link,
-    ul: ({ children }) => <ul className={cn("my-3 list-disc space-y-1.5 pl-6 [&_ul]:list-[circle] [&_ul_ul]:list-[square]", TEXT)}>{children}</ul>,
-    ol: ({ start, children }) => <ol start={start} className={cn("my-3 list-decimal space-y-1.5 pl-6 [&_ol]:list-[lower-alpha] [&_ol_ol]:list-[lower-roman]", TEXT)}>{children}</ol>,
+    ul: ({ children }) => <ul className="my-3 list-disc space-y-1.5 pl-6 [&_ul]:list-[circle] [&_ul_ul]:list-[square]">{children}</ul>,
+    ol: ({ start, children }) => <ol start={start} className="my-3 list-decimal space-y-1.5 pl-6 [&_ol]:list-[lower-alpha] [&_ol_ol]:list-[lower-roman]">{children}</ol>,
     li: ({ children }) => <li className="[&_p]:my-1.5 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0">{children}</li>,
     input: (props) => (props.type === "checkbox" ? <input {...props} readOnly className="mr-1.5 size-3.5 translate-y-px accent-primary" /> : <input {...props} />),
-    blockquote: ({ children }) => <blockquote className={cn("my-4 rounded-lg bg-muted px-4 py-3 text-muted-foreground [&_p]:my-1.5", TEXT)}>{children}</blockquote>,
+    blockquote: ({ children }) => <blockquote className="my-4 rounded-lg bg-muted px-4 py-3 text-muted-foreground [&_p]:my-1.5">{children}</blockquote>,
     // The shared table parts: the box they sit in clips to its corners and the table scrolls inside it on a phone.
     // Prose cells wrap and start at the top; the parts' own padding, heading and lines stay.
     table: ({ children }) => (
@@ -112,7 +111,7 @@ export const docComponents: DocComponents = (doc, docs, href, go) => {
     th: ({ children }) => <TableHead className="whitespace-normal align-top">{children}</TableHead>,
     td: ({ children }) => <TableCell className="whitespace-normal align-top">{children}</TableCell>,
     img: ({ src = "", alt }) => <img src={external(src) ? src : `https://raw.githubusercontent.com/noovoleum/noovoleum-auth/main/${resolve(doc.file, src).path}`} alt={alt ?? ""} loading="lazy" className="my-4 max-w-full rounded-lg border" />,
-    hr: () => <hr className={cn("my-8 border-border", TEXT)} />,
+    hr: () => <hr className="my-8 border-border" />,
     pre: (props) => <CodeBlock {...props} />,
     code: ({ className, ...props }) => <code {...props} className={className?.includes("language-") ? className : "rounded bg-muted px-1.5 py-0.5 font-mono text-[0.9em]"} />,
     // Parts for .mdx documents.

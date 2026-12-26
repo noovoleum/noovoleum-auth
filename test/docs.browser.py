@@ -100,6 +100,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
         for width, theme in [(1440, "light"), (1440, "dark"), (390, "light"), (390, "dark")]:
             phone = width < 800
             context = browser.new_context(viewport={"width": width, "height": 900}, color_scheme=theme, has_touch=phone, is_mobile=phone)
+            context.grant_permissions(["clipboard-read", "clipboard-write"], origin=origin)
             page = context.new_page()
             page.set_default_timeout(10_000)
             page.add_init_script(f"if (location.origin === {origin!r}) localStorage.theme = {theme!r}")
@@ -165,6 +166,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     assert page.evaluate("document.documentElement.classList.contains('dark')") == (theme == "dark")
                     if slug == "contract":
                         colours[width, theme] = article.locator(".shiki span").first.evaluate("s => getComputedStyle(s).color")
+                        # The copy button writes the block, and says so.
+                        code = article.locator("pre").first
+                        article.get_by_role("button", name="Copy code").first.click()
+                        expect(article.get_by_role("status").filter(has_text="Copied")).to_have_count(1)
+                        assert page.evaluate("navigator.clipboard.readText()") == code.text_content(), slug
                     if slug == "mdx-check":
                         expect(article.get_by_role("tab", name="Go", exact=True)).to_be_visible()
                         article.get_by_role("tab", name="Go", exact=True).click()
