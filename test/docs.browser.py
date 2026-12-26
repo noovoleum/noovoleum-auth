@@ -202,6 +202,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         expect(toc).to_be_visible()
                         ids = [h[0] for h in article.evaluate(HEADINGS) if h[1] in ("H2", "H3")]
                         assert [h.split("#")[1] for h in toc.evaluate(HREFS)] == ids, (slug, ids)
+                        # A long list stays inside the window and scrolls, so its last entry can always be reached.
+                        assert toc.locator("ul").evaluate("e => e.getBoundingClientRect().height <= innerHeight - 96"), slug
 
             # 1. Finding the way: the list moves the address, back and forward return, `#part` opens at a heading.
             article = open_document("/dev/integration", "contract")

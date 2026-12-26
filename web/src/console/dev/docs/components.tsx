@@ -109,7 +109,7 @@ export const docComponents: DocComponents = (doc, docs, href, go) => {
     thead: ({ children }) => <TableHeader>{children}</TableHeader>,
     tbody: ({ children }) => <TableBody>{children}</TableBody>,
     tr: ({ children }) => <TableRow>{children}</TableRow>,
-    th: ({ children }) => <TableHead className="whitespace-normal align-top">{children}</TableHead>,
+    th: ({ children }) => <TableHead className="whitespace-normal">{children}</TableHead>,
     td: ({ children }) => <TableCell className="whitespace-normal align-top">{children}</TableCell>,
     img: ({ src = "", alt }) => <img src={external(src) ? src : `https://raw.githubusercontent.com/noovoleum/noovoleum-auth/main/${resolve(doc.file, src).path}`} alt={alt ?? ""} loading="lazy" className="my-4 max-w-full rounded-lg border" />,
     hr: () => <hr className="my-8 border-border" />,

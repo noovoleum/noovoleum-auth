@@ -49,7 +49,7 @@ export function DocsView({ docs, doc, href, go }: Props) {
       </article>
       <aside aria-label="On this page" className="hidden xl:block min-w-0">
         <p className="mb-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">On this page</p>
-        <ul className="sticky top-24 space-y-0.5">
+        <ul className="sticky top-24 max-h-[calc(100dvh-7rem)] space-y-0.5 overflow-y-auto text-sm">
           {headings.map((h) => (
             <li key={h.id} className={cn(h.level === 3 && "ml-3")}>
               <a href={`#${h.id}`} className="block py-0.5 text-muted-foreground hover:text-foreground">{h.text}</a>
