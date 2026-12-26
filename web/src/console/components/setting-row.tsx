@@ -1,7 +1,6 @@
 import type { ReactNode } from "react"
 import { Copy } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { toast } from "@/components/ui/toast"
+import { Button, toast } from "@noovoleum/ui"
 
 /** A settings page's rows in one card, with an optional foot for saving them together. */
 export function SettingsCard({ children, footer }: { children: ReactNode; footer?: ReactNode }) {

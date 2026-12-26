@@ -4,19 +4,15 @@ import {
 } from "@tanstack/react-table"
 import { ChevronDown, Download, Eraser, FileClock, Search, SearchX } from "lucide-react"
 import { useMemo, useState, type ChangeEvent } from "react"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { EmptyState } from "@/components/ui/empty-state"
-import { Input } from "@/components/ui/input"
-import { Field, FieldLabel } from "@/components/ui/field"
+import {
+  Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, EmptyState, Field,
+  FieldLabel, Input, Select, SelectContent, SelectItem, SelectTrigger, SelectValue, cn,
+} from "@noovoleum/ui"
 import { DataTable } from "../components/data-table"
 import { QueryState } from "../components/query-state"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { ConfirmIdentity, type Proof } from "./access"
 import { PageHeader, useMe } from "../shell"
 import { ApiError, answered, json } from "../directory-data"
-import { cn } from "@/lib/utils"
 type AuditRow = { at: string; actor: string; what: string; type?: string; class?: string; subject?: string; detail: unknown }
 type AuditPageData = { items: AuditRow[]; next: string | null }
 type Filters = { from: string; to: string; actor: string; action: string; type: string; class: string; subject: string; q: string }

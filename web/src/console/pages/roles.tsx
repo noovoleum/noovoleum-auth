@@ -4,14 +4,10 @@ import { useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { Effect } from "effect"
 import { KeyRound, Plus } from "lucide-react"
-import { toast } from "@/components/ui/toast"
-import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { EmptyState } from "@/components/ui/empty-state"
-import { Input } from "@/components/ui/input"
-import { Field, FieldLabel } from "@/components/ui/field"
-import { ScrollArea } from "@/components/ui/scroll-area"
+import {
+  Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Dialog, DialogContent, DialogDescription,
+  DialogFooter, DialogHeader, DialogTitle, EmptyState, Field, FieldLabel, Input, ScrollArea, toast,
+} from "@noovoleum/ui"
 import { isOrgAdmin, PageHeader, useMe } from "../shell"
 import { allows, BUILTIN, appsAtom, ba, ceilingAtom, fromMap, toMap } from "../data"
 import { orgRolesQuery, rolesSource, useRefreshAccess, type OrgRole } from "../directory-data"

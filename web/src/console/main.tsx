@@ -4,8 +4,7 @@ import { createRoot } from "react-dom/client"
 import { RegistryProvider } from "@effect/atom-react"
 import { RouterProvider } from "@tanstack/react-router"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { Toaster } from "@/components/ui/toast"
-import { TooltipProvider } from "@/components/ui/tooltip"
+import { Toaster, TooltipProvider } from "@noovoleum/ui"
 import { router } from "./router"
 
 const queryClient = new QueryClient({

@@ -1,7 +1,6 @@
 // Permission matrix (role editor + an organization's apps and features): one section per app, resources as rows, that app's actions as aligned columns.
 import { Boxes, Lock } from "lucide-react"
-import { Checkbox } from "@/components/ui/checkbox"
-import { cn } from "@/lib/utils"
+import { Checkbox, cn } from "@noovoleum/ui"
 import { appTitle, splitPermission } from "../data"
 import { APP_ICON } from "./overview"
 

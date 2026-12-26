@@ -1,11 +1,8 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ComponentProps, type KeyboardEvent, type MouseEvent, type PointerEvent } from "react"
 import {
-  AlertDialog, AlertDialogCancel, AlertDialogClose, AlertDialogContent, AlertDialogDescription,
-  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
-} from "@/components/ui/alert-dialog"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
-import { cn } from "@/lib/utils"
+  AlertDialog, AlertDialogCancel, AlertDialogClose, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
+  AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger, Button, Input, cn,
+} from "@noovoleum/ui"
 
 // "Confirm"-level actions need a deliberate gesture: typed text (irreversible), press-and-hold
 // (removals that can be redone) or double-click (small reversible rows). Hold and double leave errors

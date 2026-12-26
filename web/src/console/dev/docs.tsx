@@ -2,7 +2,7 @@ import { useMemo, useState } from "react"
 import type { ReactNode } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { docs, type DocEntry } from "./docs-manifest"
-import { cn } from "@/lib/utils"
+import { cn } from "@noovoleum/ui"
 
 // Minimal dependency-free markdown renderer: headings, lists, code fences,
 // inline code, links, bold/italic, paragraphs and tables of CONTRACT.md-grade

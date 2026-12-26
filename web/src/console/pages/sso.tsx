@@ -1,19 +1,11 @@
 import { useId, useState, type ReactNode } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { Copy, Download, Fingerprint, Plus } from "lucide-react"
-import { toast } from "@/components/ui/toast"
-import { Alert, AlertDescription } from "@/components/ui/alert"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { EmptyState } from "@/components/ui/empty-state"
-import { Input } from "@/components/ui/input"
-import { Field, FieldLabel } from "@/components/ui/field"
-import { Label } from "@/components/ui/label"
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
-import { Skeleton } from "@/components/ui/skeleton"
-import { Switch } from "@/components/ui/switch"
-import { Textarea } from "@/components/ui/textarea"
+import {
+  Alert, AlertDescription, Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader,
+  DialogTitle, EmptyState, Field, FieldLabel, Input, Label, RadioGroup, RadioGroupItem, Skeleton, Switch, Textarea,
+  toast,
+} from "@noovoleum/ui"
 import { PageHeader, useMe } from "../shell"
 import { ConfirmButton } from "../confirm"
 import { ApiError, json } from "../directory-data"

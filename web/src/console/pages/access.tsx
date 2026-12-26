@@ -3,16 +3,11 @@ import { Link, useNavigate } from "@tanstack/react-router"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
-import { AppIcon } from "@noovoleum/ui"
-import { cn } from "@/lib/utils"
+import {
+  AppIcon, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, EmptyRow,
+  EmptyState, Field, FieldLabel, Input, NativeSelect, cn, toast,
+} from "@noovoleum/ui"
 import { ArrowUpRight, Building2, Fingerprint, LayoutGrid, Mail, Plus, SearchX, Users } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { EmptyRow, EmptyState } from "@/components/ui/empty-state"
-import { Field, FieldLabel } from "@/components/ui/field"
-import { NativeSelect } from "@/components/ui/native-select"
-import { toast } from "@/components/ui/toast"
-import { Input } from "@/components/ui/input"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { QueryState } from "../components/query-state"
 import { PageHeader, SectionHeader, useAddress, useMe } from "../shell"
 import { ConfirmButton } from "../confirm"
@@ -229,7 +224,7 @@ export type UserAction = { title: string; url: string; method: "PATCH" | "POST";
   /** Takes over a refusal (returns true): the confirmation closes without showing it. */
   back?: (error: Error & { code?: string }) => boolean }
 const FIELD_ERRORS = ["invalid_email", "invalid_name", "email_taken"]
-/** One setting of what needs approval, as the page showed it and as it should be (null = never chosen, an empty tool = every change). */
+/** One approval setting, as the page showed it and as it should be (null = never chosen, an empty tool = every change). */
 export type AskChange = { tool: string; from: boolean | null; to: boolean }
 /** The code that POST /v1/step-up/email-code mails to the signed-in user: to set a PIN, to add or remove a passkey, or
  *  (`enroll`) to add an authenticator on an account with no password. It confirms no action. Send, then 30 s before Resend. */

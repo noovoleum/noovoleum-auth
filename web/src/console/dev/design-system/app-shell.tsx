@@ -1,14 +1,10 @@
 import { useState } from "react"
 import { AppWindow, ChartLine, Gauge, Lock, MapPin, Settings, Users, Wifi, WifiOff } from "lucide-react"
-import { AppShell, Logo, ScopeSelector } from "@noovoleum/ui"
-import type { Crumb, ShellApp } from "@noovoleum/ui"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card"
-import { Field, FieldDescription, FieldLabel } from "@/components/ui/field"
-import { Input } from "@/components/ui/input"
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { toast } from "@/components/ui/toast"
+import {
+  AppShell, Badge, Button, Card, CardContent, CardDescription, CardHeader, type Crumb, Field, FieldDescription,
+  FieldLabel, Input, Logo, ScopeSelector, type ShellApp, Table, TableBody, TableCell, TableHead, TableHeader,
+  TableRow, toast,
+} from "@noovoleum/ui"
 import { PageHeader } from "../../shell"
 import { MEMBERS, Meter, Page, Panel, Spec, STATIONS, StatusBadge } from "./shared"
 

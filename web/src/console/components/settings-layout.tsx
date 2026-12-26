@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, type ReactNode } from "react"
 import type { LucideIcon } from "lucide-react"
 
-import { cn } from "@/lib/utils"
+import { cn } from "@noovoleum/ui"
 
 export type SettingsSectionDef = {
   id: string

@@ -1,37 +1,17 @@
 import { useState } from "react"
 import type { FormEvent, MouseEvent as ReactMouseEvent } from "react"
-import { toast } from "@/components/ui/toast"
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
+  AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger, Badge, Button, Card, CardAction, CardContent,
+  CardDescription, CardFooter, CardHeader, CardTitle, Checkbox, EmptyState, Field, FieldDescription, FieldError,
+  FieldGroup, FieldLabel, Input, Label, Pagination, PaginationContent, PaginationEllipsis, PaginationItem,
+  PaginationLink, PaginationNext, PaginationPrevious, Popover, PopoverContent, PopoverDescription, PopoverHeader,
+  PopoverTitle, PopoverTrigger, Select, SelectContent, SelectItem, SelectTrigger, SelectValue, Separator, cn, toast,
+} from "@noovoleum/ui"
 import {
   Building2, Fuel, Inbox, Loader2, Minus, Plus, Search, SearchX, ServerCrash, ShieldCheck, Trash2,
   TrendingDown, TrendingUp, Undo2, UserPlus, Users, X,
 } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { EmptyState } from "@/components/ui/empty-state"
-import { Badge } from "@/components/ui/badge"
-import { Input } from "@/components/ui/input"
-import { Checkbox } from "@/components/ui/checkbox"
-import { Label } from "@/components/ui/label"
-import { Separator } from "@/components/ui/separator"
-import {
-  Card, CardAction, CardContent, CardDescription, CardFooter, CardHeader, CardTitle,
-} from "@/components/ui/card"
-import {
-  Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
-} from "@/components/ui/select"
-import {
-  Field, FieldDescription, FieldError, FieldGroup, FieldLabel,
-} from "@/components/ui/field"
-import {
-  Popover, PopoverContent, PopoverDescription, PopoverHeader, PopoverTitle, PopoverTrigger,
-} from "@/components/ui/popover"
-import {
-  Pagination, PaginationContent, PaginationEllipsis, PaginationItem, PaginationLink, PaginationNext, PaginationPrevious,
-} from "@/components/ui/pagination"
-import {
-  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
-  AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
-} from "@/components/ui/alert-dialog"
-import { cn } from "@/lib/utils"
 import { ConfirmButton } from "../../confirm"
 import { Kbd, MEMBERS, Page, Spec, STATIONS, StatusBadge } from "./shared"
 
@@ -631,12 +611,11 @@ export function ToastRecipesPage() {
     <Page title="Toast recipes" description="Toasts report what just happened. Never put a form error, a permanent state, or the only copy of an id in a toast."
       composes={["ui-sdk toast()", "Button", "Card"]}>
       <div className="space-y-6">
-        <Spec level="molecule" title="Types — tinted surface, 4px accent edge, tinted icon (toggle the theme and compare)">
+        <Spec level="molecule" title="Types — neutral surface, tinted icon (toggle the theme and compare)">
           <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
             {TOAST_TYPES.map((t) => (
               <button key={t.type} type="button" onClick={t.fire}
-                className="flex flex-col items-start gap-1 rounded-lg border border-l-4 p-3 text-left transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                style={{ borderLeftColor: `var(--tone-${t.type})` }}>
+                className="flex flex-col items-start gap-1 rounded-lg border p-3 text-left transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none">
                 <span className="flex items-center gap-2 text-sm font-medium"><span className={cn("size-2 rounded-full", TONE_DOT[t.type])} /> toast.{t.type}()</span>
                 <span className="text-xs text-muted-foreground">{t.when}</span>
               </button>
@@ -645,7 +624,7 @@ export function ToastRecipesPage() {
           <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" onClick={fireAll}>Fire all four</Button>
             <Button size="sm" variant="outline" onClick={() => toast("Draft saved", { description: "Plain toast — no status tint. Use for neutral confirmations." })}>Default (no type)</Button>
-            <span className="text-xs text-muted-foreground">Hover the stack to expand. Title = popover-foreground · description = popover-foreground/85 (≥12:1) · icon tone ≥4.5:1 on its tinted surface in both themes.</span>
+            <span className="text-xs text-muted-foreground">Hover the stack to expand. Title = popover-foreground · description = popover-foreground/85 (≥12:1) · icon tone ≥4.5:1 on the popover surface in both themes.</span>
           </div>
         </Spec>
         <Spec level="molecule" title="Recipes — click to fire (bottom-right)">

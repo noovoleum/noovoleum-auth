@@ -3,9 +3,9 @@ import { useQuery } from "@tanstack/react-query"
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { Bot, Building2, Fingerprint, Monitor, Smartphone } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { Field, FieldLabel } from "@/components/ui/field"
-import { Input } from "@/components/ui/input"
+import {
+  Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Field, FieldLabel, Input,
+} from "@noovoleum/ui"
 import { ConfirmButton } from "../confirm"
 import { CopyValue, SettingRow, SettingsCard } from "../components/setting-row"
 import { Picture } from "../components/picture"
@@ -15,7 +15,6 @@ import { Code, SOCIAL, passkeySupported, ssoDomain } from "../sign-in"
 import { AddPasskey, ConfirmIdentity, MailedCodePrompt, PinForm, useMailedCode, type Proof } from "./access"
 import { ApiError, json } from "../directory-data"
 import type { Grant } from "../components/grant-picker"
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 
 const call = async <A,>(path: string, body?: unknown): Promise<A> => {
   const r = await fetch(`/api/auth${path}`, { method: body === undefined ? "GET" : "POST", cache: "no-store", headers: { "content-type": "application/json" }, ...(body !== undefined && { body: JSON.stringify(body) }) })

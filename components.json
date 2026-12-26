@@ -12,8 +12,8 @@
   "iconLibrary": "lucide",
   "aliases": {
     "components": "@/components",
-    "utils": "@/lib/utils",
-    "ui": "@/components/ui",
+    "utils": "@noovoleum/ui",
+    "ui": "@noovoleum/ui",
     "lib": "@/lib",
     "hooks": "@/hooks"
   }

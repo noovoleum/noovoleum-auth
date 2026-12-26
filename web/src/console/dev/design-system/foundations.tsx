@@ -2,9 +2,7 @@ import {
   AlertCircle, ArrowRight, Bell, Calendar, CheckCircle2, Copy, Download, Eye, Loader2,
   MoreHorizontal, Pencil, Plus, RefreshCw, Search, Settings, Terminal, Trash2, Upload,
 } from "lucide-react"
-import { cn } from "@/lib/utils"
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
-import { Skeleton } from "@/components/ui/skeleton"
+import { Skeleton, Tooltip, TooltipContent, TooltipProvider, TooltipTrigger, cn } from "@noovoleum/ui"
 import { Page, Panel, Sub, Swatch } from "./shared"
 
 export function ColorsPage() {

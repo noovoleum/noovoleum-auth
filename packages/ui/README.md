@@ -86,8 +86,20 @@ export function Layout() {
 `AppIcon` renders the shared marks by app ID: `auth`, `ucoapp`, `warden`, and `nexus` (also used for `nexus-link`).
 Other IDs use a generic grid; an app's `icon` overrides its mark.
 
-Exports: `AppShell`, `ScopeSelector` and their types, `AppIcon`, `Logo`, `ThemeToggle`, `useHtmlDark`, `setTheme`,
-`THEME_BOOT_SCRIPT`, `cn`.
+## Using the controls
+
+1. Import controls and `cn` from `@noovoleum/ui`, not the underlying SDK or a private copy.
+2. Use `Table` for records and pickers for choices. Reserve side-by-side details for audit and approvals.
+3. Reuse `DropdownMenu`, `Badge`, `Pagination` and `toast` rather than rebuilding them on a page.
+4. Mark selection with `bg-accent` and `aria-current` or `aria-selected`. Never add a left stripe, even with a shadow.
+5. Name each status in words. Never show Full access or Instance owner in green.
+6. Use at most one solid action. Before a destructive action, confirm the target and effect.
+7. Show counts once, distinguish loaded from total, and format dates like 2 Dec 2026.
+8. Keep desktop tools on one line. Keep every action available on phones and aim for 40px or larger targets.
+9. Use theme tokens, show keyboard focus and avoid nested frames around lists.
+10. Check loading, empty, failed, filtered and expanded states in both themes at 390px and 1440px.
+
+## Version notes
 
 0.5.0 moves `scope` from the sidebar to the app bar and the collapse button to the foot of the sidebar. Labelled groups no longer fold. `footer` is new.
 `scope` takes an array, and the phone's drawer holds the selectors.

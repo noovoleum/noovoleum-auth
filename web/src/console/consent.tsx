@@ -4,14 +4,11 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { KeyRound, LayoutGrid, Mail, RefreshCw, TriangleAlert, User, type LucideIcon } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card"
-import { Avatar, AvatarFallback } from "@/components/ui/avatar"
-import { Alert, AlertDescription } from "@/components/ui/alert"
-import { FieldDescription } from "@/components/ui/field"
-import { DialogFooter } from "@/components/ui/dialog"
+import {
+  Alert, AlertDescription, Avatar, AvatarFallback, Button, Card, CardContent, CardDescription, CardHeader,
+  DialogFooter, FieldDescription, cn,
+} from "@noovoleum/ui"
 import { Logo } from "./logo"
-import { cn } from "@/lib/utils"
 import { meAtom } from "./data"
 import { ApiError, json } from "./directory-data"
 import { MeContext } from "./shell"

@@ -1,36 +1,17 @@
 import { useMemo, useRef, useState } from "react"
 import { useVirtualizer } from "@tanstack/react-virtual"
-import { toast } from "@/components/ui/toast"
+import {
+  Alert, AlertDescription, AlertTitle, AppIcon, Avatar, AvatarFallback, Badge, Button, Card, CardContent,
+  CardDescription, CardFooter, CardHeader, CardTitle, Checkbox, Field, FieldContent, FieldDescription, FieldGroup,
+  FieldLabel, FieldLegend, FieldSeparator, FieldSet, Input, ScrollArea, Select, SelectContent, SelectItem,
+  SelectTrigger, SelectValue, Separator, Switch, Tabs, TabsContent, TabsList, TabsTrigger, cn, toast,
+} from "@noovoleum/ui"
 import {
   Activity, ArrowDownToLine, ArrowUpToLine, Bell, Building2, Fuel, KeyRound, LogIn, MapPin, Settings2, ShieldAlert, ShieldCheck, Trash2,
   UserPlus, Users, Wifi, WifiOff,
 } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { Badge } from "@/components/ui/badge"
-import { Input } from "@/components/ui/input"
-import { Switch } from "@/components/ui/switch"
-import { Separator } from "@/components/ui/separator"
-import { ScrollArea } from "@/components/ui/scroll-area"
-import { Avatar, AvatarFallback } from "@/components/ui/avatar"
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import {
-  Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle,
-} from "@/components/ui/card"
-import {
-  Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
-} from "@/components/ui/select"
-import {
-  Field, FieldContent, FieldDescription, FieldGroup, FieldLabel, FieldSeparator, FieldSet, FieldLegend,
-} from "@/components/ui/field"
-import {
-  Breadcrumb, BreadcrumbItem, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator,
-} from "@/components/ui/breadcrumb"
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { cn } from "@/lib/utils"
 import { SettingsLayout } from "../../components/settings-layout"
-import { AppIcon } from "@noovoleum/ui"
-import { Checkbox } from "@/components/ui/checkbox"
 import { ArrowRight, Mail } from "lucide-react"
 import { Code, Or, Title } from "../../sign-in"
 import { Initials, Meter, Page, Spec, STATIONS, StatusBadge } from "./shared"
@@ -50,20 +31,9 @@ export function SettingsPatternPage() {
   const touch = () => setDirty(true)
   return (
     <Page title="Settings page" description="Section nav left, one form per section right, sticky save bar appears only when something changed."
-      composes={["Breadcrumb", "Field", "Input", "Select", "Switch", "Separator", "Card", "Button", "Alert"]}>
+      composes={["Field", "Input", "Select", "Switch", "Separator", "Card", "Button", "Alert"]}>
       <Spec level="organism" title="Org settings — Nusantara">
         <div className="overflow-hidden rounded-lg border">
-          <div className="border-b bg-muted/30 px-4 py-2.5">
-            <Breadcrumb>
-              <BreadcrumbList>
-                <BreadcrumbItem><BreadcrumbPage className="text-muted-foreground">Orgs</BreadcrumbPage></BreadcrumbItem>
-                <BreadcrumbSeparator />
-                <BreadcrumbItem><BreadcrumbPage className="text-muted-foreground">Nusantara</BreadcrumbPage></BreadcrumbItem>
-                <BreadcrumbSeparator />
-                <BreadcrumbItem><BreadcrumbPage>Settings</BreadcrumbPage></BreadcrumbItem>
-              </BreadcrumbList>
-            </Breadcrumb>
-          </div>
           <SettingsLayout sections={SETTINGS_SECTIONS} active={section} onSelect={setSection}>
             <div className="min-h-[26rem] p-5">
               {section === "general" && (

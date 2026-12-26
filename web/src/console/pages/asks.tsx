@@ -1,14 +1,10 @@
-// What needs approval (contract/designs/mcp-gateway.md, P11 to P16): for one app at a time, what this person's agents ask before they do it.
+// Approval Settings (contract/designs/mcp-gateway.md, P11 to P16): for one app at a time, what this person's agents ask before they do it.
 // Titles and names come from the app, so they are shown as plain text. The server decides again on every call; this only shows and saves.
 import { useId, useState } from "react"
 import { queryOptions, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
 import { ChevronLeft, Lock, ShieldCheck } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { EmptyState } from "@/components/ui/empty-state"
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
-import { Switch } from "@/components/ui/switch"
-import { cn } from "@/lib/utils"
+import { Button, EmptyState, RadioGroup, RadioGroupItem, Switch, cn } from "@noovoleum/ui"
 import { idUnlessSame } from "../components/grant-picker"
 import { QueryState } from "../components/query-state"
 import { ApiError, json } from "../directory-data"
@@ -113,7 +109,7 @@ export function AsksPage({ app }: { app?: string }) {
   const chosen = all.find((a) => a.app === app), shown = chosen ?? all[0], several = all.length > 1
   return <>
     <ApprovalsHeader />
-    <QueryState pending={query.isPending} pendingLabel="Loading what needs approval" error={query.data ? null : query.error} errorTitle="Could not load what needs approval" onRetry={() => void query.refetch()} retrying={query.isRefetching}>
+    <QueryState pending={query.isPending} pendingLabel="Loading the approval settings" error={query.data ? null : query.error} errorTitle="Could not load the approval settings" onRetry={() => void query.refetch()} retrying={query.isRefetching}>
       {query.data && query.error && <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-sm text-muted-foreground"><p role="status">Could not check for newer settings.</p>
         <Button size="sm" variant="outline" className="touch:h-11" disabled={query.isRefetching} onClick={() => void query.refetch()}>Try again</Button></div>}
       {!shown ? <EmptyState icon={ShieldCheck} title="No apps yet" description="Here you choose what agents ask you before they change something in your apps." />
@@ -121,7 +117,7 @@ export function AsksPage({ app }: { app?: string }) {
           <nav aria-label="Apps" className={cn((!several || chosen) && "max-md:hidden")}>
             <h2 className="mb-2 text-xs font-medium text-muted-foreground">Apps</h2>
             <ul className="divide-y overflow-hidden rounded-lg border bg-card">{all.map((a) => <li key={a.app}><Link to="/approvals/settings" search={{ app: a.app }}
-              className={cn("flex min-h-10 items-center border-l-[3px] border-transparent px-3.5 py-2.5 text-sm font-medium outline-none [overflow-wrap:anywhere] hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset touch:min-h-11", a.app === shown.app && "md:border-primary md:bg-muted")}>{plain(a.name)}</Link></li>)}</ul>
+              className={cn("flex min-h-10 items-center px-3.5 py-2.5 text-sm font-medium outline-none [overflow-wrap:anywhere] hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset touch:min-h-11", a.app === shown.app && "md:bg-accent md:hover:bg-accent")}>{plain(a.name)}</Link></li>)}</ul>
           </nav>
           <div className={cn(several && !chosen && "max-md:hidden")}>
             {several && <Link to="/approvals/settings" search={{ app: undefined }} className="mb-2 inline-flex min-h-11 items-center gap-1 text-sm text-muted-foreground md:hidden"><ChevronLeft aria-hidden className="size-4" />Apps</Link>}

@@ -1,13 +1,9 @@
 import { useState } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { Calendar, Plus, RefreshCw } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { Badge } from "@/components/ui/badge"
-import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import {
-  Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
-} from "@/components/ui/table"
-import { cn } from "@/lib/utils"
+  Avatar, AvatarFallback, Badge, Button, Table, TableBody, TableCell, TableHead, TableHeader, TableRow, cn,
+} from "@noovoleum/ui"
 import { QueryState } from "../../components/query-state"
 import { PlaygroundErrorBoundary } from "../playground-error-boundary"
 import {

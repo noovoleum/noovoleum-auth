@@ -18950,7 +18950,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await qa(`delete from mcp_proposal where user_id=$1`, [me])
   }), 180_000)
 
-  // What needs approval (P11 to P16).
+  // Approval Settings (P11 to P16).
   type Setting = { tool: string; from: boolean | null; to: boolean }
   const change = (one: object, more?: { jar?: Jar; headers?: Record<string, string> }) => { const { tool, from, to, ...proof } = one as Setting; return save([{ tool, from, to }], proof, more) }
   const save = async (changes: Setting[], proof: object = {}, more: { jar?: Jar; headers?: Record<string, string> } = { jar }) => {

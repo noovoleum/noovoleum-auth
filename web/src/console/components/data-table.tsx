@@ -2,9 +2,8 @@ import type { ReactNode } from "react"
 import { ArrowDown, ArrowUp, ArrowUpDown } from "lucide-react"
 import type { Column, ReactTable, RowData, StockFeatures, TableFeatures } from "@tanstack/react-table"
 
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow, cn } from "@noovoleum/ui"
 
-import { cn } from "@/lib/utils"
 
 // ponycast: v9 mixes sorting methods into Column through its feature map, which only
 // resolves for concrete feature sets — a generic view component must cast once. This

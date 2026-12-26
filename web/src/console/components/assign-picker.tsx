@@ -1,11 +1,10 @@
 // Choosing from a long list: search it, tick what applies, save once. The same control gives a person roles and a role people.
 import { useState } from "react"
 import { Check } from "lucide-react"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command"
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import { cn } from "@/lib/utils"
+import {
+  Badge, Button, Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList, ToggleGroup,
+  ToggleGroupItem, cn,
+} from "@noovoleum/ui"
 
 export type PickItem = { id: string; name: string; group: string; detail?: string }
 

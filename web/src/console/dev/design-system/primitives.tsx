@@ -1,28 +1,18 @@
 import { Fragment, useEffect, useMemo, useState } from "react"
 import type { FormEvent, ReactNode } from "react"
-import { toast } from "@/components/ui/toast"
+import {
+  Badge, Button, Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList, CommandSeparator,
+  CommandShortcut, Dialog, DialogContent, DialogTitle, Field, FieldDescription, FieldError, FieldLabel, HoverCard,
+  HoverCardContent, HoverCardTrigger, Label, RadioGroup, RadioGroupItem, Textarea, Toggle, ToggleGroup,
+  ToggleGroupItem, cn, toast,
+} from "@noovoleum/ui"
 import {
   ArrowLeft, AtSign, Bell, BellOff, Bold, Building2, Check, CircleAlert, Clock3, Columns3, CornerDownLeft,
   Eye, FileSpreadsheet, Fuel, Italic, KeyRound, LayoutGrid, List, LogOut, MapIcon, MapPin, Paperclip,
-  Pause, Pin, Play, RotateCcw, Rows3, Search, SearchX, SendHorizontal, Settings2, ShieldCheck, Star, Strikethrough,
-  Truck, Underline, Upload, UserPlus, Users,
+  Pin, RotateCcw, Rows3, Search, SearchX, SendHorizontal, Settings2, ShieldCheck, Star, Strikethrough,
+  Truck, Underline, UserPlus, Users,
 } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { Badge } from "@/components/ui/badge"
-import { Label } from "@/components/ui/label"
-import { Textarea } from "@/components/ui/textarea"
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
-import { Toggle } from "@/components/ui/toggle"
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card"
-import { Progress } from "@/components/ui/progress"
-import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field"
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
-import {
-  Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList, CommandSeparator, CommandShortcut,
-} from "@/components/ui/command"
-import { cn } from "@/lib/utils"
 import { Initials, Kbd, Page, Panel, Spec } from "./shared"
 
 // Atom pages for the primitives vendored in this batch + the command menu.
@@ -419,7 +409,6 @@ function StationCardBody({ station }: { station: (typeof FLEET)[number] }) {
                 <p className="text-sm font-semibold">{station.name}</p>
                 <div className="space-y-1">
                   <div className="flex justify-between text-[11px]"><span className="flex items-center gap-1"><Fuel className="size-3" /> Tank fill</span><span className="tabular-nums">{station.fill}% · 1,440 / 1,500 L</span></div>
-                  <Progress value={station.fill} className="h-1.5 bg-muted" indicatorClassName="bg-tone-warning" />
                 </div>
               </div>
               <div className="flex items-center gap-2 border-t bg-muted/40 px-3 py-2 text-[11px] text-muted-foreground">
@@ -492,142 +481,6 @@ export function HoverCardPage() {
               <div key={p.id} className="rounded-md border bg-popover p-4 text-popover-foreground shadow-md"><MemberCard p={p} /></div>
             ))}
             <div className="rounded-md border bg-popover text-popover-foreground shadow-md"><StationCardBody station={station} /></div>
-          </div>
-        </Spec>
-      </div>
-    </Page>
-  )
-}
-
-// ---------- progress (atom) ----------
-
-function useTicker(running: boolean, step: number, ms: number, onDone?: () => void) {
-  const [v, setV] = useState(0)
-  useEffect(() => {
-    if (!running) return
-    if (v >= 100) { onDone?.(); return }
-    const t = setTimeout(() => setV((x) => Math.min(100, x + step)), ms)
-    return () => clearTimeout(t)
-  }, [running, v, step, ms, onDone])
-  return [v, setV] as const
-}
-
-const UPLOADS = [
-  { name: "noovoleum-members.csv", size: "84 KB", step: 9 },
-  { name: "SW-JK-00419-gauge.jpg", size: "2.1 MB", step: 4 },
-  { name: "brantika-stations.xlsx", size: "640 KB", step: 6 },
-]
-
-function UploadRow({ f, running }: { f: (typeof UPLOADS)[number]; running: boolean }) {
-  const [v] = useTicker(running, f.step, 160)
-  const done = v >= 100
-  return (
-    <div className="flex items-center gap-3 rounded-md border px-3 py-2">
-      <FileSpreadsheet className="size-4 shrink-0 text-muted-foreground" />
-      <div className="min-w-0 flex-1 space-y-1">
-        <div className="flex justify-between gap-2 text-xs">
-          <span className="truncate">{f.name}</span>
-          <span className={cn("shrink-0 tabular-nums", done ? "text-tone-success" : "text-muted-foreground")}>{done ? "Uploaded" : `${v}% · ${f.size}`}</span>
-        </div>
-        <Progress value={v} className="h-1.5" indicatorClassName={done ? "bg-tone-success" : undefined} />
-      </div>
-      {done && <Check className="size-4 text-tone-success" />}
-    </div>
-  )
-}
-
-const tone = (v: number) => (v >= 90 ? "bg-tone-error" : v >= 75 ? "bg-tone-warning" : "bg-tone-success")
-
-export function ProgressPage() {
-  const [running, setRunning] = useState(false)
-  const [v, setV] = useTicker(running, 3, 90)
-  const [uploadKey, setUploadKey] = useState(0)
-  const [uploading, setUploading] = useState(false)
-  const [step, setStep] = useState(1)
-  const steps = ["Org details", "Invite members", "Register stations", "Review"]
-  return (
-    <Page title="Progress" description="Radix Progress — role=progressbar with aria-valuenow. Work moving toward done; for measured levels use Meters. Always print the number · atom">
-      <div className="grid gap-6 lg:grid-cols-2">
-        <Spec level="atom" title="Heights — h-1 / h-2 / h-3">
-          <div className="space-y-3">
-            {["h-1", "h-2", "h-3"].map((h, i) => (
-              <div key={h} className="grid grid-cols-[2.5rem_1fr_2.5rem] items-center gap-3">
-                <span className="font-mono text-[10px] text-muted-foreground">{h}</span>
-                <Progress value={35 + i * 20} className={h} />
-                <span className="text-right text-xs tabular-nums text-muted-foreground">{35 + i * 20}%</span>
-              </div>
-            ))}
-          </div>
-        </Spec>
-
-        <Spec level="atom" title="Threshold tones — fleet tank fill">
-          <div className="space-y-2">
-            {FLEET.slice(0, 5).map((s) => (
-              <div key={s.id} className="grid grid-cols-[6.5rem_1fr_2.5rem] items-center gap-3">
-                <span className="font-mono text-[11px]">{s.id}</span>
-                <Progress value={s.fill} className="h-2 bg-muted" indicatorClassName={tone(s.fill)} />
-                <span className="text-right text-xs tabular-nums text-muted-foreground">{s.fill}%</span>
-              </div>
-            ))}
-          </div>
-        </Spec>
-
-        <Spec level="atom" title="Controlled — start / pause / reset">
-          <div className="space-y-2">
-            <div className="flex justify-between text-xs">
-              <span className="flex items-center gap-1.5"><Fuel className="size-3.5" /> Syncing SW-BK-00207 telemetry (Brantika)</span>
-              <span className="tabular-nums text-muted-foreground">{v}%{v >= 100 && " · done"}</span>
-            </div>
-            <Progress value={v} aria-label="Telemetry sync" />
-            <div className="flex gap-2">
-              <Button size="xs" onClick={() => { if (v >= 100) setV(0); setRunning(true) }} disabled={running && v < 100}><Play /> {v >= 100 ? "Run again" : v > 0 ? "Resume" : "Start"}</Button>
-              <Button size="xs" variant="outline" onClick={() => setRunning(false)} disabled={!running || v >= 100}><Pause /> Pause</Button>
-              <Button size="xs" variant="ghost" onClick={() => { setRunning(false); setV(0) }}><RotateCcw /> Reset</Button>
-            </div>
-          </div>
-        </Spec>
-
-        <Spec level="atom" title="Indeterminate — unknown duration">
-          <div className="space-y-3">
-            <div className="space-y-1.5">
-              <span className="text-xs text-muted-foreground">Waiting on JWKS fetch from auth.noovoleum.dev…</span>
-              <div role="progressbar" aria-label="Loading" className="relative h-1.5 overflow-hidden rounded-full bg-muted">
-                <div className="absolute inset-y-0 w-1/3 animate-[ds-indeterminate_1.2s_ease-in-out_infinite] rounded-full bg-primary" />
-              </div>
-            </div>
-            <style>{"@keyframes ds-indeterminate{0%{left:-35%}100%{left:100%}}"}</style>
-            <p className="text-[11px] text-muted-foreground">Switch to determinate the moment a total is known.</p>
-          </div>
-        </Spec>
-
-        <Spec level="atom" title="Upload queue — per-file progress">
-          <div className="space-y-2">
-            {UPLOADS.map((f) => <UploadRow key={`${uploadKey}-${f.name}`} f={f} running={uploading} />)}
-            <div className="flex gap-2">
-              <Button size="xs" onClick={() => { setUploadKey((k) => k + 1); setUploading(true) }}><Upload /> {uploading ? "Restart" : "Upload 3 files"}</Button>
-              <Button size="xs" variant="ghost" onClick={() => { setUploadKey((k) => k + 1); setUploading(false) }}>Clear</Button>
-            </div>
-          </div>
-        </Spec>
-
-        <Spec level="atom" title="Stepped — onboarding Brantika">
-          <div className="space-y-3">
-            <div className="flex justify-between text-xs"><span className="font-medium">Step {step} of {steps.length} · {steps[step - 1]}</span><span className="tabular-nums text-muted-foreground">{Math.round((step / steps.length) * 100)}%</span></div>
-            <Progress value={(step / steps.length) * 100} />
-            <ol className="grid grid-cols-4 gap-1 text-[10px]">
-              {steps.map((s, i) => (
-                <li key={s} className={cn("flex items-center gap-1", i < step ? "text-foreground" : "text-muted-foreground")}>
-                  <span className={cn("grid size-4 shrink-0 place-items-center rounded-full border text-[9px]", i < step - 1 && "border-primary bg-primary text-primary-foreground", i === step - 1 && "border-primary text-primary")}>
-                    {i < step - 1 ? <Check className="size-2.5" /> : i + 1}
-                  </span>
-                  <span className="truncate">{s}</span>
-                </li>
-              ))}
-            </ol>
-            <div className="flex gap-2">
-              <Button size="xs" variant="outline" disabled={step === 1} onClick={() => setStep((s) => s - 1)}>Back</Button>
-              <Button size="xs" disabled={step === steps.length} onClick={() => setStep((s) => s + 1)}>Continue</Button>
-            </div>
           </div>
         </Spec>
       </div>
