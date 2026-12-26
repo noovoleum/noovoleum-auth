@@ -1,0 +1,19 @@
+/* Code colours. The build highlights code into two sets of CSS variables (vite.config.ts, shiki); the page only
+   picks the set of its theme. Nothing of the highlighting runs in the browser. */
+.shiki, .shiki span {
+  color: var(--shiki-light);
+  font-style: var(--shiki-light-font-style, normal);
+  font-weight: var(--shiki-light-font-weight, normal);
+  text-decoration: var(--shiki-light-text-decoration, none);
+}
+.dark .shiki, .dark .shiki span {
+  color: var(--shiki-dark);
+  font-style: var(--shiki-dark-font-style, normal);
+  font-weight: var(--shiki-dark-font-weight, normal);
+  text-decoration: var(--shiki-dark-text-decoration, none);
+}
+
+/* Readable line length for text. Tables and code blocks use the whole column. */
+.doc-text > :where(p, ul, ol, h1, h2, h3, h4, h5, h6, blockquote, aside, hr) {
+  max-width: 75ch;
+}

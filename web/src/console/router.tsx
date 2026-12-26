@@ -25,7 +25,7 @@ import { DevLayout } from "./dev/dev-layout"
 import { DevIndex } from "./dev"
 import { ApiReferencePage } from "./dev/api-reference"
 import { DocsPage } from "./dev/docs"
-import { DesignPlayground } from "./dev/playground"
+import { DesignPlayground } from "./dev/private-build"
 
 const root = createRootRoute({ component: Outlet })
 const signIn = createRoute({ getParentRoute: () => root, path: "/sign-in", component: SignIn })
@@ -118,8 +118,12 @@ const audit = createRoute({ getParentRoute: () => shell, path: "/audit", compone
 const devLayout = createRoute({ getParentRoute: () => root, path: "/dev", component: DevLayout })
 const devIndex = createRoute({ getParentRoute: () => devLayout, path: "/", component: DevIndex })
 const devDesign = createRoute({ getParentRoute: () => devLayout, path: "/design-system", component: DesignPlayground })
-const devDocs = createRoute({ getParentRoute: () => devLayout, path: "/docs", component: () => <DocsPage internal /> })
-const publicDocs = createRoute({ getParentRoute: () => devLayout, path: "/integration", component: DocsPage })
+// Both document pages keep the open document in the address.
+const docSearch = (search: Record<string, unknown>) => ({ doc: typeof search.doc === "string" ? search.doc.slice(0, 64) : undefined })
+const devDocs = createRoute({ getParentRoute: () => devLayout, path: "/docs", validateSearch: docSearch,
+  component: () => <DocsPage internal doc={devDocs.useSearch().doc} /> })
+const publicDocs = createRoute({ getParentRoute: () => devLayout, path: "/integration", validateSearch: docSearch,
+  component: () => <DocsPage doc={publicDocs.useSearch().doc} /> })
 const devApi = createRoute({ getParentRoute: () => devLayout, path: "/api", component: () => <ApiReferencePage className="h-full" heading={false} /> })
 
 export const router = createRouter({

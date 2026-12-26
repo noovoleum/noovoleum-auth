@@ -324,9 +324,12 @@ beforeAll(async () => {
   // Vite-style content-hashed asset: must be served immutable (edge/browsers never revalidate it through the tunnel).
   await Bun.write(`${REG_DIR}/web/assets/fixture-abc123.js`, "/* hashed asset fixture */")
   env.WEB_ROOT = pathToFileURL(`${REG_DIR}/web`).href
-  await Bun.write(`${REG_DIR}/private-design/design.html`, "<!doctype html><title>Private design fixture</title>")
-  await Bun.write(`${REG_DIR}/private-design/assets/fixture.js`, "/* private asset fixture */")
-  env.DEVELOPER_ROOT = pathToFileURL(`${REG_DIR}/private-design/`).href
+  // Each private build sits in its own folder under DEVELOPER_ROOT, behind its own developer capability.
+  await Bun.write(`${REG_DIR}/private/design/design.html`, "<!doctype html><title>Private design fixture</title>")
+  await Bun.write(`${REG_DIR}/private/design/assets/fixture.js`, "/* private asset fixture */")
+  await Bun.write(`${REG_DIR}/private/docs/docs.html`, '<!doctype html><title>Private docs fixture</title><script type="module" src="./assets/fixture.js"></script>')
+  await Bun.write(`${REG_DIR}/private/docs/assets/fixture.js`, "/* private docs fixture */")
+  env.DEVELOPER_ROOT = pathToFileURL(`${REG_DIR}/private/`).href
   // M6: the server runs as the runtime role and does no DDL (cli above ran the migrations as the owner role).
   // Simulate ingress TLS termination for the provider's own JWKS lookup only.
   // Keep the issuer, JWKS route, token validation and all other fetches real.
@@ -745,30 +748,42 @@ test("v3 Developer capabilities are independent at content delivery", async () =
   const [member] = await q(`select id,role from member where "organizationId"=$1`, [pin])
   const before = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
   const restore = Object.groupBy(before, (r) => r.resource)
-  const docs = "/v1/developer/docs"
-  const design = "/v1/developer/design/index.html"
-  const asset = "/v1/developer/design/assets/fixture.js"
+  const docs = "/v1/developer/docs/"
+  const design = "/v1/developer/design/"
+  const files = [`${docs}index.html`, `${docs}assets/fixture.js`, `${design}index.html`, `${design}assets/fixture.js`]
+  // No path leaves the folder, signed in or not: the bridge normalises `..`, and an encoded one is not a file name.
+  // The design fixture exists, so its 404 is a refusal and not a missing file.
+  const outside = ["/v1/developer/docs", "/v1/developer/docs/", "/v1/developer/docs/../README.md", `${docs}assets/../../package.json`, `${docs}assets/..%2f..%2fREADME.md`, `${docs}assets/..%2f..%2fdesign/assets/fixture.js`, `${docs}assets/`, "/v1/developer/docs/index.html/"]
   try {
-    expect((await req(host, docs)).status).toBe(401)
-    expect((await req(host, asset)).status).toBe(401)
+    for (const file of files) expect((await req(host, file)).status).toBe(401)
+    for (const path of outside) expect((await req(host, path)).status).toBe(404)
     await qaRepair(`update member set role='platform_developer' where id=$1`, [member.id])
     await cli("ceiling", "noovoleum", JSON.stringify({ "auth:developer.docs": ["read"] }))
-    const r = await req(host, docs, { jar })
-    expect(r.status).toBe(200)
-    expect(r.headers.get("cache-control")).toBe("private, no-store")
-    expect((await r.json()).length).toBeGreaterThan(0)
-    expect((await req(host, design, { jar })).status).toBe(403)
-    expect((await req(host, asset, { jar })).status).toBe(403)
-    expect((await req(host, "/v1/engine/apps", { jar })).status).toBe(403)
-    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:developer.design": ["read"] }))
-    expect((await req(host, docs, { jar })).status).toBe(403)
-    expect((await req(host, design, { jar })).status).toBe(200)
-    const js = await req(host, asset, { jar })
+    const page = await req(host, `${docs}index.html`, { jar })
+    expect(page.status).toBe(200)
+    expect(page.headers.get("cache-control")).toBe("private, no-store")
+    expect(await page.text()).toContain("Private docs fixture")
+    const js = await req(host, `${docs}assets/fixture.js`, { jar })
     expect(js.headers.get("content-type")).toBe("text/javascript")
     expect(js.headers.get("cache-control")).toBe("private, no-store")
-    expect(await js.text()).toBe("/* private asset fixture */")
+    expect(await js.text()).toBe("/* private docs fixture */")
+    expect((await req(host, `${docs}assets/missing.js`, { jar })).status).toBe(404)
+    for (const path of outside) expect((await req(host, path, { jar })).status).toBe(404)
+    expect((await req(host, `${design}index.html`, { jar })).status).toBe(403)
+    expect((await req(host, `${design}assets/fixture.js`, { jar })).status).toBe(403)
+    expect((await req(host, "/v1/engine/apps", { jar })).status).toBe(403)
+    await cli("ceiling", "noovoleum", JSON.stringify({ "auth:developer.design": ["read"] }))
+    // The design capability alone never reaches the documents.
+    expect((await req(host, `${docs}index.html`, { jar })).status).toBe(403)
+    expect((await req(host, `${docs}assets/fixture.js`, { jar })).status).toBe(403)
+    expect((await req(host, `${design}index.html`, { jar })).status).toBe(200)
+    const asset = await req(host, `${design}assets/fixture.js`, { jar })
+    expect(asset.headers.get("content-type")).toBe("text/javascript")
+    expect(asset.headers.get("cache-control")).toBe("private, no-store")
+    expect(await asset.text()).toBe("/* private asset fixture */")
     await cli("ceiling", "noovoleum", "{}")
-    expect((await req(host, asset, { jar })).status).toBe(403)
+    expect((await req(host, `${design}assets/fixture.js`, { jar })).status).toBe(403)
+    expect((await req(host, `${docs}index.html`, { jar })).status).toBe(403)
     expect((await req(host, "/v1/openapi.json")).status).toBe(200)
     expect((await req(host, "/docs")).headers.get("location")).toBe("/dev/api")
   } finally {
@@ -1120,13 +1135,13 @@ test("v3 privileged user changes require fresh passwordless authenticator codes 
     expect([wrongCode.status, (await wrongCode.json()).code]).toEqual([403,"step_up_failed"])
     await addressIs("v3-developer@noov.test",true)
     expect((await write(`${user}/developer`,{enabled:true,...credentials})).status).toBe(200)
-    expect((await req(host,"/v1/developer/docs",{jar:target})).status).toBe(200)
+    expect((await req(host,"/v1/developer/docs/index.html",{jar:target})).status).toBe(200)
     expect((await write(`${user}/developer`,{enabled:false,...credentials})).status).toBe(409)
     const {period: removalPeriod, proof: removal} = await fresh()
     expect(removalPeriod).toBeGreaterThan(period)
     expect((await write(user,{suspended:true,...removal})).status).toBe(403)
     expect((await write(`${user}/developer`,{enabled:false,...removal})).status).toBe(200)
-    expect((await req(host,"/v1/developer/docs",{jar:target})).status).toBe(403)
+    expect((await req(host,"/v1/developer/docs/index.html",{jar:target})).status).toBe(403)
     await addressIs(address!.email,address!.verified)
     expect((await write(`${user}/sessions/${sid}`,(await fresh()).proof,actor,"POST")).status).toBe(200)
     expect((await req(host,"/v1/me",{jar:target})).status).toBe(401)

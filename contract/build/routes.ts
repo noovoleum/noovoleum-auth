@@ -113,7 +113,7 @@ const OURS: Record<string, Class> = {
   "GET /v1/admin/overview": "public-v1", // F3a Platform overview (auth:platform:read)
   "GET /v1/me/orgs": "public-v1", "GET /v1/orgs/:id": "public-v1", // bearer user access token
   "POST /v1/step-up/email-code": "public-v1", "POST /v1/step-up/passkey": "public-v1", "POST /v1/step-up/pin": "public-v1",
-  "GET /v1/developer/docs": "public-v1", "GET /v1/developer/design/*": "public-v1", // session + developer capability (server/developer.ts)
+  "GET /v1/developer/docs/*": "public-v1", "GET /v1/developer/design/*": "public-v1", // session + that build's developer capability, file by file (server/developer.ts)
   // Machine tokens: the app's own backend only (CONSOLE §5 server-only; GET /v1/apps/:app is the same bearer).
   "PUT /v1/apps/:app": "server-only", "GET /v1/apps/:app": "server-only",
   "GET /v1/apps/:app/directory": "server-only",
@@ -169,7 +169,7 @@ const classify = (key: string) => OURS[key] ?? (() => { throw new Error(`unclass
 const PATTERNS: Record<string, string> = {
   "* /api/auth/*": "provider rows under /api/auth (public-alias rows are the ones the bridge also serves under /auth/*)",
   "* /auth/*": "the public-alias rows of /api/auth/*, rewritten by the bridge",
-  "GET /v1/developer/*": "GET /v1/developer/docs, GET /v1/developer/design/*",
+  "GET /v1/developer/*": "GET /v1/developer/docs/*, GET /v1/developer/design/*",
   "* /v1/engine/*": "the /v1/engine rows",
 }
 const bridgeKeys = [...bridge, ...metadata].map((e) => `${e.method} ${e.path}`)
@@ -181,7 +181,7 @@ for (const key of Object.keys(PATTERNS)) if (!bridgeKeys.includes(key)) throw ne
 // Engine and openapiPath rows (the engine's concrete sub-routes sit behind the `* /v1/engine/*` pattern).
 for (const [key, klass] of Object.entries(OURS)) {
   const path = key.slice(key.indexOf(" ") + 1)
-  if (bridgeKeys.includes(key) || !/^\/v1\/(engine\/|developer\/(?:docs|design\/))/.test(path)) continue
+  if (bridgeKeys.includes(key) || !/^\/v1\/(engine\/|developer\/(?:docs|design)\/)/.test(path)) continue
   if (key.includes("/engine/")) {
     const method = key.slice(0, key.indexOf(" "))
     const dispatch = checkEngineRoute(engineSource, method, path)

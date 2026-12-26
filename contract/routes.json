@@ -886,7 +886,7 @@
   },
   {
     "method": "GET",
-    "path": "/v1/developer/docs",
+    "path": "/v1/developer/docs/*",
     "class": "public-v1"
   },
   {

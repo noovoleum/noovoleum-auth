@@ -47,9 +47,6 @@ export function DevIndex() {
           </Link>
         ))}
       </div>
-      <p className="text-xs text-muted-foreground">
-        Parity with ucollect-nexus: design system, docs, API reference. MSW scenario panel is nexus-specific and not ported.
-      </p>
     </div>
   )
 }
