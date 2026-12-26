@@ -72,6 +72,9 @@ export async function migrateEngine(c: Reader = pool) {
       org_id text not null references organization(id) on delete cascade, id text not null,
       name text not null, permissions jsonb not null, version integer not null check(version > 0),
       primary key(org_id,id));
+    -- A role word can be reused after deletion. Its directory identity cannot.
+    alter table acl_template add column if not exists uid uuid not null default gen_random_uuid();
+    create unique index if not exists acl_template_uid on acl_template(uid);
     create table if not exists acl_attachment (
       org_id text not null, template_id text not null, member_id text not null references member(id) on delete cascade,
       primary key(org_id,template_id,member_id),

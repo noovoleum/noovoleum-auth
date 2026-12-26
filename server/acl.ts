@@ -16,7 +16,7 @@ import { approvalOwnedWrite, platformOrgGrantable } from "../shared/grants.ts"
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
-export const MIGRATION_VERSION = 13
+export const MIGRATION_VERSION = 14
 
 // Better Auth checks role writes against ac.statements and authorizes builtin roles via role.statements.
 // Both are plain objects held by reference, so we mutate them in place when the catalog changes (no redeploy).
