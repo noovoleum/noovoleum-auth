@@ -13645,7 +13645,7 @@ describe("f7 one row per write: every audited write yields exactly one audit-cla
     expect(both.map((r) => r.type).sort()).toEqual(["session.end_requested", "session.ended"])
   }, 120_000)
 
-  test("user delete is one row for the whole transaction; a ban with no semantic event is still exactly one", async () => {
+  test("user delete is one row for the whole transaction, and so is a suspension", async () => {
     const email = `f7r-del-${tag}@cendana.test`
     const target = await cli("user", email, "F7 Deleted")
     await signIn(A_HOST, email)
@@ -13657,7 +13657,7 @@ describe("f7 one row per write: every audited write yields exactly one audit-cla
     const banned = await cli("user", email2, "F7 Banned")
     const bannedRows = await added("user.ban", () => q<Row>(`select event_id,type,subject,data from event_outbox where class='audit' and subject=$1 order by at,event_id`, [`user:${banned}`]), async () =>
       expect((await engine("PATCH", `/users/${banned}`, { suspended: true, ...(await su.next()) })).status).toBe(200))
-    expect(bannedRows.map((r) => r.type)).toEqual(["audit.user.update"]) // no writeAudit: the row change stands, once, never zero
+    expectOne(bannedRows, "user.suspended", { user_id: banned }) // the named event replaces the plain row change
   }, 120_000)
 
   test("writes with no semantic event: one row per distinct row write, never zero, nothing from a rollback", async () => {
