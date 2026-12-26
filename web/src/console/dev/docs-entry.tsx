@@ -1,11 +1,11 @@
-import "../../styles.css"
 import { createRoot, type Root } from "react-dom/client"
 import { internalDocs } from "./internal-docs"
 import { DocsView } from "./docs/view"
 
 // A custom element, like the design playground: the console shows this permission-gated bundle in its own page without
 // compiling it into the public one, and leaving the route unmounts it. The page owns the address: it sets `doc`, and
-// the element asks it to move with a `docs-navigate` event ({ slug, hash }).
+// the element asks it to move with a `docs-navigate` event ({ slug, hash }). It brings no stylesheet: the console's own
+// styles apply, and every class the element map uses is in them (its sources are part of the public build).
 const href = (slug: string) => `/dev/docs?doc=${slug}`
 customElements.define("internal-docs", class extends HTMLElement {
   static observedAttributes = ["doc"]

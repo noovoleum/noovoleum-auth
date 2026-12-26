@@ -145,7 +145,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         assert residue not in text, (slug, residue)
                     for token in placeholders(file):
                         assert token in text, (slug, token)
-                    for markers in article.evaluate(f"[...this.querySelectorAll('ol')].map({NUMBERING})"):
+                    for markers in article.evaluate(f"el => [...el.querySelectorAll('ol')].map({NUMBERING})"):
                         numbers = [int(re.match(r"\d+", m)[0]) for m in markers if re.match(r"\d+", m)]
                         assert numbers == list(range(numbers[0], numbers[0] + len(numbers))) if numbers else True, (slug, markers)
                     for href in article.evaluate(HREFS):
@@ -225,6 +225,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # 2. Internal documents: the private build loads behind its permission, and nothing of it is refused quietly.
             page.goto(f"{origin}/dev/docs")
             expect(page.locator("internal-docs article h1")).to_have_text("noovoleum-auth")
+            # The private build brings no stylesheet of its own: the console's styles reach it (the element map's classes
+            # and the documents' CSS are in the public build).
+            styled = page.locator("internal-docs article").evaluate("a => [getComputedStyle(a.querySelector('h1')).fontWeight, getComputedStyle(a.querySelector('p')).maxWidth]")
+            assert styled[0] == "600" and styled[1].endswith("px"), styled
             page.unroute("**/v1/developer/docs/**")
             page.route("**/v1/developer/docs/**", lambda r: r.fulfill(status=403, body=""))
             page.goto(f"{origin}/dev/docs?doc=console")
