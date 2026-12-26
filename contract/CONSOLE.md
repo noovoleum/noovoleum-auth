@@ -244,10 +244,12 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
     passkeys, unlink Google/Microsoft, list their sessions and sign out one or all others. Signing out one device also disconnects the apps and
     agents approved in that sign-in. "Sign out everywhere else" ends the connections of app clients (those have no session of their own and
     otherwise outlive a sign-in); an admin client's connection ends with the session it was approved in. Connections (`/account/connections`, only
-    where Auth has an MCP address) lists what acts as the person, apps, agents and
-    automations: when and in which browser it was approved, when it was last used, what it was given, and a way to disconnect it. It reads
-    `GET /v1/mcp/connections` and ends one with `DELETE /v1/mcp/connections/{id}`; it adds no data and no address. An empty list says so in
-    one line. `/unlink-account` and
+    where Auth has an MCP address) lists what acts as the person, apps, agents and automations in one table, the latest use first: when and in
+    which browser it was approved, when it was last used, what it was given in words (see only, or what it can do), and a way to disconnect it.
+    Views show all, what may write or export, and what only sees; the search covers the list. A row opens in place with every app and what it
+    was given there. It shows 25 and "Load more" the rest. It reads `GET /v1/mcp/connections` and ends one with `DELETE /v1/mcp/connections/{id}`,
+    after a question in the row that stays until Cancel, Escape or Disconnect, with no step-up; it adds no data and no address. An empty list
+    says so. `/unlink-account` and
     `/passkey/delete-passkey` refuse (`403 last_sign_in_method`) when nothing else would let the account sign in: another
     linked account, a passkey, a password, or the email code (only where `/v1/meta` `emailCode` is true). A linked account counts only while its provider
     is configured on this installation. Without a mail sender, recovery for an account left with no way to sign in is an
