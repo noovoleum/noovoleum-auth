@@ -4,7 +4,7 @@ import {
   Activity, AppWindow, Bell, Compass, FileCode2, FlaskConical, Gauge, Hourglass, Inbox, Keyboard, LayoutDashboard, LogIn,
   Menu, MousePointerClick, Palette, PanelLeft, Search, Settings2, Shapes, ShieldAlert, Table, Tag, TextCursor,
   TextCursorInput, TrendingUp, Type, Megaphone, ClipboardList, ChartSpline,
-  CircleDot, CommandIcon, IdCard, ListOrdered, LoaderCircle, MapPinned, TextQuote, ToggleRight, PanelTop,
+  CircleDot, CommandIcon, ListOrdered, MapPinned, TextQuote, ToggleRight, PanelTop,
 } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -26,7 +26,7 @@ import {
   ConfirmButtonPage, ConfirmRecipesPage, EmptyStatesPage, FormPatternsPage, PaginationPage, StatCardsPage, ToastRecipesPage,
 } from "./molecules"
 import {
-  CommandMenuPage, HoverCardPage, ProgressPage, RadioGroupPage, TextareaPage, ToggleGroupPage,
+  CommandMenuPage, RadioGroupPage, TextareaPage, ToggleGroupPage,
 } from "./primitives"
 import { MapTemplatePage } from "./map"
 import { AppShellPage } from "./app-shell"
@@ -72,15 +72,13 @@ const PAGES: DsPage[] = [
   { id: "textarea", title: "Textarea", group: "Atoms", icon: TextQuote, keywords: ["textarea", "multiline", "note", "comment", "composer", "counter", "autosize", "atom"], render: () => <TextareaPage /> },
   { id: "radio-group", title: "Radio group", group: "Atoms", icon: CircleDot, keywords: ["radio", "option", "choice", "single select", "card radio", "atom"], render: () => <RadioGroupPage /> },
   { id: "toggle-group", title: "Toggle & toggle group", group: "Atoms", icon: ToggleRight, keywords: ["toggle", "pressed", "segmented", "view switcher", "filter chips", "toolbar", "bold", "atom"], render: () => <ToggleGroupPage /> },
-  { id: "hover-card", title: "Hover card", group: "Atoms", icon: IdCard, keywords: ["hover", "preview", "mention", "profile card", "peek", "atom"], render: () => <HoverCardPage /> },
-  { id: "progress", title: "Progress", group: "Atoms", icon: LoaderCircle, keywords: ["progress", "upload", "indeterminate", "stepper", "loading bar", "atom"], render: () => <ProgressPage /> },
   { id: "command-menu", title: "Command menu", group: "Atoms", icon: CommandIcon, keywords: ["cmdk", "command", "palette", "cmd k", "search", "picker", "combobox", "shortcut", "atom"], render: () => <CommandMenuPage /> },
   { id: "meters", title: "Meters & progress", group: "Atoms", icon: Gauge, keywords: ["meter", "progress", "bar", "ring", "gauge", "fill", "quota", "segmented", "stacked", "atom"], render: () => <MetersPage /> },
   // Molecules
   { id: "cards", title: "Cards", group: "Molecules", icon: LayoutDashboard, keywords: ["stat", "container", "overview", "molecule"], render: () => <CardsPage /> },
   { id: "stat-cards", title: "Stat cards", group: "Molecules", icon: TrendingUp, keywords: ["kpi", "metric", "trend", "sparkline", "delta", "dashboard", "molecule"], render: () => <StatCardsPage /> },
   { id: "overlays", title: "Overlays", group: "Molecules", icon: AppWindow, keywords: ["dialog", "modal", "confirm", "sheet", "popover", "dropdown", "menu", "molecule"], render: () => <OverlaysPage /> },
-  { id: "navigation", title: "Navigation", group: "Molecules", icon: Compass, keywords: ["tabs", "breadcrumb", "collapsible", "command", "scroll", "palette", "molecule"], render: () => <NavigationPage /> },
+  { id: "navigation", title: "Navigation", group: "Molecules", icon: Compass, keywords: ["tabs", "collapsible", "command", "scroll", "palette", "molecule"], render: () => <NavigationPage /> },
   { id: "feedback", title: "Alerts & toasts", group: "Molecules", icon: Bell, keywords: ["toast", "notification", "alert", "promise", "molecule"], render: () => <FeedbackPage /> },
   { id: "form-patterns", title: "Form patterns", group: "Molecules", icon: ClipboardList, keywords: ["login", "invite", "validation", "filter", "toolbar", "search", "form", "molecule"], render: () => <FormPatternsPage /> },
   { id: "confirm-recipes", title: "Confirmation recipes", group: "Molecules", icon: ShieldAlert, keywords: ["confirm", "destructive", "delete", "popover", "undo", "type to confirm", "danger", "molecule"], render: () => <ConfirmRecipesPage /> },

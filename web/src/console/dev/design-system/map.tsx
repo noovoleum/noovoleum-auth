@@ -9,7 +9,6 @@ import type { LucideIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
-import { Progress } from "@/components/ui/progress"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { cn } from "@/lib/utils"
@@ -34,7 +33,6 @@ export const MAP_STATUS: Record<MapStatus, { pin: string; text: string; dot: str
   Offline: { pin: "bg-card", text: "text-tone-neutral", dot: "bg-tone-neutral", css: "var(--tone-neutral)", rank: 1, icon: WifiOff },
 }
 // Fill is a level, not a status: amber from 75%, never red (red = Error status only).
-export const fillTone = (fill: number) => (fill >= 75 ? "bg-tone-warning" : "bg-tone-success")
 const fillText = (fill: number) => (fill >= 75 ? "text-tone-warning" : "text-muted-foreground")
 const STATUS_ORDER = Object.keys(MAP_STATUS) as MapStatus[]
 
@@ -167,7 +165,6 @@ export function StationPopup({ s, pinned, onClose, className }: { s: MapStation;
             <span className="flex items-center gap-1 text-muted-foreground"><Droplets className="size-3" /> Tank fill</span>
             <span className="tabular-nums">{s.fill}% · {fmtL(s.fill)}</span>
           </div>
-          <Progress value={s.fill} className="h-1.5 bg-muted" indicatorClassName={fillTone(s.fill)} />
         </div>
         <dl className="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px]">
           <dt className="text-muted-foreground">Org</dt><dd className="text-right font-medium">{s.org}</dd>
@@ -611,7 +608,6 @@ function FullBleedMap() {
                     </div>
                   ))}
                 </div>
-                <Progress value={st.fill} className="h-1.5 bg-muted" indicatorClassName={fillTone(st.fill)} />
                 <ul className="space-y-1 font-mono text-[11px] text-muted-foreground">
                   <li>09:12 fill {st.fill}% reported · tablet_{st.id.toLowerCase()}</li>
                   <li>08:40 session refreshed · scope nexus:box</li>
@@ -650,7 +646,7 @@ export function MapTemplatePage() {
   const demo = MAP_STATIONS[1]!
   return (
     <Page title="Map tile template" description="Fleet map for ucollect appadmin, hand-rolled (CSS transform + SVG tile, zero map deps). Status-colored pins, clusters, hover popup, zones, layers, zoom — and two page compositions · organism"
-      composes={["StationMarker", "ClusterMarker", "StationPopup", "MapLegend", "ZoomControls", "ToggleGroup", "Progress", "Card", "Input", "Button", "Badge"]}>
+      composes={["StationMarker", "ClusterMarker", "StationPopup", "MapLegend", "ZoomControls", "ToggleGroup", "Card", "Input", "Button", "Badge"]}>
       <Spec level="molecule" title="Template anatomy — copy these into the app">
         <div className="grid gap-3 lg:grid-cols-[1fr_1fr_auto]">
           <TileSwatch className="h-36 px-5">

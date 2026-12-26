@@ -39,9 +39,6 @@ import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel,
   DropdownMenuSeparator, DropdownMenuShortcut, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
-import {
-  Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator,
-} from "@/components/ui/breadcrumb"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import {
@@ -350,7 +347,7 @@ export function OverlaysPage() {
 
 export function NavigationPage() {
   return (
-    <Page title="Navigation" description="Tabs inside a view, breadcrumb for depth, collapsible for scope details, command palette for jump-to.">
+    <Page title="Navigation" description="Tabs inside a view, collapsible for scope details, command palette for jump-to.">
       <div className="space-y-6">
         <Tabs defaultValue="tokens">
           <TabsList>
@@ -368,15 +365,6 @@ export function NavigationPage() {
             <p className="text-sm text-muted-foreground">Attributed audit trail.</p>
           </TabsContent>
         </Tabs>
-        <Breadcrumb>
-          <BreadcrumbList>
-            <BreadcrumbItem><BreadcrumbPage>Dev</BreadcrumbPage></BreadcrumbItem>
-            <BreadcrumbSeparator />
-            <BreadcrumbItem><BreadcrumbPage>Console</BreadcrumbPage></BreadcrumbItem>
-            <BreadcrumbSeparator />
-            <BreadcrumbItem><BreadcrumbPage>Members</BreadcrumbPage></BreadcrumbItem>
-          </BreadcrumbList>
-        </Breadcrumb>
         <div className="grid gap-4 lg:grid-cols-2">
           <Collapsible>
             <CollapsibleTrigger asChild>
