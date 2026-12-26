@@ -52,14 +52,18 @@ def source(path):
     """What a document's source says its page must have."""
     lines = (root / path).read_text().split("\n")
     counts = {"table": 0, "pre": 0, "li li": 0, "ol": 0}
-    fence, ordered, panel = False, {}, 0
+    fence, ordered, panel, hidden = False, {}, 0, False
     for i, line in enumerate(lines):
-        if line.startswith(("<Tabs ", "<Tabs>")):
+        stripped = line.lstrip()
+        if stripped.startswith(("<Tabs ", "<Tabs>")):
             panel = 0
-        if line.startswith("<TabsContent"):
+        if stripped.startswith("<TabsContent"):
             panel += 1
-        if panel > 1:
-            continue  # an .mdx page shows one tab panel at a time: only the first is on the page
+            hidden = panel > 1  # an .mdx page shows one tab panel at a time: the others are not on the page
+        if stripped.startswith("</TabsContent"):
+            hidden = False
+        if hidden:
+            continue
         if line.startswith("```"):
             if not fence:
                 counts["pre"] += 1
