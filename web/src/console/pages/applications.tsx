@@ -287,7 +287,7 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
   if (!client || unavailable) return <LoadFailure error={query.error} message="Could not load this application." retry={() => void query.refetch()} />
   const canEdit = appManage === true && !query.isRefetchError
   return <>
-    {stepUp && <ConfirmUserAction action={{ ...stepUp, strong: true }} blocked={query.isRefetchError} close={() => setStepUp(undefined)} refresh={refreshDetail} />}
+    {stepUp && <ConfirmUserAction action={{ ...stepUp, strong: true }} asked blocked={query.isRefetchError} close={() => setStepUp(undefined)} refresh={refreshDetail} />}
     <PageHeader title={client.display_name ?? client.app} description={client.display_name && client.display_name !== client.app ? `${client.app} · OAuth client` : "OAuth client"} />
     <nav ref={sections} aria-label="Application sections" className="flex gap-6 overflow-x-auto border-b">
       {([[detailPath, "Overview"], [oauthPath, "OAuth"], [redirectsPath, "Redirect URIs"], [permissionsPath, "Permissions"], [agentsPath, "Agents"]] as const).map(([to, label]) =>
@@ -1033,7 +1033,7 @@ export function RegisterApplication({ q }: { q: string }) {
     "aria-describedby": `${id}-${field}-help${error?.field === field ? ` ${id}-error` : ""}`,
   })
   return <>
-    {stepUp && <ConfirmUserAction action={{ ...stepUp, strong: true }} close={() => { pending.current = false; setSaving(false); setStepUp(undefined) }} refresh={() => cache.invalidateQueries({ queryKey: registryKey })} />}
+    {stepUp && <ConfirmUserAction action={{ ...stepUp, strong: true }} asked close={() => { pending.current = false; setSaving(false); setStepUp(undefined) }} refresh={() => cache.invalidateQueries({ queryKey: registryKey })} />}
     {issued ? <>
       <PageHeader title="Application registered" description={issued.app} />
       <div className="max-w-xl space-y-4">

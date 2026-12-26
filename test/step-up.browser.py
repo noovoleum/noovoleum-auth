@@ -1,12 +1,14 @@
 """Step-up v2 against the built SPA with synthetic HTTP fixtures (no live accounts or secrets).
 
 "Confirm it's you" on a critical action takes a passkey, an authenticator code or a PIN, never a password or an emailed
-code; whoever has none of them, or locked the PIN, sets one up in the dialog and goes on. Account security enrols an authenticator with the password, or, for an account that has none, with a code
+code; whoever has none of them, or locked the PIN, sets one up in the dialog and goes on. The action goes out first with no
+proof and the confirmation shows only when the server asks (CONSOLE §3): suspending a user never asks, putting one back does. Account security enrols an authenticator with the password, or, for an account that has none, with a code
 mailed to that same session.
 Set AUTH_SCREENSHOTS=<dir> for 1440 and 390 captures, light and dark, of both methods and of the enrolment."""
 import json
 import os
 import re
+import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -90,6 +92,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 fixture("**/v1/me/apps/overview", [])
                 fixture("**/v1/engine/users?*", {"items": [user], "next": None})
 
+                recent = {"until": 0}  # until when a confirmation that was given stands (ten minutes)
+
                 def detail(r):
                     if r.request.method == "GET":
                         return r.fulfill(json=user)
@@ -97,6 +101,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     patches.append(body)
                     if state["fail"]:
                         return r.fulfill(**state["fail"])
+                    # As the server does (CONSOLE §3): the request goes out with no proof. Suspending asks nothing. Putting back asks,
+                    # unless a confirmation was given in the last ten minutes; one that is given starts them.
+                    if body["suspended"] is False and "code" not in body and time.time() >= recent["until"]:
+                        return r.fulfill(status=403, json={"code": "step_up_required"})
+                    if "code" in body:
+                        recent["until"] = time.time() + 600
                     user["suspended"] = body["suspended"]
                     return r.fulfill(json={"ok": True, "failed": 0})
 
@@ -164,21 +174,44 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     if screenshots:
                         page.screenshot(path=f"{screenshots}/{name}-{width}-{theme}.png", animations="disabled")
 
-                def open_action(button):
-                    """Load the page fresh, so every case reads the fixtures' current state, then open its confirmation."""
+                def open_dialog(button):
+                    """Load the page fresh, so every case reads the fixtures' current state, then open the action's dialog: what happens and its button."""
                     page.goto(origin + "/system/users/user-1")
                     expect(page.get_by_role("heading", name="Nara Putri", exact=True)).to_be_visible()
                     page.get_by_role("button", name=button, exact=True).click()
                     return page.get_by_role("dialog", name=button.replace("user", "Nara Putri"))
 
+                def suspend():
+                    """Taking access away asks nothing: the dialog's button is all it takes, and no confirmation shows."""
+                    confirm = open_dialog("Suspend user")
+                    expect(confirm.get_by_text("Blocks sign-in", exact=False)).to_be_visible()
+                    confirm.get_by_role("button", name="Suspend", exact=True).click()
+                    expect(confirm).to_have_count(0)
+                    assert patches[-1] == {"suspended": True}, patches[-1]
+
+                def open_action(button):
+                    """The dialog, then its button: the action goes out with no proof, and the server asks. Each case starts with no
+                    confirmation from the last ten minutes, as if they had passed."""
+                    recent["until"] = 0
+                    confirm = open_dialog(button)
+                    confirm.get_by_role("button", name=button.split()[0], exact=True).click()
+                    return confirm
+
                 if phone:
                     assert page.evaluate("matchMedia('(pointer: coarse)').matches"), "phone run must emulate a coarse pointer"
 
-                # 0. With a passkey: it comes first, with one button; the other ways are listed under it. No emailed code.
+                # Suspending asks nothing (CONSOLE §3): the dialog says what happens, and its button is all it takes.
                 state.update(passkey=True, pin=True)
+                suspend()
+                assert user["suspended"] is True
+                expect(page.get_by_role("button", name="Reactivate user", exact=True)).to_be_visible()
+
+                # 0. With a passkey: it comes first, with one button; the other ways are listed under it. No emailed code.
                 answer = {"method": "passkey", "code": {"id": "key-1", "challenge": "challenge-1"}}
                 other = re.compile("^Use (your|an) ")
-                confirm = open_action("Suspend user")
+                asked = len(patches)
+                confirm = open_action("Reactivate user")
+                expect(confirm.get_by_text("Confirm it’s you", exact=True)).to_be_visible()  # the server asked
                 use = confirm.get_by_role("button", name="Confirm with passkey", exact=True)
                 expect(use).to_be_focused()
                 expect(confirm.get_by_role("button", name=other)).to_have_text(["Use your authenticator", "Use your PIN"])
@@ -199,18 +232,19 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(confirm.get_by_label("Authenticator code", exact=True)).to_be_focused()
                 assert page.evaluate("window.passkeyAborted") is True
                 confirm.get_by_role("button", name="Use your passkey", exact=True).click()
-                assert patches == [], patches
+                assert patches[asked:] == [{"suspended": False}], patches  # the request went out once, with no proof
                 page.evaluate("window.passkeyPrompt = 'ok'")
                 state["fail"] = problem("step_up_passkey_failed", 403)
                 use.click()
                 expect(confirm.get_by_role("alert").filter(has_text="That passkey didn’t confirm this. Try again, or use another way.")).to_be_visible()
-                assert patches == [{"suspended": True, **answer}], patches
+                assert patches[-1] == {"suspended": False, **answer}, patches
                 state["fail"] = None
                 use.click()
                 expect(confirm).to_have_count(0)
-                assert patches[-1] == {"suspended": True, **answer}, patches
+                assert patches[-1] == {"suspended": False, **answer}, patches
                 # A passkey and nothing else, and no email: no other way is offered.
                 state.update(mfa=False, pin=False, email=False)
+                suspend()
                 confirm = open_action("Reactivate user")
                 expect(confirm.get_by_role("button", name="Confirm with passkey", exact=True)).to_be_visible()
                 expect(confirm.get_by_role("button", name=other)).to_have_count(0)
@@ -220,8 +254,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 state.update(passkey=False, mfa=True, pin=True, email=True)
 
                 # 1. No passkey: the authenticator, never a password.
-                confirm = open_action("Suspend user")
-                expect(confirm.get_by_text("Blocks sign-in", exact=False)).to_be_visible()
+                suspend()
+                confirm = open_action("Reactivate user")
+                expect(confirm.get_by_text("The user can sign in again.", exact=False)).to_be_visible()
                 expect(confirm.get_by_text("Confirm it’s you", exact=True)).to_be_visible()
                 expect(confirm.get_by_label("Your password")).to_have_count(0)
                 expect(confirm.get_by_role("button", name="Confirm with passkey", exact=True)).to_have_count(0)
@@ -233,18 +268,19 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 state["fail"] = problem("step_up_failed", 403)
                 code.press_sequentially("000000")
                 expect(confirm.get_by_role("alert").filter(has_text="Wrong code. Try again.")).to_be_visible()
-                assert patches[-1] == {"suspended": True, "method": "totp", "code": "000000"}, patches
+                assert patches[-1] == {"suspended": False, "method": "totp", "code": "000000"}, patches
                 expect(code).to_have_value("")
                 expect(code).to_be_focused()
                 shot("step-up-authenticator-wrong")
                 state["fail"] = None
                 code.press_sequentially(CODE)
                 expect(confirm).to_have_count(0)
-                expect(page.get_by_role("button", name="Reactivate user", exact=True)).to_be_visible()
-                assert patches[-1] == {"suspended": True, "method": "totp", "code": CODE}, patches
+                expect(page.get_by_role("button", name="Suspend user", exact=True)).to_be_visible()
+                assert patches[-1] == {"suspended": False, "method": "totp", "code": CODE}, patches
 
                 # 2. The PIN: dots, and nothing that asks a browser or password manager to keep or fill it.
                 state["mfa"] = False
+                suspend()
                 confirm = open_action("Reactivate user")
                 pin = page.get_by_label("Enter your PIN", exact=True)
                 expect(pin).to_be_focused()
@@ -264,7 +300,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert patches[-1] == {"suspended": False, "method": "pin", "code": PIN}, patches
 
                 # 2b. A locked PIN is reset right here with an emailed code, and the new one confirms the same action.
-                confirm = open_action("Suspend user")
+                suspend()
+                confirm = open_action("Reactivate user")
                 state["fail"] = problem("step_up_pin_locked", 403)
                 pin.press_sequentially(PIN)
                 expect(confirm.get_by_role("heading", name="PIN locked", exact=True)).to_be_visible()
@@ -290,16 +327,18 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 again.press_sequentially(NEW_PIN)
                 expect(confirm).to_have_count(0)
                 assert pins == [{"pin": NEW_PIN, "method": "email", "code": PIN_CODE}], pins
-                assert patches[count:] == [{"suspended": True, "method": "pin", "code": NEW_PIN}], patches
+                assert patches[count:] == [{"suspended": False, "method": "pin", "code": NEW_PIN}], patches
 
                 # 3. Server refusals read as plain language.
                 state.update(mfa=True)
+                suspend()
                 for name, status, message in [
                     ("step_up_replayed", 409, "That authenticator code was already used. Wait for the next one."),
                     ("step_up_required", 403, "That confirmation is no longer valid. Confirm it’s you again."),
                     ("step_up_rate_limit", 429, "Too many attempts. Try again in five minutes."),
                     ("step_up_strong_required", 403, "This needs a passkey or an authenticator."),
                 ]:
+                    state["fail"] = None  # the request that asks no proof must get through first
                     confirm = open_action("Reactivate user")
                     state["fail"] = problem(name, status)
                     confirm.get_by_label("Authenticator code", exact=True).press_sequentially(CODE)
@@ -326,7 +365,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert len(sends) == before, sends
                 # Later than that the server asks for the emailed code, and the form shows it.
                 state.update(pin=False, pin_fail=problem("step_up_required", 403))
-                confirm = open_action("Suspend user")
+                suspend()
+                confirm = open_action("Reactivate user")
                 confirm.get_by_role("button", name="Set a PIN", exact=True).click()
                 fresh.press_sequentially(PIN)
                 again.press_sequentially(PIN)

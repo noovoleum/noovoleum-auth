@@ -126,6 +126,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     action = parts[-1]
                     body = r.request.post_data_json
                     posts.append({"action": action, "id": row["id"], "body": body})
+                    if action == "approve" and "code" not in (body or {}):
+                        return r.fulfill(status=403, json={"code": "step_up_required"})  # as the server does without a recent confirmation
                     if action == "approve":
                         close(row, "approved", {"id": "ratna", "name": "Ratna Wibowo"})
                     elif action == "deny":
@@ -207,16 +209,19 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(self_row.get_by_role("button")).to_have_count(0)
                 shot("approvals-queue")
 
-                # 3. Approve behind step-up: the endpoint receives the authenticator method and code in the action body.
+                # 3. Approve goes out first with no proof (CONSOLE §3); the server asks, and the confirmation carries the
+                #    authenticator method and code in the action body.
                 soon.get_by_role("button", name="Approve access for Sari Wulandari", exact=True).click()
                 confirm = page.get_by_role("dialog", name="Approve access for Sari Wulandari")
-                expect(confirm).to_be_visible()
                 expect(confirm.get_by_text("Grants Support.", exact=False)).to_be_visible()
+                expect(confirm.get_by_text("Confirm it’s you", exact=True)).to_have_count(0)  # not before the server asks
+                shot("approvals-ask")
+                confirm.get_by_role("button", name="Approve", exact=True).click()
                 expect(confirm.get_by_label("Authenticator code", exact=True)).to_be_focused()
                 shot("approvals-confirm")
                 confirm.get_by_label("Authenticator code", exact=True).press_sequentially(CODE)
                 expect(confirm).to_have_count(0)
-                assert posts[-1] == {"action": "approve", "id": "elev-soon", "body": {"method": "totp", "code": CODE}}, posts
+                assert posts[-2:] == [{"action": "approve", "id": "elev-soon", "body": {}}, {"action": "approve", "id": "elev-soon", "body": {"method": "totp", "code": CODE}}], posts
                 expect(page.locator('[data-elevation-id="elev-soon"]')).to_contain_text("Approved")
                 expect(page.get_by_role("list", name="Instance admins")).to_contain_text("Sari Wulandari")
                 dismiss_toasts()

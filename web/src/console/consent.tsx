@@ -59,8 +59,8 @@ const navigable = (u: unknown) => {
 }
 const TITLE = "text-xl leading-none font-semibold outline-none"
 
-/** Step two for an MCP client; one that gets a permission of the strong kind takes no PIN. The proof is sent with the signed request, then `onConfirmed` allows it. `onStale`: the
- *  account or the request changed since the page was read, so no proof can succeed here. */
+/** Step two for an MCP client, once the server asked (Allow went out first with no proof, CONSOLE §3); one that gets a permission of the strong kind takes no PIN. The proof is sent
+ *  with the signed request, then `onConfirmed` allows it. `onStale`: the account or the request changed since the page was read, so no proof can succeed here. */
 function ConfirmConnection({ binding, permissions, busy, onBack, onStale, onConfirmed }: { binding: string; permissions: string[]; busy: boolean; onBack: () => void; onStale: () => void; onConfirmed: () => void }) {
   const me = useAtomValue(meAtom), refreshMe = useAtomRefresh(meAtom)
   const [sending, setSending] = useState(false), [error, setError] = useState(""), [attempt, setAttempt] = useState(0)
@@ -145,6 +145,23 @@ export function Consent() {
       setError((e as Error).message)
     }
   }
+  /** Allow for an agent: the connection is confirmed first, with no proof. A confirmation from the last ten minutes is enough; otherwise the
+   *  server asks and step two shows. Then the offer is allowed like any other. */
+  const allowAgent = async () => {
+    if (!ctx || ctx === "expired" || !begin("allow")) return
+    try {
+      await json("/v1/mcp/connections", { method: "POST", headers: { "x-noov-consent-user": ctx.binding }, body: JSON.stringify({ oauth_query: signedQuery(), permissions: [...granted] }) })
+    } catch (e) {
+      end()
+      // Signed out, another account, or an offer that is no longer valid: read the offer again, as for the decision itself.
+      if (e instanceof ApiError && (e.status === 401 || e.code === "account_changed" || e.code === "invalid_signature")) return startOver()
+      if (e instanceof ApiError && e.code === "step_up_required") { setConfirming(true); return }
+      setError(e instanceof Error ? e.message : "Could not confirm. Try again.")
+      return
+    }
+    end()
+    await decide(true)
+  }
   const notYou = async () => {
     if (!begin("sign-out")) return
     const r = await fetch("/api/auth/sign-out", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }).catch(() => null)
@@ -171,7 +188,7 @@ export function Consent() {
     <div className="flex gap-3">
       <Button variant="outline" className="flex-1 max-sm:h-11" disabled={!!busy} onClick={() => decide(false)}>Deny</Button>
       <Button className="flex-1 max-sm:h-11 aria-busy:cursor-progress aria-busy:opacity-85" aria-busy={busy === "allow"} aria-describedby={unchosen ? "choose-first" : undefined}
-        disabled={busy === "deny" || busy === "sign-out" || unchosen} onClick={() => facts?.grants ? setConfirming(true) : void decide(true)}>{busy === "allow" ? "Returning…" : "Allow"}</Button>
+        disabled={busy === "deny" || busy === "sign-out" || unchosen} onClick={() => facts?.grants ? void allowAgent() : void decide(true)}>{busy === "allow" ? "Returning…" : "Allow"}</Button>
     </div>
   </>
 

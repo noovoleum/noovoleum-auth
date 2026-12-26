@@ -7,6 +7,7 @@ import base64
 import hashlib
 import json
 import os
+import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -358,10 +359,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(app_row.locator("svg[aria-hidden=true]")).to_be_visible()
             expect(app_row.locator("img")).to_have_count(0)
             shot("user-detail")
+            # Taking access away asks nothing (CONSOLE §3): the dialog says what happens, its button sends the request with no
+            # proof, and no confirmation is asked for.
             def change_status(route):
                 if route.request.method == "PATCH":
-                    body = route.request.post_data_json
-                    assert body == {"suspended": True, "method": "totp", "code": "000000"}
+                    assert route.request.post_data_json == {"suspended": True}
                     user["suspended"] = True
                     route.fulfill(json={"ok": True, "failed": 0})
                 else:
@@ -377,34 +379,64 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             confirm = page.get_by_role("dialog", name="Suspend Nara Putri")
             expect(confirm.get_by_text("Blocks sign-in", exact=False)).to_be_visible()
             expect(confirm.get_by_label("Your password")).to_have_count(0)  # step-up is a code, never a password
+            expect(confirm.get_by_text("Confirm it’s you", exact=True)).to_have_count(0)  # nothing asks: the server never does for this
             expect(confirm.get_by_role("button", name="Suspend", exact=True)).to_be_visible()
             shot("suspend-confirmation")
-            # The sixth digit submits the action.
-            confirm.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
+            confirm.get_by_role("button", name="Suspend", exact=True).click()
             expect(confirm).to_have_count(0)
             expect(page.get_by_role("button", name="Reactivate user", exact=True)).to_be_visible()
-            delete_calls = []
-            def delete_user(route):
-                delete_calls.append(route.request.post_data_json)
-                user["deleted_at"] = "2026-12-02T09:00:00Z"
-                route.fulfill(json={"ok": True})
-            page.route("**/v1/engine/users/user-1/delete", delete_user)
+            # Deleting asks: the request goes out first with no proof, the server asks, and only then does the confirmation show.
+            # A confirmation that was given starts ten minutes in which the same kind of action asks nothing.
+            calls, recent = [], {"until": 0}
+            def lifecycle(record, verb, target, deleted_at):
+                def answer(route):
+                    body = route.request.post_data_json
+                    record.append((verb, body))
+                    if "code" not in body and time.time() >= recent["until"]:
+                        return route.fulfill(status=403, json={"code": "step_up_required"})
+                    if "code" in body:
+                        recent["until"] = time.time() + 600
+                    if verb == "delete":
+                        target["deleted_at"] = deleted_at
+                    else:
+                        del target["deleted_at"]
+                    route.fulfill(json={"ok": True})
+                return answer
+            page.route("**/v1/engine/users/user-1/delete", lifecycle(calls, "delete", user, "2026-12-02T09:00:00Z"))
+            page.route("**/v1/engine/users/user-1/restore", lifecycle(calls, "restore", user, None))
             page.get_by_role("button", name="Delete user", exact=True).click()
             delete_confirm = page.get_by_role("dialog", name="Delete Nara Putri")
             expect(delete_confirm.get_by_text("ends every Auth session", exact=False)).to_be_visible()
+            expect(delete_confirm.get_by_text("Confirm it’s you", exact=True)).to_have_count(0)  # not before the server asks
             shot("user-delete-dialog")
+            delete_confirm.get_by_role("button", name="Delete", exact=True).click()
+            expect(delete_confirm.get_by_text("Confirm it’s you", exact=True)).to_be_visible()
+            shot("user-delete-confirm")
             delete_confirm.get_by_label("Authenticator code", exact=True).press_sequentially("000001")
             expect(delete_confirm).to_have_count(0)
-            assert delete_calls == [{"method": "totp", "code": "000001"}], delete_calls
+            assert calls == [("delete", {}), ("delete", {"method": "totp", "code": "000001"})], calls
             expect(page.get_by_role("button", name="Restore user", exact=True)).to_be_visible()
             shot("user-detail-deleted")
-            # AUTH-13 D3: the organization delete → restore dialog on the org detail page (same step-up, never a password).
-            org_delete_calls = []
-            def delete_org(route):
-                org_delete_calls.append(route.request.post_data_json)
-                tenant["deleted_at"] = "2026-12-02T10:00:00Z"
-                route.fulfill(json={"ok": True})
-            page.route("**/v1/engine/orgs/willow/delete", delete_org)
+            # Within the ten minutes, putting the user back and deleting again ask nothing: the dialog's button is all it takes.
+            page.get_by_role("button", name="Restore user", exact=True).click()
+            page.get_by_role("dialog", name="Restore Nara Putri").get_by_role("button", name="Restore", exact=True).click()
+            expect(page.get_by_role("dialog")).to_have_count(0)
+            expect(page.get_by_role("button", name="Delete user", exact=True)).to_be_visible()
+            page.get_by_role("button", name="Delete user", exact=True).click()
+            delete_confirm = page.get_by_role("dialog", name="Delete Nara Putri")
+            expect(delete_confirm.get_by_text("ends every Auth session", exact=False)).to_be_visible()
+            shot("user-delete-again-dialog")
+            delete_confirm.get_by_role("button", name="Delete", exact=True).click()
+            expect(delete_confirm).to_have_count(0)
+            expect(page.get_by_role("button", name="Restore user", exact=True)).to_be_visible()
+            assert calls[2:] == [("restore", {}), ("delete", {})], calls  # no proof either time
+            shot("user-delete-again")
+            # AUTH-13 D3: the organization delete → restore dialog on the org detail page. Ten minutes have passed since the last
+            # confirmation, so the delete asks; the restore right after it does not.
+            recent["until"] = 0
+            org_calls = []
+            page.route("**/v1/engine/orgs/willow/delete", lifecycle(org_calls, "delete", tenant, "2026-12-02T10:00:00Z"))
+            page.route("**/v1/engine/orgs/willow/restore", lifecycle(org_calls, "restore", tenant, None))
             page.goto(origin + "/system/organizations/willow")
             expect(page.get_by_role("heading", name="Willow Services", exact=True)).to_be_visible()
             page.get_by_role("button", name="Delete organization", exact=True).click()
@@ -413,25 +445,22 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(org_confirm.get_by_text("does not remove members", exact=False)).to_be_visible()
             expect(org_confirm.get_by_label("Your password")).to_have_count(0)  # step-up is a code, never a password
             shot("organization-delete-dialog")
+            org_confirm.get_by_role("button", name="Delete", exact=True).click()
             org_confirm.get_by_label("Authenticator code", exact=True).press_sequentially("000002")
             expect(org_confirm).to_have_count(0)
-            assert org_delete_calls == [{"method": "totp", "code": "000002"}], org_delete_calls
+            assert org_calls == [("delete", {}), ("delete", {"method": "totp", "code": "000002"})], org_calls
             expect(page.get_by_text("partner · Deleted", exact=False)).to_be_visible()
             expect(page.get_by_role("button", name="Restore organization", exact=True)).to_be_visible()
             shot("organization-detail-deleted")
-            def restore_org(route):
-                assert route.request.post_data_json == {"method": "totp", "code": "000003"}
-                del tenant["deleted_at"]
-                route.fulfill(json={"ok": True})
-            page.route("**/v1/engine/orgs/willow/restore", restore_org)
             page.get_by_role("button", name="Restore organization", exact=True).click()
             restore_confirm = page.get_by_role("dialog", name="Restore Willow Services")
             expect(restore_confirm.get_by_text("Restores this organization", exact=False)).to_be_visible()
             shot("organization-restore-dialog")
-            restore_confirm.get_by_label("Authenticator code", exact=True).press_sequentially("000003")
+            restore_confirm.get_by_role("button", name="Restore", exact=True).click()
             expect(restore_confirm).to_have_count(0)
             expect(page.get_by_text("partner · active", exact=False)).to_be_visible()
             expect(page.get_by_role("button", name="Delete organization", exact=True)).to_be_visible()
+            assert org_calls[-1] == ("restore", {}), org_calls  # the confirmation just given still stands
             shot("organization-detail-restored")
             authority["mfaEnabled"] = False  # the enrolment form below needs an account without an authenticator
             # A failed Google/Microsoft link lands back here with ?error=…; the page says so.

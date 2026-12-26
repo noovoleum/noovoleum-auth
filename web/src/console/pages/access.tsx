@@ -119,7 +119,7 @@ export function Directory({ kind }: { kind: "orgs" | "users" }) {
     {creating && org && me.orgManage && <OrgEdit onDone={() => setCreating(false)} />}
     {!org && adding && <AddUserDialog draft={adding.draft} error={adding.error} close={() => setAdding(false)} review={(draft) => {
       setAdding(false)
-      setAction({ title: "Add user", url: path(kind), method: "POST", fields: draft,
+      setAction({ title: "Add user", url: path(kind), method: "POST", fields: draft, atOnce: true,
         // R-pr66 N1: a refusal about the draft itself goes back to the editable form, draft intact.
         back: (e) => FIELD_ERRORS.includes(e.code ?? "") ? (setAdding({ draft, error: e.message }), true) : false,
         description: `Create a passwordless account for ${draft.email}. They can sign in with an email code as soon as it is created.`,
@@ -223,6 +223,8 @@ function MemberActions({ org, member }: { org: string; member: NonNullable<Detai
 export type UserAction = { title: string; url: string; method: "PATCH" | "POST"; fields?: Record<string, unknown>; description: React.ReactNode; session?: boolean
   /** Takes a passkey or an authenticator, never a PIN; the server decides (shared/step-up.ts). */
   strong?: boolean
+  /** The page's own form or confirm gesture already said yes: the action goes out as the dialog opens. */
+  atOnce?: boolean
   onSuccess?: (result: { ok?: boolean; id?: string; [key: string]: unknown }) => void
   /** Takes over a refusal (returns true): the confirmation closes without showing it. */
   back?: (error: Error & { code?: string }) => boolean }
@@ -368,12 +370,10 @@ export function AddPasskey({ heading, send = false, added, onCancel }: { heading
  *  one up right here and goes on. An emailed code is a way only with a `purpose`: setting a PIN, or adding or removing a
  *  passkey. The proof goes to `onProof`, which sends it inside the action's own request. `attempt` empties the code boxes
  *  when it changes. `onSignedOut` takes over when asking for a passkey or a code finds no session. */
-export function ConfirmIdentity({ busy, blocked = false, error, setError, attempt, onProof, onCancel, onSignedOut, submit = "Confirm", heading = "Confirm it’s you", strong = false, destructive = false, purpose, only, send = false, back, cancel = "Cancel" }: {
+export function ConfirmIdentity({ busy, blocked = false, error, setError, attempt, onProof, onCancel, onSignedOut, submit = "Confirm", heading = "Confirm it’s you", strong = false, destructive = false, purpose, send = false, back, cancel = "Cancel" }: {
   busy: boolean; blocked?: boolean; error: string; setError: (error: string) => void; attempt: number; onProof: (proof: Proof) => void; onCancel: () => void; onSignedOut?: () => void
   /** What the button does, in one word: it also names the button that saves a new PIN and goes on. */
   submit?: string; heading?: string; strong?: boolean; destructive?: boolean; purpose?: "pin" | "passkey"; send?: boolean; back?: ReactNode; cancel?: string
-  /** An agent's request, or being asked less: the passkey then confirms only this. */
-  only?: { proposal: string; digest: string; remember?: true } | { ask: { app: string; changes: AskChange[] } }
 }) {
   const me = useMe(), refreshMe = useAtomRefresh(meAtom), mailOn = useMailOn()
   const on = { passkey: me.passkey === true && passkeySupported(), totp: me.mfaEnabled === true && me.authenticator !== false,
@@ -395,7 +395,7 @@ export function ConfirmIdentity({ busy, blocked = false, error, setError, attemp
     const mine = prompt.current = new AbortController()
     setWorking(true); setError("")
     try {
-      const options = await json<unknown>("/v1/step-up/passkey", { method: "POST", signal: mine.signal, ...(only && { body: JSON.stringify(only) }) })
+      const options = await json<unknown>("/v1/step-up/passkey", { method: "POST", signal: mine.signal })
       const code = await passkeyCredential("get", options, mine.signal).catch(() => {
         throw new Error(`No passkey was used. Try again${ways.length > 1 ? ", or use another way" : ""}.`)
       })
@@ -459,14 +459,19 @@ export function ConfirmIdentity({ busy, blocked = false, error, setError, attemp
     {links(...others, ...lost)}
   </fieldset></form>
 }
-/** `blocked`: the caller's data is refreshing, so its authority is unknown; nothing can be confirmed until it settles. */
-export function ConfirmUserAction({ action, close, refresh, refreshConflict, blocked = false }: { action: UserAction; close: () => void; refresh: () => Promise<unknown>; refreshConflict?: () => Promise<unknown>; blocked?: boolean }) {
+/** The action goes out first with no proof (CONSOLE §3): a confirmation from the last ten minutes is enough, and "Confirm it’s you"
+ *  shows only if the server asks. Unless the action is `atOnce`, its button sends it. `asked`: the page already sent it and the
+ *  server asked, so the confirmation opens at once. `blocked`: the caller's data is refreshing, so its authority is unknown;
+ *  nothing can be sent until it settles. */
+export function ConfirmUserAction({ action, close, refresh, refreshConflict, blocked = false, asked = false }: { action: UserAction; close: () => void; refresh: () => Promise<unknown>; refreshConflict?: () => Promise<unknown>; blocked?: boolean; asked?: boolean }) {
   const [attempt, setAttempt] = useState(0)
+  const [confirming, setConfirming] = useState(asked)
   const [busy, setBusy] = useState(false), [error, setError] = useState("")
   const run = async (fallback: string, f: () => Promise<void>) => {
     if (busy) return
     setBusy(true); setError("")
     try { await f() } catch (e) {
+      if (!confirming && e instanceof ApiError && e.code === "step_up_required") { setConfirming(true); return }
       if (action.session && e instanceof ApiError) {
         const terminal = e.status === 404 ? "This session already ended"
           : e.code === "current" ? "You can’t end the session you’re using here."
@@ -489,7 +494,7 @@ export function ConfirmUserAction({ action, close, refresh, refreshConflict, blo
     }
     finally { setBusy(false) }
   }
-  const confirm = (proof: Proof) => blocked ? undefined : run("Could not complete the action.", async () => {
+  const send = (proof?: Proof) => blocked ? undefined : run("Could not complete the action.", async () => {
     const result = await json<{ok: boolean; failed?: number; id?: string}>(action.url,{method:action.method,body:JSON.stringify({ ...action.fields, ...proof })})
       .catch((e: Error & { code?: string }) => { if (action.back?.(e)) { close(); return null } throw e })
     if (!result) return
@@ -498,9 +503,14 @@ export function ConfirmUserAction({ action, close, refresh, refreshConflict, blo
     if (result.ok === false) setError("Some sessions could not be ended. Check the current state before retrying.")
     else { close(); action.onSuccess?.(result) }
   })
+  const opened = useRef(false)
+  useEffect(() => { if (action.atOnce && !opened.current) { opened.current = true; void send() } }, []) // eslint-disable-line react-hooks/exhaustive-deps
+  const submit = action.title.split(" ")[0]
   return <Dialog open onOpenChange={(open) => { if (!open && !busy) close() }}><DialogContent>
     <DialogHeader><DialogTitle>{action.title}</DialogTitle><DialogDescription>{action.description}</DialogDescription></DialogHeader>
-    <ConfirmIdentity strong={action.strong} submit={action.title.split(" ")[0]} busy={busy} blocked={blocked} error={error} setError={setError} attempt={attempt} onProof={(proof) => void confirm(proof)} onCancel={close} />
+    {confirming ? <ConfirmIdentity strong={action.strong} submit={submit} busy={busy} blocked={blocked} error={error} setError={setError} attempt={attempt} onProof={(proof) => void send(proof)} onCancel={close} />
+      : <>{error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+        <DialogFooter><Button type="button" variant="outline" disabled={busy} onClick={close}>Cancel</Button><Button type="button" disabled={busy || blocked} onClick={() => void send()}>{submit}</Button></DialogFooter></>}
   </DialogContent></Dialog>
 }
 function ReparentOrg({ item, begin }: { item: Detail; begin: (parentId: string | null) => void }) {
@@ -582,7 +592,7 @@ export function DirectoryDetail({ kind,record }: {kind:"orgs"|"users"; record:st
           {me.sessionRead && item.sessions && <section className="space-y-3"><SectionHeader title="Active sessions" />{item.sessions.length ? <ul className="divide-y rounded-lg border bg-card">{item.sessions.map((s)=><li key={s.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-sm"><div><span>Started {new Date(s.created_at).toLocaleString()}</span><span className="block text-xs text-muted-foreground">Expires {new Date(s.expires_at).toLocaleString()}</span></div>
         {me.sessionRevoke && !item.protected_user && <Button size="sm" variant="outline" onClick={()=>setAction({title:`End session for ${item.name}`,url:`${path(kind,id)}/sessions/${encodeURIComponent(s.id)}`,method:"POST",description:"Ends this Auth session. Logout delivery to connected apps is not confirmed, and offline-verified tokens may work until they expire.",session:true})}>End session</Button>}</li>)}</ul> : <EmptyRow>No active sessions.</EmptyRow>}</section>}
         </>}
-        {org && me.orgManage && !item.pinned && !item.deleted_at && <ReparentOrg item={item} begin={(parentId) => setAction({title:`Re-parent ${item.name}`,url:`${path(kind,id)}/reparent`,method:"POST",fields:{parent_id:parentId},description:"Moves this organization and its descendants under the chosen parent. Memberships do not change."})} />}
+        {org && me.orgManage && !item.pinned && !item.deleted_at && <ReparentOrg item={item} begin={(parentId) => setAction({title:`Re-parent ${item.name}`,url:`${path(kind,id)}/reparent`,method:"POST",fields:{parent_id:parentId},atOnce:true,description:"Moves this organization and its descendants under the chosen parent. Memberships do not change."})} />}
       </div>
       <aside className="space-y-4">
         <section className="rounded-lg border bg-card p-4">

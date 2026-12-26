@@ -20,8 +20,8 @@ import { ApiError, json } from "../directory-data"
 import { ConfirmUserAction, type UserAction } from "./access"
 
 // Organization single sign-on (design/sso-self-serve.md §5): one OIDC or SAML connection per organization. Reads need
-// sso:connection:read (or a platform role); every write needs sso:connection:manage, the confirm gesture and a
-// step-up code, carried by the same dialog as every other critical action (ConfirmUserAction).
+// sso:connection:read (or a platform role); every write needs sso:connection:manage and the confirm gesture, then goes out
+// with no proof: a confirmation from the last ten minutes is enough, and the shared dialog asks only if the server does.
 const MANAGE = "sso:connection:manage"
 const CONNECTION_ID = /^[a-z0-9][a-z0-9-]{0,62}$/
 const key = (orgId: string) => ["sso", orgId] as const
@@ -85,10 +85,10 @@ function refusal(e: Refused) {
 /** `back` handler for ConfirmUserAction: a nameable refusal closes the code dialog, shows the caller's message and
  *  refreshes the list — a refusal like not_found or identity_conflict reflects server state another actor changed
  *  (review F8), so the stale row must not sit there inviting a repeat. The step-up family stays inside the dialog,
- *  which words it itself and lets the operator retry. */
+ *  which words it itself and lets the operator retry; `step_up_required` is the server asking, which opens it. */
 const take = (show: (message: string) => void, refresh?: () => void) => (e: Refused) => {
   const code = e.code ?? ""
-  if (!Object.hasOwn(REFUSALS, code)) return false
+  if (code === "step_up_required" || !Object.hasOwn(REFUSALS, code)) return false
   show(refusal(e))
   refresh?.()
   return true
@@ -134,7 +134,7 @@ function ConnectionDialog({ orgId, existing, close, refresh }: { orgId: string; 
   const begin = () => {
     setError("")
     setStep({
-      title: label,
+      title: label, atOnce: true,
       description: saml
         ? existing
           ? "Saving reads the identity provider’s configuration again. A new signing certificate replaces the old one; a new domain must be proved again."
@@ -258,7 +258,7 @@ export function SsoPage({ orgId }: { orgId: string }) {
   const items = query.data?.items ?? []
   const act = (title: string, description: ReactNode, c: Connection, action: string, fields: Record<string, unknown>, done: string) => {
     setNotice("")
-    setStep({ title, description, url: url(c.providerId, action), method: "POST", fields, back: take(setNotice, () => void refresh()), onSuccess: () => toast.success(done) })
+    setStep({ title, description, url: url(c.providerId, action), method: "POST", fields, atOnce: true, back: take(setNotice, () => void refresh()), onSuccess: () => toast.success(done) })
   }
   // One connection per organization (server-enforced): creation lives in the empty state only, so the header carries
   // no add action that could only ever end in a conflict refusal (review F2).

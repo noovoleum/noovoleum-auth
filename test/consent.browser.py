@@ -8,6 +8,7 @@ navigation sink follows only http(s) callbacks or same-origin continuations.
 import json
 import os
 import struct
+import time
 import zlib
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -302,18 +303,25 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.keyboard.press("Enter")  # keyboard-only: Allow -> expired moves focus to the new heading
                 expect(page.get_by_role("heading", level=1, name="This request has expired")).to_be_focused()
 
-                # an MCP client for Auth itself: Allow asks for one confirmation, and only then allows
+                # an MCP client for Auth itself: Allow goes out first with no proof, the server asks, and only a confirmed connection allows (CONSOLE §3)
                 page.unroute("**/v1/consent-context?*")
                 page.route("**/v1/consent-context?*", lambda route: route.fulfill(json=MCP_FACTS))
                 page.route("**/v1/me", lambda route: route.fulfill(json=MCP_ME))
                 page.unroute("**/api/auth/oauth2/consent")
                 order, mails = [], []
+                recent = {"until": 0}  # a confirmed connection stands for ten minutes
                 page.route("**/v1/step-up/passkey", lambda route: route.fulfill(json={"challenge": "challenge-1", "allowCredentials": []}))
                 page.route("**/v1/step-up/email-code", lambda route: (mails.append(route.request.post_data_json), route.fulfill(json={"ok": True})))
 
                 def confirmed(route):
-                    order.append(("confirm", json.loads(route.request.post_data), route.request.headers.get("x-noov-consent-user")))
-                    if order[-1][1]["code"] == "000000":
+                    body = json.loads(route.request.post_data)
+                    order.append(("confirm", body, route.request.headers.get("x-noov-consent-user")))
+                    # As the server does (CONSOLE §3): with no proof it asks, unless a confirmation was given in the last ten minutes; one given now starts them.
+                    if "code" not in body and time.time() >= recent["until"]:
+                        return route.fulfill(status=403, json={"code": "step_up_required"})
+                    if "code" in body:
+                        recent["until"] = time.time() + 600
+                    if body.get("code") == "000000":
                         return route.fulfill(status=403, json={"code": "step_up_failed"})
                     route.fulfill(json={"ok": True})
                 page.route("**/v1/mcp/connections", confirmed)
@@ -364,41 +372,84 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 box("Apps and features: Change").click()
                 expect(level("Custom")).to_be_checked()
                 given = ["auth:app:read", "auth:app:manage", "auth:org:read"]
-                page.get_by_role("button", name="Allow", exact=True).click()
-                expect(page.get_by_role("heading", name="Confirm it’s you")).to_be_visible()
+                def allow_pressed(asks=True):
+                    """Press Allow and wait for what the server does with the request that carries no proof: the confirmation, or the way back to the app."""
+                    page.get_by_role("button", name="Allow", exact=True).click()
+                    if asks:
+                        expect(page.get_by_role("heading", name="Confirm it’s you")).to_be_visible()
+                    else:
+                        with page.expect_navigation(url="https://rp.test/cb?code=mcp"):
+                            pass
+
+                # The confirmation shows once the server has asked for it; nothing is allowed before it is given.
+                allow_pressed()
                 passkey = page.get_by_role("button", name="Confirm with passkey", exact=True)
                 expect(passkey).to_be_visible()  # the first choice for an account that has one
-                assert order == [], order  # nothing is allowed before the confirmation
+                order[0][1]["permissions"].sort()
+                assert order == [("confirm", {"oauth_query": query, "permissions": sorted(given)}, "user-sari")], order  # the first request carried no proof
                 if shots:
                     page.wait_for_timeout(200)
                     page.screenshot(path=f"{shots}/mcp-2-confirm-{tag}.png", full_page=True)
                 page.get_by_role("button", name="Back", exact=True).click()
                 expect(page.get_by_role("heading", level=1, name="Allow Hermes to manage Noovoleum Auth?")).to_be_focused()
-                page.get_by_role("button", name="Allow", exact=True).click()
+                order.clear()
+                allow_pressed()
                 with page.expect_navigation(url="https://rp.test/cb?code=mcp"):
                     passkey.click()
-                order[0][1]["permissions"].sort()
-                assert order == [("confirm", {"oauth_query": query, "permissions": sorted(given), "method": "passkey", "code": {"id": "key-1", "challenge": "challenge-1"}}, "user-sari"),
+                for sent in order[:2]:
+                    sent[1]["permissions"].sort()
+                assert order == [("confirm", {"oauth_query": query, "permissions": sorted(given)}, "user-sari"),
+                                 ("confirm", {"oauth_query": query, "permissions": sorted(given), "method": "passkey", "code": {"id": "key-1", "challenge": "challenge-1"}}, "user-sari"),
                                  ("consent", {"accept": True, "oauth_query": query}, None)], order
 
-                # the same with an authenticator code, when the person asks for that instead
+                # Within the ten minutes after that confirmation, connecting asks nothing: Allow returns to the app at once.
                 order.clear()
                 page.goto(url)
                 level("View").click()
-                page.get_by_role("button", name="Allow", exact=True).click()
+                held = []
+
+                def hold_confirm(route):
+                    order.append(("confirm", route.request.post_data_json, route.request.headers.get("x-noov-consent-user")))
+                    held.append(route)
+
+                page.unroute("**/v1/mcp/connections")
+                page.route("**/v1/mcp/connections", hold_confirm)
+                with page.expect_request("**/v1/mcp/connections") as first_request:
+                    allow.click()
+                assert "code" not in first_request.value.post_data_json, first_request.value.post_data_json  # no proof is sent
+                expect(page.get_by_role("heading", name="Confirm it’s you")).to_have_count(0)  # and none is asked for
+                expect(page.get_by_role("button", name="Returning…", exact=True)).to_have_attribute("aria-busy", "true")
+                if shots:
+                    page.wait_for_function("!document.querySelector('[data-starting-style],[data-ending-style]')")
+                    page.screenshot(path=f"{shots}/mcp-2b-recent-{tag}.png", full_page=True)
+                with page.expect_navigation(url="https://rp.test/cb?code=mcp"):
+                    held[0].fulfill(json={"ok": True})
+                order[0][1]["permissions"].sort()
+                assert order == [("confirm", {"oauth_query": query, "permissions": ["auth:app:read", "auth:org:read"]}, "user-sari"),
+                                 ("consent", {"accept": True, "oauth_query": query}, None)], order
+                page.unroute("**/v1/mcp/connections")
+                page.route("**/v1/mcp/connections", confirmed)
+
+                # the same with an authenticator code, when the person asks for that instead; ten minutes have passed
+                order.clear()
+                recent["until"] = 0
+                page.goto(url)
+                level("View").click()
+                allow_pressed()
                 page.get_by_role("button", name="Use your authenticator", exact=True).click()
                 page.get_by_label("Authenticator code").first.click()
                 page.keyboard.type("000000")
                 expect(page.get_by_role("alert").filter(has_text="Wrong code. Try again.")).to_be_visible()
-                assert [o[0] for o in order] == ["confirm"], order  # a refused confirmation never reaches consent
+                assert [o[0] for o in order] == ["confirm", "confirm"], order  # a refused confirmation never reaches consent
                 page.get_by_label("Authenticator code").first.click()
                 with page.expect_navigation(url="https://rp.test/cb?code=mcp"):
                     page.keyboard.type("123456")
-                order[1][1]["permissions"].sort()
-                assert order[1:] == [("confirm", {"oauth_query": query, "permissions": ["auth:app:read", "auth:org:read"], "method": "totp", "code": "123456"}, "user-sari"),
+                order[2][1]["permissions"].sort()
+                assert order[2:] == [("confirm", {"oauth_query": query, "permissions": ["auth:app:read", "auth:org:read"], "method": "totp", "code": "123456"}, "user-sari"),
                                      ("consent", {"accept": True, "oauth_query": query}, None)], order
 
-                # who is signed in cannot be read: the step says so, and offers another try and a way back
+                # who is signed in cannot be read: the step says so, and offers another try and a way back (ten minutes after the last confirmation)
+                recent["until"] = 0
                 page.unroute("**/v1/me")
                 page.route("**/v1/me", lambda route: route.fulfill(status=500, json={}))
                 page.goto(url)
@@ -427,6 +478,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_role("heading", level=1, name="Allow Hermes to manage Noovoleum Auth?")).to_be_focused()
 
                 # signed out in another tab: asking for the passkey leads to sign-in, with the same signed query
+                page.unroute("**/v1/mcp/connections")
+                page.route("**/v1/mcp/connections", lambda route: route.fulfill(status=403, json={"code": "step_up_required"}))
                 page.unroute("**/v1/me")
                 page.route("**/v1/me", lambda route: route.fulfill(json={**MCP_ME, "passkey": True}))
                 page.route("**/v1/step-up/passkey", lambda route: route.fulfill(status=401, json={"code": "unauthorized"}))
@@ -592,11 +645,17 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 sent = []
                 page.unroute("**/v1/step-up/passkey")
                 page.route("**/v1/step-up/passkey", lambda route: route.fulfill(json={"challenge": "challenge-1", "allowCredentials": []}))
-                page.route("**/v1/mcp/connections", lambda route: (sent.append(route.request.post_data_json["permissions"]), route.fulfill(status=503, json={"code": "unavailable"})))
+                # The server asks for the proof-less request; the confirmed one does not get through here.
+                def unavailable(route):
+                    sent.append(route.request.post_data_json)
+                    return route.fulfill(**({"status": 403, "json": {"code": "step_up_required"}} if "code" not in route.request.post_data_json else {"status": 503, "json": {"code": "unavailable"}}))
+                page.route("**/v1/mcp/connections", unavailable)
                 allow.click()
+                expect(passkey).to_be_visible()
                 with page.expect_response("**/v1/mcp/connections"):
                     passkey.click()
-                assert [sorted(x) for x in sent] == [["warden:alerts:view", "warden:box:view", "warden:tickets:assign", "warden:tickets:view"]], sent
+                assert "code" not in sent[0] and "code" in sent[-1], sent  # asked first, then confirmed
+                assert [sorted(x["permissions"]) for x in sent] == [["warden:alerts:view", "warden:box:view", "warden:tickets:assign", "warden:tickets:view"]] * 2, sent
                 if width <= 768:  # a real tap, on a screen without hover
                     with browser.new_context(viewport={"width": width, "height": height}, color_scheme=theme, has_touch=True, is_mobile=True) as phone:
                         tp = phone.new_page()

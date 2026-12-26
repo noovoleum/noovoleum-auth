@@ -19,10 +19,13 @@ async function openPlatform(page: Page, name: string) {
   await page.getByRole("link", { name: "Instance settings", exact: true }).click()
   await page.getByRole("link", { name, exact: true }).click()
 }
-/** Answer the step-up dialog with the person's next unused authenticator code. */
+/** Answer the step-up dialog with the person's next unused authenticator code. A dialog that sends its action with no proof shows
+ *  only its own button until the server asks (CONSOLE §3): press that first, and the code comes after it. */
 async function stepUp(page: Page, title: string, person: Person) {
   const dialog = page.getByRole("dialog", { name: title })
   await expect(dialog).toBeVisible()
+  const own = dialog.getByRole("button", { name: title.split(" ")![0]!, exact: true })
+  if ((await own.count()) === 1 && (await dialog.getByLabel("Authenticator code", { exact: true }).count()) === 0) await own.click()
   const code = await (await fetch(`${IDP}/totp?email=${encodeURIComponent(person.email)}`)).text()
   await dialog.getByLabel("Authenticator code", { exact: true }).pressSequentially(code)
   await expect(dialog).toBeHidden()

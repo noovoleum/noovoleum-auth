@@ -10,7 +10,7 @@ import { cn } from "@/lib/utils"
 import { EmptyState } from "@/components/ui/empty-state"
 import { idUnlessSame } from "../components/grant-picker"
 import { QueryState } from "../components/query-state"
-import { json } from "../directory-data"
+import { ApiError, json } from "../directory-data"
 import { proposalsQuery, waiting, type Proposal, type ProposalStatus as Status } from "../proposals-data"
 import { PageHeader, tabLink, useMe } from "../shell"
 import { ConfirmIdentity, type Proof } from "./access"
@@ -84,15 +84,19 @@ function Detail({ proposal: p }: { proposal: Proposal }) {
   const open = p.status === "open" && Date.parse(p.expires_at) > Date.now(), state = stateOf(p)
   const names = [idUnlessSame(p.app, p.app_name), p.title !== p.tool && plain(p.tool)].filter(Boolean).join(" · ")
   const note = p.status === "open" ? undefined : ENDED[p.status].note?.(appOf(p))
-  const decide = async (body: { decision: "deny" } | ({ decision: "approve" } & Proof)) => {
+  // An approval goes out first with no proof (CONSOLE §3): a confirmation from the last ten minutes is enough, otherwise the
+  // server asks and the confirmation shows. Its state is the server's: the stored mark, and whether this yes is "don't ask again".
+  const decide = async (body: { decision: "deny" } | ({ decision: "approve" } & Partial<Proof>)) => {
     if (busy) return
     setBusy(true); setError("")
     try {
       const r = await json<{ remembered?: boolean }>(`/v1/mcp/proposals/${encodeURIComponent(p.id)}`, { method: "POST", body: JSON.stringify({ ...body, digest: p.digest, ...(remember && body.decision === "approve" && { remember }) }) })
       setConfirming(false); setUnsaved(r.remembered === false)
       if (r.remembered) await cache.invalidateQueries({ queryKey: ["mcp-asks", me.user.id], exact: true })
-    } catch (e) { setError(e instanceof Error ? e.message : "Could not send your answer. Try again."); setAttempt((n) => n + 1) }
-    finally { await cache.invalidateQueries({ queryKey: ["mcp-proposals", me.user.id] }); setBusy(false) }
+    } catch (e) {
+      if (body.decision === "approve" && !confirming && e instanceof ApiError && e.code === "step_up_required") { setConfirming(true); return }
+      setError(e instanceof Error ? e.message : "Could not send your answer. Try again."); setAttempt((n) => n + 1)
+    } finally { await cache.invalidateQueries({ queryKey: ["mcp-proposals", me.user.id] }); setBusy(false) }
   }
   return <article aria-labelledby="proposal" className="space-y-4 rounded-lg border bg-card p-4 md:p-6">
     <header>
@@ -108,11 +112,11 @@ function Detail({ proposal: p }: { proposal: Proposal }) {
     {open && p.can_remember && <label className="flex w-fit cursor-pointer items-center gap-2.5 text-sm font-medium touch:min-h-11"><Checkbox checked={checked} disabled={busy} onCheckedChange={(on) => { setChecked(on === true); setError("") }} />Don’t ask again for this action</label>}
     {/* The key: a confirmation is for the box as it is ticked now, never as it was. */}
     {open && (confirming
-      ? <div className="border-t pt-4"><ConfirmIdentity key={String(remember)} busy={busy} error={error} setError={setError} attempt={attempt} submit="Approve" destructive={p.locked} cancel="Back" only={{ proposal: p.id, digest: p.digest!, ...(remember && { remember }) }}
+      ? <div className="border-t pt-4"><ConfirmIdentity key={String(remember)} busy={busy} error={error} setError={setError} attempt={attempt} submit="Approve" destructive={p.locked} cancel="Back"
           onProof={(proof) => void decide({ decision: "approve", ...proof })} onCancel={() => { setConfirming(false); setError("") }} /></div>
       : <>{error && <p role="alert" className="text-sm text-destructive">{error}</p>}
         <div className="flex gap-3"><Button variant="outline" className="max-sm:flex-1 touch:h-11" disabled={busy} onClick={() => void decide({ decision: "deny" })}>Deny</Button>
-          <Button variant={p.locked ? "destructive" : "default"} className="max-sm:flex-1 touch:h-11" disabled={busy} onClick={() => setConfirming(true)}>Approve</Button></div></>)}
+          <Button variant={p.locked ? "destructive" : "default"} className="max-sm:flex-1 touch:h-11" disabled={busy} onClick={() => { setError(""); void decide({ decision: "approve" }) }}>Approve</Button></div></>)}
   </article>
 }
 
