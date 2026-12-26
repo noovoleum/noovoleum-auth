@@ -207,10 +207,16 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
     secret still decrypts or produces a valid code.
     The password sign-in of an account cannot be unlinked, and an account that already has an authenticator cannot
     verify a code through that route again.
-    Account settings has three pages. General: name (`/update-user`, 1–120 characters), username
+    Account settings has four pages. General: name (`/update-user`, 1–120 characters), username
     (`PATCH /v1/engine/me`, unique, 2–39 of `a-z0-9-`; everyone starts with one made from their name and keeps every one they have had, at most ten) and picture
     (`PUT|DELETE /v1/engine/me/avatar`, PNG up to 256 × 256, re-encoded); the email address is read-only. Security and Devices let a person remove
-    passkeys, unlink Google/Microsoft, list their sessions and sign out one or all others. `/unlink-account` and
+    passkeys, unlink Google/Microsoft, list their sessions and sign out one or all others. Signing out one device also disconnects the apps and
+    agents approved in that sign-in. "Sign out everywhere else" ends the connections of app clients (those have no session of their own and
+    otherwise outlive a sign-in); an admin client's connection ends with the session it was approved in. Connections (`/account/connections`, only
+    where Auth has an MCP address) lists what acts as the person, apps, agents and
+    automations: when and in which browser it was approved, when it was last used, what it was given, and a way to disconnect it. It reads
+    `GET /v1/mcp/connections` and ends one with `DELETE /v1/mcp/connections/{id}`; it adds no data and no address. An empty list says so in
+    one line. `/unlink-account` and
     `/passkey/delete-passkey` refuse (`403 last_sign_in_method`) when nothing else would let the account sign in: another
     linked account, a passkey, a password, or the email code (only where `/v1/meta` `emailCode` is true). A linked account counts only while its provider
     is configured on this installation. Without a mail sender, recovery for an account left with no way to sign in is an

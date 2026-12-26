@@ -92,6 +92,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 agent, ended = state["agents"], []
 
                 def agents(r):
+                    if state.get("no_mcp"):  # this installation has no MCP endpoint
+                        return r.fulfill(status=404, json={"code": "not_found"})
                     if r.request.method == "DELETE":
                         ended.append(r.request.url)
                         state["agents"] = []
@@ -99,6 +101,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     r.fulfill(json=state["agents"])
                 page.route("**/v1/mcp/connections", agents)
                 page.route("**/v1/mcp/connections/*", agents)
+                # The shell asks this one address to learn whether Auth has an MCP at all: it shows Approvals and Connections on its answer.
+                page.route("**/v1/mcp/proposals", lambda r: r.fulfill(status=404, json={"code": "not_found"}) if state.get("no_mcp") else r.fulfill(json=[]))
                 page.route("**/v1/me/apps/overview", lambda r: r.fulfill(json=[]))
 
                 def auth(r):
@@ -158,7 +162,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         page.screenshot(path=f"{screenshots}/{name}-{width}-{theme}.png", animations="disabled", full_page=True)
 
                 def load(name="Security"):
-                    page.goto(origin + {"General": "/account", "Security": "/account/security", "Devices": "/account/devices"}[name])
+                    page.goto(origin + {"General": "/account", "Security": "/account/security", "Devices": "/account/devices", "Connections": "/account/connections"}[name])
                     expect(page.get_by_role("heading", level=1, name=name, exact=True)).to_be_visible()
 
                 def twice(button):
@@ -171,6 +175,23 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     if phone:
                         for b in buttons:
                             assert b.bounding_box()["height"] >= 44, (b, b.bounding_box())
+
+                def sidebar():
+                    """The page list. On a phone it sits in a drawer: opened first if it is shut, and left as it was."""
+                    if phone:
+                        toggle = page.get_by_role("button", name="Toggle sidebar", exact=True)
+                        if toggle.get_attribute("aria-expanded") != "true":
+                            toggle.click()
+                        drawer = page.get_by_role("dialog", name="Sidebar")
+                        expect(drawer).to_be_visible()
+                        return drawer
+                    return page.locator("[data-slot=app-sidebar]")
+
+                def close_sidebar():
+                    """On a phone, shut the drawer, so the next step starts from a plain page."""
+                    if phone and page.get_by_role("dialog", name="Sidebar").count():
+                        page.keyboard.press("Escape")
+                        expect(page.get_by_role("dialog", name="Sidebar")).to_have_count(0)
 
                 def last_post():
                     return posts[-1]
@@ -302,21 +323,56 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_role("button", name="Sign out everywhere else", exact=True)).to_have_count(0)  # nothing else to sign out
                 expect(page.get_by_role("button", name="Disconnect Hermes")).to_have_count(0)
                 shot("account-others-signed-out")
-                # One browser and an agent: they can still be ended together. So they can when the list of devices cannot be read.
+                # One browser and a connection: they can still be ended together. So they can when the list of devices cannot be read.
                 state["agents"] = agent
                 load("Devices")
-                expect(page.get_by_role("button", name="Sign out everywhere else", exact=True)).to_be_visible()
+                # With one sign-in and a connection, the button is there, as before.
+                button = page.get_by_role("button", name="Sign out everywhere else", exact=True)
+                expect(button).to_be_visible()
+                # Devices keeps sign-ins only: the connections are on their own page.
+                expect(page.get_by_role("heading", name="Connected agents", exact=True)).to_have_count(0)
+                expect(page.get_by_role("button", name="Disconnect Hermes")).to_have_count(0)
+                shot("account-devices-only")
 
-                # Connected agents: what each may do, and ending one.
-                expect(page.get_by_role("heading", name="Connected agents", exact=True)).to_be_visible()
+                # Connections: what each may do, and ending one. Opened from the page list, as a person does.
+                sidebar().get_by_role("link", name="Connections", exact=True).click()
+                expect(page.get_by_role("heading", level=1, name="Connections", exact=True)).to_be_visible()
                 expect(page.get_by_text("Apps: see, register", exact=True)).to_be_visible()
                 expect(page.get_by_text(re.compile(r"^Approved .*2026.* in Edge on Windows"))).to_be_visible()
                 expect(page.get_by_text(re.compile(r"^Last used .*2026"))).to_be_visible()
-                shot("account-agents")
+                shot("account-connections")
                 twice(page.get_by_role("button", name="Disconnect Hermes"))
                 expect(page.get_by_role("status").filter(has_text="Hermes disconnected.")).to_be_visible()
                 assert ended == [origin + "/v1/mcp/connections/agent-1"], ended
                 expect(page.get_by_role("button", name="Disconnect Hermes")).to_have_count(0)
+                # Nothing connected is said in one line, not left blank; and nothing then speaks of changing a connection.
+                expect(page.get_by_text("Nothing is connected.", exact=True)).to_be_visible()
+                expect(page.get_by_text("To change what one of them may do", exact=False)).to_have_count(0)
+                shot("account-connections-empty")
+                # After "sign out everywhere else" the Connections page is fresh too, without a page load: open it from the page list.
+                state["agents"] = agent
+                load("Devices")
+                twice(page.get_by_role("button", name="Sign out everywhere else"))
+                expect(page.get_by_role("status").filter(has_text="Signed out everywhere else.")).to_be_visible()
+                sidebar().get_by_role("link", name="Connections", exact=True).click()
+                expect(page.get_by_role("heading", level=1, name="Connections", exact=True)).to_be_visible()
+                expect(page.get_by_text("Nothing is connected.", exact=True)).to_be_visible()
+                expect(page.get_by_role("button", name="Disconnect Hermes")).to_have_count(0)
+
+                # No MCP address on this installation: both addresses answer 404, and there is no Connections page in the
+                # page list, exactly as there is no Approvals. Devices stays.
+                state["no_mcp"] = True
+                load("Devices")
+                expect(sidebar().get_by_role("link", name="Connections", exact=True)).to_have_count(0)
+                expect(sidebar().get_by_role("link", name="Approvals", exact=True)).to_have_count(0)
+                close_sidebar()
+                # Still on Devices: on a phone its entry lives only in the (now shut) drawer, so the page's own heading proves it.
+                expect(page.get_by_role("heading", level=1, name="Devices", exact=True)).to_be_visible()
+                shot("account-no-mcp")
+                # With an address again and nothing connected, the entry is there and the page says so in one line.
+                state.update(no_mcp=False, agents=[])
+                load("Connections")
+                expect(page.get_by_text("Nothing is connected.", exact=True)).to_be_visible()
 
                 # 7. Name: trimmed and saved; empty is stopped on the page.
                 state.update(sessions=fresh_state()["sessions"])

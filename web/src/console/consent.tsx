@@ -217,8 +217,8 @@ export function Consent() {
                 <h2 className="text-sm font-semibold">Choose what it can use</h2>
                 <GrantPicker grants={ctx.grants} lacking={ctx.lacking ?? []} asked={new Set(ctx.asked)} selected={granted} onChange={setGranted} />
                 <p className="text-[13px] text-pretty text-muted-foreground">{ctx.kind === "admin" ? "It can’t delete apps or remove people." : `Changes that can’t be undone always ask you first.${unasked.length ? ` Some others in ${unasked.join(", ")} run without asking, because you chose so.` : ""}`}<br />
-                  {ctx.until ? `Stays connected after you sign out, until ${new Date(ctx.until).toLocaleDateString(undefined, { day: "numeric", month: "long" })} at the latest. Disconnect it any time in Account › Devices.`
-                    : "Stays connected until you sign out here or disconnect it in Account › Devices."}</p>
+                  {ctx.until ? `Stays connected after you sign out, until ${new Date(ctx.until).toLocaleDateString(undefined, { day: "numeric", month: "long" })} at the latest. Disconnect it any time in Account › Connections.`
+                    : "Stays connected until you sign out here or disconnect it in Account › Connections."}</p>
               </div>
               <div className="flex flex-col gap-3 p-4 md:p-6 md:pt-0">{decision}</div>
             </div>
