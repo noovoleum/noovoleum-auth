@@ -16,7 +16,7 @@ import {
 } from "./foundations"
 import {
   BadgesPage, ButtonsPage, CardsPage, DataTablePage, FeedbackPage, FormsPage,
-  NavigationPage, OverlaysPage,
+  NavigationPage, OverlaysPage, RowsOpenInPlace,
 } from "./components"
 import { QueryBoundaryPage } from "./patterns"
 import { InputGroupsPage, KbdTooltipsPage, MetersPage } from "./atoms"
@@ -89,6 +89,7 @@ const PAGES: DsPage[] = [
   { id: "app-shell", title: "App shell (@noovoleum/ui)", group: "Organisms", icon: PanelTop, keywords: ["top bar", "header", "app switcher", "launcher", "app selector", "shell", "noovoleum/ui", "package", "shared", "organism"], render: () => <AppShellPage /> },
   { id: "map-template", title: "Map tile template", group: "Organisms", icon: MapPinned, keywords: ["map", "tile", "marker", "pin", "cluster", "popup", "legend", "zone", "polygon", "layer", "zoom", "bottom sheet", "fleet", "station", "appadmin", "organism"], render: () => <MapTemplatePage /> },
   { id: "data-table", title: "Data table", group: "Organisms", icon: Table, keywords: ["grid", "rows", "toolbar", "filter", "meter", "organism"], render: () => <DataTablePage /> },
+  { id: "rows-open", title: "Rows that open in place", group: "Organisms", icon: ListOrdered, keywords: ["connections", "expand", "detail", "row menu", "load more", "phone", "loading", "error", "no result", "read only", "organism"], render: () => <RowsOpenInPlace /> },
   { id: "query-boundary", title: "Query states & boundary", group: "Organisms", icon: FlaskConical, keywords: ["loading", "pending", "empty", "error", "refetch", "boundary", "crash", "organism"], render: () => <QueryBoundaryPage /> },
   { id: "settings-page", title: "Settings page", group: "Organisms", icon: Settings2, keywords: ["settings", "preferences", "section nav", "save bar", "security", "notifications", "danger zone", "organism"], render: () => <SettingsPatternPage /> },
   { id: "list-detail", title: "List-detail split", group: "Organisms", icon: PanelLeft, keywords: ["master detail", "split", "list", "detail", "stations", "inbox", "organism"], render: () => <ListDetailPage /> },

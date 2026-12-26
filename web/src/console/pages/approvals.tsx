@@ -3,9 +3,8 @@
 import { useEffect, useState, type ReactNode } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { createColumnHelper, rowSortingFeature, tableFeatures, useTable } from "@tanstack/react-table"
-import { Badge, Button, toast } from "@noovoleum/ui"
-import { DataTable } from "../components/data-table"
-import { QueryState } from "../components/query-state"
+import { QueryState, Badge, Button, toast } from "@noovoleum/ui"
+import { DataTable } from "@noovoleum/ui/table"
 import { ConfirmButton } from "../confirm"
 import { INSTANCE_ROLE, json } from "../directory-data"
 import { SectionHeader, useMe } from "../shell"
@@ -192,13 +191,13 @@ export function AccessRequests({ children }: { children: ReactNode }) {
       <SectionHeader title="Waiting for a decision" description={me.elevationDecide === true
         ? "Approving gives the person the roles asked for. A request nobody decides closes at its deadline."
         : "You can view requests. Approving or denying them needs the permission to decide."} />
-      <DataTable table={pendingTable} columnCount={pendingColumns.length} tableClassName="w-full"
+      <DataTable table={pendingTable} label="Access requests waiting for a decision" tableClassName="w-full"
         rowAttrs={(row) => ({ "data-elevation-id": row.id, "data-elevation-status": row.status })} />
     </section>}
     {children}
     {history.length > 0 && <section aria-label="Recent access requests" className="space-y-3">
       <SectionHeader title="Recent requests" />
-      <DataTable table={historyTable} columnCount={historyColumns.length} tableClassName="w-full"
+      <DataTable table={historyTable} label="Recent access requests" tableClassName="w-full"
         rowAttrs={(row) => ({ "data-elevation-id": row.id, "data-elevation-status": row.status })} />
     </section>}
     {action && <ConfirmUserAction action={{ ...action, strong: true }} blocked={query.isFetching} close={() => setAction(undefined)} refresh={refresh} />}
