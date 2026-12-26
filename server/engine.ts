@@ -2123,9 +2123,9 @@ export async function engine(r: Request) {
             const tokens = (await c.query<{token: string}>(`select token from session where "userId"=$1`,[id])).rows.map((row) => row.token)
             // Never revive sessions if the earlier suspension only partially ended them.
             if (!b.suspended && target.banned && tokens.length) return err(409,"sessions_remain")
-            await c.query(`update "user" set banned=$2,"banExpires"=null,"banReason"=null,"updatedAt"=now()
+            const changed = await c.query(`update "user" set banned=$2,"banExpires"=null,"banReason"=null,"updatedAt"=now()
               where id=$1 and (banned is distinct from $2 or "banExpires" is not null)`,[id,b.suspended])
-            await writeAudit(c, `user:${actor}`, b.suspended ? "user.suspended" : "user.reactivated", { userId: id })
+            if (changed.rowCount) await writeAudit(c, `user:${actor}`, b.suspended ? "user.suspended" : "user.reactivated", { userId: id })
             if (b.suspended) await endAgents(c, `user:${actor}`, id)
             return b.suspended ? tokens : []
           })

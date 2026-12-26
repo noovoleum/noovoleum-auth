@@ -820,12 +820,17 @@ const Security = HttpRouter.middleware(
     if (refused) return HttpServerResponse.empty({ status: refused, headers: { "cache-control": "no-store", ...hsts, ...(refused === 405 && { allow: path === "/mcp" ? "POST" : "GET" }) } })
     const unread = req.method === "GET" || req.method === "HEAD" ? undefined : yield* readBody(req, path)
     if (unread) return HttpServerResponse.setHeaders(unread, { ...hsts, "x-content-type-options": "nosniff" })
-    // Both listeners use this inventory. Match the segments the handler will see, without URL normalization.
-    const raw = req.url.split("?")[0]!
-    if (req.method !== "GET" && (/^\/v1(?:[\/;]|$)/i.test(raw) || /^\/v1(?:[\/;]|$)/i.test(path))) {
-      const route = raw === path && confirmationRoute(req.method, path)
-      if (!route) return problem(404, "not_found")
-      if (route.operation === "PUT /v1/orgs/:orgId/ceiling" && req.headers.origin !== origin) return problem(403, "invalid_origin")
+    // Identify the API using the router's spelling rules, then require an unambiguous route on the wire.
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      const raw = req.url.split("?")[0]!
+      let decoded: string
+      try { decoded = decodeURIComponent(raw) } catch { return problem(400, "invalid_request") }
+      const api = /^\/+v1(?:[\/;]|$)/i
+      if (api.test(decoded) || api.test(path)) {
+        const route = raw === path && confirmationRoute(req.method, path)
+        if (!route) return problem(404, "not_found")
+        if (route.operation === "PUT /v1/orgs/:orgId/ceiling" && req.headers.origin !== origin) return problem(403, "invalid_origin")
+      }
     }
     const setupLanding = !!(bootstrapEmail || setupPort) && req.method === "GET" && path === "/" && req.headers.host === setupHost
     const openSetup = setupLanding && (yield* db(async () => {
