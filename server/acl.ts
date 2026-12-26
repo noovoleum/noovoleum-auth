@@ -1028,7 +1028,7 @@ export async function setCeiling(orgId: string, permissions: Perms, actor: strin
 export async function ceiling(orgId: string, c: Reader = pool) {
   const { rows } = await c.query<{ resource: string; action: string }>(`select resource, action from acl_org_ceiling where org_id = $1`, [orgId])
   const allowed = (r: string, a: string) => rows.some((x) => (x.resource === "*" || x.resource === r) && (x.action === "*" || x.action === a))
-  return { rows, allowed, everything: rows.some((x) => x.resource === "*" && x.action === "*") }
+  return { rows, allowed, allowsPermission: (p: string) => allowed(...split(p)), everything: rows.some((x) => x.resource === "*" && x.action === "*") }
 }
 
 const split = (p: string) => [p.slice(0, p.lastIndexOf(":")), p.slice(p.lastIndexOf(":") + 1)] as const
@@ -1118,8 +1118,8 @@ export async function orgReach(userId: string, audiences: string[], c: Reader): 
 /** The permissions a linked app role gives somebody in the platform organization. One rule for `orgAccess` and for the list an app
  *  reads (the app directory), so the two cannot drift apart: allowed in the platform organization, published, from one of `apps`,
  *  and inside every limit on the organization's path. A template whose result is empty is left out. */
-export const platformRoleGrants = (templates: readonly { id: string; permissions: string[] }[], apps: readonly string[], known: ReadonlySet<string>, allowed: (p: string) => boolean) =>
-  templates.flatMap((t) => { const mine = t.permissions.filter((p) => platformOrgGrantable(p) && known.has(p) && apps.some((x) => p.startsWith(`${x}:`)) && allowed(p)); return mine.length ? [{ id: t.id, permissions: mine }] : [] })
+export const platformRoleGrants = <T extends { id: string; permissions: string[] }>(templates: readonly T[], apps: readonly string[], known: ReadonlySet<string>, allowed: (p: string) => boolean) =>
+  templates.flatMap((t) => { const mine = t.permissions.filter((p) => platformOrgGrantable(p) && known.has(p) && apps.some((x) => p.startsWith(`${x}:`)) && allowed(p)); return mine.length ? [{ ...t, permissions: mine }] : [] })
 
 /** §4.3.2 / §4.4 org entries for one user: one per (org, scope) with >= 1 effective permission for `audiences`' apps
  *  (null = every app), only when the org and every org on its path are `active`; permissions = role grants ∩ catalog ∩
@@ -1140,7 +1140,7 @@ export async function orgAccess(userId: string, audiences: string[] | null, c?: 
   const ceilings = new Map<string, Awaited<ReturnType<typeof ceiling>>>()
   const onPath = async (path: string[]) => {
     for (const id of path) if (!ceilings.has(id)) ceilings.set(id, await ceiling(id, c))
-    return (p: string) => path.every((id) => ceilings.get(id)!.allowed(...split(p)))
+    return (p: string) => path.every((id) => ceilings.get(id)!.allowsPermission(p))
   }
   const out: OrgEntry[] = []
   for (const m of mem) {

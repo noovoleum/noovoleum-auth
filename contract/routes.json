@@ -851,6 +851,11 @@
   },
   {
     "method": "GET",
+    "path": "/v1/apps/:app/directory",
+    "class": "server-only"
+  },
+  {
+    "method": "GET",
     "path": "/v1/audit",
     "class": "public-v1"
   },
