@@ -2,7 +2,7 @@
 // Everything about a call comes from an agent or an app, so it is shown as plain text and in full.
 import { useState } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { Link, useLocation } from "@tanstack/react-router"
+import { Link } from "@tanstack/react-router"
 import { ChevronLeft, Lock, ShieldCheck } from "lucide-react"
 import { Button, Checkbox, EmptyState, cn } from "@noovoleum/ui"
 import { idUnlessSame } from "../components/grant-picker"
@@ -33,9 +33,8 @@ export const plain = (s: string) => s.replace(/(?! )[\p{Cc}\p{Cf}\p{Cs}\p{Z}\p{D
 
 /** The title and the two pages below it. On a phone an opened request stands alone. */
 export function ApprovalsHeader({ alone }: { alone?: boolean }) {
-  const settings = useLocation({ select: (location) => location.pathname === "/approvals/settings" })
   return <div className={cn("space-y-2", alone && "max-md:hidden")}>
-    <PageHeader title={settings ? APPROVAL_SETTINGS : "Approvals"} />
+    <PageHeader title="Approvals" />
     <nav aria-label="Approvals pages" className="flex gap-[22px] overflow-x-auto border-b">
       <Link to="/approvals" search={{ id: undefined }} activeOptions={{ exact: true, includeSearch: false }} className={tabLink}>Requests</Link>
       <Link to="/approvals/settings" search={{ app: undefined }} activeOptions={{ exact: true, includeSearch: false }} className={tabLink}>{APPROVAL_SETTINGS}</Link>
