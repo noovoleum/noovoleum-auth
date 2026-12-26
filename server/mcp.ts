@@ -124,14 +124,19 @@ export const confirmMcpConnection = (r: Request) => consoleRequest(r, async (s) 
   }), granted = b.permissions
   if (!Array.isArray(granted) || !granted.length || new Set(granted).size !== granted.length || !granted.every((p) => offered.includes(p))) return refuse(400, "invalid_permissions")
   return await asActor({ actor: `user:${userId}`, userId, op: "mcp.confirm" }, async () => {
-    const verify = await stepUp(userId, sid, granted, b.method, b.code, (c) => mayUseMcp(userId, kind, c))
+    const cookies: string[] = []
+    const verify = await stepUp(userId, sid, granted, { request: r, body: b!, cookies }, async (c) => {
+      if (!await mayUseMcp(userId, kind, c)) return false
+      const available = permissionsIn(await grantsFor(kind, await mcpHeld(userId, kind, c), c))
+      return granted.every((permission) => available.includes(permission))
+    })
     const identifier = mcpConfirmation(userId, sid, q)
     await transaction(async (c) => {
       await verify(c)
       await c.query(`delete from verification where identifier=$1`, [identifier])
       await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,$3,clock_timestamp()+interval '2 minutes',now(),now())`, [randomUUID(), identifier, JSON.stringify({ granted, asked, others } satisfies McpConfirmed)])
     })
-    return Response.json({ ok: true }, { headers: noStore })
+    return Response.json({ ok: true }, { headers: { ...noStore, ...(cookies[0] && { "set-cookie": cookies[0] }) } })
   })
 })
 

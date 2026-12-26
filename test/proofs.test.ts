@@ -4825,6 +4825,128 @@ describe("P25 step-up v2: a critical action takes a passkey, an authenticator co
     expect([await pinned(), (await codeRows()).length]).toEqual([true, 0])
   })
 
+  const windowRows = () => q<{ identifier: string; value: string; until: string; seconds: number }>(`select identifier,value,"expiresAt"::text until,
+    extract(epoch from "expiresAt"-clock_timestamp())::int seconds from verification where starts_with(identifier,'noov:step-up-window:') order by identifier`)
+  const reactivate = (who = jar) => suspend({ suspended: false }, who).then(outcome)
+  test("confirmation window: suspension needs a live session alone, reactivation needs a confirmation", async () => {
+    expect(await outcome(await suspend({ suspended: true }))).toEqual([200, undefined])
+    expect(await banned()).toBe(true)
+    expect(await reactivate()).toEqual([403, "step_up_required"])
+    expect(await windowRows()).toHaveLength(0)
+  })
+  test("confirmation window: two cookies, one session, ten minutes from confirmation, never from use", async () => {
+    await withPin()
+    const who = await signIn(A_HOST, operator), other = await signIn(A_HOST, operator), bare = { ...who }
+    const response = await suspend({ suspended: false, method: "pin", code: PIN }, who)
+    expect(response.status).toBe(200)
+    const [header] = response.headers.getSetCookie()
+    for (const attribute of ["HttpOnly", "Secure", "SameSite=Strict", "Max-Age=600", "Path=/"]) expect(header?.includes(attribute)).toBe(true)
+    const name = header!.split("=")[0]!, token = who[name]!
+    const [row] = await windowRows()
+    expect(row!.identifier).toBe(`noov:step-up-window:pin:${operatorId}:${await sessionOf(who)}`)
+    expect(row!.value.includes(token)).toBe(false)
+    expect(row!.seconds).toBeGreaterThan(590)
+    expect(row!.seconds).toBeLessThanOrEqual(600)
+    expect(await reactivate(bare)).toEqual([403, "step_up_required"])
+    expect(await reactivate({ ...other, [name]: token })).toEqual([403, "step_up_required"])
+    expect(await reactivate({ ...who, [name]: "different" })).toEqual([403, "step_up_required"])
+    expect(await reactivate(who)).toEqual([200, undefined])
+    expect((await windowRows())[0]!.until).toBe(row!.until)
+    const events = await q(`select detail from acl_audit where what='confirmation.used' and actor=$1 order by at desc limit 2`, [`user:${operatorId}`])
+    expect(events.map((e) => e.detail)).toEqual([false, true].map((fresh) => ({ operation: "PATCH /v1/engine/users/:id", method: "pin", fresh })))
+    await q(`update verification set "expiresAt"=clock_timestamp() where identifier=$1`, [row!.identifier])
+    expect(await reactivate(who)).toEqual([403, "step_up_required"])
+  })
+
+  test("confirmation window: PIN and strong confirmations coexist, sign-in methods invalidate both across sessions", async () => {
+    await withPin()
+    const other = await signIn(A_HOST, operator), key = await softPasskey(operatorId, 7)
+    const app = () => req(A_HOST, "/v1/engine/apps/window-example/rotate-secret", { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: "{}" }).then(outcome)
+    const both = async (status: number) => { for (const who of [jar, other]) expect((await reactivate(who))[0]).toBe(status) }
+    let count = 7
+    const prove = async () => {
+      for (const who of [jar, other]) expect((await suspend({ suspended: false, method: "passkey", code: key.answer(await challengeFor(who), { count: ++count }) }, who)).status).toBe(200)
+    }
+    try {
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:user": ["manage"], "auth:session": ["revoke"], "auth:app": ["manage"] }))
+      expect(await use(PIN, false)).toEqual([200, undefined])
+      expect(await app()).toEqual([403, "step_up_required"])
+      await prove()
+      const strong = (await windowRows()).filter((r) => r.identifier.includes(":strong:"))
+      expect(strong).toHaveLength(2)
+      expect(await use(PIN, false)).toEqual([200, undefined])
+      expect((await windowRows()).filter((r) => r.identifier.includes(":strong:")).map((r) => r.until)).toEqual(strong.map((r) => r.until))
+      expect(await app()).toEqual([404, "not_found"]) // past confirmation
+      expect(await use("555123")).toEqual([403, "step_up_pin_wrong", 4])
+      await qa(`update passkey set name='Renamed',counter=counter+1 where id=$1`, [key.row]); count++
+      await both(200)
+      expect(await outcome(await setPin({ pin: PIN }))).toEqual([403, "step_up_required"])
+      expect(await outcome(await req(A_HOST, "/api/auth/passkey/generate-register-options", { jar }))).toEqual([403, "step_up_required"])
+      expect(await outcome(await auth("/passkey/delete-passkey", { id: key.row }, jar))).toEqual([403, "step_up_required"])
+      expect((await setPin({ pin: "935172", method: "pin", code: PIN })).status).toBe(200)
+      await both(403)
+      await prove()
+      const extra = await softPasskey(operatorId)
+      await both(403)
+      await qa(`delete from passkey where id=$1`, [extra.row])
+      await prove()
+      const start = await auth("/two-factor/enable", { password: PW }, other)
+      expect(start.status).toBe(200)
+      const { totpURI, backupCodes } = await start.json()
+      await both(200)
+      const binding = createHash("sha256").update(JSON.stringify(backupCodes)).digest("hex")
+      expect((await auth("/two-factor/verify-totp", { code: totp(new URL(totpURI).searchParams.get("secret")!) }, other, { "x-auth-enrollment": binding })).status).toBe(200)
+      await both(403)
+    } finally {
+      await dropPasskeys()
+      await qa(`delete from "twoFactor" where "userId"=$1`, [operatorId])
+      await qa(`update "user" set "twoFactorEnabled"=false where id=$1`, [operatorId])
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:user": ["manage"], "auth:session": ["revoke"] }))
+    }
+  })
+
+  test("confirmation window: failed writes and email leave no confirmation", async () => {
+    await withPin()
+    expect(await windowRows()).toHaveLength(0)
+    const r = await req(A_HOST, "/v1/engine/users", { method: "POST", jar, headers: { ...json(0), origin: ORIGIN },
+      body: JSON.stringify({ email: target, name: "Existing", method: "pin", code: PIN }) })
+    expect(await outcome(r)).toEqual([409, "email_taken"])
+    expect(r.headers.getSetCookie()).toHaveLength(0)
+    expect(await windowRows()).toHaveLength(0)
+  })
+
+  test("confirmation window: access, sign-out and expiry are rechecked under the access lock", async () => {
+    await withPin()
+    for (const change of ["expiry", "permission", "sign-out", "suspension"]) {
+      const who = await signIn(A_HOST, operator), session = await sessionOf(who)
+      expect(await use(PIN, false, who)).toEqual([200, undefined])
+      const lock = await db.connect()
+      let action: Promise<Response> | undefined
+      try {
+        await lock.query("begin")
+        await lock.query(`select set_config('noov.actor','test:fixture',true)`)
+        const { rows: [row] } = await lock.query(`select pg_backend_pid() pid from acl_revision where one for update`)
+        if (change === "expiry") await lock.query(`update verification set "expiresAt"=clock_timestamp()+interval '1 second' where identifier=$1`, [`noov:step-up-window:pin:${operatorId}:${session}`])
+        if (change === "sign-out") await lock.query(`delete from session where id=$1`, [session])
+        if (change === "permission") await lock.query(`update member set role='platform_auditor' where "userId"=$1 and "organizationId"=$2`, [operatorId, pin])
+        if (change === "suspension") await lock.query(`update "user" set banned=true where id=$1`, [operatorId])
+        action = suspend({ suspended: change === "sign-out" || change === "permission" }, who)
+        void action.catch(() => {})
+        await blockedBy(row.pid, "%acl_revision%")
+        if (change === "expiry") await lock.query("select pg_sleep(1.1)")
+        await lock.query("commit")
+        expect([change, await outcome(await action)]).toEqual([change, [403, "step_up_required"]])
+        expect(await banned()).toBe(false)
+        if (change === "permission") expect(await reactivate(who)).toEqual([403, "forbidden"])
+      } finally {
+        await lock.query("rollback").catch(() => {}); lock.release()
+        await action?.catch(() => {})
+        if (change === "permission") await qa(`update member set role='platform_admin' where "userId"=$1 and "organizationId"=$2`, [operatorId, pin])
+        if (change === "suspension") await qa(`update "user" set banned=false where id=$1`, [operatorId])
+      }
+    }
+  })
+
   /** The operator with a PIN; `use` confirms with one, `state` is what its counters say. */
   const withPin = async () => { expect((await send()).status).toBe(200); expect((await reset(codeIn())).status).toBe(200) }
   const use = async (code: unknown, suspended = true, who: Jar = jar) => {
@@ -10248,6 +10370,47 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
     if (ceilingCaptured) await attempt(() => cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(ceiling, (r) => r.resource)).map(([key, rows]) => [key, rows!.map((r) => r.action)])))))
     for (const row of ownerRestoreArmed ? savedOwners : []) await attempt(() => qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,$5) on conflict(id) do nothing`, [row.id, pin, row.userId, row.role, row.createdAt]))
     if (errors.length) throw new AggregateError(errors, "F3B teardown failed")
+  })
+
+  test("confirmation window: owner decisions are fresh, including the role held when the write gets its turn", async () => {
+    const { id } = await user("window"), key = await softPasskey(operatorId), who = { ...operatorJar }
+    const prove = async () => {
+      const r = await req(host, "/v1/step-up/passkey", { method: "POST", jar: who, headers: { origin: ORIGIN } })
+      return { method: "passkey", code: key.answer((await r.json()).challenge) }
+    }
+    const owner = ["platform_owner"], support = ["platform_support"]
+    const write = (roles: string[], proof = {}) => staff(who, id, { roles, ...proof }).then(outcome)
+    const asks = [403, "step_up_required"]
+    try {
+      expect(await write(support, await prove())).toEqual([200, undefined])
+      expect(await write(["platform_admin"])).toEqual([200, undefined])
+      expect(await write(owner)).toEqual(asks)
+      expect(await write(owner, await prove())).toEqual([200, undefined])
+      expect(await write(support)).toEqual(asks)
+      expect(await outcome(await staff(who, operatorId, { roles: [] }))).toEqual(asks)
+      for (const [from, to] of [["platform_owner", "platform_admin"], ["platform_admin", "platform_owner"]] as const) {
+        const lock = await db.connect()
+        let request: ReturnType<typeof write> | undefined
+        try {
+          await lock.query("begin")
+          await lock.query(`select set_config('noov.actor','test:fixture',true)`)
+          const { rows: [row] } = await lock.query(`select pg_backend_pid() pid from acl_revision where one for update`)
+          await lock.query(`update member set role=$1 where "userId"=$2 and "organizationId"=$3`, [to, id, pin])
+          request = write([from, ...support])
+          for (let n = 0; !(await q(`select 1 from pg_stat_activity where datname=current_database() and $1=any(pg_blocking_pids(pid)) and query like '%acl_revision%'`, [row.pid])).length; n++) {
+            if (n > 500) throw new Error("role change did not reach the access lock")
+            await Bun.sleep(10)
+          }
+          await lock.query("commit")
+          expect(await request).toEqual(asks)
+          expect(await roleOf(id)).toBe(to)
+        } finally { await lock.query("rollback").catch(() => {}); lock.release(); await request?.catch(() => {}) }
+      }
+      expect(await write(support, await prove())).toEqual([200, undefined])
+    } finally {
+      await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, id])
+      await qa(`delete from passkey where id=$1`, [key.row])
+    }
   })
 
   test("invalid input is refused before step-up, then the same code grants a role with one audit row in the same transaction", async () => {
@@ -16106,6 +16269,27 @@ describe("f elevation: owner and platform-role elevation requests (AUTH-47, Deci
     if (errors.length) throw new AggregateError(errors, "f elevation teardown failed")
   }, 60_000)
 
+  test("confirmation window: asking for ordinary roles is plain, asking for owner is strong, granting it is fresh", async () => {
+    const subject = await mkSubject("window"), a = { ...ownerA, jar: { ...ownerA.jar } }, b = { ...ownerB, jar: { ...ownerB.jar } }
+    const requests: string[] = []
+    try {
+      const ordinary = await createReq(a, subject, ["platform_support"], {})
+      expect(ordinary.status).toBe(201)
+      requests.push(ordinary.body.id)
+      expect((await approveReq(b, ordinary.body.id, await b.next!())).status).toBe(200)
+      expect((await createReq(a, subject, ["platform_owner"], {})).code).toBe("step_up_required")
+      expect((await createReq(a, subject, ["platform_owner"], { method: "pin", code: "824617" })).code).toBe("step_up_strong_required")
+      const owner = await createReq(a, subject, ["platform_owner"], await a.next!())
+      expect(owner.status).toBe(201)
+      requests.push(owner.body.id)
+      expect((await approveReq(b, owner.body.id, {})).code).toBe("step_up_required")
+      expect(await roleOf(subject)).toBe("platform_support")
+    } finally {
+      for (const id of requests) await dropRequest(id)
+      await dropMember(subject)
+    }
+  })
+
   test("the elevation catalog seed and the shared usability predicate are present", async () => {
     expect(await q(`select 1 from acl_app where app='elevation'`)).toEqual([])
     expect((await q<{ resource: string; action: string }>(`select resource,action from acl_permission where app='auth' and resource='auth:remote.elevation' order by action`)).map((r) => `${r.resource}:${r.action}`))
@@ -18057,7 +18241,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await waitHealthy(base, "gateway server", srv)
     await at(async () => {
       keys = createLocalJWKSet(await (await req(host, "/api/auth/jwks")).json())
-      for (let n = 0; n < 6; n++) spare.push(await signIn(host, email)) // before the authenticator, which a sign-in would ask for
+      for (let n = 0; n < 7; n++) spare.push(await signIn(host, email)) // before the authenticator, which a sign-in would ask for
       jar = await signIn(host, email); steps = await enrollStepUp(host, jar, me)
     })
   }, 120_000)
@@ -18680,6 +18864,43 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     } finally { await holds([aView, aEdit, bView]) }
     expect([(await settings()).ticket_close, await tries()]).toEqual([false, { tries: 0, wrong: 1 }])
   }), 180_000)
+
+  test("confirmation window: plain approval follows the stored mark, including when every change asks", () => at(async () => {
+    await fresh(); await none()
+    await qa(`delete from mcp_ask where user_id=$1`, [me])
+    const t = (await connect([aEdit])).access_token
+    await q(`delete from verification where starts_with(identifier,'noov:step-up-window:')`)
+    const id = await tried(t, "ticket_rename", { n: 401 })
+    expect(await approve(id, { remember: true })).toEqual([403, "step_up_required"])
+    expect(await approve(id, await mailedCodeProof())).toEqual([403, "step_up_required"])
+    expect(await change({ tool: "", from: false, to: true })).toEqual([200, "ok"])
+    expect((await proposals()).find((p) => p.id === id)).toMatchObject({ locked: false, can_remember: false })
+    expect(await approve(id, {})).toEqual([200, "done"])
+    const next = await tried(t, "ticket_close", { n: 402 }), digest = await digestOf(next)
+    const who = spare.pop()!
+    const sid = (await (await req(host, "/api/auth/get-session", { jar: who })).json()).session.id
+    const lock = await db.connect()
+    let action: ReturnType<typeof decide> | undefined
+    try {
+      await lock.query("begin")
+      await lock.query(`select set_config('noov.actor','test:fixture',true)`)
+      const { rows: [row] } = await lock.query(`select pg_backend_pid() pid from acl_revision where one for update`)
+      await lock.query(`delete from session where id=$1`, [sid])
+      action = decide(next, { decision: "approve", digest }, { jar: who })
+      for (let n = 0; !(await q(`select 1 from pg_stat_activity where datname=current_database() and $1=any(pg_blocking_pids(pid)) and query like '%acl_revision%'`, [row.pid])).length; n++) {
+        if (n > 500) throw new Error("approval did not reach the access lock")
+        await Bun.sleep(10)
+      }
+      await lock.query("commit")
+      expect(await action).toEqual([403, "step_up_required"])
+      expect(await status(next)).toBe("open")
+      expect(seen.some((s) => s.name === "ticket_close" && (s.args as { n: number }).n === 402)).toBe(false)
+      expect(await q(`select 1 from verification where starts_with(identifier,'noov:step-up-window:')`)).toHaveLength(0)
+    } finally {
+      await lock.query("rollback").catch(() => {}); lock.release(); await action?.catch(() => {})
+      await qa(`delete from mcp_ask where user_id=$1`, [me])
+    }
+  }))
 
   test("'don't ask again' is part of the yes to one request, and is not there for what always asks", () => at(async () => {
     await fresh(); await none()
