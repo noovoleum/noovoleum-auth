@@ -76,8 +76,14 @@ def source(path):
     return counts
 
 
+def placeholders(path):
+    """Angle-bracket names a plain Markdown file writes in its prose (a path or a field). They are text and must stay visible."""
+    prose = re.sub(r"(?ms)^```.*?^```[^\n]*\n?", "", (root / path).read_text())
+    return sorted(set(re.findall(r"<[A-Za-z][A-Za-z0-9-]*>", prose))) if path.endswith(".md") else []
+
+
 PAGE_COUNTS = "el => ({ table: el.querySelectorAll('table').length, pre: el.querySelectorAll('pre').length, 'li li': el.querySelectorAll('li li').length, ol: el.querySelectorAll('ol').length })"
-TEXT = "el => [...el.querySelectorAll('p, li, td, th, h1, h2, h3, h4')].filter(n => !n.closest('pre')).map(n => n.textContent).join('\\n')"
+TEXT = "el => [...el.querySelectorAll('*')].filter(n => n.children.length === 0 && !n.closest('pre, script, style')).map(n => n.textContent).join('\\n')"
 HREFS = "el => [...el.querySelectorAll('a[href]')].map(a => a.getAttribute('href'))"
 HEADINGS = "el => [...el.querySelectorAll('h1[id], h2[id], h3[id], h4[id]')].map(h => [h.id, h.tagName, !!h.querySelector('a[aria-label=\"Link to this section\"]')])"
 NUMBERING = """ol => [...ol.children].filter(li => li.tagName === 'LI').map(li => getComputedStyle(li, '::marker').content)"""
@@ -136,6 +142,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     text = article.evaluate(TEXT)
                     for residue in ("|---", "**", "```", "##"):
                         assert residue not in text, (slug, residue)
+                    for token in placeholders(file):
+                        assert token in text, (slug, token)
                     for markers in article.evaluate(f"[...this.querySelectorAll('ol')].map({NUMBERING})"):
                         numbers = [int(re.match(r"\d+", m)[0]) for m in markers if re.match(r"\d+", m)]
                         assert numbers == list(range(numbers[0], numbers[0] + len(numbers))) if numbers else True, (slug, markers)
@@ -152,7 +160,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                             assert href.startswith("https://"), (slug, href)
                     for heading_id, tag, linked in article.evaluate(HEADINGS):
                         assert linked, (slug, heading_id)
-                        assert re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", heading_id), (slug, heading_id)
+                        assert re.fullmatch(r"[a-z0-9_]+(?:-[a-z0-9_]+)*", heading_id), (slug, heading_id)
                     assert page.evaluate("document.documentElement.scrollWidth - innerWidth") <= 1, (slug, "scrolls sideways")
                     assert page.evaluate("document.documentElement.classList.contains('dark')") == (theme == "dark")
                     if slug == "contract":

@@ -1,5 +1,5 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react"
-import { cn } from "@/lib/utils"
+import { cn } from "@noovoleum/ui"
 import { docComponents, follow, type Go } from "./components"
 import type { DocEntry } from "./entry"
 

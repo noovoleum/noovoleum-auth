@@ -1,8 +1,6 @@
 import { useRef, useState, type ComponentProps, type MouseEvent, type ReactNode } from "react"
 import { Check, Copy, ExternalLink, Info, Link as LinkIcon, TriangleAlert } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { cn } from "@/lib/utils"
+import { Button, Table, TableBody, TableCell, TableHead, TableHeader, TableRow, Tabs, TabsContent, TabsList, TabsTrigger, cn } from "@noovoleum/ui"
 import { REPOSITORY, resolve, type DocEntry } from "./entry"
 import "./docs.css"
 
@@ -101,13 +99,18 @@ export const docComponents: DocComponents = (doc, docs, href, go) => {
     li: ({ children }) => <li className="[&_p]:my-1.5 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0">{children}</li>,
     input: (props) => (props.type === "checkbox" ? <input {...props} readOnly className="mr-1.5 size-3.5 translate-y-px accent-primary" /> : <input {...props} />),
     blockquote: ({ children }) => <blockquote className={cn("my-4 rounded-lg bg-muted px-4 py-3 text-muted-foreground [&_p]:my-1.5", TEXT)}>{children}</blockquote>,
+    // The shared table parts: the box they sit in clips to its corners and the table scrolls inside it on a phone.
+    // Prose cells wrap and start at the top; the parts' own padding, heading and lines stay.
     table: ({ children }) => (
-      <div className="my-4 overflow-x-auto rounded-lg border">
-        <table className="w-full border-collapse text-sm [&_th]:border-b [&_th]:px-3 [&_th]:py-2 [&_th]:text-left [&_th]:font-medium [&_td]:border-b [&_td]:px-3 [&_td]:py-2 [&_td]:align-top [&_tbody_tr:last-child>td]:border-b-0">
-          {children}
-        </table>
+      <div className="my-4 overflow-hidden rounded-lg border">
+        <Table>{children}</Table>
       </div>
     ),
+    thead: ({ children }) => <TableHeader>{children}</TableHeader>,
+    tbody: ({ children }) => <TableBody>{children}</TableBody>,
+    tr: ({ children }) => <TableRow>{children}</TableRow>,
+    th: ({ children }) => <TableHead className="whitespace-normal align-top">{children}</TableHead>,
+    td: ({ children }) => <TableCell className="whitespace-normal align-top">{children}</TableCell>,
     img: ({ src = "", alt }) => <img src={external(src) ? src : `https://raw.githubusercontent.com/noovoleum/noovoleum-auth/main/${resolve(doc.file, src).path}`} alt={alt ?? ""} loading="lazy" className="my-4 max-w-full rounded-lg border" />,
     hr: () => <hr className={cn("my-8 border-border", TEXT)} />,
     pre: (props) => <CodeBlock {...props} />,
