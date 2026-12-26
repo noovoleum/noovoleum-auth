@@ -127,17 +127,17 @@ const approvalsEntry: Entry = { title: "Approvals", icon: ShieldCheck, at: "/app
 export const APPROVAL_SETTINGS = "Approval Settings"
 const approvalSettingsEntry: Entry = { title: APPROVAL_SETTINGS, icon: Settings, at: "/approvals/settings", link: { to: "/approvals/settings", search: { app: undefined } }, show: true, keywords: ["agents", "actions"] }
 const ACCOUNT = "Account settings"
+const connectionsEntry: Entry = { title: "Connections", icon: Plug, at: "/account/connections", link: { to: "/account/connections" }, show: true, keywords: ["agents", "mcp", "apps", "automations", "oauth"] }
 /** What is about the signed-in person, wherever they work. An area of its own, opened from the account menu. */
 const accountEntries: Entry[] = [
   { title: "General", icon: UserRound, at: "/account", exact: true, link: { to: "/account" }, show: true, keywords: ["profile", "name", "username", "avatar"] },
   { title: "Security", icon: Lock, at: "/account/security", link: { to: "/account/security" }, show: true, keywords: ["passkey", "authenticator", "sign-in"] },
   { title: "Devices", icon: MonitorSmartphone, at: "/account/devices", link: { to: "/account/devices" }, show: true, keywords: ["sessions", "sign out"] },
+  connectionsEntry,
 ]
-/** There only where Auth has an MCP address, exactly like Approvals: the entry goes with `proposals.data`. Both addresses
- *  answer 404 from the same place when there is none, so one question is enough, and the shell asks no second one. */
-const connectionsEntry: Entry = { title: "Connections", icon: Plug, at: "/account/connections", link: { to: "/account/connections" }, show: true, keywords: ["agents", "mcp", "apps", "automations", "oauth"] }
-/** Account settings as they are shown: Connections after Devices, only where Auth has an MCP address. */
-const accountShown = (withConnections: boolean) => [...accountEntries, connectionsEntry].filter((e) => e !== connectionsEntry || withConnections)
+/** As they are shown: no Connections where Auth has no MCP address. The proposals request answers `null` then, from the same 404;
+ *  one that failed says nothing about it, so the page stays reachable. */
+const accountShown = (proposals: unknown) => accountEntries.filter((e) => e !== connectionsEntry || proposals !== null)
 const isAccount = (pathname: string) => /^\/account(\/|$)/.test(pathname)
 /** Developer is for people whose role includes it; its public pages stay reachable by address. */
 const isDeveloper = (me: Me) => !!(me.platformDeveloper || me.devDesignRead || me.devDocsRead)
@@ -259,9 +259,9 @@ function Frame() {
 
   const inOrg = org ? orgEntries(me, org) : []
   const inPlatform = platformEntries(me)
-  // One request for two menu entries: Approvals and Connections both appear only when this has an answer.
+  // One request for two menu entries, Approvals and Connections.
   const proposals = useQuery(proposalsQuery(me.user.id))
-  const inAccount = accountShown(!!proposals.data)
+  const inAccount = accountShown(proposals.data)
   const platformHome = inPlatform.find((e) => e.show)
   const platform = isPlatform(pathname), account = isAccount(pathname)
 
@@ -275,7 +275,7 @@ function Frame() {
     if (orgPage) return [...sectionStep(inOrg, orgPage), { label: orgPage.title }]
     const own = [...personalEntries, approvalSettingsEntry, approvalsEntry].find((e) => isAt(e, pathname))
     if (own) return [{ label: own.title }]
-    const settings = inAccount.find((e) => isAt(e, pathname))
+    const settings = accountEntries.find((e) => isAt(e, pathname))
     if (settings) return [{ label: ACCOUNT, link: linkTo(accountEntries[0]!.link) }, { label: settings.title }]
     const page = inPlatform.find((e) => isAt(e, pathname))
     if (!page) return []
@@ -336,7 +336,7 @@ export function Jump({ open, onOpenChange }: { open: boolean; onOpenChange: (ope
   const proposals = useQuery(proposalsQuery(me.user.id))
   const groups: { key: string; heading: string; orgId?: string; entries: Entry[] }[] = [
     { key: "personal", heading: "Personal", entries: proposals.data ? [...personalEntries, approvalsEntry, approvalSettingsEntry] : personalEntries },
-    { key: "account", heading: ACCOUNT, entries: accountShown(!!proposals.data) },
+    { key: "account", heading: ACCOUNT, entries: accountShown(proposals.data) },
     ...me.orgs.map((o) => ({ key: o.id, heading: o.name, orgId: o.id, entries: orgEntries(me, o) })),
     { key: "developer", heading: "Developer", entries: developerEntries(me) },
     { key: "platform", heading: PLATFORM, entries: platformEntries(me) },

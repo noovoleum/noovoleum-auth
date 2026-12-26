@@ -94,6 +94,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             fixture("**/v1/me/apps/overview", [{"id": "nexus", "title": "Nexus", "href": "https://nexus.example", "icon": None, "organizations": [{"id": "nusantara", "name": "Nusantara Energi"}]}])
             fixture("**/v1/meta", {"issuer": ISSUER, "sso": True, "ssoProvider": "authentik", "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000})
             fixture("**/v1/setup", {"code": "not_found"}, 404)
+            fixture("**/v1/mcp/connections", [])
+            fixture("**/v1/mcp/proposals", {"code": "not_found"}, 404)
             page.route("**/v1/apps", lambda r: r.fulfill(json=catalog))
             fixture("**/v1/orgs/*/ceiling", {"everything": False, "permissions": ["nexus:box:read"]})
             page.route("**/v1/orgs/*/audit**", lambda r: r.fulfill(json={"items": audit_rows(urlsplit(r.request.url).path.split("/")[3]), "next": None}))
@@ -275,6 +277,17 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page).to_have_url(origin + "/dev/integration")
             open_sidebar().get_by_role("link", name="Back to app", exact=True).click()
             expect(page).to_have_url(origin + "/orgs/nusantara/members?from=test#kept")
+
+            # The same from Connections, an account page that is not in every menu.
+            page.route("**/v1/mcp/proposals", with_mcp := lambda r: r.fulfill(json=[]))
+            page.goto(origin + "/account/connections")
+            expect(page.get_by_role("heading", level=1, name="Connections", exact=True)).to_be_visible()
+            page.keyboard.press("Control+k")
+            page.get_by_role("dialog").get_by_role("option", name="Developer tools", exact=True).click()
+            expect(page).to_have_url(origin + "/dev")
+            open_sidebar().get_by_role("link", name="Back to app", exact=True).click()
+            expect(page).to_have_url(origin + "/account/connections")
+            page.unroute("**/v1/mcp/proposals", with_mcp)
 
             # 1e. Neither the breadcrumb nor Back to app leads to a page this person cannot open.
             page.route("**/v1/me", limited := lambda r: r.fulfill(json={**ME, "appRead": False, "userRead": False}))

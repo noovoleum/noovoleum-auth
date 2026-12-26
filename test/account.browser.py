@@ -102,7 +102,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.route("**/v1/mcp/connections", agents)
                 page.route("**/v1/mcp/connections/*", agents)
                 # The shell asks this one address to learn whether Auth has an MCP at all: it shows Approvals and Connections on its answer.
-                page.route("**/v1/mcp/proposals", lambda r: r.fulfill(status=404, json={"code": "not_found"}) if state.get("no_mcp") else r.fulfill(json=[]))
+                page.route("**/v1/mcp/proposals", lambda r: r.fulfill(status=404, json={"code": "not_found"}) if state.get("no_mcp") else
+                           r.fulfill(status=500, json={"code": "unavailable"}) if state.get("proposals_down") else r.fulfill(json=[]))
                 page.route("**/v1/me/apps/overview", lambda r: r.fulfill(json=[]))
 
                 def auth(r):
@@ -369,8 +370,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # Still on Devices: on a phone its entry lives only in the (now shut) drawer, so the page's own heading proves it.
                 expect(page.get_by_role("heading", level=1, name="Devices", exact=True)).to_be_visible()
                 shot("account-no-mcp")
+                # A failed request says nothing about the address: Connections stays reachable.
+                state.update(no_mcp=False, proposals_down=True)
+                with page.expect_response("**/v1/mcp/proposals"):
+                    load("Devices")
+                page.wait_for_timeout(300)
+                expect(sidebar().get_by_role("link", name="Connections", exact=True)).to_be_visible()
+                close_sidebar()
                 # With an address again and nothing connected, the entry is there and the page says so in one line.
-                state.update(no_mcp=False, agents=[])
+                state.update(proposals_down=False, agents=[])
                 load("Connections")
                 expect(page.get_by_text("Nothing is connected.", exact=True)).to_be_visible()
 
