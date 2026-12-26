@@ -67,7 +67,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
             # What the server would answer now: who is asking, what is stored, and which refusal the next write meets.
             state = {"me": me("owner", MANAGE), "claimable": False, "dns": False, "identity_conflict": True, "stranded": ["devi@nusantara.example", "budi@nusantara.example"]}
-            conns, posts = [], []
+            conns, posts, unproven = [], [], []  # writes with a proof, and the same writes as they went out first, with none
 
             def fixture(pattern, body, status=200):
                 page.route(pattern, lambda r: r.fulfill(status=status, json=body))
@@ -88,8 +88,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         return r.fulfill(**problem(403, "forbidden"))
                     return r.fulfill(json={"items": conns})
                 body = req.post_data_json
-                posts.append((tail, body))
                 assert "manage" in "".join(state["me"]["orgs"][0]["permissions"]), "a reader's page dispatched a write"
+                if "code" not in body:
+                    # The confirm gesture's request goes out first with no proof (CONSOLE §3); with no confirmation from the last ten
+                    # minutes the server asks before it looks at the change itself.
+                    unproven.append((tail, body))
+                    return r.fulfill(**problem(403, "step_up_required"))
+                posts.append((tail, body))
                 assert body["method"] == "totp" and body["code"] == CODE, body
                 row = conns[0] if conns else None
                 if tail == "":
@@ -229,7 +234,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             if not phone:
                 expect(page.get_by_role("link", name="Single sign-on", exact=True)).to_have_count(0)
             shot("member-refused")
-            assert len(posts) == written, "read-only views must not write"
+            assert len(posts) == written and len(unproven) == written, "read-only views must not write"
 
             # 4. Manager again: challenge shows the TXT record; verify says so until DNS has it.
             state["me"] = me("owner", MANAGE)
@@ -347,6 +352,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 form.get_by_role("button", name="Cancel", exact=True).click()
                 expect(form).to_have_count(0)
 
+            # Every confirmed write went out once before with no proof, and was asked for. The two refused confirmations at the end were
+            # answered again in the same dialog, so those creations have one more proof each.
+            assert [tail for tail, _ in unproven] + ["", ""] == [tail for tail, _ in posts], (unproven, posts)
             assert not errors, errors
             context.close()
-            print(f"PASS sso-console {width}px {theme}: manage + reader + member views, create/challenge/verify/edit/delete gates and refusals")
+            print(f"PASS sso-console {width}px {theme}: manage + reader + member views, create/challenge/verify/edit/delete gates, no proof first, and refusals")

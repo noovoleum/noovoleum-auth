@@ -138,20 +138,47 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
 
 ## 3. Step-up and dangerous actions (C11, C12, C13)
 
-- **Step-up actions:** owner changes, adding/removing staff and staff role changes, ban/unban, session
-  end and bulk revoke, delete/restore org or user, re-parent, ceilings on pool orgs,
-  ceilings on partner orgs, setting or clearing `pending_review`, registration-policy changes,
-  security settings, signing-key rotation requests, sink changes, audit export, client creation (agent clients included) and secret rotation, redirect-URI
-  and API-audience edits, impersonation start, recovery.
-- **What step-up means:** a passkey, an authenticator code or, for most actions, the person's six-digit PIN, given in the
-  action itself and bound to the session. No password, no emailed code, and no step-up token that outlives the request. The
-  console offers a passkey first where the account has one, then the authenticator, then the PIN. Whoever has none, or lost
-  it, sets one up in the same dialog.
+- **One rule for every write** (`stepUp` in `server/engine.ts`; the table is `server/confirmation.ts`): every write
+  under `/v1` and every sign-in method route is listed with what it asks. A write that is not listed is refused
+  (`404 not_found`), and so is a path that could name two routes.
+- **Taking access away, when it can be put back, asks nothing:** suspending a user, ending a session, suspending an
+  organization, turning an app off, the name of an app or of an agent client, a role request other than owner, an agent's
+  change that the app marked `undoable` or that only adds, and asking to be asked more often. Such a request still needs
+  a live session, an active person and the permission, checked again inside the action's transaction.
+- **Letting somebody in, deleting, and what changes how people sign in ask, and one confirmation lasts ten minutes:**
+  adding, reactivating or restoring a user; restoring or reactivating an organization; turning an app on; deleting or
+  moving an organization; the audit export; registering or changing an app (its secret, redirect addresses, audience,
+  launch address, access to profile and email, where its permissions come from); an agent client; an SSO connection and
+  its domain check; connecting an agent; approving an agent's change that cannot be undone, with "Don't ask again", or
+  asking to be asked less; sign-in security settings; signing-key requests; staff roles other than owner, Developer
+  access, a request for the owner role and approving a role request. When such an action commits with a passkey, an
+  authenticator code or, where the PIN is allowed, the PIN, the same transaction writes one confirmation for that person
+  and that browser session, good for ten minutes from then. Within those ten minutes the next such action from that
+  session needs no proof. Use never extends the time.
+- **What always asks:** making or removing an instance owner, directly or by approving a request, and the person's own
+  passkey, PIN and authenticator. An earlier confirmation covers none of these, and a changed passkey, PIN or
+  authenticator ends every confirmation of that person, in every session.
+- **Two things are needed to reuse a confirmation:** the row (`verification`,
+  `noov:step-up-window:<strong|pin>:<person>:<session>`) and a cookie that the confirming answer set
+  (`__Host-noov.confirm.<strong|pin>`: `HttpOnly; Secure; SameSite=Strict`, gone with the ten minutes). The row holds
+  only the cookie's hash. A strong confirmation, by passkey or authenticator, covers every action in the group. One by
+  PIN covers only the actions that take a PIN: it never covers a strong action and never shortens a strong confirmation.
+- **Checked before the action, and again inside its transaction:** the row and its session are live and the person is
+  active, by the database's own clock; permissions are checked live. A request that waited for the lock is refused
+  there. An action that fails writes no confirmation and sets no cookie. An agent's token never carries or makes one:
+  the agents' endpoint reads no cookie and confirms nothing.
+- **Ceilings:** `PUT /v1/orgs/:orgId/ceiling` asks for no confirmation. Like every write it needs the person's live
+  session, the permission, and Auth's own `Origin`.
+- **What a confirmation means:** a passkey, an authenticator code or, for most actions, the person's six-digit PIN, sent
+  in the action itself. No password and no emailed code. What outlives one request is only the ten-minute confirmation
+  above. The console offers a passkey first where the account has one, then the authenticator, then the PIN. Whoever has
+  none, or lost it, sets one up in the same dialog.
   - Refreshing the session does not reset the clock, and neither does impersonation or a "remember this
     device" cookie.
   - Permission and target revision are rechecked when the action executes.
   - Unknown assurance means deny.
-  - The Users console sends the code in the action request itself (`method` + `code`). The server rechecks the
+  - The console sends the action first with no proof (`step_up_required` asks for one) and then the code in the action
+    request itself (`method` + `code`). The server rechecks the
     session, the code and the capability before committing, shares attempt limits across replicas and rejects reuse
     of the same code for another action. An authenticator code is checked against the account's one enrolled
     authenticator: an account with none, or with more than one, cannot step up with an authenticator code. An emailed
@@ -160,6 +187,10 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
     per user in 15 minutes; it lives five minutes, accepts three wrong tries and is spent by the one change that commits with
     it. Codes are stored hashed and are never sign-in codes. These checks never renew or end the session they look at. SSO freshness and backup codes do
     not authorize these writes. Staff/owner suspension and session termination remain protected.
+  - **Audit:** every confirmed action writes `confirmation.used`, with the operation, the method and whether the
+    confirmation was fresh or came from the ten minutes, in the action's own transaction. Suspending and reactivating a
+    user write `user.suspended` and `user.reactivated`. Removing an instance owner mails every owner and the one removed,
+    as adding one does.
   - A passkey confirms with `method: "passkey"` and the browser's assertion as `code`. `POST /v1/step-up/passkey` gives the
     session its WebAuthn request options: one live challenge per session, two minutes, replaced by the next request and
     spent by the one action that commits with it; at most ten requests per user in a minute. The server checks the challenge, the Auth origin and RP ID, user

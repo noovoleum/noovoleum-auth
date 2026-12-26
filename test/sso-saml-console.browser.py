@@ -77,7 +77,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
             # The refusals the next writes meet, in order; an empty queue accepts.
             state = {"refusals": ["metadata_fetch_failed", "invalid_certificate"], "edit": "identity_conflict"}
-            conns, posts = [], []
+            conns, posts, unproven = [], [], []  # writes with a proof, and the same writes as they went out first, with none
 
             def fixture(pattern, body, status=200):
                 page.route(pattern, lambda r: r.fulfill(status=status, json=body))
@@ -96,6 +96,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     assert tail == "" and parse_qs(urlsplit(req.url).query) == {"orgId": ["nusantara"]}, req.url
                     return r.fulfill(json={"items": conns})
                 body = req.post_data_json
+                if "code" not in body:
+                    # The confirm gesture's request goes out first with no proof (CONSOLE §3); with no confirmation from the last ten
+                    # minutes the server asks before it looks at the change itself.
+                    unproven.append((tail, body))
+                    return r.fulfill(**problem(403, "step_up_required"))
                 posts.append((tail, body))
                 assert body["method"] == "totp" and body["code"] == CODE, body
                 if tail == "":
@@ -247,6 +252,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert posts[-1][1]["certificate"] == [CERT, CERT2], posts[-1]
             assert posts[-1][1]["idpEntityId"] == IDP_ENTITY, posts[-1]
 
+            # Every confirmed write went out once before with no proof, and was asked for.
+            assert [tail for tail, _ in unproven] == [tail for tail, _ in posts], (unproven, posts)
             assert not errors, errors
             context.close()
-            print(f"PASS sso-saml-console {width}px {theme}: protocol choice, three SAML sources, refusals, card SP metadata, edit gate and stored certificate set")
+            print(f"PASS sso-saml-console {width}px {theme}: protocol choice, three SAML sources, refusals, no proof first, card SP metadata, edit gate and stored certificate set")

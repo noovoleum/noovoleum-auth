@@ -1,6 +1,6 @@
 // What a person chose to be asked about (contract/designs/mcp-gateway.md, "What needs approval"). Read and changed only in their own
 // browser session; an agent only ever meets the effect. No row here can unlock a tool that always asks: gateway.ts never looks then.
-import { createHash, createHmac, randomUUID } from "node:crypto"
+import { createHmac, randomUUID } from "node:crypto"
 import { isIP } from "node:net"
 import { z } from "zod"
 import { ManifestError } from "./acl.ts"
@@ -82,13 +82,6 @@ async function current(c: Reader, s: Session, x: z.infer<typeof Save>) {
   const { rows } = await c.query<{ tool: string; ask: boolean }>(`select tool,ask from mcp_ask where user_id=$1 and app=$2`, [s.user.id, x.app]), now = new Map(rows.map((r) => [r.tool, r.ask]))
   if (x.changes.some(({ tool, from }) => (now.get(tool) ?? (tool === "" ? false : null)) !== from)) return refuse(409, "setting_changed")
 }
-/** For the step-up routes: the name a passkey challenge gets, so that it confirms these changes and nothing else. */
-export async function askBinding(s: Session, ask: unknown) {
-  const x = Save.safeParse(ask).data ?? refuse(400, "invalid_request")
-  await readSnapshot((c) => current(c, s, x))
-  return `ask:${createHash("sha256").update(JSON.stringify([x.app, x.changes.map((n) => [n.tool, n.from, n.to])])).digest("hex")}`
-}
-
 /** GET /v1/mcp/asks: the person's saved choices, also for an app they cannot reach any more. */
 export const listAsks = (s: Session) => readSnapshot(async (c) => {
   const { rows } = await c.query<{ app: string; tool: string; ask: boolean }>(`select app,tool,ask from mcp_ask where user_id=$1 order by app,tool`, [s.user.id])
@@ -103,14 +96,20 @@ export async function changeAsk(s: Session, r: Request, app: string) {
   try { b = JSON.parse((await boundedBody(r, 64 * 1024)).toString("utf8")) } catch (e) { if (e instanceof ManifestError) throw e }
   const { method, code, ...rest } = b && typeof b === "object" ? b : {}
   const x = Save.safeParse({ ...rest, app }).data ?? refuse(400, "invalid_request")
-  const userId = s.user.id, bound = await askBinding(s, x)
+  const userId = s.user.id, cookies: string[] = []
+  const carried = async (c: Reader) => {
+    const held = (await mcpHeld(userId, "app", c)).filter((p) => p.startsWith(`${x.app}:`))
+    return held.length ? held : [`${x.app}:*`]
+  }
   return asActor({ actor: `user:${userId}`, userId, op: "mcp.ask.change" }, async () => {
-    // Told all that a call to this app could carry, like a proposal. Who keeps settings for an app but holds nothing there any more
-    // names the app itself: an empty list counts as strong, and the page offers the PIN for this change (P14).
-    const carried = await readSnapshot(async (c) => { const held = (await mcpHeld(userId, "app", c)).filter((p) => p.startsWith(`${x.app}:`)); return held.length ? held : [`${x.app}:*`] })
-    const verify = x.changes.every((n) => n.to) ? null : await stepUp(userId, s.session.id, carried, method, code, async () => true, { only: bound })
-    await transaction(async (c) => { await current(c, s, x); await verify?.(c); await saveSettings(c, userId, x.app, x.changes) })
-    return Response.json({ ok: true }, { headers: noStore })
+    const permissions = await readSnapshot(async (c) => { await current(c, s, x); return carried(c) })
+    const verify = await stepUp(userId, s.session.id, permissions, { request: r, body: { ...x, method, code }, cookies }, async () => true)
+    await transaction(async (c) => {
+      await current(c, s, x)
+      await verify(c, { held: await carried(c) })
+      await saveSettings(c, userId, x.app, x.changes)
+    })
+    return Response.json({ ok: true }, { headers: { ...noStore, ...(cookies[0] && { "set-cookie": cookies[0] }) } })
   })
 }
 

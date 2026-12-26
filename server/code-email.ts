@@ -40,13 +40,13 @@ export function codeEmail(otp: string, kind: CodeEmailKind) {
 }
 
 /** CONSOLE §1 alert: an owner added another owner. Sent to every owner, including the new one. */
-export function ownerAddedEmail(name: string, email: string, by: string) {
+export function ownerChangeEmail(name: string, email: string, by: string, removed: boolean) {
   const html = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")
-  const subject = "A Noovoleum instance owner was added"
-  const instruction = `${by} added ${name} (${email}) as an instance owner.`
+  const subject = removed ? "A Noovoleum instance owner was removed" : "A Noovoleum instance owner was added"
+  const instruction = removed ? `${by} removed ${name} (${email}) as an instance owner.` : `${by} added ${name} (${email}) as an instance owner.`
   const expiry = "Owners have full control of Noovoleum Auth."
   const unexpected = "If you didn't expect this change, check Instance admins and the audit log now."
-  return authEmail(subject, "Security alert", "New instance owner", html(instruction),
+  return authEmail(subject, "Security alert", removed ? "Instance owner removed" : "New instance owner", html(instruction),
     `<div style="font-size:18px;font-weight:700;line-height:26px">${html(name)}<br><span style="font-size:14px;font-weight:400">${html(email)}</span></div>`,
     expiry, "This alert is sent to every instance owner.", unexpected,
     `${instruction}\n\n${expiry}\n\n${unexpected}`)

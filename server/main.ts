@@ -20,6 +20,7 @@ import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, MAX_AUTH_AGE_M
 import { besideGrants, changeMcpAsk, confirmMcpConnection, decideMcpProposal, endMcpConnection, grantsFor, listMcpAsks, listMcpConnections, listMcpProposals, mcp, mcpAskTools, mcpMetadata } from "./mcp.ts"
 import { appsUnasked } from "./mcp-ask.ts"
 import { MCP_RESOURCE, mcpHostRefusal, onMcpHost, requireMcpConfig } from "./mcp-resource.ts"
+import { confirmationRoute } from "./confirmation.ts"
 import { ENROLMENT_ROUTES } from "./enrollment.ts"
 import { chains, pathCeiling } from "./acl.ts"
 import { appDirectory, confirmPasskeyEnrolment, confirmPasskeyRemoval, engine, stepUp, stepUpEmailCode, stepUpPasskey, stepUpPin } from "./engine.ts"
@@ -669,7 +670,8 @@ const auditExport = async (web: Request, orgId?: string) => {
     const actorError = auditActorError(filters, piiPreview)
     if (actorError) throw actorError
     return await asActor({ actor: `user:${active.user.id}`, userId: active.user.id, op: `audit.export${orgId ? ".org" : ""}` }, async () => {
-      const verify = await stepUp(active.user.id, active.session.id, "auth:audit:export", body.method, body.code)
+      const cookies: string[] = []
+      const verify = await stepUp(active.user.id, active.session.id, "auth:audit:export", { request: web, body, cookies })
       const c = await pool.connect()
       try {
         await c.query("begin")
@@ -686,6 +688,7 @@ const auditExport = async (web: Request, orgId?: string) => {
         const csv = auditCsv(rows, pii)
         await c.query("commit")
         return new Response(csv, { headers: {
+          ...(cookies[0] && { "set-cookie": cookies[0] }),
           "content-type": "text/csv; charset=utf-8",
           "content-disposition": `attachment; filename="${orgId ? "organization-" : "system-"}audit.csv"`,
           "cache-control": "no-store",
@@ -753,23 +756,23 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
     HttpServerResponse.fromWeb(await listMcpConnections(new Request(await Effect.runPromise(HttpServerRequest.toWeb(req)))))))
   yield* router.add("DELETE", "/v1/mcp/connections/:id", (req) => db(async () => {
     const web = await Effect.runPromise(HttpServerRequest.toWeb(req))
-    return HttpServerResponse.fromWeb(await endMcpConnection(new Request(web), new URL(web.url).pathname.split("/").at(-1)!))
+    return HttpServerResponse.fromWeb(await endMcpConnection(new Request(web), decodeURIComponent(new URL(web.url).pathname.split("/").at(-1)!)))
   }))
   yield* router.add("GET", "/v1/mcp/proposals", (req) => db(async () =>
     HttpServerResponse.fromWeb(await listMcpProposals(new Request(await Effect.runPromise(HttpServerRequest.toWeb(req)))))))
   yield* router.add("POST", "/v1/mcp/proposals/:id", (req) => db(async () => {
     const web = await Effect.runPromise(HttpServerRequest.toWeb(req))
-    return HttpServerResponse.fromWeb(await decideMcpProposal(new Request(web), new URL(web.url).pathname.split("/").at(-1)!))
+    return HttpServerResponse.fromWeb(await decideMcpProposal(new Request(web), decodeURIComponent(new URL(web.url).pathname.split("/").at(-1)!)))
   }))
   yield* router.add("GET", "/v1/mcp/asks", (req) => db(async () =>
     HttpServerResponse.fromWeb(await listMcpAsks(new Request(await Effect.runPromise(HttpServerRequest.toWeb(req)))))))
   yield* router.add("POST", "/v1/mcp/asks/:app", (req) => db(async () => {
     const web = await Effect.runPromise(HttpServerRequest.toWeb(req))
-    return HttpServerResponse.fromWeb(await mcpAskTools(new Request(web), new URL(web.url).pathname.split("/").at(-1)!))
+    return HttpServerResponse.fromWeb(await mcpAskTools(new Request(web), decodeURIComponent(new URL(web.url).pathname.split("/").at(-1)!)))
   }))
   yield* router.add("PUT", "/v1/mcp/asks/:app", (req) => db(async () => {
     const web = await Effect.runPromise(HttpServerRequest.toWeb(req))
-    return HttpServerResponse.fromWeb(await changeMcpAsk(new Request(web), new URL(web.url).pathname.split("/").at(-1)!))
+    return HttpServerResponse.fromWeb(await changeMcpAsk(new Request(web), decodeURIComponent(new URL(web.url).pathname.split("/").at(-1)!)))
   }))
   // The MCP host only (mcpHostRefusal in the Security middleware).
   yield* router.add("POST", "/mcp", (req) => abortable(req, mcp))
@@ -817,6 +820,18 @@ const Security = HttpRouter.middleware(
     if (refused) return HttpServerResponse.empty({ status: refused, headers: { "cache-control": "no-store", ...hsts, ...(refused === 405 && { allow: path === "/mcp" ? "POST" : "GET" }) } })
     const unread = req.method === "GET" || req.method === "HEAD" ? undefined : yield* readBody(req, path)
     if (unread) return HttpServerResponse.setHeaders(unread, { ...hsts, "x-content-type-options": "nosniff" })
+    // Identify the API using the router's spelling rules, then require an unambiguous route on the wire.
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      const raw = req.url.split("?")[0]!
+      let decoded: string
+      try { decoded = decodeURIComponent(raw) } catch { return problem(400, "invalid_request") }
+      const api = /^\/+v1(?:[\/;]|$)/i
+      if (api.test(decoded) || api.test(path)) {
+        const route = raw === path && confirmationRoute(req.method, path)
+        if (!route) return problem(404, "not_found")
+        if (route.operation === "PUT /v1/orgs/:orgId/ceiling" && req.headers.origin !== origin) return problem(403, "invalid_origin")
+      }
+    }
     const setupLanding = !!(bootstrapEmail || setupPort) && req.method === "GET" && path === "/" && req.headers.host === setupHost
     const openSetup = setupLanding && (yield* db(async () => {
       try {

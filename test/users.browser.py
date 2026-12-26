@@ -1,7 +1,8 @@
 """System Users add-user flow against the built SPA with synthetic HTTP fixtures.
 
-The form opens only with auth:user:manage; the draft is carried into the same step-up confirmation used by other
-critical user actions, and success lands on the new passwordless user's detail page with the email-code toast.
+The form opens only with auth:user:manage; the draft goes out at once with no proof, the confirmation shared with other
+critical user actions opens only when the server asks (CONSOLE §3), and success lands on the new passwordless user's detail
+page with the email-code toast. Within ten minutes of a confirmation the same action needs none.
 Set AUTH_SCREENSHOTS=<dir> for 1440 and 390 captures, light and dark."""
 import json
 import os
@@ -49,7 +50,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
                 errors = []
                 page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
-                state = {"manage": True, "sent": False, "taken": False}
+                state = {"manage": True, "sent": False, "taken": False, "recent": False}
                 posts, sends = [], []
 
                 def fixture(pattern, body, status=200):
@@ -73,7 +74,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 fixture("**/v1/engine/users/user-new", NEW_USER)
 
                 def create(r):
-                    posts.append(r.request.post_data_json)
+                    body = r.request.post_data_json
+                    posts.append(body)
+                    # As the server does: without a proof it asks, unless a confirmation was given in the last ten minutes; one given now starts them.
+                    if "code" not in body and not state["recent"]:
+                        return r.fulfill(status=403, json={"code": "step_up_required"})
+                    if "code" in body:
+                        state["recent"] = True
                     if state["taken"]:
                         return r.fulfill(status=409, json={"code": "email_taken"})
                     return r.fulfill(json={"ok": True, "id": "user-new"})
@@ -133,6 +140,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 shot("users-add-form")
                 form.get_by_role("button", name="Continue", exact=True).click()
 
+                # The request goes out first with no proof; the server asks, and only then does the confirmation show.
                 confirm = page.get_by_role("dialog", name="Add user")
                 expect(confirm.get_by_text("Confirm it’s you", exact=True)).to_be_visible()
                 expect(confirm.get_by_text(f"Create a passwordless account for {NEW_EMAIL}.", exact=False)).to_be_visible()
@@ -140,13 +148,27 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 shot("users-add-step-up")
                 confirm.get_by_label("Authenticator code", exact=True).press_sequentially(CODE)
                 expect(confirm).to_have_count(0)
-                assert posts == [{"email": NEW_EMAIL, "name": NEW_NAME, "method": "totp", "code": CODE}], posts
+                assert posts == [{"email": NEW_EMAIL, "name": NEW_NAME}, {"email": NEW_EMAIL, "name": NEW_NAME, "method": "totp", "code": CODE}], posts
                 assert sends == [], sends  # nothing is mailed to confirm an action
 
                 expect(page).to_have_url(f"{origin}/system/users/user-new")
                 expect(page.get_by_role("heading", name=NEW_NAME, exact=True)).to_be_visible()
                 expect(page.locator("[data-slot=toast-title]", has_text=f"{NEW_EMAIL} can now sign in with an email code.")).to_be_visible()  # not its announced copy
                 shot("users-add-success")
+
+                # Ten minutes after that confirmation, another user is added with no confirmation at all.
+                page.goto(origin + "/system/users")
+                page.get_by_role("button", name="Add user", exact=True).click()
+                form = page.get_by_role("dialog", name="Add user")
+                form.get_by_label("Email", exact=True).fill("sari@nusantara.example")
+                form.get_by_label("Name", exact=True).fill("Sari Wijaya")
+                form.get_by_role("button", name="Continue", exact=True).click()
+                dialog = page.get_by_role("dialog", name="Add user")
+                expect(dialog.get_by_text("Confirm it’s you", exact=True)).to_have_count(0)
+                expect(dialog).to_have_count(0)
+                assert posts[-1] == {"email": "sari@nusantara.example", "name": "Sari Wijaya"}, posts[-1]
+                expect(page).to_have_url(f"{origin}/system/users/user-new")
+                state["recent"] = False
 
                 # A refusal about the draft returns to the editable form with the draft intact (R-pr66 N1).
                 state["taken"] = True

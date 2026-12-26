@@ -1,15 +1,16 @@
 """Approvals page against the built SPA with synthetic HTTP fixtures (contract/designs/mcp-gateway.md, Proposals).
 
 An agent's destructive call is shown in full and as plain text, hidden characters by number. Deny sends the digest that was
-shown. Approve asks for the passkey first, for this proposal only, or takes the PIN; no code is ever mailed. Either goes
-out with the digest. An ended proposal has no
+shown. Approve goes out first with no proof: a change marked as undoable goes through at once, anything else asks, and the
+confirmation takes the passkey first or the PIN; no code is ever mailed (CONSOLE §3). Either goes out with the digest. An ended proposal has no
 buttons and no arguments; one with an unknown outcome says so and still shows what was asked. Ended ones show their time. Without the MCP address there is no entry in the sidebar.
 What cannot be undone says so and has the red button. "Don't ask again" is part of the one confirmation, and never of a mailed code.
-What needs approval: the app's actions with what they do now, one Save for all changes, a confirmation only when it asks less, and the
-saved choices also without an answer from the app.
+What needs approval: the app's actions with what they do now, one Save for all changes that goes out first with no proof and asks
+only when it asks less, and the saved choices also without an answer from the app.
 Set AUTH_SCREENSHOTS=<dir> for 1440 and 390 captures, light and dark."""
 import json
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -84,7 +85,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # The browser's passkey prompt, answered by the test (as in step-up.browser.py; e2e/journeys.spec.ts runs the real one).
                 page.add_init_script("""PublicKeyCredential.parseRequestOptionsFromJSON = (o) => o
                     navigator.credentials.get = async ({ publicKey }) => ({ toJSON: () => ({ id: 'key-1', challenge: publicKey.challenge }) })""")
-                errors, posts, mails, asked, state = [], [], [], [], {"items": proposals()}
+                errors, posts, mails, asked, state = [], [], [], [], {"items": proposals(), "recent": 0}
                 page.on("pageerror", lambda e: errors.append(str(e)))
                 page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "sari", "name": "Sari Wijaya", "email": EMAIL, "platformAdmin": False}, "passkey": True, "pin": True, "orgs": [
                     {"id": "noovoleum", "slug": "noovoleum", "name": "Noovoleum", "role": "member", "permissions": []}]}))
@@ -102,8 +103,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 def decide(r):
                     body, id = r.request.post_data_json, urlsplit(r.request.url).path.split("/")[-1]
                     posts.append((id, body))
-                    if state.pop("renewing", False):
+                    if "code" in body and state.pop("renewing", False):  # the renewal began after the server had asked
                         return r.fulfill(status=503, json={"code": "agent_renewing"})
+                    # As the server does (CONSOLE §3): without a proof it asks, unless the stored mark says the change can be undone
+                    # and nothing says "don't ask again"; a confirmation given in the last ten minutes is enough, and one given now starts them.
+                    marked = next((p["locked"] for p in state["items"] if p["id"] == id), True)
+                    if "code" not in body and (marked or body.get("remember")) and time.time() >= state["recent"]:
+                        return r.fulfill(status=403, json={"code": "step_up_required"})
+                    if "code" in body:
+                        state["recent"] = time.time() + 600
                     if body.get("code") == "000000":
                         return r.fulfill(status=403, json={"code": "step_up_pin_wrong", "left": 4})
                     status = "denied" if body["decision"] == "deny" else "done"
@@ -111,7 +119,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     r.fulfill(json={"status": status, **({"remembered": state.get("remembered", True)} if body.get("remember") else {})})
 
                 page.route("**/v1/step-up/email-code", mail)
-                page.route("**/v1/step-up/passkey", lambda r: (asked.append(r.request.post_data_json), r.fulfill(json={"challenge": "challenge-1", "allowCredentials": []})))
+                page.route("**/v1/step-up/passkey", lambda r: (asked.append(r.request.post_data), r.fulfill(json={"challenge": "challenge-1", "allowCredentials": []})))  # what the challenge was asked for: nothing
                 page.route("**/v1/mcp/proposals/*", decide)
 
                 # What needs approval: the saved choices, and what the app answers about its actions.
@@ -123,6 +131,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         return r.fulfill(json=asks["tools"])
                     body = r.request.post_data_json
                     saves.append(body)
+                    # As the server does (CONSOLE §3): the save goes out with no proof and asks when it asks less; asking more never does.
+                    if "code" not in body and not all(change["to"] for change in body["changes"]):
+                        return r.fulfill(status=403, json={"code": "step_up_required"})
                     if asks["refuse"]:
                         return r.fulfill(status=409, json={"code": asks["refuse"]})
                     for c in body["changes"]:
@@ -182,27 +193,29 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(card).to_contain_text("notify")
                 shot("open")
 
-                # 3. Yes: with the passkey, asked for this proposal and digest only. Nothing is mailed.
+                # 3. Yes: the approval goes out first with no proof; the server asks, and only then is the passkey asked for.
+                #    Nothing is mailed, and the challenge is bound to nothing.
                 card.get_by_role("button", name="Approve").click()
                 expect(card.get_by_role("button", name="Confirm with passkey", exact=True)).to_be_visible()
                 shot("confirm")
                 card.get_by_role("button", name="Confirm with passkey", exact=True).click()
                 expect(card.get_by_role("status").first).to_have_text("Done")
-                assert asked == [{"proposal": "p-later", "digest": "digest-p-later"}], asked
-                assert posts[-1] == ("p-later", {"decision": "approve", "method": "passkey", "code": {"id": "key-1", "challenge": "challenge-1"}, "digest": "digest-p-later"}), posts
+                assert asked == [None], asked
+                assert posts[-2:] == [("p-later", {"decision": "approve", "digest": "digest-p-later"}),
+                                      ("p-later", {"decision": "approve", "method": "passkey", "code": {"id": "key-1", "challenge": "challenge-1"}, "digest": "digest-p-later"})], posts
 
                 # While the agent renews its sign-in: said in words, and the next try asks the passkey again.
-                state["items"], state["renewing"] = proposals(), True
+                state.update(items=proposals(), renewing=True, recent=0)
                 page.reload()
                 card.get_by_role("button", name="Approve").click()
                 card.get_by_role("button", name="Confirm with passkey", exact=True).click()
                 expect(card.get_by_role("alert")).to_have_text("The agent is just renewing its sign-in. Nothing was sent. Try again.")
                 card.get_by_role("button", name="Confirm with passkey", exact=True).click()
                 expect(card.get_by_role("status").first).to_have_text("Done")
-                assert len(asked) == 3, asked
+                assert asked == [None] * 3, asked
 
                 # Or with the PIN. A wrong one changes nothing, and no code is offered or mailed.
-                state["items"] = proposals()
+                state.update(items=proposals(), recent=0)
                 page.reload()
                 card.get_by_role("button", name="Approve").click()
                 expect(card.get_by_role("button", name="Use an emailed code")).to_have_count(0)
@@ -250,9 +263,23 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 box = card.get_by_role("checkbox", name="Don’t ask again for this action")
                 expect(box).not_to_be_checked()
                 shot("can-remember")
+                # A change that can be undone goes through at once: no proof, and no confirmation (CONSOLE §3).
+                card.get_by_role("button", name="Approve").click()
+                expect(card.get_by_role("status").first).to_have_text("Done")
+                expect(card.get_by_role("button", name="Confirm with passkey", exact=True)).to_have_count(0)
+                assert posts[-1] == ("p-rename", {"decision": "approve", "digest": "digest-p-rename"}), posts[-1]
+                shot("undoable-done")
+                # With "don't ask again" it asks, whatever the mark: the box is part of the one confirmation.
+                state.update(items=rename(), recent=0)
+                page.reload()
+                card.get_by_text("Don’t ask again for this action").click()
                 card.get_by_role("button", name="Approve").click()
                 expect(card.get_by_role("button", name="Confirm with passkey", exact=True)).to_be_visible()
-                card.get_by_text("Don’t ask again for this action").click()  # ticked while confirming: the confirmation starts again, for both
+                assert posts[-1] == ("p-rename", {"decision": "approve", "digest": "digest-p-rename", "remember": True}), posts[-1]  # asked first, with no proof
+                box.click()  # unticked while confirming: the confirmation starts again, now for a plain approval
+                expect(box).not_to_be_checked()
+                expect(card.get_by_role("button", name="Use your PIN", exact=True)).to_be_visible()
+                box.click()  # ticked again: for both again
                 expect(box).to_be_checked()
                 expect(card.get_by_role("button", name="Use your PIN", exact=True)).to_be_visible()
                 expect(card.get_by_role("button", name="Use an emailed code")).to_have_count(0)
@@ -260,10 +287,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 asked.clear()
                 card.get_by_role("button", name="Confirm with passkey", exact=True).click()
                 expect(card.get_by_role("status").first).to_have_text("Done")
-                assert asked == [{"proposal": "p-rename", "digest": "digest-p-rename", "remember": True}], asked
+                assert asked == [None], asked
                 assert posts[-1][1] == {"decision": "approve", "method": "passkey", "code": {"id": "key-1", "challenge": "challenge-1"}, "digest": "digest-p-rename", "remember": True}, posts[-1]
                 expect(card.get_by_text("was not saved")).to_have_count(0)
-                state.update(items=rename(), remembered=False)  # the choice changed on another page meanwhile
+                state.update(items=rename(), remembered=False, recent=0)  # the choice changed on another page meanwhile
                 page.reload()
                 card.get_by_text("Don’t ask again for this action").click()
                 card.get_by_role("button", name="Approve").click()
@@ -308,12 +335,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 asks["apps"][0]["settings"] = []
                 page.reload()
 
-                # One change asks less, so the one Save takes one confirmation for the exact list. No mailed code.
+                # One change asks less: the one Save goes out with no proof, the server asks, and one confirmation is for the exact
+                # list. No mailed code.
                 switch("Rename ticket").click()
                 switch("Change status").click()
                 shot("settings-changed")
+                asked.clear()
                 save.click()
                 expect(app.get_by_role("button", name="Confirm with passkey", exact=True)).to_be_visible()
+                assert saves[-1] == {"changes": [{"tool": "change_status", "from": None, "to": True}, {"tool": "rename_ticket", "from": None, "to": False}]}, saves[-1]  # no proof yet
                 expect(app.get_by_role("button", name="Use your PIN", exact=True)).to_be_visible()
                 expect(app.get_by_role("button", name="Use an emailed code")).to_have_count(0)
                 expect(save).to_have_count(0)
@@ -327,7 +357,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(app.get_by_role("button", name="Confirm with passkey", exact=True)).to_have_count(0)
                 expect(switch("Rename ticket")).not_to_be_checked()
                 two = [{"tool": "change_status", "from": None, "to": True}, {"tool": "rename_ticket", "from": None, "to": False}]
-                assert asked == [{"ask": {"app": "warden", "changes": two}}], asked
+                assert asked == [None], asked  # the challenge carries nothing: it is bound to no list
+                assert saves[-3:-1] == [{"changes": two}, {"changes": two}], saves  # sent first with no proof, both times
                 assert saves[-1] == {"changes": two, "method": "passkey", "code": {"id": "key-1", "challenge": "challenge-1"}}, saves[-1]
 
                 # Every change: on without a confirmation, and the single choices wait below it. One that was not saved is not saved with it.

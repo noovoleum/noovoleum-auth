@@ -150,7 +150,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("button", name="Request rotation", exact=True).click()
             expect(page.get_by_role("heading", name="Request ES256 key rotation", exact=True)).to_be_visible()
             expect(page.get_by_text("Create an audited request. The operator CLI publishes the key when it processes the request. The key can sign 24 hours after publication.", exact=True)).to_be_visible()
-            expect(page.get_by_text("Confirm it’s you", exact=True)).to_be_visible()
+            # The request goes out only from the dialog's own button, with no proof; the confirmation shows when the server asks (CONSOLE §3).
+            expect(page.get_by_text("Confirm it’s you", exact=True)).to_have_count(0)
+            expect(page.get_by_role("button", name="Request", exact=True)).to_be_visible()
             page.get_by_role("button", name="Cancel", exact=True).click()
             expect(page.get_by_role("heading", name="Request ES256 key rotation", exact=True)).to_have_count(0)
             if width == 1024:

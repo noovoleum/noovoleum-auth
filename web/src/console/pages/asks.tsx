@@ -11,7 +11,7 @@ import { Switch } from "@/components/ui/switch"
 import { cn } from "@/lib/utils"
 import { idUnlessSame } from "../components/grant-picker"
 import { QueryState } from "../components/query-state"
-import { json } from "../directory-data"
+import { ApiError, json } from "../directory-data"
 import { useMe } from "../shell"
 import { ConfirmIdentity, type AskChange, type Proof } from "./access"
 import { ApprovalsHeader, plain } from "./proposals"
@@ -45,6 +45,8 @@ function AppChoices({ choices }: { choices: Choices }) {
     ...(every ? [] : mine).flatMap((t) => { const to = draft.get(t.tool); return to === undefined || to === now(t) ? [] : [{ tool: t.tool, from: saved.get(t.tool) ?? null, to }] })]
   // A confirmation is for exactly the list it was opened for, also when that list changes because the page read the settings again.
   const list = JSON.stringify(changes), asking = changes.length > 0 && confirming === list
+  // The save goes out first with no proof (CONSOLE §3): a confirmation from the last ten minutes is enough, and the confirmation
+  // shows only if the server asks, which it does for every choice except one that only asks more.
   // Two actions with one title are told apart by their own names.
   const twin = (t: Action) => t.title !== t.tool && [...mine, ...always].filter((x) => x.title === t.title).length > 1
   const label = (t: Action) => <span className="min-w-0 [overflow-wrap:anywhere]">{plain(t.title)}{twin(t) && <span className="block font-mono text-xs text-muted-foreground">{plain(t.tool)}</span>}</span>
@@ -65,7 +67,8 @@ function AppChoices({ choices }: { choices: Choices }) {
       setDraft(new Map()); setConfirming("")
       await cache.invalidateQueries({ queryKey: choicesQuery(me.user.id).queryKey, exact: true })
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not save. Try again."); setAttempt((n) => n + 1)
+      if (!asking && e instanceof ApiError && e.code === "step_up_required") setConfirming(list)
+      else { setError(e instanceof Error ? e.message : "Could not save. Try again."); setAttempt((n) => n + 1) }
       await cache.invalidateQueries({ queryKey: choicesQuery(me.user.id).queryKey, exact: true })
     } finally { setBusy(false) }
   }
@@ -92,14 +95,14 @@ function AppChoices({ choices }: { choices: Choices }) {
         {always.length > 0 && <Group title="Always asks">{always.map((t) => <li key={t.tool} className={ROW}>{label(t)}<span className="flex shrink-0 items-center gap-2.5 text-[13px] text-muted-foreground">Can’t be undone<Lock aria-hidden className="size-4" /></span></li>)}</Group>}
         {reads > 0 && <Group title="Never asks"><li className={ROW}>{reads === 1 ? "1 action that only reads" : `${reads} actions that only read`}</li></Group>}
       </>}
-      {asking && <div className="border-t pt-4"><ConfirmIdentity busy={busy} error={error} setError={setError} attempt={attempt} submit="Save" cancel="Back" only={{ ask: { app: choices.app, changes } }}
+      {asking && <div className="border-t pt-4"><ConfirmIdentity busy={busy} error={error} setError={setError} attempt={attempt} submit="Save" cancel="Back"
         onProof={(proof) => void save(proof)} onCancel={() => { setConfirming(""); setError("") }} /></div>}
     </div>
     {/* Stays in view on a long list: nothing counts before it is saved. */}
     {!asking && (changes.length > 0 || error) && <div className="sticky bottom-0 flex flex-wrap items-center justify-end gap-3 rounded-b-lg border-t bg-card px-4 py-3 md:px-6">
       {error && <p role="alert" className="mr-auto min-w-0 text-sm text-destructive">{error}</p>}
       {changes.length > 0 && <><Button variant="outline" className="max-sm:flex-1 touch:h-11" disabled={busy} onClick={() => { setDraft(new Map()); setError("") }}>Cancel</Button>
-        <Button className="max-sm:flex-1 touch:h-11" disabled={busy} onClick={() => { setError(""); if (changes.every((x) => x.to)) void save(); else setConfirming(list) }}>Save</Button></>}
+        <Button className="max-sm:flex-1 touch:h-11" disabled={busy} onClick={() => { setError(""); void save() }}>Save</Button></>}
     </div>}
   </article>
 }

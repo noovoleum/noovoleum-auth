@@ -992,7 +992,7 @@ test("v3 privileged user changes require fresh passwordless authenticator codes 
   try {
     await qa(`update member set role='platform_owner' where id=$1`,[member.id])
     await cli("ceiling","noovoleum",JSON.stringify({"auth:user":["manage"],"auth:session":["revoke"],"auth:platform.staff":["manage"],"auth:developer.docs":["read"]}))
-    expect((await write(user,{suspended:true})).status).toBe(403)
+    expect((await write(user,{suspended:false})).status).toBe(403)
     expect((await write(user,{suspended:true},target)).status).toBe(403)
     const enrolled = await write("/api/auth/two-factor/enable",{password:PW},actor,"POST",`http://${host}`)
     expect(enrolled.status).toBe(200)
@@ -1228,7 +1228,7 @@ test("v3 system directory uses scoped authority and live organization eligibilit
   const [member] = await q(`select id,role from member where "organizationId"=$1`,[pin])
   const ceiling = await q<{resource:string;action:string}>(`select resource,action from acl_org_ceiling where org_id=$1`,[pin])
   const path = `/v1/engine/orgs/${tenant}`
-  const update = (id: string,status:string) => req(host,`/v1/engine/orgs/${id}`,{jar:actor,method:"PATCH",headers:{...json(0),origin:ORIGIN},body:JSON.stringify({status})})
+  const update = (id: string,status:string, proof = {}) => req(host,`/v1/engine/orgs/${id}`,{jar:actor,method:"PATCH",headers:{...json(0),origin:ORIGIN},body:JSON.stringify({status,...proof})})
   try {
     await qa(`update member set role='platform_owner' where id=$1`,[member.id])
     await cli("ceiling","noovoleum",JSON.stringify({"auth:user":["read"],"auth:org":["read","manage"]}))
@@ -1319,7 +1319,12 @@ test("v3 system directory uses scoped authority and live organization eligibilit
     expect((await token(nexus,{grant_type:"authorization_code",code,redirect_uri:nexus.redirect,code_verifier:pending.verifier,resource:AUD})).body.error_description).toBe("no_app_access")
     expect((await token(nexus,refresh)).body.error_description).toBe("no_app_access")
     expect(await (await req(host,"/v1/me/apps/overview",{jar:staff})).json()).toEqual([])
-    expect((await update(tenant,"active")).status).toBe(200)
+    expect((await update(tenant,"active")).status).toBe(403)
+    const key = await softPasskey(ids["owner@noov.test"]!)
+    try {
+      const options = await req(host, "/v1/step-up/passkey", { method: "POST", jar: actor, headers: { origin: ORIGIN } })
+      expect((await update(tenant,"active", { method: "passkey", code: key.answer((await options.json()).challenge) })).status).toBe(200)
+    } finally { await qa(`delete from passkey where id=$1`, [key.row]) }
     expect(await canRead()).toBe(true)
     expect((await token(nexus,refresh)).status).toBe(200)
     expect(await (await req(host,"/v1/me/apps/overview",{jar:staff})).json()).toHaveLength(1)
@@ -1565,7 +1570,7 @@ describe("P3 pooled-connection audit attribution (CONSOLE §4.2)", () => {
     await qa(`insert into member(id,"organizationId","userId",role,"createdAt")values('p3-platform',$1,$2,'platform_admin',now())`,[platform,ids["admin@noov.test"]])
     await cli("ceiling","noovoleum",JSON.stringify({"*":["*"]}))
     // Replacing the platform org's own ceiling must not lock out everyone who runs Auth, the caller included.
-    const own = (permissions: Record<string, string[]>) => req(A_HOST, `/v1/orgs/${platform}/ceiling`, { method: "PUT", jar: admin, headers: json(0), body: JSON.stringify({ permissions }) })
+    const own = (permissions: Record<string, string[]>) => req(A_HOST, `/v1/orgs/${platform}/ceiling`, { method: "PUT", jar: admin, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ permissions }) })
     for (const lost of [{}, { "nexus:box": ["read"] }] as Record<string, string[]>[]) expect((await own(lost)).status).toBe(403)
     expect(await q(`select resource,action from acl_org_ceiling where org_id=$1`, [platform])).toEqual([{ resource: "*", action: "*" }])
     expect((await own({ "*": ["*"] })).status).toBe(200)
@@ -1580,7 +1585,7 @@ describe("P3 pooled-connection audit attribution (CONSOLE §4.2)", () => {
       })
     }).concat(Array.from({ length: N }, (_, i) =>
       // A second actor writing concurrently: the platform admin sets ceilings (our /v1 adapter).
-      req(A_HOST, `/v1/orgs/${agr}/ceiling`, { method: "PUT", jar: admin, headers: json(0), body: JSON.stringify({ permissions: { "nexus:box": ["read", "command"], "warden:run": ["read"], ...(i % 2 ? {} : { "nexus:box": ["read", "command"] }) } }) }))))
+      req(A_HOST, `/v1/orgs/${agr}/ceiling`, { method: "PUT", jar: admin, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ permissions: { "nexus:box": ["read", "command"], "warden:run": ["read"], ...(i % 2 ? {} : { "nexus:box": ["read", "command"] }) } }) }))))
     const rows = await q<{ tbl: string; actor: string; operation: string; row_id: string }>(`select tbl, actor, operation, row_id from audit_event where id > $1`, [start])
     const roleRows = rows.filter((r) => r.tbl === "organizationRole")
     const ceilRows = rows.filter((r) => r.tbl === "acl_org_ceiling")
@@ -4825,6 +4830,271 @@ describe("P25 step-up v2: a critical action takes a passkey, an authenticator co
     expect([await pinned(), (await codeRows()).length]).toEqual([true, 0])
   })
 
+  test("confirmation inventory: write paths and ceiling origin", async () => {
+    // A socket keeps the spelling on the wire. No session is needed to decide either refusal.
+    const put = (path: string) => new Promise<number>((done, fail) => {
+      const s = connectTcp(port, "127.0.0.1", () => s.write(`PUT ${path} HTTP/1.1\r\nHost: ${A_HOST}\r\nOrigin: https://elsewhere.test\r\nContent-Type: application/json\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{"permissions":{}}`))
+      s.setTimeout(5000, () => { s.destroy(); fail(new Error("no response")) })
+      s.once("data", (d) => { done(Number(String(d).split(" ")[1])); s.destroy() }).on("error", fail)
+    })
+    const answers = []
+    for (const prefix of ["/v1/", "//v1/", "/%761/", "/V1/"]) {
+      answers.push([await put(`${prefix}engine/unlisted`), await put(`${prefix}orgs/${pin}/ceiling`)])
+    }
+    expect(answers).toEqual([[404, 403], [404, 404], [404, 403], [404, 404]])
+  })
+
+  test("confirmation inventory: HEAD keeps the read route", async () => {
+    expect((await req(A_HOST, "/v1/meta", { method: "HEAD" })).status).toBe(200)
+  })
+
+  test("confirmation inventory: only a change of suspension state is recorded", async () => {
+    await withPin()
+    const [before] = await q(`select coalesce(max(id),0) id from acl_audit`)
+    for (const suspended of [true, true, false, false]) {
+      expect((await suspend({ suspended, ...(!suspended && { method: "pin", code: PIN }) })).status).toBe(200)
+    }
+    const events = await q(`select what from acl_audit where id>$1 and detail->>'userId'=$2 and what in ('user.suspended','user.reactivated') order by id`, [before.id, targetId])
+    expect(events.map((row) => row.what)).toEqual(["user.suspended", "user.reactivated"])
+  })
+
+  test("confirmation inventory: every route has a case, unlisted writes and ambiguous paths are refused", async () => {
+    const { confirmationRoute, confirmationRoutes } = await import("../server/confirmation.ts")
+    const all = confirmationRoutes.map(({ operation, rule }) => `${operation} ${rule}`)
+    const pending = new Set(all)
+    expect(pending.size).toBe(all.length)
+    const app = `window${hex}`, org = randomUUID(), parent = randomUUID(), removed = randomUUID(), member = randomUUID()
+    const who = await signIn(A_HOST, operator), key = await softPasskey(operatorId)
+    const user = await cli("user", `window-${hex}@noov.test`, "Window")
+    const send = (method: string, path: string, body: object = {}, origin = ORIGIN) => req(A_HOST, path, {
+      method, jar: who, headers: { ...json(0), origin }, ...(method !== "GET" && { body: JSON.stringify(body) }),
+    })
+    const check = async (route: string, rule: string, body: Record<string, unknown> = {}, status = rule === "window" ? 403 : 200, ids: Record<string,string> = {}) => {
+      const [method, template] = route.split(" ")
+      const values: Record<string,string> = { app, org, orgId: org, member, id: targetId, ...ids }
+      const path = template!.replace(/:(\w+)/g, (_, name) => values[name]!)
+      const row = confirmationRoute(method!, path, body)
+      expect([row?.operation, row?.rule]).toEqual([route, rule])
+      pending.delete(`${route} ${rule}`)
+      if (rule === "plain" || rule === "window" || path.endsWith("/ceiling")) {
+        const foreign = await send(method!, path, body, "https://elsewhere.test")
+        expect([route, ...await outcome(foreign)]).toEqual([route, 403, "invalid_origin"])
+      }
+      const result = await send(method!, path, body)
+      expect([route, rule, result.status]).toEqual([route, rule, status])
+      if (rule === "window") expect((await result.json()).code).toBe("step_up_required")
+    }
+    try {
+      await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
+      await qa(`update member set role='platform_admin,platform_security' where "organizationId"=$1 and "userId"=$2`, [pin, operatorId])
+      for (const id of [org, parent, removed]) await qa(`insert into organization(id,name,slug,"createdAt",kind,status) values($1,'Window',$1,now(),'partner','active')`, [id])
+      await qa(`update organization set deleted_at=now() where id=$1`, [removed])
+      await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'member',now())`, [member,org,user])
+      for (const path of ["users//x", "users/x%2Fdeveloper", "users/x/developer/extra", "users/x/unknown"]) {
+        expect(await outcome(await send("PATCH", `/v1/engine/${path}`, { suspended: true }))).toEqual([404, "not_found"])
+      }
+      expect(await outcome(await send("POST", "/v1/not-listed"))).toEqual([404, "not_found"])
+      expect(await outcome(await send("PATCH", `/v1/engine/%75sers/${targetId}`, { suspended: false }))).toEqual([403, "step_up_required"])
+      await check("POST /v1/engine/users", "window", { name: "New", email: `new-${hex}@noov.test` })
+      await check("POST /v1/engine/users/:id/delete", "window")
+      await qa(`update "user" set deleted_at=now() where id=$1`, [user])
+      await check("POST /v1/engine/users/:id/restore", "window", {}, 403, { id: user })
+      await qa(`update "user" set deleted_at=null where id=$1`, [user])
+      for (const route of ["POST /v1/engine/sessions/:sid/end", "POST /v1/engine/users/:id/sessions/:sid"]) {
+        await check(route, "plain", {}, 200, { sid: await sessionOf(await signIn(A_HOST, target)) })
+      }
+      await check("PATCH /v1/engine/users/:id", "plain", { suspended: true })
+      await check("PATCH /v1/engine/users/:id", "window", { suspended: false })
+      await check("POST /v1/audit/export", "window")
+      await check("POST /v1/orgs/:orgId/audit/export", "window")
+      await check("POST /v1/engine/system/key-rotation-requests", "window", { alg: "ES256" })
+      await check("PATCH /v1/engine/me", "session", { username: `window-${hex}` })
+      await check("POST /v1/engine/orgs", "session", { name: "New", slug: `new-${hex}` }, 201)
+      await check("PUT /v1/orgs/:orgId/ceiling", "session", { permissions: {} })
+      await check("POST /v1/engine/orgs/:org/members", "session", { email: codeless, role: "member" }, 201)
+      await check("PATCH /v1/engine/orgs/:org/members/:member", "session", { role: "admin" })
+      await check("PATCH /v1/engine/orgs/:org/members/:member/roles", "session", { remove: ["admin"] })
+      await check("PUT /v1/engine/orgs/:org/templates/:id", "session", { name: "Role", permissions: [], version: 1 }, 200, { id: "sample" })
+      for (const method of ["PUT", "DELETE"]) await check(`${method} /v1/engine/orgs/:org/templates/:id/members/:member`, "session", {}, 200, { id: "sample" })
+      await check("DELETE /v1/engine/orgs/:org/templates/:id", "session", {}, 200, { id: "sample" })
+      await check("DELETE /v1/engine/orgs/:org/members/:member", "session")
+      await check("PATCH /v1/engine/orgs/:id", "plain", { status: "suspended" }, 200, { id: org })
+      await check("PATCH /v1/engine/orgs/:id", "window", { status: "active" }, 403, { id: org })
+      await check("POST /v1/engine/orgs/:id/delete", "window", {}, 403, { id: org })
+      await check("POST /v1/engine/orgs/:id/restore", "window", {}, 403, { id: removed })
+      await check("POST /v1/engine/orgs/:id/reparent", "window", { parent_id: parent }, 403, { id: org })
+      const audience = `https://${app}.example`
+      await check("POST /v1/engine/apps/:app", "window", { audience })
+      await cli("app", "create", app, "--audience", audience)
+      await check("PATCH /v1/engine/apps/:app", "plain", { display_name: "Window" })
+      await check("PATCH /v1/engine/apps/:app", "window", { disabled: false })
+      for (const suffix of ["rotate-secret", "revoke-old"]) await check(`POST /v1/engine/apps/:app/${suffix}`, "window")
+      const agent = { name: "Agent", redirects: ["http://127.0.0.1/cb"] }
+      await check("POST /v1/engine/apps/:app/agent-clients", "window", agent)
+      pending.delete("POST /v1/step-up/passkey session")
+      const added = await send("POST", `/v1/engine/apps/${app}/agent-clients`, { ...agent, method: "passkey", code: key.answer(await challengeFor(who)) })
+      expect(added.status).toBe(201)
+      const ids = { clientId: (await added.json()).client_id }
+      delete who["__Host-noov.confirm.strong"]
+      await check("PATCH /v1/engine/apps/:app/agent-clients/:clientId", "plain", { name: "Renamed" }, 200, ids)
+      await check("PATCH /v1/engine/apps/:app/agent-clients/:clientId", "window", agent, 403, ids)
+      await check("POST /v1/engine/apps/:app/agent-clients/:clientId/disable", "session", {}, 200, ids)
+      await check("PUT /v1/engine/apps/:app/custom-permissions", "session", { permissions: {} })
+      await check("POST /v1/engine/apps/:app/pull", "session", {}, 404)
+      await check("POST /v1/engine/apps/:app/pull/apply", "session", { candidate_hash: "0".repeat(64), base_etag: null }, 404)
+      for (const path of ["apps/:app/icon", "me/avatar", "orgs/:id/avatar"]) {
+        await check(`PUT /v1/engine/${path}`, "session", {}, 400, { id: org })
+        await check(`DELETE /v1/engine/${path}`, "session", {}, 200, { id: org })
+      }
+      await check("POST /v1/engine/sso/link", "session", { providerId: "missing-provider" }, 404)
+      await check("GET /v1/engine/sso/link/callback", "session", {}, 302)
+      await check("POST /v1/step-up/pin", "fresh", { pin: PIN }, 403)
+      await check("POST /v1/step-up/email-code", "session", { purpose: "pin" })
+      await check("GET /api/auth/passkey/generate-register-options", "fresh", {}, 403)
+      await check("POST /api/auth/passkey/delete-passkey", "fresh", { id: key.row }, 403)
+      await check("POST /api/auth/passkey/verify-registration", "fresh", {}, 400)
+      await check("POST /api/auth/two-factor/enable", "fresh", {}, 400)
+      await check("POST /api/auth/two-factor/verify-totp", "fresh", { code: "123456" }, 409)
+      for (const { operation, rule } of confirmationRoutes) if (rule === "own") await check(operation, rule, {}, operation.includes("/setup") ? 404 : 401, { sid })
+      // These need their own issuer, owner quorum, DNS stub or agent connection (cases below).
+      expect([...pending].sort()).toEqual([
+        "PATCH /v1/engine/users/:id/developer window", "PATCH /v1/engine/settings window", "PATCH /v1/engine/staff/:id window",
+        "POST /v1/engine/elevation-requests plain", "POST /v1/engine/elevation-requests window",
+        ...["approve window", "cancel session", "deny session"].map((s) => `POST /v1/engine/elevation-requests/:id/${s}`),
+        ...["", "/:providerId", "/:providerId/challenge", "/:providerId/delete", "/:providerId/verify"].map((s) => `POST /v1/engine/sso/connections${s} window`),
+        "POST /v1/mcp/asks/:app session", "PUT /v1/mcp/asks/:app plain", "PUT /v1/mcp/asks/:app window",
+        "POST /v1/mcp/connections window", "DELETE /v1/mcp/connections/:id session",
+        ...["plain", "session", "window"].map((s) => `POST /v1/mcp/proposals/:id ${s}`),
+      ].sort())
+    } finally {
+      await qa(`update member set role='platform_admin' where "organizationId"=$1 and "userId"=$2`, [pin, operatorId])
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:user": ["manage"], "auth:session": ["revoke"] }))
+      await dropPasskeys()
+    }
+  }, 90_000)
+
+  const windowRows = () => q<{ identifier: string; value: string; until: string; seconds: number }>(`select identifier,value,"expiresAt"::text until,
+    extract(epoch from "expiresAt"-clock_timestamp())::int seconds from verification where starts_with(identifier,'noov:step-up-window:') order by identifier`)
+  const reactivate = (who = jar) => suspend({ suspended: false }, who).then(outcome)
+  test("confirmation window: suspension needs a live session alone, reactivation needs a confirmation", async () => {
+    expect(await outcome(await suspend({ suspended: true }))).toEqual([200, undefined])
+    expect(await banned()).toBe(true)
+    expect(await reactivate()).toEqual([403, "step_up_required"])
+    expect(await windowRows()).toHaveLength(0)
+  })
+  test("confirmation window: two cookies, one session, ten minutes from confirmation, never from use", async () => {
+    await withPin()
+    const who = await signIn(A_HOST, operator), other = await signIn(A_HOST, operator), bare = { ...who }
+    const response = await suspend({ suspended: false, method: "pin", code: PIN }, who)
+    expect(response.status).toBe(200)
+    const [header] = response.headers.getSetCookie()
+    for (const attribute of ["HttpOnly", "Secure", "SameSite=Strict", "Max-Age=600", "Path=/"]) expect(header?.includes(attribute)).toBe(true)
+    const name = header!.split("=")[0]!, token = who[name]!
+    const [row] = await windowRows()
+    expect(row!.identifier).toBe(`noov:step-up-window:pin:${operatorId}:${await sessionOf(who)}`)
+    expect(row!.value.includes(token)).toBe(false)
+    expect(row!.seconds).toBeGreaterThan(590)
+    expect(row!.seconds).toBeLessThanOrEqual(600)
+    expect(await reactivate(bare)).toEqual([403, "step_up_required"])
+    expect(await reactivate({ ...other, [name]: token })).toEqual([403, "step_up_required"])
+    expect(await reactivate({ ...who, [name]: "different" })).toEqual([403, "step_up_required"])
+    expect(await reactivate(who)).toEqual([200, undefined])
+    expect((await windowRows())[0]!.until).toBe(row!.until)
+    const events = await q(`select detail from acl_audit where what='confirmation.used' and actor=$1 order by at desc limit 2`, [`user:${operatorId}`])
+    expect(events.map((e) => e.detail)).toEqual([false, true].map((fresh) => ({ operation: "PATCH /v1/engine/users/:id", method: "pin", fresh })))
+    await q(`update verification set "expiresAt"=clock_timestamp() where identifier=$1`, [row!.identifier])
+    expect(await reactivate(who)).toEqual([403, "step_up_required"])
+  })
+
+  test("confirmation window: PIN and strong confirmations coexist, sign-in methods invalidate both across sessions", async () => {
+    await withPin()
+    const other = await signIn(A_HOST, operator), key = await softPasskey(operatorId, 7)
+    const app = () => req(A_HOST, "/v1/engine/apps/window-example/rotate-secret", { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: "{}" }).then(outcome)
+    const both = async (status: number) => { for (const who of [jar, other]) expect((await reactivate(who))[0]).toBe(status) }
+    let count = 7
+    const prove = async () => {
+      for (const who of [jar, other]) expect((await suspend({ suspended: false, method: "passkey", code: key.answer(await challengeFor(who), { count: ++count }) }, who)).status).toBe(200)
+    }
+    try {
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:user": ["manage"], "auth:session": ["revoke"], "auth:app": ["manage"] }))
+      expect(await use(PIN, false)).toEqual([200, undefined])
+      expect(await app()).toEqual([403, "step_up_required"])
+      await prove()
+      const strong = (await windowRows()).filter((r) => r.identifier.includes(":strong:"))
+      expect(strong).toHaveLength(2)
+      expect(await use(PIN, false)).toEqual([200, undefined])
+      expect((await windowRows()).filter((r) => r.identifier.includes(":strong:")).map((r) => r.until)).toEqual(strong.map((r) => r.until))
+      expect(await app()).toEqual([404, "not_found"]) // past confirmation
+      expect(await use("555123")).toEqual([403, "step_up_pin_wrong", 4])
+      await qa(`update passkey set name='Renamed',counter=counter+1 where id=$1`, [key.row]); count++
+      await both(200)
+      expect(await outcome(await setPin({ pin: PIN }))).toEqual([403, "step_up_required"])
+      expect(await outcome(await req(A_HOST, "/api/auth/passkey/generate-register-options", { jar }))).toEqual([403, "step_up_required"])
+      expect(await outcome(await auth("/passkey/delete-passkey", { id: key.row }, jar))).toEqual([403, "step_up_required"])
+      expect((await setPin({ pin: "935172", method: "pin", code: PIN })).status).toBe(200)
+      await both(403)
+      await prove()
+      const extra = await softPasskey(operatorId)
+      await both(403)
+      await qa(`delete from passkey where id=$1`, [extra.row])
+      await prove()
+      const start = await auth("/two-factor/enable", { password: PW }, other)
+      expect(start.status).toBe(200)
+      const { totpURI, backupCodes } = await start.json()
+      await both(200)
+      const binding = createHash("sha256").update(JSON.stringify(backupCodes)).digest("hex")
+      expect((await auth("/two-factor/verify-totp", { code: totp(new URL(totpURI).searchParams.get("secret")!) }, other, { "x-auth-enrollment": binding })).status).toBe(200)
+      await both(403)
+    } finally {
+      await dropPasskeys()
+      await qa(`delete from "twoFactor" where "userId"=$1`, [operatorId])
+      await qa(`update "user" set "twoFactorEnabled"=false where id=$1`, [operatorId])
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:user": ["manage"], "auth:session": ["revoke"] }))
+    }
+  })
+
+  test("confirmation window: failed writes and email leave no confirmation", async () => {
+    await withPin()
+    expect(await windowRows()).toHaveLength(0)
+    const r = await req(A_HOST, "/v1/engine/users", { method: "POST", jar, headers: { ...json(0), origin: ORIGIN },
+      body: JSON.stringify({ email: target, name: "Existing", method: "pin", code: PIN }) })
+    expect(await outcome(r)).toEqual([409, "email_taken"])
+    expect(r.headers.getSetCookie()).toHaveLength(0)
+    expect(await windowRows()).toHaveLength(0)
+  })
+
+  test("confirmation window: access, sign-out and expiry are rechecked under the access lock", async () => {
+    await withPin()
+    for (const change of ["expiry", "permission", "sign-out", "suspension"]) {
+      const who = await signIn(A_HOST, operator), session = await sessionOf(who)
+      expect(await use(PIN, false, who)).toEqual([200, undefined])
+      const lock = await db.connect()
+      let action: Promise<Response> | undefined
+      try {
+        await lock.query("begin")
+        await lock.query(`select set_config('noov.actor','test:fixture',true)`)
+        const { rows: [row] } = await lock.query(`select pg_backend_pid() pid from acl_revision where one for update`)
+        if (change === "expiry") await lock.query(`update verification set "expiresAt"=clock_timestamp()+interval '1 second' where identifier=$1`, [`noov:step-up-window:pin:${operatorId}:${session}`])
+        if (change === "sign-out") await lock.query(`delete from session where id=$1`, [session])
+        if (change === "permission") await lock.query(`update member set role='platform_auditor' where "userId"=$1 and "organizationId"=$2`, [operatorId, pin])
+        if (change === "suspension") await lock.query(`update "user" set banned=true where id=$1`, [operatorId])
+        action = suspend({ suspended: change === "sign-out" || change === "permission" }, who)
+        void action.catch(() => {})
+        await blockedBy(row.pid, "%acl_revision%")
+        if (change === "expiry") await lock.query("select pg_sleep(1.1)")
+        await lock.query("commit")
+        expect([change, await outcome(await action)]).toEqual([change, [403, "step_up_required"]])
+        expect(await banned()).toBe(false)
+        if (change === "permission") expect(await reactivate(who)).toEqual([403, "forbidden"])
+      } finally {
+        await lock.query("rollback").catch(() => {}); lock.release()
+        await action?.catch(() => {})
+        if (change === "permission") await qa(`update member set role='platform_admin' where "userId"=$1 and "organizationId"=$2`, [operatorId, pin])
+        if (change === "suspension") await qa(`update "user" set banned=false where id=$1`, [operatorId])
+      }
+    }
+  })
+
   /** The operator with a PIN; `use` confirms with one, `state` is what its counters say. */
   const withPin = async () => { expect((await send()).status).toBe(200); expect((await reset(codeIn())).status).toBe(200) }
   const use = async (code: unknown, suspended = true, who: Jar = jar) => {
@@ -7781,11 +8051,14 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
     const outcome = async (r: Response) => [r.status, (await r.json()).code]
     const rows = () => q(`select "clientId",name,"redirectUris","updatedAt" from "oauthClient" where metadata->>'noovAgentClient'='nexus' order by "clientId"`)
     const made = (await createAgent("nexus", "Confirmed Agent", redirects))!
-    const one = `/agent-clients/${made.client_id}`, before = await rows()
+    const one = `/agent-clients/${made.client_id}`
+    expect((await call("nexus", one, "PATCH", { name: "Renamed Agent" })).status).toBe(200)
+    const before = await rows()
     const create = (extra: object = {}) => call("nexus", "/agent-clients", "POST", { name: "Second Agent", redirects, ...extra })
     const change = (extra: object = {}) => call("nexus", one, "PATCH", { redirects: ["https://agent.example/changed"], ...extra })
 
     // Both ask for a confirmation, and take neither a wrong code nor one that already confirmed something else.
+    delete admin["__Host-noov.confirm.strong"]
     for (const send of [create, change]) expect(await outcome(await send())).toEqual([403, "step_up_required"])
     for (const send of [create, change]) expect(await outcome(await send({ method: "pin", code: "824617" }))).toEqual([403, "step_up_strong_required"])
     for (const send of [create, change]) expect(await outcome(await send({ method: "totp", code: wrongTotp(su!.secret) }))).toEqual([403, "step_up_failed"])
@@ -7812,10 +8085,10 @@ describe("O2 agent clients: provisioning, loopback redirects, revocation, audit 
     const sessions = () => q(`select id,"expiresAt","updatedAt" from session where "userId"=$1 order by id`, [ids["owner@noov.test"]])
     await qa(`update session set "expiresAt"=clock_timestamp()+interval '6 days'-interval '1 minute' where "userId"=$1`, [ids["owner@noov.test"]])
     const aged = await sessions(), changed = await change(good)
-    expect([changed.status, changed.headers.getSetCookie()]).toEqual([200, []])
+    expect([changed.status, changed.headers.getSetCookie().some((c) => c.includes("session_token="))]).toEqual([200, false])
     expect(await outcome(await create(good))).toEqual([409, "step_up_replayed"])
     const second = await proof(), added = await create(second)
-    expect([added.status, added.headers.getSetCookie()]).toEqual([201, []])
+    expect([added.status, added.headers.getSetCookie().some((c) => c.includes("session_token="))]).toEqual([201, false])
     expect(await outcome(await change({ redirects, ...second }))).toEqual([409, "step_up_replayed"])
     expect(await sessions()).toEqual(aged)
     expect((await rows()).find((row) => row.clientId === made.client_id).redirectUris).toEqual(["https://agent.example/changed"])
@@ -8642,6 +8915,7 @@ describe("F1A add users", () => {
   test("refuses missing capability, missing step-up, cross-origin writes, invalid input, and role/membership keys", async () => {
     const email = `sari+f1a-create-${hex}@noov.test`, valid = { email, name: "Sari Murni" }
     expect(await outcome(await create({ ...valid, method: "totp", code: "123456" }, outsiderJar))).toEqual([403, "forbidden"])
+    delete operatorJar["__Host-noov.confirm.strong"]
     expect(await outcome(await create(valid))).toEqual([403, "step_up_required"])
     expect(await outcome(await create(valid, operatorJar, "https://evil.test"))).toEqual([403, "invalid_origin"])
     for (const body of [
@@ -9024,8 +9298,6 @@ describe("F3C sessions", () => {
         expect([incapable.status, (await incapable.json()).code]).toEqual([403, "forbidden"])
       }
       await role("platform_admin")
-      const noStepUp = await end({})
-      expect([noStepUp.status, (await noStepUp.json()).code]).toEqual([403, "step_up_required"])
       expect(await auditRows("session.ended", sid)).toEqual([])
 
       const code = await freshCode()
@@ -9038,7 +9310,7 @@ describe("F3C sessions", () => {
       expect([invalid.status, (await invalid.json()).code]).toEqual([400, "invalid_request"])
       // Every target/input refusal above was evaluated before step-up: no attempt or proof was spent, so this code still works.
       expect(await stepRows()).toEqual(untouched)
-      const done = await end({ method: "totp", code, expected: await liveGrantIds(sid) })
+      const done = await end({ expected: await liveGrantIds(sid) })
       expect(done.status).toBe(200)
       expect(await done.json()).toEqual({ ok: true, failed: 0 })
       expect((await req(host, "/v1/me", { jar: targetJar })).status).toBe(401)
@@ -9919,6 +10191,7 @@ describe("F3D security settings", () => {
     const target = ["delta.example"]
     const code = await freshProof()
     // No proof at all.
+    delete jar["__Host-noov.confirm.strong"]
     const missing = await patchSettings({ key, value: target, expected: env2 })
     expect([missing.status, (await missing.json()).code]).toEqual([403, "step_up_required"])
     const pinned = await patchSettings({ key, value: target, expected: env2, method: "pin", code: "824617" })
@@ -10250,6 +10523,50 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
     if (errors.length) throw new AggregateError(errors, "F3B teardown failed")
   })
 
+  test("confirmation window: owner decisions are fresh, including the role held when the write gets its turn", async () => {
+    const { id } = await user("window"), key = await softPasskey(operatorId), who = { ...operatorJar }
+    const prove = async () => {
+      const r = await req(host, "/v1/step-up/passkey", { method: "POST", jar: who, headers: { origin: ORIGIN } })
+      return { method: "passkey", code: key.answer((await r.json()).challenge) }
+    }
+    const owner = ["platform_owner"], support = ["platform_support"]
+    const write = (roles: string[], proof = {}) => staff(who, id, { roles, ...proof }).then(outcome)
+    const asks = [403, "step_up_required"]
+    try {
+      expect(await write(support)).toEqual(asks)
+      const dev = await req(host, `/v1/engine/users/${id}/developer`, { method: "PATCH", jar: who, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ enabled: true }) })
+      expect(await outcome(dev)).toEqual(asks)
+      expect(await write(support, await prove())).toEqual([200, undefined])
+      expect(await write(["platform_admin"])).toEqual([200, undefined])
+      expect(await write(owner)).toEqual(asks)
+      expect(await write(owner, await prove())).toEqual([200, undefined])
+      expect(await write(support)).toEqual(asks)
+      expect(await outcome(await staff(who, operatorId, { roles: [] }))).toEqual(asks)
+      for (const [from, to] of [["platform_owner", "platform_admin"], ["platform_admin", "platform_owner"]] as const) {
+        const lock = await db.connect()
+        let request: ReturnType<typeof write> | undefined
+        try {
+          await lock.query("begin")
+          await lock.query(`select set_config('noov.actor','test:fixture',true)`)
+          const { rows: [row] } = await lock.query(`select pg_backend_pid() pid from acl_revision where one for update`)
+          await lock.query(`update member set role=$1 where "userId"=$2 and "organizationId"=$3`, [to, id, pin])
+          request = write([from, ...support])
+          for (let n = 0; !(await q(`select 1 from pg_stat_activity where datname=current_database() and $1=any(pg_blocking_pids(pid)) and query like '%acl_revision%'`, [row.pid])).length; n++) {
+            if (n > 500) throw new Error("role change did not reach the access lock")
+            await Bun.sleep(10)
+          }
+          await lock.query("commit")
+          expect(await request).toEqual(asks)
+          expect(await roleOf(id)).toBe(to)
+        } finally { await lock.query("rollback").catch(() => {}); lock.release(); await request?.catch(() => {}) }
+      }
+      expect(await write(support, await prove())).toEqual([200, undefined])
+    } finally {
+      await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, id])
+      await qa(`delete from passkey where id=$1`, [key.row])
+    }
+  })
+
   test("invalid input is refused before step-up, then the same code grants a role with one audit row in the same transaction", async () => {
     const target = await user("granted")
     const proof = await fresh(), before = await receipts()
@@ -10413,6 +10730,7 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
 
   test("a role change without step-up is refused and changes nothing", async () => {
     const target = await user("no-step-up"), before = await receipts()
+    delete operatorJar["__Host-noov.confirm.strong"]
     expect(await outcome(await staff(operatorJar, target.id, { roles: ["platform_support"] }))).toEqual([403, "step_up_required"])
     expect(await outcome(await staff(operatorJar, target.id, { roles: ["platform_support"], method: "totp", code: "12345" }))).toEqual([403, "step_up_required"])
     expect(await outcome(await staff(operatorJar, target.id, { roles: ["platform_support"], method: "pin", code: "824617" }))).toEqual([403, "step_up_strong_required"])
@@ -10520,7 +10838,14 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
         expect(await outcome(await staff(operatorJar, fourth.id, { roles: ["platform_owner"] }))).toEqual([409, "owner_invariant"])
         // An owner added by an approved request raises the same alert. The second owner asks, so it needs a factor to be usable.
         mails.length = 0
-        await qaRepair(`delete from member where "organizationId"=$1 and "userId"=$2`, [pin, third.id])
+        const key = await softPasskey(operatorId)
+        const options = await req(host, "/v1/step-up/passkey", { method: "POST", jar: operatorJar, headers: { origin: ORIGIN } })
+        expect((await staff(operatorJar, third.id, { roles: [], method: "passkey", code: key.answer((await options.json()).challenge) })).status).toBe(200)
+        await qa(`delete from passkey where id=$1`, [key.row])
+        for (let n = 0; mails.length < 3 && n < 100; n++) await Bun.sleep(50)
+        expect(mails.map((m) => m.to[0]).sort()).toEqual([operatorEmail, second.email, third.email].sort())
+        expect(mails.every((m) => m.subject === "A Noovoleum instance owner was removed" && m.text.includes(third.email))).toBe(true)
+        mails.length = 0
         await qa(`insert into passkey(id,"publicKey","userId","credentialID",counter,"deviceType","backedUp","createdAt") values($1,'fixture',$2,$3,0,'singleDevice',false,now())`, [randomUUID(), second.id, randomUUID()])
         await qaRepair(`insert into elevation_request(id,subject_id,requester_id,roles,created_at,decision_deadline) values($1,$2,$3,array['platform_owner'],now(),now()+interval '24 hours')`, [request, fourth.id, second.id])
         const approved = await req(host, `/v1/engine/elevation-requests/${request}/approve`, { jar: operatorJar, method: "POST", headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(await fresh()) })
@@ -12540,10 +12865,15 @@ describe("app audience edit", () => {
       expect([viewerWithCode.status, (await viewerWithCode.json()).code]).toEqual([403, "forbidden"])
       expect(await attemptsFor(viewerId)).toEqual([])
 
+      delete admin["__Host-noov.confirm.strong"]
       const noCode = await patchApp(admin, { audience: newAud })
       expect([noCode.status, (await noCode.json()).code]).toEqual([403, "step_up_required"])
+      expect((await patchApp(admin, { display_name: null })).status).toBe(200)
+      for (const extra of [{ disabled: false }, { disabled: true, audience: newAud }, { display_name: null, scopes: [] }])
+        expect((await patchApp(admin, extra)).status).toBe(403)
       const disabledNoCode = await patchApp(admin, { disabled: true })
-      expect([disabledNoCode.status, (await disabledNoCode.json()).code]).toEqual([403, "step_up_required"])
+      expect(disabledNoCode.status).toBe(200)
+      expect((await patchApp(admin, { disabled: false, ...await su.next() })).status).toBe(200)
       const badMethod = await patchApp(admin, { audience: newAud, method: "password", code: "123456" })
       expect([badMethod.status, (await badMethod.json()).code]).toEqual([403, "step_up_required"])
       expect(await attemptsFor(ids["owner@noov.test"]!)).toEqual([])
@@ -12934,6 +13264,7 @@ describe("f6 soft delete and re-parent", () => {
     expect((await act(`/v1/engine/users/${targetId}/delete`, { method: "totp", code }, operatorTwoJar)).status).toBe(200)
     const second = await cli("user", `f6-replay-two-${hex}@nusantara.test`, "Budi Replay")
     expect(await outcome(await act(`/v1/engine/users/${second}/delete`, { method: "totp", code }, operatorTwoJar))).toEqual([409, "step_up_replayed"])
+    delete operatorJar["__Host-noov.confirm.strong"]
     expect(await outcome(await act(`/v1/engine/users/${targetId}/restore`, {}))).toEqual([403, "step_up_required"])
     // Someone with an instance role is protected here too, before any confirmation.
     expect(await outcome(await act(`/v1/engine/users/${operatorTwoId}/delete`, {}))).toEqual([403, "protected_user"])
@@ -13314,7 +13645,7 @@ describe("f7 one row per write: every audited write yields exactly one audit-cla
     expect(both.map((r) => r.type).sort()).toEqual(["session.end_requested", "session.ended"])
   }, 120_000)
 
-  test("user delete is one row for the whole transaction; a ban with no semantic event is still exactly one", async () => {
+  test("user delete is one row for the whole transaction, and so is a suspension", async () => {
     const email = `f7r-del-${tag}@cendana.test`
     const target = await cli("user", email, "F7 Deleted")
     await signIn(A_HOST, email)
@@ -13326,7 +13657,7 @@ describe("f7 one row per write: every audited write yields exactly one audit-cla
     const banned = await cli("user", email2, "F7 Banned")
     const bannedRows = await added("user.ban", () => q<Row>(`select event_id,type,subject,data from event_outbox where class='audit' and subject=$1 order by at,event_id`, [`user:${banned}`]), async () =>
       expect((await engine("PATCH", `/users/${banned}`, { suspended: true, ...(await su.next()) })).status).toBe(200))
-    expect(bannedRows.map((r) => r.type)).toEqual(["audit.user.update"]) // no writeAudit: the row change stands, once, never zero
+    expectOne(bannedRows, "user.suspended", { user_id: banned }) // the named event replaces the plain row change
   }, 120_000)
 
   test("writes with no semantic event: one row per distinct row write, never zero, nothing from a rollback", async () => {
@@ -14137,6 +14468,7 @@ describe("apps step-up: client create, secret rotation and revoke-old", () => {
       expect(await q(`select 1 from acl_app where app=$1`, [replayApp])).toEqual([])
 
       const beforeRotate = await secret(app)
+      delete admin["__Host-noov.confirm.strong"]
       const noCodeRotate = await write(admin, app, "/rotate-secret", {})
       expect([noCodeRotate.status, (await noCodeRotate.json()).code]).toEqual([403, "step_up_required"])
       expect(await secret(app)).toBe(beforeRotate)
@@ -14153,6 +14485,7 @@ describe("apps step-up: client create, secret rotation and revoke-old", () => {
       const reusedForRevoke = await write(admin, app, "/revoke-old", rotateProof)
       expect([reusedForRevoke.status, (await reusedForRevoke.json()).code]).toEqual([409, "step_up_replayed"])
 
+      delete admin["__Host-noov.confirm.strong"]
       const noCodeRevoke = await write(admin, app, "/revoke-old", {})
       expect([noCodeRevoke.status, (await noCodeRevoke.json()).code]).toEqual([403, "step_up_required"])
 
@@ -14834,6 +15167,14 @@ syncBuiltinESMExports();`)
     try {
       await waitHealthy(`http://127.0.0.1:${port}`, "server", srv)
       reqBase = `http://127.0.0.1:${port}`
+      const provider = `sso/connections/${c1.providerId}`, idp = await stubIdp()
+      try {
+        for (const [suffix, fields] of [["", { discoveryUrl: idp.docUrl, clientId: idp.clientId, clientSecret: idp.clientSecret, confirm: true }],
+          ["/challenge", { confirm: true }], ["/delete", { confirm: org.name }]] as const) {
+          const missing = await engineCall(mgr.jar, "POST", provider + suffix, fields)
+          expect([suffix, missing.status, missing.body.code]).toEqual([suffix, 403, "step_up_required"])
+        }
+      } finally { idp.close() }
       const p1 = await mgr.su.next()
       const ch = await engineCall(mgr.jar, "POST", `sso/connections/${c1.providerId}/challenge`, { confirm: true, ...p1 })
       expect(ch.status).toBe(200)
@@ -14851,6 +15192,10 @@ syncBuiltinESMExports();`)
       expect(await snapshot()).toEqual(beforeNoTxt)
       expect(await attemptRows(mgr.uid)).toEqual([])
       await Bun.write(txtFile, JSON.stringify({ [`_noovoleum-auth.${c1.domain}`]: [token1] }))
+      const bare = { ...mgr.jar }
+      delete bare["__Host-noov.confirm.strong"]
+      const missing = await engineCall(bare, "POST", `${provider}/verify`, {})
+      expect([missing.status, missing.body.code]).toEqual([403, "step_up_required"])
       const p2 = await mgr.su.next()
       const proved = await engineCall(mgr.jar, "POST", `sso/connections/${c1.providerId}/verify`, { ...p2 })
       expect([proved.status, proved.body]).toEqual([200, { ok: true, providerId: c1.providerId, domainVerified: true }])
@@ -16106,6 +16451,32 @@ describe("f elevation: owner and platform-role elevation requests (AUTH-47, Deci
     if (errors.length) throw new AggregateError(errors, "f elevation teardown failed")
   }, 60_000)
 
+  test("confirmation window: asking for ordinary roles is plain, asking for owner is strong, granting it is fresh", async () => {
+    const subject = await mkSubject("window"), a = { ...ownerA, jar: { ...ownerA.jar } }, b = { ...ownerB, jar: { ...ownerB.jar } }
+    const requests: string[] = []
+    try {
+      const ordinary = await createReq(a, subject, ["platform_support"], {})
+      expect(ordinary.status).toBe(201)
+      requests.push(ordinary.body.id)
+      expect((await approveReq(b, ordinary.body.id, {})).code).toBe("step_up_required")
+      expect((await approveReq(b, ordinary.body.id, await b.next!())).status).toBe(200)
+      expect((await createReq(a, subject, ["platform_owner"], {})).code).toBe("step_up_required")
+      expect((await createReq(a, subject, ["platform_owner"], { method: "pin", code: "824617" })).code).toBe("step_up_strong_required")
+      const owner = await createReq(a, subject, ["platform_owner"], await a.next!())
+      expect(owner.status).toBe(201)
+      requests.push(owner.body.id)
+      expect((await approveReq(b, owner.body.id, {})).code).toBe("step_up_required")
+      expect(await roleOf(subject)).toBe("platform_support")
+      expect((await denyReq(b, owner.body.id)).status).toBe(200)
+      const cancel = await createReq(a, subject, ["platform_admin"], {})
+      requests.push(cancel.body.id)
+      expect((await cancelReq(a, cancel.body.id)).status).toBe(200)
+    } finally {
+      for (const id of requests) await dropRequest(id)
+      await dropMember(subject)
+    }
+  })
+
   test("the elevation catalog seed and the shared usability predicate are present", async () => {
     expect(await q(`select 1 from acl_app where app='elevation'`)).toEqual([])
     expect((await q<{ resource: string; action: string }>(`select resource,action from acl_permission where app='auth' and resource='auth:remote.elevation' order by action`)).map((r) => `${r.resource}:${r.action}`))
@@ -16194,7 +16565,7 @@ describe("f elevation: owner and platform-role elevation requests (AUTH-47, Deci
       expect(typeof createdAudit[0]!.data.audit_event_id).toBe("number") // the audited row change's audit_event id rides on the semantic row
       expect(createdAudit[0]!.data).toMatchObject({ request_id: id, org_id: pin, user_id: subject, roles: ["platform_owner"] })
       expect(new Date(createdAudit[0]!.data.decision_deadline).getTime()).toBe(new Date(row.decision_deadline).getTime())
-      const requestAudit = await auditSince(audit0)
+      const requestAudit = (await auditSince(audit0)).filter((a) => a.what !== "confirmation.used")
       expect(requestAudit.map((a) => a.what)).toEqual(["platform.elevation.requested"])
       expect(requestAudit[0]).toMatchObject({ actor: `user:${ownerA.id}` })
       expect(requestAudit[0]!.detail).toMatchObject({ requestId: id, orgId: pin, userId: subject, roles: ["platform_owner"] })
@@ -16216,7 +16587,7 @@ describe("f elevation: owner and platform-role elevation requests (AUTH-47, Deci
       expect(allApprovalTypes).toContain("platform.elevation.approved")
       expect(allApprovalTypes).not.toContain("platform.staff.roles_updated")
       expect(allApprovalTypes).not.toContain("audit.member.update")
-      const approveAudits = await auditSince(audit1)
+      const approveAudits = (await auditSince(audit1)).filter((a) => a.what !== "confirmation.used")
       expect(approveAudits.map((a) => a.what)).toEqual(["platform.elevation.approved"])
       expect(approveAudits[0]).toMatchObject({ actor: `user:${ownerB.id}` })
       expect(approveAudits[0]!.detail).toMatchObject({ requestId: id, orgId: pin, userId: subject, roles: ["platform_owner"], previousRoles: [] })
@@ -16785,7 +17156,7 @@ describe("f elevation: owner and platform-role elevation requests (AUTH-47, Deci
         await holder.query("commit")
       } finally { await holder.query("rollback").catch(() => {}); holder.release(); await pending?.catch(() => {}) }
       const outcome = await pending!
-      expect([outcome.status, outcome.code]).toEqual([403, "step_up_required"])
+      expect([outcome.status, outcome.code]).toEqual([403, "forbidden"])
       expect((await q(`select status from elevation_request where id=$1`, [r1]))[0]!.status).toBe("pending")
       expect(await roleOf(s1)).toBeNull()
       // Nothing was applied.
@@ -17318,6 +17689,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     const again = await offer()
     expect(again.url.pathname).toBe("/consent") // a remembered consent never skips the page
     expect((await offer({ prompt: "none" })).url.searchParams.get("error")).toBe("consent_required")
+    delete jar["__Host-noov.confirm.strong"]
     for (const proof of [{}, { method: "totp", code: wrongTotp(steps.secret) }, { method: "password", code: PW }]) expect((await confirm(again, proof)).status).toBe(403)
     const byPin = await confirm(again, { method: "pin", code: "824617" }) // it may register apps
     expect([byPin.status, (await byPin.json()).code]).toEqual([403, "step_up_strong_required"])
@@ -17369,6 +17741,13 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
   test("the tools do what the console does, under the person's name, and never return a secret", () => at(async () => {
     await fresh()
     const t = await connect(), claims = decodeJwt(t.access_token)
+    const windows = () => q(`select id from verification where starts_with(identifier,'noov:step-up-window:') order by id`)
+    const beforeTools = await windows()
+    expect(beforeTools.length).toBeGreaterThan(0)
+    const message = { jsonrpc: "2.0", id: 1, method: "server/discover" }
+    expect((await raw(undefined, message, { cookie: cookie(jar) })).status).toBe(401)
+    const asAgent = await raw(t.access_token, message, { cookie: cookie(jar) })
+    expect([asAgent.status, asAgent.headers.getSetCookie().length]).toEqual([200, 0])
     expect([claims.aud, claims.orgs, "email" in claims, "name" in claims]).toEqual([[RES], [], false, false])
     const found = await answer(await raw(t.access_token, { jsonrpc: "2.0", id: 1, method: "server/discover" }))
     expect([found.result.supportedVersions, !!found.result.capabilities.tools]).toEqual([["2026-07-28"], true])
@@ -17428,6 +17807,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     expect(await q(`select role from member where id=$1`, [member])).toEqual([{ role: "member" }])
     expect((await tool(t.access_token, "app_delete")).value.error.code).toBe(-32602)
 
+    expect(await windows()).toEqual(beforeTools)
     // Every change and refusal names the person, the client and the tool.
     const rows = await q<{ what: string; actor: string; tool: string; client: string; name: string }>(`select what,actor,detail->>'mcpTool' tool,detail->>'mcpClient' client,detail->>'mcpClientName' name from acl_audit where detail ? 'mcpTool' and actor=$1 order by id`, [`user:${me}`])
     const by = (what: string) => rows.filter((r) => r.what === what).map((r) => r.tool)
@@ -18057,7 +18437,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await waitHealthy(base, "gateway server", srv)
     await at(async () => {
       keys = createLocalJWKSet(await (await req(host, "/api/auth/jwks")).json())
-      for (let n = 0; n < 6; n++) spare.push(await signIn(host, email)) // before the authenticator, which a sign-in would ask for
+      for (let n = 0; n < 7; n++) spare.push(await signIn(host, email)) // before the authenticator, which a sign-in would ask for
       jar = await signIn(host, email); steps = await enrollStepUp(host, jar, me)
     })
   }, 120_000)
@@ -18357,10 +18737,8 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     const b = await r.json() as { status?: string; code?: string }
     return [r.status, b.code ?? b.status] as [number, string] // a refusal also has its number in `status`
   }
-  /** The passkey's answer to a challenge the server made for this one proposal. */
-  const withPasskey = (key: Awaited<ReturnType<typeof softPasskey>>, id: string, digest: string) => answerTo(key, { proposal: id, digest })
-  const answerTo = async (key: Awaited<ReturnType<typeof softPasskey>>, body: object) => {
-    const r = await req(host, "/v1/step-up/passkey", { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
+  const withPasskey = async (key: Awaited<ReturnType<typeof softPasskey>>) => {
+    const r = await req(host, "/v1/step-up/passkey", { method: "POST", jar, headers: { origin: ORIGIN } })
     expect(r.status).toBe(200)
     return { method: "passkey", code: key.answer((await r.json() as { challenge: string }).challenge) }
   }
@@ -18380,7 +18758,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect([shown.status, shown.agent, shown.app, shown.arguments]).toEqual(["open", "Hermes", A, JSON.stringify(args)])
     expect(JSON.parse((await outcomeOf(t.access_token, p.proposal))[0]!).status).toBe("open")
     // Only this person's browser session, on the Auth host, with a proof and the digest that was shown.
-    const digest = shown.digest!, yes = { decision: "approve", digest, ...await withPasskey(await softPasskey(me), p.proposal, digest) }
+    const digest = shown.digest!, yes = { decision: "approve", digest, ...await withPasskey(await softPasskey(me)) }
     expect(await decide(p.proposal, { decision: "approve", digest })).toEqual([403, "step_up_required"])
     expect(await decide(p.proposal, { ...yes, digest: "0".repeat(64) })).toEqual([409, "proposal_changed"])
     expect((await decide(p.proposal, yes, { headers: { authorization: `Bearer ${t.access_token}` } }))[0]).toBe(401)
@@ -18433,7 +18811,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect([await status(taken), await status(cut), deleted().length]).toEqual(["cancelled", "cancelled", 1])
   }), 180_000)
 
-  test("a PIN approves a proposal, an emailed code never does, and a passkey's answer confirms the one it was made for", () => at(async () => {
+  test("a PIN approves a proposal, an emailed code never does, and the digest must still match", () => at(async () => {
     await fresh(); seen = []
     const t = await connect([aEdit]), [one, two] = [(await ask(t.access_token, { n: 1 })).proposal, (await ask(t.access_token, { n: 2 })).proposal]
     mail = []
@@ -18446,15 +18824,15 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect(await approve(one, { method: "pin", code: "824617" })).toEqual([200, "done"])
     expect(deleted().map((s) => s.args)).toEqual([{ n: 1 }])
     const key = await softPasskey(me), three = (await ask(t.access_token, { n: 3 })).proposal
-    expect((await approve(two, await withPasskey(key, three, await digestOf(three))))[0]).toBe(403)
+    expect(await decide(two, { decision: "approve", digest: await digestOf(three), ...await withPasskey(key) })).toEqual([409, "proposal_changed"])
     expect(deleted().length).toBe(1)
     // The sweep gave up on it before the app answered: the person hears what is stored, not what came late.
     await fresh(); onList = () => qa(`update mcp_proposal set status='unknown',finished_at=clock_timestamp() where id=$1`, [three])
-    try { expect(await approve(three, await withPasskey(key, three, await digestOf(three)))).toEqual([200, "unknown"]) } finally { onList = async () => {} }
+    try { expect(await approve(three, await withPasskey(key))).toEqual([200, "unknown"]) } finally { onList = async () => {} }
     expect([await status(three), deleted().length]).toEqual(["unknown", 2])
     // A permission lost after the yes, while the app's list is on its way, still stops the call.
     await fresh(); onList = () => holds([aView, bView])
-    try { expect(await approve(two, await withPasskey(key, two, await digestOf(two)))).toEqual([200, "not_sent"]) } finally { onList = async () => {}; await holds([aView, aEdit, bView]) }
+    try { expect(await approve(two, await withPasskey(key))).toEqual([200, "not_sent"]) } finally { onList = async () => {}; await holds([aView, aEdit, bView]) }
     expect(deleted().length).toBe(2)
   }), 120_000)
 
@@ -18467,7 +18845,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     const make = async (n: number) => (await ask(t, { n })).proposal
     const once = await make(1)
     // Two different good confirmations, both let in while the proposal is open: the lock is held until both wait for it.
-    const code = await steps.next(), shown = await digestOf(once), touch = await withPasskey(key, once, shown), gate = await db.connect()
+    const code = await steps.next(), shown = await digestOf(once), touch = await withPasskey(key), gate = await db.connect()
     let both: [number, string][]
     try {
       await gate.query("begin"); await gate.query("select revision from acl_revision where one for update")
@@ -18491,15 +18869,15 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect(await decide(late, { decision: "approve", digest: old, ...await steps.peek() })).toEqual([409, "proposal_closed"])
     expect(await decide(no, { decision: "deny", digest: await digestOf(no) })).toEqual([200, "denied"])
     expect((await call(t, A, "ticket_delete", { n: 3 })).error).toBe("denied_recently")
-    // The answer for a proposal is no yes to anything else.
+    // The browser can reuse its confirmation when connecting again.
     await fresh()
-    expect((await confirm((await offer()).query, [aView], await withPasskey(key, cut, await digestOf(cut)))).status).toBe(403)
+    expect((await confirm((await offer()).query, [aView], {})).status).toBe(200)
 
     // The agent is connected anew while the app is still answering: that is another connection.
     let anew = ""
     const passkey = async () => ({ method: "passkey", code: key.answer((await (await req(host, "/v1/step-up/passkey", { method: "POST", jar, headers: { origin: ORIGIN } })).json() as { challenge: string }).challenge) })
     onList = async () => { onList = async () => {}; anew = (await connect([aEdit, bView], passkey)).access_token }
-    try { expect(await approve(moved, await withPasskey(key, moved, await digestOf(moved)))).toEqual([200, "not_sent"]) } finally { onList = async () => {} }
+    try { expect(await approve(moved, await withPasskey(key))).toEqual([200, "not_sent"]) } finally { onList = async () => {} }
     expect((await call(anew, A, "ticket_close")).text).toContain("ticket_close ran") // it works, so only being another one stopped the call
     expect((await approve(cut, { method: "pin", code: "824617" }))[0]).toBe(409) // and so for one that was still open, whether or not the sweep was first
     expect([await status(cut), deleted().length]).toEqual(["cancelled", 1])
@@ -18543,7 +18921,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     // Nor while the agent renews its token: the old one is spent just before the new one is there. A minute ahead, so that a slow run still sees it.
     const renewed = await qa(`update "oauthRefreshToken" set revoked=now(),"rotatedAt"=now()+interval '1 minute' where "authorizationCodeId"=$1 and revoked is null returning id`, [open.code])
     expect(await inServer(`await sweepProposals(); console.log("swept")`)).toBe("swept")
-    const key = await softPasskey(me), again = async () => approve(mine[7]!, await withPasskey(key, mine[7]!, await digestOf(mine[7]!)))
+    const key = await softPasskey(me), again = async () => approve(mine[7]!, await withPasskey(key))
     await qa(`update "oauthRefreshToken" set "rotatedAt"=now()-interval '1 second' where id=any($1)`, [renewed.map((r) => r.id)]) // as the provider writes it
     expect([(await newest(mine[5]!))!.status, await again(), (await newest(mine[7]!))!.status, deleted()]).toEqual(["open", [503, "agent_renewing"], "open", []])
     // The new token comes just after the sweep saw none, and before it looks whether the agent is renewing: still nothing to end.
@@ -18612,12 +18990,11 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       .finally(() => qa(`delete from session where id like $1`, [`over-${hex}-%`])) // takes the connections along
     expect([page.connected, page.tools.map((x) => [x.tool, x.kind])]).toEqual([true, [["ticket_show", "reads"], ["ticket_close", "runs"], ["ticket_rename", "asks"], ["ticket_delete", "always"], ["ticket_unclear", "always"]]])
 
-    // To be asked less takes a yes made for exactly that; a token, another site and a yes to something else are not one.
+    // Asking less requires a confirmation from this browser.
     expect(await change(less)).toEqual([403, "step_up_required"])
-    expect((await change({ ...less, ...await answerTo(key, { ask: { app: A, changes: [{ tool: "ticket_close", from: null, to: false }] } }) }))[0]).toBe(403)
     expect((await change({ ...less, ...await mailedCodeProof() }))[0]).toBe(403)
     expect((await mailCode({ ask: { app: A, changes: [less] } })).status).toBe(400)
-    const yes = { ...less, ...await answerTo(key, { ask: { app: A, changes: [less] } }) }
+    const yes = { ...less, ...await withPasskey(key) }
     expect((await change(yes, { headers: { authorization: `Bearer ${t}` } }))[0]).toBe(401)
     expect((await change(yes, { jar, headers: { origin: "https://evil.test" } }))[0]).toBe(403)
     expect((await req(host, "/v1/mcp/asks", { headers: { authorization: `Bearer ${t}` } })).status).toBe(401)
@@ -18641,26 +19018,25 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect([close, again, await tried(t, "ticket_show", {})]).toEqual([expect.stringMatching(WAITS), expect.stringMatching(WAITS), "ran"])
     expect(JSON.parse((await use(t, "describe", { app: A, tool: "ticket_rename" })).text!).needs_approval).toBe(true)
     const off = { tool: "", from: true, to: false }
-    expect(await change(off)).toEqual([403, "step_up_required"])
-    expect(await change({ ...off, ...await answerTo(key, { ask: { app: A, changes: [off] } }) })).toEqual([200, "ok"])
+    expect(await change(off)).toEqual([200, "ok"])
     expect([await rename(5), await tried(t, "ticket_close", { n: 5 }), (await chosen()).every]).toEqual(["ran", "ran", false])
 
     // One Save, one yes for all of it, whole or not at all.
     await fresh()
-    const both: Setting[] = [{ tool: "ticket_rename", from: false, to: true }, { tool: "ticket_close", from: null, to: false }], ask = { app: A, changes: both }
+    const both: Setting[] = [{ tool: "ticket_rename", from: false, to: true }, { tool: "ticket_close", from: null, to: false }]
     const settings = async () => Object.fromEntries((await chosen()).settings.map((x) => [x.tool, x.ask])), before = await settings()
+    delete jar["__Host-noov.confirm.strong"]
     expect(await save(both)).toEqual([403, "step_up_required"]) // one of them asks less
-    expect((await save(both, await answerTo(key, { ask: { app: A, changes: [both[1]!] } })))[0]).toBe(403) // a yes to a part of it
     expect(await save([both[0]!, { tool: "ticket_show", from: true, to: false }], await steps.peek())).toEqual([409, "setting_changed"])
     expect((await save([both[0]!, both[0]!]))[0]).toBe(400)
     expect(await settings()).toEqual(before)
-    expect(await save(both, await answerTo(key, { ask }))).toEqual([200, "ok"])
+    expect(await save(both, await withPasskey(key))).toEqual([200, "ok"])
     expect(await settings()).toEqual({ ...before, ticket_rename: true, ticket_close: false })
-    expect(await save([{ tool: "ticket_rename", from: true, to: false }], await answerTo(key, { ask: { app: A, changes: [{ tool: "ticket_rename", from: true, to: false }] } }))).toEqual([200, "ok"])
+    expect(await save([{ tool: "ticket_rename", from: true, to: false }], await withPasskey(key))).toEqual([200, "ok"])
 
     // A call that may have happened is not repeated without a new yes, also when its tool runs by choice.
     await fresh(); garbled = true
-    try { expect(await approve(again, await withPasskey(key, again, await digestOf(again)))).toEqual([200, "unknown"]) } finally { garbled = false }
+    try { expect(await approve(again, await withPasskey(key))).toEqual([200, "unknown"]) } finally { garbled = false }
     const second = await rename(4)
     expect([second, second === again]).toEqual([expect.stringMatching(WAITS), false])
     const events = await q<{ detail: Record<string, unknown> }>(`select detail from acl_audit where what='mcp.ask_changed' and detail->>'app'=$1 order by id`, [A])
@@ -18681,6 +19057,51 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect([(await settings()).ticket_close, await tries()]).toEqual([false, { tries: 0, wrong: 1 }])
   }), 180_000)
 
+  test("confirmation window: plain approval follows the stored mark, including when every change asks", () => at(async () => {
+    await fresh(); await none()
+    await qa(`delete from mcp_ask where user_id=$1`, [me])
+    const t = (await connect([aEdit])).access_token
+    await q(`delete from verification where starts_with(identifier,'noov:step-up-window:')`)
+    expect((await confirm((await offer()).query, [aEdit], {})).status).toBe(403)
+    const locked = await tried(t, "ticket_delete", { n: 400 })
+    expect(await approve(locked, {})).toEqual([403, "step_up_required"])
+    expect(await decide(locked, { decision: "deny", digest: await digestOf(locked) })).toEqual([200, "denied"])
+    const id = await tried(t, "ticket_rename", { n: 401 })
+    expect(await approve(id, { remember: true })).toEqual([403, "step_up_required"])
+    const emailProof = await mailedCodeProof()
+    for (const body of [emailProof, { ...emailProof, remember: true }]) expect(await approve(id, body)).toEqual([403, "step_up_required"])
+    const less = { tool: "ticket_rename", from: null, to: false }
+    expect(await change(less)).toEqual([403, "step_up_required"])
+    expect(await change({ ...less, ...emailProof })).toEqual([403, "step_up_required"])
+    expect(await change({ tool: "", from: false, to: true })).toEqual([200, "ok"])
+    expect((await proposals()).find((p) => p.id === id)).toMatchObject({ locked: false, can_remember: false })
+    expect(await approve(id, {})).toEqual([200, "done"])
+    const next = await tried(t, "ticket_close", { n: 402 }), digest = await digestOf(next)
+    const who = spare.pop()!
+    const sid = await sidOf(who)
+    const lock = await db.connect()
+    let action: ReturnType<typeof decide> | undefined
+    try {
+      await lock.query("begin")
+      await lock.query(`select set_config('noov.actor','test:fixture',true)`)
+      const { rows: [row] } = await lock.query(`select pg_backend_pid() pid from acl_revision where one for update`)
+      await lock.query(`delete from session where id=$1`, [sid])
+      action = decide(next, { decision: "approve", digest }, { jar: who })
+      for (let n = 0; !(await q(`select 1 from pg_stat_activity where datname=current_database() and $1=any(pg_blocking_pids(pid)) and query like '%acl_revision%'`, [row.pid])).length; n++) {
+        if (n > 500) throw new Error("approval did not reach the access lock")
+        await Bun.sleep(10)
+      }
+      await lock.query("commit")
+      expect(await action).toEqual([403, "step_up_required"])
+      expect(await status(next)).toBe("open")
+      expect(seen.some((s) => s.name === "ticket_close" && (s.args as { n: number }).n === 402)).toBe(false)
+      expect(await q(`select 1 from verification where starts_with(identifier,'noov:step-up-window:')`)).toHaveLength(0)
+    } finally {
+      await lock.query("rollback").catch(() => {}); lock.release(); await action?.catch(() => {})
+      await qa(`delete from mcp_ask where user_id=$1`, [me])
+    }
+  }))
+
   test("'don't ask again' is part of the yes to one request, and is not there for what always asks", () => at(async () => {
     await fresh(); await none()
     await qa(`delete from mcp_ask where user_id=$1`, [me])
@@ -18690,14 +19111,13 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect(Object.fromEntries(shown.map((p) => [p.id, [p.locked, p.can_remember]]))).toEqual({ [locked]: [true, false], [one]: [false, true] })
     const digest = await digestOf(one), remember = true
     expect(await approve(locked, { remember, ...await steps.peek() })).toEqual([409, "always_asks"])
-    expect((await approve(one, { remember, ...await withPasskey(key, one, digest) }))[0]).toBe(403) // a yes to this one call only
-    expect((await approve(one, await answerTo(key, { proposal: one, digest, remember })))[0]).toBe(403) // and the other way round
+    expect(await approve(one, { remember })).toEqual([403, "step_up_required"])
     expect((await approve(one, { remember, ...await mailedCodeProof() }))[0]).toBe(403)
     expect((await mailCode({ purpose: "proposal", proposal: one, digest, remember })).status).toBe(400)
     expect((await chosen()).settings).toEqual([])
     await fresh()
     // While the agent renews its token nothing is spent or saved: the same yes counts right after. A minute ahead, so that a slow run still sees it.
-    const yes = { remember, ...await answerTo(key, { proposal: one, digest, remember }) }
+    const yes = { remember, ...await withPasskey(key) }
     const renewed = await qa(`update "oauthRefreshToken" set revoked=now(),"rotatedAt"=now()+interval '1 minute' where revoked is null and "authorizationCodeId"=(
       select m.code_identifier from mcp_connection m join mcp_proposal p on p.connection_id=m.id where p.id=$1) returning id`, [one])
     expect(await approve(one, { method: "pin", code: "824617" })).toEqual([503, "agent_renewing"])
@@ -18716,19 +19136,19 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect(await change({ tool: "ticket_rename", from: false, to: true })).toEqual([200, "ok"])
     const two = await tried(t, "ticket_rename", { n: 43 }), before = seen.length
     renames = "Renames every ticket"
-    try { expect(await approve(two, { remember, ...await answerTo(key, { proposal: two, digest: await digestOf(two), remember }) })).toEqual([200, "tool_changed"]) } finally { renames = "Renames a ticket" }
+    try { expect(await approve(two, { remember, ...await withPasskey(key) })).toEqual([200, "tool_changed"]) } finally { renames = "Renames a ticket" }
     expect([seen.slice(before).filter((x) => x.method === "tools/call").length, (await chosen()).settings]).toEqual([0, [{ tool: "ticket_rename", ask: true }]])
 
     // While the approved call runs, the person turns asking off and on again: that newer choice stays, although it reads the same.
     const three = await tried(t, "ticket_rename", { n: 47 })
     onCall = async () => { await qa(`update mcp_ask set at=clock_timestamp() where user_id=$1 and app=$2 and tool='ticket_rename'`, [me, A]) }
-    try { expect(await approve(three, { remember, ...await answerTo(key, { proposal: three, digest: await digestOf(three), remember }) })).toEqual([200, "done"]) } finally { onCall = async () => {} }
+    try { expect(await approve(three, { remember, ...await withPasskey(key) })).toEqual([200, "done"]) } finally { onCall = async () => {} }
     expect((await chosen()).settings).toEqual([{ tool: "ticket_rename", ask: true }])
 
     // The same when every change asks since: going back must not find an action that runs.
     const four = await tried(t, "ticket_rename", { n: 48 })
     onCall = async () => { await qa(`insert into mcp_ask(user_id,app,tool,ask) values($1,$2,'',true)`, [me, A]) }
-    try { expect(await approve(four, { remember, ...await answerTo(key, { proposal: four, digest: await digestOf(four), remember }) })).toEqual([200, "done"]) } finally { onCall = async () => {} }
+    try { expect(await approve(four, { remember, ...await withPasskey(key) })).toEqual([200, "done"]) } finally { onCall = async () => {} }
     await qa(`delete from mcp_ask where user_id=$1 and app=$2 and tool=''`, [me, A])
     expect((await chosen()).settings).toEqual([{ tool: "ticket_rename", ask: true }])
 
@@ -18736,7 +19156,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await fresh()
     const changes = async () => Number((await q(`select count(*)::int n from acl_audit where what='mcp.ask_changed' and detail->>'app'=$1`, [A]))[0].n), had = await changes()
     const [byPasskey, byPin] = [await tried(t, "ticket_rename", { n: 44 }), await tried(t, "ticket_rename", { n: 45 })]
-    expect(await approve(byPasskey, { remember, ...await answerTo(key, { proposal: byPasskey, digest: await digestOf(byPasskey), remember }) })).toEqual([200, "done"])
+    expect(await approve(byPasskey, { remember, ...await withPasskey(key) })).toEqual([200, "done"])
     expect(await approve(byPin, { remember, ...await setPin() })).toEqual([200, "done"])
     expect(await changes()).toBe(had + 1)
     expect(await change({ tool: "", from: false, to: true })).toEqual([200, "ok"])
@@ -18758,7 +19178,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await qa(`update mcp_proposal set status='running',decided_at=clock_timestamp() where id=$1`, [lost])
     expect(await rename(2)).toBe(lost)
     await qa(`update mcp_proposal set status='open',decided_at=null where id=$1`, [lost])
-    expect(await approve(lost, await withPasskey(key, lost, await digestOf(lost)))).toEqual([200, "done"])
+    expect(await approve(lost, await withPasskey(key))).toEqual([200, "done"])
     await qa(`update mcp_proposal set finished_at=finished_at-interval '16 minutes' where id=$1`, [lost])
     expect(await rename(2)).toBe("ran")
 
@@ -18769,7 +19189,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     try { expect(await rename(7)).toBe("app_response_invalid") } finally { garbled = false }
     const refused = await rename(7)
     onCall = async () => new Response("", { status: 403 })
-    try { expect(await approve(refused, await withPasskey(key, refused, await digestOf(refused)))).toEqual([200, "failed"]) } finally { onCall = async () => {} }
+    try { expect(await approve(refused, await withPasskey(key))).toEqual([200, "failed"]) } finally { onCall = async () => {} }
     await older(refused)
     const still = await rename(7)
     expect([still, still === refused]).toEqual([expect.stringMatching(WAITS), false])
@@ -18801,13 +19221,13 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     // The app says now that it cannot be undone. The list from a moment ago does not count, and a yes to the old version sends nothing.
     await fresh()
     expect(await change({ tool: "ticket_rename", from: false, to: true })).toEqual([200, "ok"])
-    const old = await rename(4), less: Setting = { tool: "ticket_rename", from: true, to: false }, answer = async () => answerTo(key, { ask: { app: A, changes: [less] } })
+    const old = await rename(4), less: Setting = { tool: "ticket_rename", from: true, to: false }, answer = async () => withPasskey(key)
     expect(await change({ ...less, ...await answer() })).toEqual([200, "ok"])
     expect(await rename(5)).toBe("ran")
     undoable = false
     try {
       expect(await rename(6)).toMatch(WAITS)
-      expect(await approve(old, await withPasskey(key, old, await digestOf(old)))).toEqual([200, "tool_changed"])
+      expect(await approve(old, await withPasskey(key))).toEqual([200, "tool_changed"])
     } finally { undoable = true }
 
     // Two tabs with a good yes each, both let in before either is saved: the second one no longer fits what it showed.

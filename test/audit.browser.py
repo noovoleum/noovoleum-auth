@@ -105,6 +105,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 exports.append({"url": r.request.url, "method": r.request.method, "body": r.request.post_data_json})
                 if r.request.method == "GET":
                     return r.fulfill(status=405, headers={"Allow": "POST"}, body="")
+                # As the server does (CONSOLE §3): without a proof, and with no confirmation in the last ten minutes, it asks.
+                if "code" not in (r.request.post_data_json or {}):
+                    return r.fulfill(status=403, content_type="application/problem+json", body=json.dumps({"code": "step_up_required"}))
                 return r.fulfill(status=200, content_type="text/csv; charset=utf-8",
                                  headers={"content-disposition": 'attachment; filename="system-audit.csv"'},
                                  body='id,at,actor,what,detail\n"3","2026-11-24T09:12:00Z","r***@noovoleum.example","member.role","{}"\n')
@@ -257,7 +260,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("button", name="Retry", exact=True).click()
             expect(event_row("member.role")).to_be_visible()
 
-            # Export is a stepped-up POST carrying the frozen filters (the exact ones too); the CSV is downloaded by the browser.
+            # Export is a POST carrying the frozen filters (the exact ones too): it goes out first with no proof, the server
+            # asks, and the confirmed POST downloads the CSV (CONSOLE §3).
             page.get_by_label("Action prefix", exact=True).fill("member.")
             page.get_by_label("Type", exact=True).fill("org.member.role_changed")
             page.get_by_label("Subject", exact=True).fill("org:nusantara")
@@ -266,6 +270,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("button", name="Export CSV", exact=True).click()
             expect(page.get_by_role("heading", name="Confirm export", exact=True)).to_be_visible()
             expect(page.get_by_text("The CSV keeps the filters on this page.", exact=False)).to_be_visible()
+            expect(page.get_by_label("Authenticator code", exact=True)).to_have_count(0)  # not before the server asks
+            page.get_by_role("dialog").get_by_role("button", name="Export", exact=True).click()
             with page.expect_download() as download_info:
                 page.get_by_label("Authenticator code", exact=True).press_sequentially(CODE)
             download = download_info.value
@@ -274,7 +280,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert f.readline().decode().strip() == "id,at,actor,what,detail"
             expect(page.get_by_role("heading", name="Confirm export", exact=True)).to_have_count(0)
             assert exports, "export was not requested"
-            assert exports[-1]["method"] == "POST" and exports[-1]["body"] == {"method": "totp", "code": CODE} and mailed == [], (exports, mailed)
+            assert [e["body"] for e in exports[-2:]] == [{}, {"method": "totp", "code": CODE}] and exports[-1]["method"] == "POST" and mailed == [], (exports, mailed)
             frozen = {k: v[0] for k, v in parse_qs(urlsplit(exports[-1]["url"]).query).items()}
             assert frozen.get("action") == "member." and frozen.get("type") == "org.member.role_changed" and frozen.get("subject") == "org:nusantara", frozen
             assert "before=" not in frozen and "class=" not in exports[-1]["url"], exports[-1]["url"]

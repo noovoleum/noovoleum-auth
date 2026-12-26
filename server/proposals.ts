@@ -113,14 +113,6 @@ const isOpen = (p: Row, digest: unknown) => {
 }
 /** Rule P15: "don't ask again" is not there for a tool that always asks, nor while every change asks. */
 const canRemember = async (c: Reader, p: Row) => !p.locked && !(await setting(c, p.user_id, p.app, ""))?.ask
-/** For the step-up routes: the name a code or passkey challenge gets, so that it confirms this proposal and nothing else. A yes that
- *  also means "don't ask again" has a name of its own, and no code is ever mailed for it. */
-export async function proposalBinding(s: Session, id: unknown, digest: unknown, remember: unknown = undefined) {
-  if (typeof id !== "string" || (remember !== undefined && remember !== true)) return refuse(400, "invalid_request")
-  await readSnapshot(async (c) => { const p = await mine(c, s, id); isOpen(p, digest); if (remember && !await canRemember(c, p)) return refuse(409, "always_asks") })
-  return `proposal:${id}:${digest}${remember ? ":remember" : ""}`
-}
-
 /** GET /v1/mcp/proposals: this person's own, 30 days. At most 200, but never without one that waits or whose outcome is unknown. Arguments while it can still be decided, and when its outcome is unknown. */
 export const listProposals = async (s: Session) => {
   const { rows } = await pool.query<Row & { every: boolean }>(`select *,exists(select 1 from mcp_ask a where a.user_id=$1 and a.app=p.app and a.tool='') every from (select * from mcp_proposal where user_id=$1 and created_at>now()-interval '30 days'
@@ -145,11 +137,16 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
     await asActor(actor, () => transaction(async (c) => { const p = await mine(c, s, id, true); isOpen(p, digest); await end(c, p, "open", "denied") }))
     return Response.json({ status: "denied" }, { headers: noStore })
   }
-  const bound = await proposalBinding(s, id, digest, remember)
-  // An app does not say which permission a tool needs, so the confirmation is told all that the call would carry.
-  const carried = await readSnapshot(async (c) => allowedOrRenewing(c, await mine(c, s, id))) ?? refuse(503, "agent_renewing")
-  // With nothing left to carry there is nothing to confirm: the transaction below ends the proposal.
-  const verify = !carried.length ? undefined : await asActor(actor, () => stepUp(userId, s.session.id, carried, b!.method, b!.code, async () => true, { only: bound }))
+  if (remember !== undefined && remember !== true) return refuse(400, "invalid_request")
+  const cookies: string[] = []
+  const { carried, locked } = await readSnapshot(async (c) => {
+    const p = await mine(c, s, id)
+    isOpen(p, digest)
+    if (remember && !await canRemember(c, p)) return refuse(409, "always_asks")
+    return { carried: await allowedOrRenewing(c, p) ?? refuse(503, "agent_renewing"), locked: p.locked }
+  })
+  // No access means cancellation below. A plain approval still has a session check to run under the lock.
+  const verify = !carried.length ? undefined : await asActor(actor, () => stepUp(userId, s.session.id, carried, { request: r, body: b!, cookies, locked }, async () => true))
   const approved = await asActor(actor, () => transaction(async (c) => {
     const p = await mine(c, s, id, true)
     isOpen(p, digest)
@@ -161,7 +158,7 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
       return null // returned, so the end is kept
     }
     if (remember && !await canRemember(c, p)) return refuse(409, "always_asks")
-    await (verify ?? refuse(503, "agent_renewing"))(c) // its access came back just now
+    await (verify ?? refuse(503, "agent_renewing"))(c, { held, locked: p.locked }) // its access came back just now
     await c.query(`update mcp_proposal set status='running',decided_at=clock_timestamp() where id=$1`, [id])
     await record(c, p, "approved")
     return { p, args, before: await setting(c, userId, p.app, p.tool) }
@@ -176,7 +173,8 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
   const kept = result === null ? null : await seal(result)
   // Not ours to end any more: the sweep gave up on it, and what it wrote is what everybody reads.
   const ended = await asActor(actor, () => transaction((c) => end(c, p, "running", status, kept))), shown = ended ? status : "unknown"
-  if (!remember) return Response.json({ status: shown }, { headers: noStore })
+  const headers = { ...noStore, ...(cookies[0] && { "set-cookie": cookies[0] }) }
+  if (!remember) return Response.json({ status: shown }, { headers })
   // On its own, so that it can never undo the record above. Only when it was sent, so for the version of the tool the person saw, and not over what they
   // chose on another page meanwhile, also when that is what it was before, or when every change asks since.
   const remembered = status !== "tool_changed" && status !== "not_sent" && await asActor(actor, () => transaction(async (c) => {
@@ -186,7 +184,7 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
     await saveSettings(c, userId, p.app, [{ tool: p.tool, to: false }])
     return true
   })).catch((e) => { console.error("mcp choice not saved", e instanceof Error ? e.name : "unknown"); return false })
-  return Response.json({ status: shown, remembered }, { headers: noStore })
+  return Response.json({ status: shown, remembered }, { headers })
 }
 
 /** Rules P5, P6 and P8: ends what ran out or lost its connection or permission, gives up on answers that never came, forgets results. */

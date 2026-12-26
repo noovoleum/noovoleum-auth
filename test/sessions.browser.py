@@ -174,18 +174,19 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(dialog.get_by_text("Affected apps", exact=True)).to_be_visible()
             expect(dialog.get_by_text("Nexus (nexus)", exact=False)).to_be_visible()
             expect(dialog.get_by_text("Partner Portal (partner-portal)", exact=False)).to_be_visible()
-            expect(dialog.get_by_text("Confirm it’s you", exact=True)).to_be_visible()
+            # Ending a session asks nothing (CONSOLE §3): the dialog lists what is affected, and its button is all it takes.
+            expect(dialog.get_by_text("Confirm it’s you", exact=True)).to_have_count(0)
             shot("sessions-end-confirm")  # settles first; the positions below are read at rest
             affected = dialog.get_by_text("Affected apps", exact=True).bounding_box()
-            proof = dialog.get_by_text("Confirm it’s you", exact=True).bounding_box()
-            assert affected["y"] < proof["y"], (affected, proof)
-            code = dialog.get_by_label("Authenticator code", exact=True)
-            expect(code).to_be_focused()
-            code.press_sequentially("123456")
+            end_it = dialog.get_by_role("button", name="End", exact=True)
+            assert affected["y"] < end_it.bounding_box()["y"], (affected, end_it.bounding_box())
+            if phone:
+                assert end_it.bounding_box()["height"] >= 44, end_it.bounding_box()
+            end_it.click()
             expect(dialog).to_have_count(0)
             expect(page.get_by_text("Budi Santoso", exact=True)).to_have_count(0)
             expect(page.get_by_text("Ratna Wibowo", exact=True)).to_be_visible()
-            assert posts == [{"expected": ["grant-nexus", "grant-partner"], "method": "totp", "code": "123456"}], posts
+            assert posts == [{"expected": ["grant-nexus", "grant-partner"]}], posts  # sent once, with no proof
             shot("sessions-ended")
 
             state["empty"] = True
