@@ -19,7 +19,7 @@ export function DocsView({ docs, doc, href, go }: Props) {
     const found = [...(article.current?.querySelectorAll<HTMLElement>("h2[id], h3[id]") ?? [])]
       .map((h) => ({ id: h.id, text: h.textContent ?? "", level: Number(h.tagName[1]) as 2 | 3 }))
     setHeadings((before) => (same(before, found) ? before : found))
-    const part = decodeURIComponent(location.hash.slice(1))
+    const part = location.hash.slice(1) // heading ids are plain ASCII (test/docs.browser.py), so there is nothing to decode
     if (part) document.getElementById(part)?.scrollIntoView()
   }, [])
   // Each time a document is in the page. It must be this component's own effect: a parent's runs after its children

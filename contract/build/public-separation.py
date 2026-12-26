@@ -49,15 +49,11 @@ docs_build = b"\n".join(p.read_bytes() for p in private["docs"])
 public_sources = b"\n".join((repo / f).read_bytes() for f in re.findall(r'file: "([^"]+)"', (repo / "web/src/console/dev/docs/public.ts").read_text()))
 confirmed = []
 for document in internal:
-    kept = []
-    for sentence in sentences(document):
-        literal = json.dumps(sentence, ensure_ascii=False)[1:-1].encode()
-        if sentence.encode() in public_sources:
-            continue
-        if sentence.encode() in docs_build or literal in docs_build:
-            kept.append(sentence)
-    if len(kept) < min(3, len(sentences(document))):
-        sys.exit(f"{document}: only {len(kept)} of its sentences are in the private docs build, so none can prove separation")
+    own = [s for s in sentences(document) if s.encode() not in public_sources]
+    kept = [s for s in own if s.encode() in docs_build or json.dumps(s, ensure_ascii=False)[1:-1].encode() in docs_build]
+    # Also when it has no usable sentence at all: a document that cannot be checked must not pass.
+    if len(kept) < max(1, min(3, len(own))):
+        sys.exit(f"{document}: only {len(kept)} of its {len(own)} own sentences are in the private docs build, too few to prove separation")
     confirmed += kept
 
 public = [p for p in (dist / "web").rglob("*") if p.is_file()]

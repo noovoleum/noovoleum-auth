@@ -51,7 +51,7 @@ assert len(PUBLIC_LISTED) == 3 and len(PUBLIC) == 4 and len(INTERNAL_LISTED) == 
 def source(path):
     """What a document's source says its page must have."""
     lines = (root / path).read_text().split("\n")
-    counts = {"table": 0, "pre": 0, "li li": 0, "ol": 0}
+    counts = {"table": 0, "pre": 0, "li li": 0, "ol": []}  # ol: the first number of each ordered list
     fence, ordered, panel, hidden = False, {}, 0, False
     for i, line in enumerate(lines):
         stripped = line.lstrip()
@@ -75,11 +75,11 @@ def source(path):
             counts["table"] += 1
         if re.match(r"^\s{2,}(?:[-*+]|\d+[.)])\s", line):
             counts["li li"] += 1
-        item = re.match(r"^(\s*)\d+[.)]\s", line)
+        item = re.match(r"^(\s*)(\d+)[.)]\s", line)
         if item:
             depth = len(item[1])
             if depth not in ordered:
-                counts["ol"] += 1
+                counts["ol"].append(int(item[2]))
             ordered[depth] = True
         elif line.strip() and not line[0].isspace():
             ordered = {}  # a paragraph, a heading or a table ends every open list; a blank line does not
@@ -92,11 +92,12 @@ def placeholders(path):
     return sorted(set(re.findall(r"<[A-Za-z][A-Za-z0-9-]*>", prose))) if path.endswith(".md") else []
 
 
-PAGE_COUNTS = "el => ({ table: el.querySelectorAll('table').length, pre: el.querySelectorAll('pre').length, 'li li': el.querySelectorAll('li li').length, ol: el.querySelectorAll('ol').length })"
+PAGE_COUNTS = "el => ({ table: el.querySelectorAll('table').length, pre: el.querySelectorAll('pre').length, 'li li': el.querySelectorAll('li li').length, ol: [...el.querySelectorAll('ol')].map(o => o.start) })"
 TEXT = "el => [...el.querySelectorAll('*')].filter(n => n.children.length === 0 && !n.closest('pre, script, style')).map(n => n.textContent).join('\\n')"
 HREFS = "el => [...el.querySelectorAll('a[href]')].map(a => a.getAttribute('href'))"
 HEADINGS = "el => [...el.querySelectorAll('h1[id], h2[id], h3[id], h4[id]')].map(h => [h.id, h.tagName, !!h.querySelector('a[aria-label=\"Link to this section\"]')])"
-NUMBERING = """ol => [...ol.children].filter(li => li.tagName === 'LI').map(li => getComputedStyle(li, '::marker').content)"""
+# The browser numbers a list's items from its `start` (compared with the source above); this says the numbers show.
+NUMBERED = "el => [...el.querySelectorAll('ol > li')].every(li => { const s = getComputedStyle(li); return s.display === 'list-item' && ['decimal', 'lower-alpha', 'lower-roman'].includes(s.listStyleType) && !li.hasAttribute('value') })"
 
 ISSUER = "https://auth.noovoleum.example/api/auth"
 ME = {"user": {"id": "reader", "name": "Raka Pratama", "email": "raka@noovoleum.example", "platformAdmin": True}, "orgs": [],
@@ -155,9 +156,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         assert residue not in text, (slug, residue)
                     for token in placeholders(file):
                         assert token in text, (slug, token)
-                    for markers in article.evaluate(f"el => [...el.querySelectorAll('ol')].map({NUMBERING})"):
-                        numbers = [int(re.match(r"\d+", m)[0]) for m in markers if re.match(r"\d+", m)]
-                        assert numbers == list(range(numbers[0], numbers[0] + len(numbers))) if numbers else True, (slug, markers)
+                    assert article.evaluate(NUMBERED), (slug, "an ordered list without its numbers")
                     for href in article.evaluate(HREFS):
                         if href.startswith("#"):
                             assert page.evaluate("id => !!document.getElementById(decodeURIComponent(id))", href[1:]), (slug, href)
@@ -222,6 +221,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             heading = page.locator(f"main article [id='{part}']")
             expect(heading).to_be_visible()
             assert 0 <= heading.bounding_box()["y"] < 900, (part, heading.bounding_box())
+            # A broken escape in the address is only a part that does not exist.
+            page.goto(f"{origin}/dev")
+            page.goto(f"{origin}/dev/integration?doc=contract#%")
+            expect(page.locator("main article h1")).to_have_text("noovoleum-auth contract v1 (DRAFT R1)")
             # A relative link to a listed document opens it here; one to any other file goes to GitHub.
             page.goto(f"{origin}/dev/integration?doc=mdx-check")
             article = page.locator("main article")

@@ -752,7 +752,8 @@ test("v3 Developer capabilities are independent at content delivery", async () =
   const design = "/v1/developer/design/"
   const files = [`${docs}index.html`, `${docs}assets/fixture.js`, `${design}index.html`, `${design}assets/fixture.js`]
   // No path leaves the folder, signed in or not: the bridge normalises `..`, and an encoded one is not a file name.
-  const outside = ["/v1/developer/docs", "/v1/developer/docs/", "/v1/developer/docs/../README.md", `${docs}assets/../../package.json`, `${docs}assets/..%2f..%2fREADME.md`, `${docs}assets/`, "/v1/developer/docs/index.html/"]
+  // The design fixture exists, so its 404 is a refusal and not a missing file.
+  const outside = ["/v1/developer/docs", "/v1/developer/docs/", "/v1/developer/docs/../README.md", `${docs}assets/../../package.json`, `${docs}assets/..%2f..%2fREADME.md`, `${docs}assets/..%2f..%2fdesign/assets/fixture.js`, `${docs}assets/`, "/v1/developer/docs/index.html/"]
   try {
     for (const file of files) expect((await req(host, file)).status).toBe(401)
     for (const path of outside) expect((await req(host, path)).status).toBe(404)
