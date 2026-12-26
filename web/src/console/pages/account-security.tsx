@@ -2,7 +2,7 @@ import { useState, type FormEvent } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
-import { Building2, Fingerprint, Monitor, Plug, Smartphone } from "lucide-react"
+import { Building2, Fingerprint, Monitor, Smartphone } from "lucide-react"
 import {
   Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Field, FieldLabel, Input,
 } from "@noovoleum/ui"
@@ -198,10 +198,10 @@ function SignInMethods({ email }: { email: string }) {
 }
 
 /** Browser and system from the user agent: enough to recognise a device, never the address it came from. */
-const device = (ua?: string | null) => {
+export const device = (ua?: string | null) => {
   const browser = !ua ? "Browser" : /Edg\//.test(ua) ? "Edge" : /OPR\//.test(ua) ? "Opera" : /Firefox\/|FxiOS/.test(ua) ? "Firefox" : /Chrome\/|CriOS/.test(ua) ? "Chrome" : /Safari\//.test(ua) ? "Safari" : "Browser"
   const system = !ua ? "" : /iPhone|iPad/.test(ua) ? "iOS" : /Android/.test(ua) ? "Android" : /Windows/.test(ua) ? "Windows" : /Mac OS X/.test(ua) ? "macOS" : /CrOS/.test(ua) ? "ChromeOS" : /Linux/.test(ua) ? "Linux" : ""
-  return { label: system ? `${browser} on ${system}` : browser, phone: /iPhone|Android.*Mobile/.test(ua ?? "") }
+  return { browser, label: system ? `${browser} on ${system}` : browser, phone: /iPhone|Android.*Mobile/.test(ua ?? "") }
 }
 
 const when = (iso: string) => new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })
@@ -254,36 +254,6 @@ export const connectionsQuery = {
   queryFn: () => json<Connection[]>("/v1/mcp/connections").catch((e) => { if (e instanceof ApiError && e.status === 404) return []; throw e }),
 }
 export type Connection = { id: string; name: string | null; kind: "admin" | "app"; created_at: string; used: string | null; browser: string | null; grants: Grant[] }
-
-/** Apps, agents and automations that act as you, with only the access you gave them, and a way to end one. */
-export function AccountConnections() {
-  const connections = useQuery(connectionsQuery)
-  const { busy, done, error, run } = useAction()
-  // Read once, and only when there is an answer: on the first render, before any, `data` is undefined.
-  const list = connections.data ?? []
-  return <><PageHeader title="Connections" description="Apps, agents and automations that act as you, with only the access you gave them. One that isn’t used for 30 days disconnects." /><section className="max-w-3xl space-y-3 rounded-lg border bg-card p-4">
-    {connections.isPending ? <p role="status" className="text-sm text-muted-foreground">Loading connections…</p>
-      : connections.isError ? <p role="alert" className="text-sm text-destructive">Could not load your connections.</p>
-      : !list.length ? <p className="text-sm text-muted-foreground">Nothing is connected.</p>
-      : <ul className="divide-y rounded-md border">
-      {list.map((a) => <li key={a.id} className="flex flex-wrap items-start gap-3 p-3 text-sm">
-        <Plug aria-hidden className="mt-0.5 size-4" />
-        <div className="min-w-0 flex-1">{a.name || "Agent"}
-          <span className="block text-xs text-muted-foreground">Approved {when(a.created_at)}{a.browser && ` in ${device(a.browser).label}`}{a.used && <span className="block">Last used {when(a.used)}</span>}</span>
-          {a.grants.map((g) => <dl key={g.app} className="mt-2 grid gap-1 text-xs">
-            <dt className="font-medium">{g.name}</dt>
-            {g.resources.map((r) => <dd key={r.name} className="text-muted-foreground">{r.name}: {r.actions.map((x) => x.label.toLowerCase()).join(", ")}</dd>)}
-          </dl>)}
-        </div>
-        <ConfirmButton size="sm" variant="outline" mode="double" label="Disconnect" aria-label={`Disconnect ${a.name || "agent"}`} disabled={busy}
-          description="It stops at once and has to ask you again."
-          onConfirm={() => run(async () => { await json(`/v1/mcp/connections/${a.id}`, { method: "DELETE" }); await connections.refetch(); return `${a.name || "Agent"} disconnected.` })} />
-      </li>)}
-    </ul>}
-    {list.length > 0 && <p className="text-xs text-muted-foreground">To change what one of them may do, connect it again.</p>}
-    <Notes done={done} error={error} />
-  </section></>
-}
 
 export function AccountSecurity() {
   const me = useMe()

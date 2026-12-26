@@ -380,11 +380,15 @@ export function Fatal({ message }: { message: string }) {
   return <div className="m-auto max-w-lg p-6 text-center text-sm text-destructive">{message}</div>
 }
 
-export function PageHeader({ title, description, actions }: { title: string; description?: React.ReactNode; actions?: React.ReactNode }) {
+export function PageHeader({ title, description, count, actions }: { title: string; description?: React.ReactNode; count?: React.ReactNode; actions?: React.ReactNode }) {
   return (
     <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
       <div className="min-w-0 flex-1 basis-72">
-        <h1 className="text-[26px] leading-tight font-semibold tracking-tight [overflow-wrap:anywhere]">{title}</h1>
+        <div className="flex flex-wrap items-baseline gap-x-3">
+          <h1 className="text-[26px] leading-tight font-semibold tracking-tight [overflow-wrap:anywhere]">{title}</h1>
+          {/* How many the page lists, beside its name: what is loaded, never a total nobody counted. */}
+          {count != null && <span className="text-sm text-muted-foreground tabular-nums">{count}</span>}
+        </div>
         {description && <p className="mt-1 max-w-2xl text-sm text-muted-foreground [overflow-wrap:anywhere]">{description}</p>}
       </div>
       {actions}
