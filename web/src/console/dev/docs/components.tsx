@@ -23,7 +23,7 @@ export function Heading({ as: Tag = "h2", id, children }: { as?: "h1" | "h2" | "
     <Tag id={id} className={cn(HEADING, SIZES[Tag])}>
       {children}
       {id && (
-        <a href={`#${id}`} aria-label="Link to this section" className="ml-1.5 inline-flex align-baseline text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:text-foreground">
+        <a href={`#${id}`} aria-label="Link to this section" className="ml-1.5 inline-flex align-baseline text-muted-foreground opacity-0 max-xl:opacity-100 group-hover:opacity-100 focus-visible:opacity-100 hover:text-foreground">
           <LinkIcon aria-hidden className="size-3.5" />
         </a>
       )}

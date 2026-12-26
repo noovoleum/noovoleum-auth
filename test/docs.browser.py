@@ -174,7 +174,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     if slug == "mdx-check":
                         expect(article.get_by_role("tab", name="Go", exact=True)).to_be_visible()
                         article.get_by_role("tab", name="Go", exact=True).click()
-                        expect(article.get_by_role("tabpanel")).to_contain_text("noovauth.Can")
+                        expect(article.get_by_role("tabpanel").filter(has_text="noovauth.Can")).to_be_visible()
                         expect(article.get_by_role("complementary")).to_have_count(2)  # the note and the warning
                         assert article.locator("input[type=checkbox]").count() == 2
                     if slug in ("contract", "sdk", "console", "mdx-check"):
