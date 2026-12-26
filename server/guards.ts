@@ -846,19 +846,19 @@ const unsupportedCritical = (p: Record<string, unknown>) => "act" in p || "cnf" 
 // ---- machine tokens (§5, §8.1) ---------------------------------------------------------------------------------------
 /** The payload of an access token we signed, or null. Only the token check is caught: a failed read must not look like a bad
  *  token, because a client drops a token it is told is bad. */
-async function signedByUs(token: string, options: JWTVerifyOptions) {
-  const keys = createLocalJWKSet(await jwks())
+async function signedByUs(token: string, options: JWTVerifyOptions, reader: Reader = pool) {
+  const keys = createLocalJWKSet(await jwks(reader))
   return jwtVerify(token, keys, { issuer, algorithms: ["ES256"], typ: "at+jwt", ...options }).then((r) => r.payload, () => null)
 }
 /** Verify a machine access token for one of our own /v1 audiences. Returns its client id, or null. */
-export async function verifyMachineToken(token: string, audience: string, scope: string) {
-  const payload = await signedByUs(token, { audience })
+export async function verifyMachineToken(token: string, audience: string, scope: string, reader: Reader = pool) {
+  const payload = await signedByUs(token, { audience }, reader)
   if (!payload) return null
   const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud]
   const scopes = String(payload.scope ?? "").split(" ")
   if (unsupportedCritical(payload) || aud.length !== 1 || aud[0] !== audience) return null // R1.7: exactly this audience (m6)
   if (!scopes.includes(scope) || "orgs" in payload || "sid" in payload || !payload.azp || payload.sub !== payload.azp) return null
-  const c = await one<{ disabled: boolean | null }>(`select disabled from "oauthClient" where "clientId" = $1`, [payload.azp])
+  const { rows: [c] } = await reader.query<{ disabled: boolean | null }>(`select disabled from "oauthClient" where "clientId" = $1`, [payload.azp])
   if (!c || c.disabled) return null
   return String(payload.azp)
 }

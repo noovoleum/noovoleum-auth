@@ -348,7 +348,7 @@ export const auth = betterAuth({
     oauthProvider({
       loginPage: "/sign-in",
       consentPage: "/consent",
-      scopes: ["openid", "profile", "email", "offline_access", "apps:register", "decisions", ...(MCP_RESOURCE ? ["mcp"] : [])],
+      scopes: ["openid", "profile", "email", "offline_access", "apps:register", "decisions", "directory:read", ...(MCP_RESOURCE ? ["mcp"] : [])],
       // App audiences + the two machine audiences (§8.1, §7.4).
       resources: configuredResources,
       accessTokenExpiresIn: accessTokenTtl,

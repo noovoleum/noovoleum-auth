@@ -9,7 +9,7 @@ import { activeUser, asActor, pool, readSnapshot, type Reader, transaction } fro
 export { transaction }
 import { checkPin, hasFactor, hashPin, pinStands, storePin, validPin } from "./pin.ts"
 import { easyPin, needsStrong } from "../shared/step-up.ts"
-import { assertPlatformOwners, chains, ELEVATION_DECIDE, ELEVATION_REQUEST, ManifestError, orgAccess, pathCeiling, platformOrgId, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
+import { assertPlatformOwners, chains, ELEVATION_DECIDE, ELEVATION_REQUEST, ManifestError, orgAccess, pathCeiling, platformOrgId, platformRoleGrants, ceiling, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
 import { approvalOwnedWrite, platformOrgGrantable, TEMPLATE_MAX } from "../shared/grants.ts"
 import { cleanRedirect, endAgents, hashSecret, hasPassword, mailedCode, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { changelog } from "./changelog.ts"
@@ -701,6 +701,21 @@ export const provisionMcpClientFromCLI = (name: unknown, uris: unknown, kind: "a
   if (!(await c.query(`select 1 from "oauthResource" where identifier=$1 and not coalesce(disabled,false)`, [MCP_RESOURCE])).rowCount) return err(409, "resource_disabled")
   return insertPublicClient(c, null, n, rs, MCP_RESOURCE, MCP_SCOPES, false, { noovMcpClient: kind })
 })
+/** Only the operator can change this machine scope. Keep all other client settings as they are. */
+export const setAppDirectoryFromCLI = (app: string, on: boolean) => transaction(async (c) => {
+  if (app === "auth") return err(403, "forbidden")
+  const { rows: [row] } = await c.query<{ client_id: string; scopes: string[] | null }>(
+    `select a.client_id,cl."clientCredentialsScopes" scopes from acl_app a join "oauthClient" cl on cl."clientId"=a.client_id where a.app=$1 for update`, [app])
+  if (!row) return err(404, "not_found")
+  if (!Array.isArray(row.scopes)) return err(409, "scope_policy_unset")
+  const before = row.scopes.includes("directory:read")
+  if (before !== on) {
+    const next = on ? [...row.scopes, "directory:read"] : row.scopes.filter(s => s !== "directory:read")
+    await c.query(`update "oauthClient" set "clientCredentialsScopes"=$2,"updatedAt"=now() where "clientId"=$1`, [row.client_id, JSON.stringify(next)])
+    await writeAudit(c, "system:cli", "app.directory", { app, before, after: on })
+  }
+  return { app, directory: on }
+})
 /** The CLI's `app mcp-url`: where the gateway reaches an app (contract/designs/mcp-gateway.md rule 1), or null to stop. Whoever
  *  answers there gets people's tokens for the app, so no tool and nothing the app publishes can set it. */
 export const setAppMcpUrlFromCLI = (app: unknown, value: string | null) => transaction(async (c) => {
@@ -857,6 +872,32 @@ export const saveAppRole = async (c: Reader, actor: string, org: string, id: str
   await writeAudit(c,`user:${actor}`,old ? "role.update" : "role.create",{ orgId:org, role:`template_${id}`, permission:permissionsByResource([...new Set(b.permissions as string[])].sort()) })
   return { id,version:b.version }
 }
+
+/** CONTRACT §8.2. The caller, its live grant and the entire result belong to the same snapshot. */
+export const appDirectory = (app: string, token: string) => readSnapshot(async (c) => {
+  const client = await verifyMachineToken(token, `${origin}/v1/apps`, "directory:read", c)
+  if (!client) return err(401, "unauthorized")
+  if (app === "auth" || !(await c.query(`select 1 from acl_app a join "oauthClient" cl on cl."clientId"=a.client_id
+    where a.app=$1 and a.client_id=$2 and cl."clientCredentialsScopes" @> '["directory:read"]'::jsonb`, [app, client])).rowCount) return err(403, "forbidden")
+  const { rows: [organization] } = await c.query<{ id: string; name: string }>(`select o.id,o.name from organization o
+    join noov_platform p on p.org_id=o.id where p.one and o.status='active' and o.deleted_at is null and o."parentId" is null`)
+  if (!organization) return err(409, "organization_not_active")
+  const { id } = organization
+  const { rows: catalog } = await c.query<{ permission: string }>(`select resource||':'||action permission from acl_permission where app=$1`, [app])
+  if (!catalog.length) return err(409, "app_not_published")
+  const limit = await ceiling(id, c)
+  const { rows: templates } = await c.query<{ id: string; name: string; permissions: string[] }>(
+    `select uid id,name,permissions from acl_template where org_id=$1 order by uid`, [id])
+  const roles = platformRoleGrants(templates, [app], new Set(catalog.map(p => p.permission)), limit.allowsPermission)
+    .map(t => ({ id: t.id, name: t.name, permissions: t.permissions.sort() }))
+  const { rows: members } = await c.query(`select m.id,u.id user_id,u.name,u.email,array_agg(t.uid::text order by t.uid) roles
+    from member m join "user" u on u.id=m."userId"
+    join acl_attachment a on a.member_id=m.id and a.org_id=m."organizationId"
+    join acl_template t on t.org_id=a.org_id and t.id=a.template_id
+    where m."organizationId"=$1 and t.uid=any($2::uuid[]) and u.deleted_at is null and (not coalesce(u.banned,false) or u."banExpires"<=now())
+    group by m.id,u.id order by m.id`, [id, roles.map(t => t.id)])
+  return { app, organization, revision: await appRevision(c, app), roles, members }
+})
 
 async function consumer(r: Request, parts: string[], u: URL) {
   // R-pr84 B1: the forward runs before engine's empty-segment guard (the route checker pins that prologue), so the

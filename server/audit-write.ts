@@ -90,6 +90,7 @@ const fields = {
   register: catalog,
   "app.created": { app: id },
   "app.audience": { app: id, before: url, after: url },
+  "app.directory": { app: id, before: bool, after: bool },
   "app.mcp_url": { app: id, before: url, after: url },
   "mcp.connected": { userId: id, permissions, asked: permissions, askedOthers: count },
   "mcp.disconnected": { userId: id },

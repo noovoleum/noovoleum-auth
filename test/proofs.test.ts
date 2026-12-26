@@ -10279,6 +10279,18 @@ describe("F3B platform staff: platform roles, separation of duties, step-up and 
     expect([body.owners, body.usable_owners]).toEqual([2, 2])
   }, 120_000)
 
+  test("removing the last staff role ends a staff-only membership and its app role links", async () => {
+    const target = await user("last-staff"), member = randomUUID(), word = `last_${hex}`
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_support',now())`, [member, pin, target.id])
+    await qa(`insert into acl_template(org_id,id,name,permissions,version) values($1,$2,'Viewer',$3,1)`, [pin, word, JSON.stringify(["nexus:box:read"])])
+    try {
+      await qa(`insert into acl_attachment(org_id,template_id,member_id) values($1,$2,$3)`, [pin, word, member])
+      expect((await staff(operatorJar, target.id, { roles: [], ...await fresh() })).status).toBe(200)
+      expect(await roleOf(target.id)).toBeNull()
+      expect(await q(`select 1 from acl_attachment where member_id=$1`, [member])).toEqual([])
+    } finally { await qa(`delete from acl_template where org_id=$1 and id=$2`, [pin, word]) }
+  }, 120_000)
+
   test("instance roles go only to verified addresses on an allowed domain, and only work while that holds", async () => {
     const make = async (address: string, verified: boolean) => {
       const id = await cli("user", address, "F3B domain")
@@ -17720,6 +17732,217 @@ describe("maple wiring: OTLP traces from the shipping runtime reach the collecto
       collector.stop(true)
     }
   }, 60_000)
+})
+
+describe("App directory", () => {
+  const host = new URL(ORIGIN).host, app = "sync_app", aud = "https://sync-app.test", resource = `${ORIGIN}/v1/apps`
+  const view = `${app}:items:view`, edit = `${app}:items:edit`, blocked = `${app}:items:remove`, restricted = `${app}:stations:edit`
+  const read = (bearer: string, target = app) => req(host, `/v1/apps/${target}/directory`, { headers: { authorization: `Bearer ${bearer}` } })
+  const access = (on: boolean) => cli("app", "directory", app, on ? "on" : "off")
+  let pin: string, client: { id: string; secret: string }, bearer: string
+  const issue = (scope = "directory:read") => token(client, { grant_type: "client_credentials", scope, resource })
+  const saved: Record<string, string[]> = {}
+  const people: string[] = []
+  const join = async (user: string, role = "member", org = pin) => {
+    const id = randomUUID()
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`, [id, org, user, role])
+    return id
+  }
+  const person = async (label: string) => {
+    const id = await cli("user", `directory-${label}@noov.test`, `Directory ${label}`)
+    people.push(id)
+    return id
+  }
+  const role = (word: string, permissions: string[], org = pin) => qa(`insert into acl_template(org_id,id,name,permissions,version) values($1,$2,$2,$3,1)`, [org, word, JSON.stringify(permissions)])
+  const link = (id: string, word: string, org = pin) => qa(`insert into acl_attachment(org_id,template_id,member_id) values($1,$2,$3)`, [org, word, id])
+  const list = async () => {
+    const res = await read(bearer)
+    expect(res.status).toBe(200)
+    expect(res.headers.get("cache-control")).toBe("no-store")
+    return await res.json() as { app: string; organization: { id: string; name: string }; revision: string
+      members: { id: string; user_id: string; name: string; email: string; roles: string[] }[]
+      roles: { id: string; name: string; permissions: string[] }[] }
+  }
+  beforeAll(async () => {
+    pin = await ORG("noovoleum")
+    for (const x of await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])) (saved[x.resource] ??= []).push(x.action)
+    const made = JSON.parse(await cli("app", "create", app, "--audience", aud))
+    client = { id: made.client_id, secret: made.client_secret }
+    expect((await issue()).status).not.toBe(200)
+    await access(true)
+    const issued = await issue()
+    expect(issued.status).toBe(200)
+    bearer = issued.body.access_token
+    expect((await read(bearer)).status).toBe(409)
+    for (const p of [view, edit, blocked, restricted]) await qa(`insert into acl_permission(app,resource,action) values($1,$2,$3)`, [app, p.slice(0,p.lastIndexOf(":")), p.split(":")[2]])
+    await cli("ceiling", "noovoleum", JSON.stringify({ [`${app}:items`]: ["view", "edit"], [`${app}:stations`]: ["edit"], "nexus:box": ["read"] }))
+    await role("dir_view", [view, "nexus:box:read", restricted, blocked, `${app}:items:withdrawn`])
+    await role("dir_edit", [edit, view]); await role("dir_unused", [view]); await role("dir_none", [blocked, restricted])
+  }, 120_000)
+  afterAll(async () => {
+    await qa(`delete from member where "userId"=any($1)`, [people])
+    await qa(`delete from acl_template where org_id=$1 and id=any($2)`, [pin, ["dir_view", "dir_edit", "dir_unused", "dir_none"]])
+    await qa(`delete from acl_org_ceiling where org_id=(select id from organization where slug='directory-outside')`)
+    await qa(`delete from organization where slug='directory-outside'`)
+    await cli("ceiling", "noovoleum", JSON.stringify(saved))
+  })
+
+  test("upgrading existing roles gives each a different stable ID and accepts the prior writer", async () => {
+    // Schema 13 in the disposable proof database: the previous five columns and populated roles.
+    await q(`alter table acl_template drop column uid`)
+    await qa(`update noov_schema_version set version=13`)
+    await cli("migrate")
+    expect((await q(`select version from noov_schema_version where one`))[0].version).toBe(14)
+    const roles = () => q(`select id,uid from acl_template where org_id=$1 order by id`, [pin])
+    const before = await roles()
+    expect(before.length).toBeGreaterThan(1)
+    expect(new Set(before.map(r => r.uid)).size).toBe(before.length)
+    for (const r of before) expect(r.uid).toMatch(/^[0-9a-f-]{36}$/)
+    await qa(`insert into acl_template values($1,'dir_view','dir_view','[]',2)
+      on conflict(org_id,id) do update set version=excluded.version`, [pin])
+    await cli("migrate")
+    expect(await roles()).toEqual(before)
+    expect((await list()).members).toEqual([])
+  }, 120_000)
+
+  test("members, role words and effective permissions agree with normal access for every user", async () => {
+    const { orgAccess, loadCatalog } = await import("../server/acl.ts"), { activeUser } = await import("../server/db.ts")
+    const reader = await join(await person("reader")), editor = await join(await person("editor"))
+    await link(reader, "dir_view"); await link(editor, "dir_edit"); await link(editor, "dir_view")
+    await link(await join(await person("empty")), "dir_none")
+    await join(await person("staff"), "platform_auditor")
+    const suspended = await person("suspended")
+    await link(await join(suspended), "dir_view")
+    await qa(`update "user" set banned=true where id=$1`, [suspended])
+    const other = randomUUID(), outside = await person("outside")
+    await qa(`insert into organization(id,name,slug,"createdAt",kind,status) values($1,'Outside','directory-outside',now(),'partner','active')`, [other])
+    await cli("ceiling", "directory-outside", JSON.stringify({ "*": ["*"] }))
+    await role("dir_outside", [view], other); await link(await join(outside, "member", other), "dir_outside", other)
+    const result = await list()
+    expect(result.app).toBe(app)
+    expect(result.organization).toEqual((await q(`select id,name from organization where id=$1`, [pin]))[0])
+    expect(result.revision).toBe((await q(`select max(revision)::text r from acl_change where app=$1`, [app]))[0].r)
+    expect(result.members.length).toBeGreaterThan(0)
+    const words = new Map<string,string>((await q(`select uid,id from acl_template where org_id=$1`, [pin])).map(t => [t.uid, `template_${t.id}`]))
+    await loadCatalog(db)
+    for (const user of await q(`select id,name,email from "user"`)) {
+      const entries = await orgAccess(user.id, [aud], db)
+      if (user.id === outside) expect(entries.some(e => e.id === other)).toBe(true)
+      const entry = entries.find(e => e.id === pin)
+      const member = result.members.find(m => m.user_id === user.id)
+      if (!entry || !await activeUser(user.id, db)) { expect(member).toBeUndefined(); continue }
+      expect(member).toMatchObject({ name: user.name, email: user.email })
+      expect(member!.roles.map(id => words.get(id)).sort()).toEqual(entry.roles)
+      const permissions = member!.roles.flatMap(id => result.roles.find(role => role.id === id)!.permissions)
+      expect([...new Set(permissions)].sort()).toEqual(entry.permissions)
+    }
+    expect(result.members.map(m => m.id).sort()).toEqual([reader, editor].sort())
+    expect(result.roles.map(r => [r.name, r.permissions]).sort()).toEqual([["dir_edit", [edit,view]], ["dir_unused", [view]], ["dir_view", [view]]])
+  }, 120_000)
+
+  test("only this app's enabled machine client with the current scope can read", async () => {
+    const registration = await issue("apps:register")
+    expect(registration.status).toBe(200)
+    expect((await read(registration.body.access_token)).status).toBe(401)
+    expect((await read("")).status).toBe(401)
+    expect((await read(bearer, "nexus")).status).toBe(403)
+    const staff = await person("other")
+    await join(staff, "site_manager", await ORG("cendana"))
+    const user = await login(await signIn(A_HOST, "directory-other@noov.test"), nexus)
+    expect((await read(user.access_token)).status).toBe(401)
+    await qa(`update "oauthClient" set disabled=true where "clientId"=$1`, [client.id])
+    try { expect((await read(bearer)).status).toBe(401) }
+    finally { await qa(`update "oauthClient" set disabled=false where "clientId"=$1`, [client.id]) }
+    await access(false)
+    try {
+      expect((await read(bearer)).status).toBe(403)
+      expect((await issue()).status).not.toBe(200)
+      expect((await issue("apps:register")).status).toBe(200)
+    } finally { await access(true) }
+    expect((await read(bearer)).status).toBe(200)
+    const changes = await q(`select detail from acl_audit where what='app.directory' and detail->>'app'=$1 order by id`, [app])
+    expect(changes.map(c => c.detail)).toEqual([true, false, true].map(after => ({ app, before: !after, after })))
+    // Even if the same enabled client were bound to Auth itself.
+    await qa(`update acl_app set client_id=null where app=$1`, [app])
+    try {
+      await qa(`update acl_app set client_id=$1 where app='auth'`, [client.id])
+      expect((await read(bearer, "auth")).status).toBe(403)
+    } finally {
+      await qa(`update acl_app set client_id=null where app='auth'`)
+      await qa(`update acl_app set client_id=$1 where app=$2`, [client.id, app])
+    }
+  }, 120_000)
+
+  test("a failed read never returns a list", async () => {
+    for (const table of ["signing_key", "signing_key_rsa", '"oauthClient"', "acl_app", "noov_platform", "organization", "acl_permission", "acl_org_ceiling", "acl_template", "acl_attachment", "member", '"user"', "acl_change"]) {
+      await q(`revoke select on ${table} from ${APP_ROLE}`)
+      try {
+        const res = await read(bearer)
+        expect([table, res.status, (await res.json()).code, res.headers.get("cache-control")]).toEqual([table, 503, "unavailable", "no-store"])
+      } finally { await q(`grant select on ${table} to ${APP_ROLE}`) }
+    }
+    await qaRepair(`update organization set status='suspended' where id=$1`, [pin])
+    try {
+      const res = await read(bearer)
+      expect([res.status, (await res.json()).code]).toEqual([409, "organization_not_active"])
+    } finally { await qaRepair(`update organization set status='active' where id=$1`, [pin]) }
+    expect((await read(bearer)).status).toBe(200)
+  })
+
+  test("a role change during the read cannot split the snapshot", async () => {
+    const id = await join(await person("race"))
+    await link(id, "dir_view")
+    const before = await list(), lock = await db.connect()
+    let pending: Promise<Response> | undefined
+    try {
+      await lock.query("begin")
+      await lock.query(`lock table acl_attachment in access exclusive mode`)
+      const pid = (await lock.query("select pg_backend_pid() pid")).rows[0].pid
+      pending = read(bearer)
+      void pending.catch(() => {})
+      const until = performance.now() + 5_000
+      while (!(await q(`select 1 from pg_stat_activity where $1=any(pg_blocking_pids(pid)) and query like '%acl_attachment%'`, [pid])).length) {
+        if (performance.now() > until) throw new Error("directory did not reach membership read")
+        await Bun.sleep(25)
+      }
+      await lock.query("select set_config('noov.actor','test:fixture',true)")
+      await lock.query(`delete from acl_attachment where member_id=$1`, [id])
+      await lock.query("commit")
+      expect(await (await pending).json()).toEqual(before)
+      const after = await list()
+      expect(after.members.some(m => m.id === id)).toBe(false)
+      expect(BigInt(after.revision) > BigInt(before.revision)).toBe(true)
+    } finally { await lock.query("rollback"); lock.release(); await pending?.catch(() => {}) }
+  })
+
+  test("suspension and deletion preserve identity; leaving and recreating a role do not", async () => {
+    const user = await person("lifecycle"), id = await join(user)
+    const membership = async () => (await list()).members.find(m => m.user_id === user)
+    await link(id, "dir_unused")
+    const original = (await membership())!
+    expect(original.id).toBe(id)
+    await qa(`update "user" set banned=true,"banExpires"=null where id=$1`, [user])
+    expect(await membership()).toBeUndefined()
+    await qa(`update "user" set "banExpires"=now()-interval '1 second' where id=$1`, [user])
+    expect(await membership()).toEqual(original)
+    await qa(`update "user" set banned=false,deleted_at=now() where id=$1`, [user])
+    expect(await membership()).toBeUndefined()
+    await qa(`update "user" set deleted_at=null where id=$1`, [user])
+    expect(await membership()).toEqual(original)
+    await qa(`update acl_template set name='Renamed' where org_id=$1 and id='dir_unused'`, [pin])
+    expect((await list()).roles.find(r => r.name === "Renamed")!.id).toBe(original.roles[0]!)
+    await qa(`delete from acl_template where org_id=$1 and id='dir_unused'`, [pin])
+    await role("dir_unused", [view])
+    expect(await membership()).toBeUndefined()
+    await link(id, "dir_unused")
+    expect((await membership())!.roles[0]).not.toBe(original.roles[0]!)
+    await qa(`delete from member where id=$1`, [id])
+    expect(await membership()).toBeUndefined()
+    const returned = await join(user)
+    await link(returned, "dir_view")
+    expect((await membership())!.id).toBe(returned)
+    expect(returned).not.toBe(id)
+  })
 })
 
 // ---- MCP gateway: a person's apps through one address (contract/designs/mcp-gateway.md) --------------------------------

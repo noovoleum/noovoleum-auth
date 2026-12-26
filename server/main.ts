@@ -22,7 +22,7 @@ import { appsUnasked } from "./mcp-ask.ts"
 import { MCP_RESOURCE, mcpHostRefusal, onMcpHost, requireMcpConfig } from "./mcp-resource.ts"
 import { ENROLMENT_ROUTES } from "./enrollment.ts"
 import { chains, pathCeiling } from "./acl.ts"
-import { confirmPasskeyEnrolment, confirmPasskeyRemoval, engine, stepUp, stepUpEmailCode, stepUpPasskey, stepUpPin } from "./engine.ts"
+import { appDirectory, confirmPasskeyEnrolment, confirmPasskeyRemoval, engine, stepUp, stepUpEmailCode, stepUpPasskey, stepUpPin } from "./engine.ts"
 import { auditActorError, auditCsv, auditFilters, auditReceipt, presentAudits, selectAuditExport, selectAuditPage } from "./audit-log.ts"
 import { writeAudit } from "./audit-write.ts"
 import { appOverview } from "./my-apps.ts"
@@ -710,6 +710,11 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
     await developer(new URL(req.url, origin).pathname, new Headers(req.headers as Record<string, string>)))))
   yield* router.add("GET", "/v1/me/orgs", meOrgs)
   yield* router.add("GET", "/v1/orgs/:id", orgFacts)
+  yield* router.add("GET", "/v1/apps/:app/directory", (req) => Effect.gen(function*() {
+    const { app } = yield* HttpRouter.params
+    return yield* db(() => appDirectory(app!, bearer(req) ?? "").then(
+      (body) => HttpServerResponse.jsonUnsafe(body, { headers: { "cache-control": "no-store" } }), manifestError))
+  }))
   yield* router.add("POST", "/v1/decisions", decisions)
   yield* router.add("GET", "/v1/consent-context", consentContext)
   yield* router.add("GET", "/v1/sign-in/cancel", signInCancel)

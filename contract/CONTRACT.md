@@ -456,6 +456,32 @@ the issuer is identical everywhere.
    - Re-adding a tombstoned permission requires `confirm_restores` (otherwise 409
      `restore_unconfirmed`) and is audited.
 
+### 8.2 App directory
+`GET /v1/apps/{app}/directory` returns one complete snapshot of the app's roles and people in the
+platform organization. Off by default. An operator runs `cli app directory <app> on|off` to change
+that app's machine scopes. Request `directory:read` explicitly with `client_credentials` and resource
+`{origin}/v1/apps`; omitting the scope requests all the client's machine scopes.
+
+- `app`, `organization: { id, name }`, `revision` (decimal string, as in `/v1/engine/changes`).
+- `roles: [{ id, name, permissions }]`: every app role that gives at least one current permission in
+  this app, including unassigned roles. Only published permissions allowed by the platform and the
+  organization count. The ID is a UUID, not the word used in tokens. Renaming preserves the ID;
+  deleting and recreating a role does not.
+- `members: [{ id, user_id, name, email, roles }]`: active members holding at least one listed role.
+  `roles` contains IDs from this response. `id` identifies the membership, not the account. Leaving
+  and rejoining gives a new ID. Suspension and soft deletion hide a member without changing the ID.
+
+Auth checks the client, binding and current scope in the same snapshot. A missing or invalid machine
+access token, missing token scope or disabled client gives 401. A different app, a revoked grant or
+`auth` itself gives 403. No published permissions gives 409 `app_not_published`; an unavailable or
+inactive platform organization gives 409 `organization_not_active`. Failed reads give 503. No caching
+(`Cache-Control: no-store`), pagination or partial success.
+
+Only apply a complete 200 response for the expected app and organization. A valid list can be empty
+when no active member holds an effective role. Compare revisions numerically, not as strings; apply
+equal revisions too, since a suspension can expire without a write. Serialize reads and reconcile
+after a database restore before resuming synchronization.
+
 ### 8.6 Integration library (app side)
 Both packages ship the same integration entry point, configured only from the environment:
 

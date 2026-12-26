@@ -116,6 +116,7 @@ const OURS: Record<string, Class> = {
   "GET /v1/developer/docs": "public-v1", "GET /v1/developer/design/*": "public-v1", // session + developer capability (server/developer.ts)
   // Machine tokens: the app's own backend only (CONSOLE §5 server-only; GET /v1/apps/:app is the same bearer).
   "PUT /v1/apps/:app": "server-only", "GET /v1/apps/:app": "server-only",
+  "GET /v1/apps/:app/directory": "server-only",
   "POST /v1/decisions": "server-only", "POST /v1/sessions/:sid/end": "server-only",
   "GET /v1/engine/changes": "server-only", "POST /v1/engine/authorization": "server-only",
   // Engine (console, cookie session + Origin check): server/engine.ts dispatch under the bridge's `* /v1/engine/*`.

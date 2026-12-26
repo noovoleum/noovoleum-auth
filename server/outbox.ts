@@ -198,6 +198,7 @@ const auditEventRules: Record<string, EventRule> = {
   "mcp.outcome": { required: ["user_id", "app", "status"], values: { operation: text } },
   "mcp.actions_read": { required: ["user_id", "app", "status"] },
   "mcp.ask_changed": { required: ["user_id", "app", "ask"], values: { operation: text } },
+  "app.directory": { required: ["app", "before", "after"], values: { before: bool, after: bool } },
   "app.mcp_url": { required: ["app"], values: { before: url, after: url } },
   "app.audience": { required: ["app"], values: { before: url, after: url } },
   "app.custom_permissions_updated": { required: ["app"], values: { custom_permissions: customPermissionMap } },
