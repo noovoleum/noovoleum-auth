@@ -7,9 +7,9 @@ import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-quer
 import { useAtomRefresh } from "@effect/atom-react"
 import { Plus, UserCog } from "lucide-react"
 import {
+  QueryState,
   Badge, Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, EmptyState, Input,
 } from "@noovoleum/ui"
-import { QueryState } from "../components/query-state"
 import { PageHeader, useMe } from "../shell"
 import { meAtom } from "../data"
 import { INSTANCE_ROLE, json, path, type Row } from "../directory-data"

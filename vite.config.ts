@@ -32,7 +32,9 @@ export default defineConfig(({ mode }) => {
   ],
   resolve: { alias: {
     "@": fileURLToPath(new URL("./web/src", import.meta.url)),
-    // In-repo consumers use @noovoleum/ui from source (dogfooding the published package's exact API).
+    // In-repo consumers use @noovoleum/ui from source (dogfooding the published package's exact API). The table
+    // entry point is matched before the root one: it is the only part that needs React Table.
+    "@noovoleum/ui/table": fileURLToPath(new URL("./packages/ui/src/data-table.tsx", import.meta.url)),
     "@noovoleum/ui": fileURLToPath(new URL("./packages/ui/src/index.tsx", import.meta.url)),
   } },
   build: {

@@ -2,10 +2,10 @@ import {useState, type ReactNode, useId} from "react"
 import { useAtomRefresh } from "@effect/atom-react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import {
+  QueryState,
   Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, Field,
   FieldLabel, Table, TableBody, TableCell, TableHead, TableHeader, TableRow, Textarea, toast,
 } from "@noovoleum/ui"
-import { QueryState } from "../components/query-state"
 import { ConfirmIdentity, type Proof } from "./access"
 import { metaAtom } from "../data"
 import { SectionHeader, useMe } from "../shell"

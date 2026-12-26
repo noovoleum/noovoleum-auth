@@ -11,6 +11,9 @@ const toggleVariants = cva(
         default: "bg-transparent",
         outline:
           "border border-input bg-transparent shadow-xs hover:bg-accent hover:text-accent-foreground data-pressed:border-primary/50",
+        // A filter view in a list toolbar: words with a line under the one in use, both in the primary colour.
+        underline:
+          "rounded-none bg-transparent px-0 text-muted-foreground hover:bg-transparent hover:text-foreground data-pressed:bg-transparent data-pressed:text-primary data-pressed:hover:bg-transparent data-pressed:hover:text-primary data-pressed:shadow-[inset_0_-2px_0]",
       },
       size: {
         default: "h-9 min-w-9 px-2 touch:h-11",

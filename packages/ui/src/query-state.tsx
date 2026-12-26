@@ -1,12 +1,14 @@
 import type { ReactNode } from "react"
-import { AlertTriangle, Copy, RefreshCw } from "lucide-react"
+import { AlertTriangle, Copy, Lock, RefreshCw } from "lucide-react"
 
-import { Alert, AlertDescription, AlertTitle, Button, Skeleton, cn } from "@noovoleum/ui"
+import { Alert, AlertDescription, AlertTitle } from "./alert.js"
+import { Button } from "./button.js"
+import { cn } from "./cn.js"
+import { Skeleton } from "./skeleton.js"
 
-
-// One pending/error/empty/data wrapper for console queries. The real page owns
-// the data branch; QueryState owns the transient branches so their look and
-// copy stay identical across pages.
+// One pending/error/empty/data wrapper for a page's query, a table's or a list's. The real page owns the data
+// branch and its empty views (nothing yet, or nothing matching the filters); QueryState owns the transient branches
+// so their look and copy stay identical everywhere.
 export function QueryState({
   pending,
   pendingLabel,
@@ -17,6 +19,7 @@ export function QueryState({
   onRetry,
   retrying = false,
   onCopyError,
+  readOnly,
   rows = 4,
   children,
   className,
@@ -26,10 +29,13 @@ export function QueryState({
   error: Error | null
   errorTitle: string
   isEmpty?: boolean
+  /** Replaces the list while it has nothing: a first-run EmptyState, or "no results" with a way to clear the filters. */
   empty?: ReactNode
   onRetry: () => void
   retrying?: boolean
   onCopyError?: () => void
+  /** The list shows, but this person may only see it. One line that says so, over the list; the page hides its write actions. */
+  readOnly?: ReactNode
   rows?: number
   children: ReactNode
   className?: string
@@ -75,5 +81,10 @@ export function QueryState({
     return empty != null ? <>{empty}</> : null
   }
 
-  return <>{children}</>
+  return (
+    <>
+      {readOnly && <p role="status" className="mb-3 flex items-start gap-2 text-sm text-muted-foreground"><Lock className="mt-0.5 size-4 shrink-0" aria-hidden />{readOnly}</p>}
+      {children}
+    </>
+  )
 }

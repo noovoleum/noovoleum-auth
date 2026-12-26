@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query"
 import { useAtomValue } from "@effect/atom-react"
 import { KeyRound, Plus, Users } from "lucide-react"
 import {
+  QueryState,
   Avatar, AvatarFallback, Badge, Button, Card, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader,
   DialogTitle, EmptyState, Field, FieldLabel, Input, Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow, toast,
@@ -12,7 +13,6 @@ import { useIsMobile } from "@/hooks/use-mobile"
 import { BUILTIN, fromMap, meAtom } from "../data"
 import { ApiError, appRolesQuery, changeMemberRoles, json, membersSource, orgMembersQuery, orgRole, orgRolesQuery, path, rolesSource, useRefreshAccess, type AppRole, type OrgMember, type OrgRole } from "../directory-data"
 import { AssignPicker, type PickItem } from "../components/assign-picker"
-import { QueryState } from "../components/query-state"
 import { ConfirmButton } from "../confirm"
 import { isOrgAdmin, orgRef, PageHeader, SectionHeader, useMe } from "../shell"
 
