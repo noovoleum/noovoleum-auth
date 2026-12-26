@@ -1,5 +1,6 @@
 import { pool, type Reader } from "./db.ts"
 import { migrateInstanceAdminDomains, requireListedOwner } from "./instance-admin.ts"
+import { PIN_TABLE } from "./pin.ts"
 
 /** Dense commit-ordered invalidation revision: the row lock is held until commit, not a sequence. */
 export async function migrateEngine(c: Reader = pool) {
@@ -89,6 +90,7 @@ export async function migrateEngine(c: Reader = pool) {
       updated_at timestamptz not null default clock_timestamp(),
       updated_by text);
     create table if not exists acl_revision (one boolean primary key check(one), revision bigint not null);
+    ${PIN_TABLE}
     insert into acl_revision values(true,0) on conflict do nothing;
     create table if not exists acl_change (
       app text not null, revision bigint not null, kind text not null, at timestamptz not null default clock_timestamp(),

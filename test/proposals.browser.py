@@ -1,8 +1,8 @@
 """Approvals page against the built SPA with synthetic HTTP fixtures (contract/designs/mcp-gateway.md, Proposals).
 
 An agent's destructive call is shown in full and as plain text, hidden characters by number. Deny sends the digest that was
-shown. Approve asks for the passkey first, for this proposal only; a code is
-mailed only when the person asks for one instead, for this proposal only too. Either goes out with the digest. An ended proposal has no
+shown. Approve asks for the passkey first, for this proposal only, or takes the PIN; no code is ever mailed. Either goes
+out with the digest. An ended proposal has no
 buttons and no arguments; one with an unknown outcome says so and still shows what was asked. Ended ones show their time. Without the MCP address there is no entry in the sidebar.
 What cannot be undone says so and has the red button. "Don't ask again" is part of the one confirmation, and never of a mailed code.
 What needs approval: the app's actions with what they do now, one Save for all changes, a confirmation only when it asks less, and the
@@ -86,7 +86,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     navigator.credentials.get = async ({ publicKey }) => ({ toJSON: () => ({ id: 'key-1', challenge: publicKey.challenge }) })""")
                 errors, posts, mails, asked, state = [], [], [], [], {"items": proposals()}
                 page.on("pageerror", lambda e: errors.append(str(e)))
-                page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "sari", "name": "Sari Wijaya", "email": EMAIL, "platformAdmin": False}, "passkey": True, "orgs": [
+                page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "sari", "name": "Sari Wijaya", "email": EMAIL, "platformAdmin": False}, "passkey": True, "pin": True, "orgs": [
                     {"id": "noovoleum", "slug": "noovoleum", "name": "Noovoleum", "role": "member", "permissions": []}]}))
                 page.route("**/v1/meta", lambda r: r.fulfill(json={"issuer": "https://auth.noovoleum.example/api/auth", "sso": False, "ssoProvider": "authentik",
                                                                     "emailCode": True, "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000}))
@@ -105,7 +105,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     if state.pop("renewing", False):
                         return r.fulfill(status=503, json={"code": "agent_renewing"})
                     if body.get("code") == "000000":
-                        return r.fulfill(status=403, json={"code": "step_up_failed"})
+                        return r.fulfill(status=403, json={"code": "step_up_pin_wrong", "left": 4})
                     status = "denied" if body["decision"] == "deny" else "done"
                     state["items"] = [{k: v for k, v in p.items() if k not in ("digest", "arguments")} | {"status": status, "finished_at": iso()} if p["id"] == id else p for p in state["items"]]
                     r.fulfill(json={"status": status, **({"remembered": state.get("remembered", True)} if body.get("remember") else {})})
@@ -184,9 +184,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 # 3. Yes: with the passkey, asked for this proposal and digest only. Nothing is mailed.
                 card.get_by_role("button", name="Approve").click()
-                expect(card.get_by_role("button", name="Use passkey", exact=True)).to_be_visible()
+                expect(card.get_by_role("button", name="Confirm with passkey", exact=True)).to_be_visible()
                 shot("confirm")
-                card.get_by_role("button", name="Use passkey", exact=True).click()
+                card.get_by_role("button", name="Confirm with passkey", exact=True).click()
                 expect(card.get_by_role("status").first).to_have_text("Done")
                 assert asked == [{"proposal": "p-later", "digest": "digest-p-later"}], asked
                 assert posts[-1] == ("p-later", {"decision": "approve", "method": "passkey", "code": {"id": "key-1", "challenge": "challenge-1"}, "digest": "digest-p-later"}), posts
@@ -195,29 +195,24 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 state["items"], state["renewing"] = proposals(), True
                 page.reload()
                 card.get_by_role("button", name="Approve").click()
-                card.get_by_role("button", name="Use passkey", exact=True).click()
+                card.get_by_role("button", name="Confirm with passkey", exact=True).click()
                 expect(card.get_by_role("alert")).to_have_text("The agent is just renewing its sign-in. Nothing was sent. Try again.")
-                card.get_by_role("button", name="Use passkey", exact=True).click()
+                card.get_by_role("button", name="Confirm with passkey", exact=True).click()
                 expect(card.get_by_role("status").first).to_have_text("Done")
                 assert len(asked) == 3, asked
 
-                # Or with a code, once the person asks for one: for this proposal and digest only. A wrong one changes nothing.
+                # Or with the PIN. A wrong one changes nothing, and no code is offered or mailed.
                 state["items"] = proposals()
                 page.reload()
                 card.get_by_role("button", name="Approve").click()
-                card.get_by_role("button", name="Use email OTP instead").click()
-                expect(card.get_by_role("button", name="Send code")).to_be_visible()
-                page.wait_for_timeout(200)
-                assert mails == [], mails
-                card.get_by_role("button", name="Send code").click()
-                expect(card.get_by_text("We emailed a 6-digit code to")).to_be_visible()
-                assert mails == [{"purpose": "proposal", "proposal": "p-later", "digest": "digest-p-later"}], mails
-                shot("confirm-code")
-                card.get_by_label("Email code", exact=True).fill("000000")
-                expect(card.get_by_role("alert")).to_have_text("That code isn’t right. Check it and try again.")
-                card.get_by_label("Email code", exact=True).fill("481207")
+                expect(card.get_by_role("button", name="Use an emailed code")).to_have_count(0)
+                card.get_by_role("button", name="Use your PIN", exact=True).click()
+                shot("confirm-pin")
+                card.get_by_label("Enter your PIN", exact=True).fill("000000")
+                expect(card.get_by_role("alert")).to_have_text("Wrong PIN. 4 tries left.")
+                card.get_by_label("Enter your PIN", exact=True).fill("481207")
                 expect(card.get_by_role("status").first).to_have_text("Done")
-                assert posts[-1] == ("p-later", {"decision": "approve", "method": "email", "code": "481207", "digest": "digest-p-later"}), posts
+                assert posts[-1] == ("p-later", {"decision": "approve", "method": "pin", "code": "481207", "digest": "digest-p-later"}) and mails == [], (posts, mails)
                 expect(card.get_by_role("button")).to_have_count(0)
                 expect(card).not_to_contain_text("WRD-2041")
 
@@ -256,13 +251,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(box).not_to_be_checked()
                 shot("can-remember")
                 card.get_by_role("button", name="Approve").click()
-                expect(card.get_by_role("button", name="Use email OTP instead")).to_be_visible()
-                card.get_by_text("Don’t ask again for this action").click()  # ticked while confirming: no code can be mailed any more
+                expect(card.get_by_role("button", name="Confirm with passkey", exact=True)).to_be_visible()
+                card.get_by_text("Don’t ask again for this action").click()  # ticked while confirming: the confirmation starts again, for both
                 expect(box).to_be_checked()
-                expect(card.get_by_role("button", name="Use email OTP instead")).to_have_count(0)
+                expect(card.get_by_role("button", name="Use your PIN", exact=True)).to_be_visible()
+                expect(card.get_by_role("button", name="Use an emailed code")).to_have_count(0)
                 shot("remember")
                 asked.clear()
-                card.get_by_role("button", name="Use passkey", exact=True).click()
+                card.get_by_role("button", name="Confirm with passkey", exact=True).click()
                 expect(card.get_by_role("status").first).to_have_text("Done")
                 assert asked == [{"proposal": "p-rename", "digest": "digest-p-rename", "remember": True}], asked
                 assert posts[-1][1] == {"decision": "approve", "method": "passkey", "code": {"id": "key-1", "challenge": "challenge-1"}, "digest": "digest-p-rename", "remember": True}, posts[-1]
@@ -271,7 +267,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.reload()
                 card.get_by_text("Don’t ask again for this action").click()
                 card.get_by_role("button", name="Approve").click()
-                card.get_by_role("button", name="Use passkey", exact=True).click()
+                card.get_by_role("button", name="Confirm with passkey", exact=True).click()
                 expect(card.get_by_text("“Don’t ask again” was not saved.")).to_be_visible()
                 state["items"] = rename()
                 page.reload()
@@ -317,17 +313,18 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 switch("Change status").click()
                 shot("settings-changed")
                 save.click()
-                expect(app.get_by_role("button", name="Use passkey", exact=True)).to_be_visible()
-                expect(app.get_by_role("button", name="Use email OTP instead")).to_have_count(0)
+                expect(app.get_by_role("button", name="Confirm with passkey", exact=True)).to_be_visible()
+                expect(app.get_by_role("button", name="Use your PIN", exact=True)).to_be_visible()
+                expect(app.get_by_role("button", name="Use an emailed code")).to_have_count(0)
                 expect(save).to_have_count(0)
                 shot("settings-confirm")
                 switch("Change tag").click()  # another change: the confirmation was not for this
-                expect(app.get_by_role("button", name="Use passkey", exact=True)).to_have_count(0)
+                expect(app.get_by_role("button", name="Confirm with passkey", exact=True)).to_have_count(0)
                 switch("Change tag").click()
                 save.click()
-                app.get_by_role("button", name="Use passkey", exact=True).click()
+                app.get_by_role("button", name="Confirm with passkey", exact=True).click()
                 expect(save).to_have_count(0)
-                expect(app.get_by_role("button", name="Use passkey", exact=True)).to_have_count(0)
+                expect(app.get_by_role("button", name="Confirm with passkey", exact=True)).to_have_count(0)
                 expect(switch("Rename ticket")).not_to_be_checked()
                 two = [{"tool": "change_status", "from": None, "to": True}, {"tool": "rename_ticket", "from": None, "to": False}]
                 assert asked == [{"ask": {"app": "warden", "changes": two}}], asked
@@ -349,13 +346,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(switch("Change tag")).not_to_be_checked()
                 save.click()
                 asks["refuse"] = "setting_changed"
-                app.get_by_role("button", name="Use passkey", exact=True).click()
+                app.get_by_role("button", name="Confirm with passkey", exact=True).click()
                 expect(app.get_by_role("alert")).to_have_text("This was changed somewhere else. Check it and save again.")
                 asks["refuse"] = None
 
                 # Saved, but the read after it fails: the page shows what was saved, and says that it could not check.
                 asks["down"] = True
-                app.get_by_role("button", name="Use passkey", exact=True).click()
+                app.get_by_role("button", name="Use your PIN", exact=True).click()
+                app.get_by_label("Enter your PIN", exact=True).fill("481207")
                 expect(page.get_by_text("Could not check for newer settings.")).to_be_visible()
                 expect(app.get_by_role("radio", name="Ask only when it matters")).to_be_checked()
                 expect(save).to_have_count(0)
@@ -364,12 +362,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 switch("Rename ticket").click()
                 switch("Change status").click()
                 save.click()
-                expect(app.get_by_role("button", name="Use passkey", exact=True)).to_be_visible()
+                expect(app.get_by_role("button", name="Confirm with passkey", exact=True)).to_be_visible()
                 kept, asks["apps"][0]["settings"] = asks["apps"][0]["settings"], [{"tool": "change_status", "ask": True}, {"tool": "rename_ticket", "ask": True}]
                 asks["down"] = False
                 page.get_by_role("button", name="Try again").click()
                 expect(page.get_by_text("Could not check for newer settings.")).to_have_count(0)
-                expect(app.get_by_role("button", name="Use passkey", exact=True)).to_have_count(0)
+                expect(app.get_by_role("button", name="Confirm with passkey", exact=True)).to_have_count(0)
                 expect(save).to_be_visible()
                 asks["apps"][0]["settings"] = kept
 
@@ -413,4 +411,4 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 context.close()
     finally:
         server.shutdown()
-print("proposals page: list order, full plain text, passkey first, bound code, deny, unknown outcome, other people's IDs, what needs approval, off without MCP")
+print("proposals page: list order, full plain text, passkey first, PIN, deny, unknown outcome, other people's IDs, what needs approval, off without MCP")

@@ -56,6 +56,7 @@ def fresh_state():
             {"id": "s-win", "token": "tok-win", "createdAt": "2026-11-28T03:00:00Z", "expiresAt": "2026-12-05T03:00:00Z", "userAgent": FIREFOX, "ipAddress": IP},
         ],
         "refuse": None,
+        "mfa": True,
         "stale": False,
         "sso": False,
     }
@@ -77,10 +78,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 errors = []
                 page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
                 state = fresh_state()
-                posts, confirms = [], []  # every write the page made: (path, body); the proof each "add passkey" request carried
+                posts, confirms, removals = [], [], []  # every write the page made: (path, body); the proof each "add passkey" request carried
 
                 page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "ratna", "name": state["name"], "email": EMAIL, "platformAdmin": False}, "orgs": [ORG],
-                                                                  "mfaEnabled": True, "authenticator": True}))
+                                                                  "mfaEnabled": state["mfa"], "authenticator": state["mfa"]}))
                 page.route("**/v1/meta", lambda r: r.fulfill(json={"issuer": ISSUER, "sso": state["sso"], "ssoProvider": "authentik", "emailCode": state["email"],
                                                                    "social": ["google", "microsoft"], "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000}))
                 page.route("**/v1/setup", lambda r: r.fulfill(status=404, json={"code": "not_found"}))
@@ -130,6 +131,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     if path == "/get-session":
                         return r.fulfill(json={"session": {"id": "s-here"}, "user": {"id": "ratna"}})
                     if path == "/passkey/delete-passkey":
+                        removals.append(json.loads(r.request.headers["x-auth-confirm"]))
                         state["passkeys"] = [p for p in state["passkeys"] if p["id"] != body["id"]]
                         return r.fulfill(json={"status": True})
                     if path == "/unlink-account":
@@ -202,12 +204,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 shot("account-devices")
                 load()
 
-                # 2. Remove a passkey: one click only arms it; the second removes exactly that passkey.
-                remove = page.get_by_role("button", name="Remove MacBook Touch ID")
-                remove.click()
+                # 2. Remove a passkey: it takes a confirmation, and removes exactly that passkey.
+                page.get_by_role("button", name="Remove MacBook Touch ID").click()
+                dialog = page.get_by_role("dialog", name="Remove MacBook Touch ID")
+                expect(dialog.get_by_text("Confirm it’s you", exact=True)).to_be_visible()
                 assert not [p for p in posts if p[0] == "/passkey/delete-passkey"], posts
-                expect(remove).to_contain_text("Click again to confirm")
-                remove.click()
+                shot("account-passkey-remove")
+                dialog.get_by_label("Authenticator code", exact=True).press_sequentially("481207")
+                expect(dialog).to_have_count(0)
+                assert removals == [{"method": "totp", "code": "481207"}], removals
                 expect(page.get_by_role("status").filter(has_text="Passkey removed.")).to_be_visible()
                 assert last_post() == ("/passkey/delete-passkey", {"id": "pk-mac"}), posts
                 expect(page.get_by_text("MacBook Touch ID")).to_have_count(0)
@@ -245,6 +250,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 state.update(accounts=[], passkeys=[{"id": "pk-only", "name": "YubiKey", "createdAt": "2026-10-04T08:00:00Z"}])
                 state.update(sso=False)
                 load()
+                # It signs in by email code, but this passkey is the only way to confirm: it stays until there is another.
+                state.update(email=True, mfa=False)
+                load()
+                expect(page.get_by_role("button", name="Remove YubiKey")).to_be_disabled()
+                expect(page.get_by_text("Add another passkey or a PIN before you remove this one.")).to_be_visible()
+                shot("account-last-factor")
+                state["mfa"] = True
+                load()
+                expect(page.get_by_role("button", name="Remove YubiKey")).to_be_enabled()
                 # Only the email code left: nothing is removable, so no passkey is named that does not exist.
                 state.update(email=True, accounts=[], passkeys=[])
                 load()
@@ -330,10 +344,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 twice(page.get_by_role("button", name="Unlink Google"))
                 expect(page.get_by_role("alert").filter(has_text=stale)).to_have_count(1)  # and the unlink
                 expect(page.get_by_role("button", name="Unlink Google")).to_be_visible()
-                with page.expect_response("**/passkey/generate-register-options"):  # the unlink left the same words on the page
-                    page.get_by_role("button", name="Add passkey", exact=True).click()
-                expect(page.get_by_role("alert").filter(has_text=stale)).to_have_count(1)  # said in the same place, before any code
-                expect(page.get_by_role("dialog")).to_have_count(0)
                 state["stale"] = False
 
                 # 9. Add a passkey: confirm it is you first, then the browser creates it on a click of its own.
@@ -342,12 +352,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.get_by_role("button", name="Add passkey", exact=True).click()
                 dialog = page.get_by_role("dialog", name="Add a passkey")
                 expect(dialog.get_by_text("Confirm it’s you", exact=True)).to_be_visible()
-                assert confirms == [None], confirms
+                assert confirms == [], confirms  # an account with a factor is asked first
                 shot("account-passkey-confirm")
                 dialog.get_by_label("Authenticator code", exact=True).press_sequentially("481207")
                 create = dialog.get_by_role("button", name="Create passkey", exact=True)
                 expect(create).to_be_focused()
-                assert confirms == [None, {"method": "totp", "code": "481207"}], confirms
+                assert confirms == [{"method": "totp", "code": "481207"}], confirms
                 shot("account-passkey-create")
                 create.click()
                 expect(dialog).to_have_count(0)

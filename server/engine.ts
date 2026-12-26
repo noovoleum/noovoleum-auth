@@ -4,18 +4,19 @@ import type { SAMLConfig } from "@better-auth/sso"
 import { verifyAuthenticationResponse, type AuthenticationResponseJSON } from "@simplewebauthn/server"
 import { auth, emailFrom, passkeyRp, sendCode, sendMail, ssoEnabled } from "./auth.ts"
 import { addressInUrl, writeAudit, type AuditEvent } from "./audit-write.ts"
-import { ownerAddedEmail } from "./code-email.ts"
+import { factorEmail, ownerAddedEmail } from "./code-email.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader, transaction } from "./db.ts"
 export { transaction }
+import { checkPin, hasFactor, hashPin, pinStands, storePin, validPin } from "./pin.ts"
+import { easyPin, needsStrong } from "../shared/step-up.ts"
 import { assertPlatformOwners, chains, ELEVATION_DECIDE, ELEVATION_REQUEST, ManifestError, orgAccess, pathCeiling, platformOrgId, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
 import { approvalOwnedWrite, platformOrgGrantable, TEMPLATE_MAX } from "../shared/grants.ts"
-import { assertOffer, cleanRedirect, endAgents, forMcp, mayUseMcp, mcpKind, nullIfRefused, hashSecret, hasPassword, mailedCode, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
+import { cleanRedirect, endAgents, hashSecret, hasPassword, mailedCode, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { changelog } from "./changelog.ts"
 import { instanceAdmin, storedInstanceAdminDomains } from "./instance-admin.ts"
 import { issuer, listKeys, origin, signNotification } from "./keys.ts"
 import { isMcpAudience, MCP_ADMIN_TOOLS, MCP_RESOURCE, MCP_SCOPES } from "./mcp-resource.ts"
 import { appMcpUrl } from "./outbound.ts"
-import { verifyOAuthQueryParams } from "@better-auth/oauth-provider"
 import { insertKeyRotationRequest, listKeyRotationRequests } from "./key-rotation-requests.ts"
 import type { ElevationRequestRow } from "./elevation-requests.ts"
 import { askBinding } from "./mcp-ask.ts"
@@ -114,6 +115,10 @@ const withRegistryDiff = async (c: Reader, row: Record<string, any>) => {
 const platform = (user: string,c: Reader,read=false) => platformCapability(user,read?"auth:app:read":"auth:app:manage",c)
 const hasStaffRole = (role: string) => roleTokens(role).some((r) => r.toLowerCase().startsWith("platform_"))
 const hasOwnerRole = (role: string) => roleTokens(role).some((r) => r === "platform_owner")
+/** Nobody acts on themselves here, nor on anyone who holds an instance role, whatever confirms it. Ask after the permission. */
+const protectedUser = async (c: Reader, actor: string, id: string) => {
+  if (actor === id || hasStaffRole((await pinnedRole(c, id))?.role ?? "")) return err(403, "protected_user")
+}
 const pinnedRole = async (c: Reader, user: string) => {
   const {rows} = await c.query<{id: string; role: string}>(`select m.id,m.role from member m join noov_platform p on p.org_id=m."organizationId" where m."userId"=$1 limit 2`,[user])
   if (rows.length > 1) return err(409,"ambiguous_platform_membership")
@@ -121,10 +126,10 @@ const pinnedRole = async (c: Reader, user: string) => {
 }
 
 // One second factor for this request only (CONSOLE §3): a passkey's answer to the challenge that POST /v1/step-up/passkey
-// gave this session, the enrolled authenticator, or the code that POST /v1/step-up/email-code mailed to this session.
+// gave this session, the enrolled authenticator, or the PIN where the action allows one. An emailed code confirms no action:
+// it is taken only for the purpose of setting a PIN, or adding or removing a passkey.
 // Never a password, a backup code, a passkey sign-in, SSO freshness, a refreshable step-up token or a trusted-device cookie.
-const STEP_UP_ACTIONS = ["auth:user:manage", "auth:session:revoke", "auth:platform.staff:manage", "auth:audit:export", "auth:settings:manage", "auth:system:manage", "auth:app:manage", "auth:org:manage", "sso:connection:manage", "auth:remote.elevation:request", "auth:remote.elevation:decide"]
-export async function stepUp(actor: string, sid: string, required: string | string[], method: unknown, code: unknown, authorized?: (c: Reader) => Promise<boolean>, mail: "email" | "connect" | { only: string } = "email") {
+export async function stepUp(actor: string, sid: string, required: string | string[], method: unknown, code: unknown, authorized?: (c: Reader) => Promise<boolean>, purpose?: "passkey" | "pin" | { only: string }) {
   const permissions = Array.isArray(required) ? required : [required]
   // The platform path (platformPermissions) or an org-scoped gate supplied by the route: a connection action's
   // sso:connection:manage lives in an organization role, so its step-up checks that org's entries instead (SSO §5).
@@ -134,15 +139,35 @@ export async function stepUp(actor: string, sid: string, required: string | stri
     return permissions.every((permission) => actual.includes(permission))
   })
   if (!await readSnapshot(check)) return err(403,"forbidden")
+  const started = Date.now()
+  const fresh = async (c: Reader) => {
+    if (!(await c.query(`select 1 from session where id=$1 and "userId"=$2 and "expiresAt">clock_timestamp()`, [sid, actor])).rowCount
+      || Date.now()-started>60_000) return err(403,"step_up_required")
+  }
+  if (method === "pin") {
+    // Decided before the PIN is tried, so it costs no try. An action that names no permission is refused as well; only
+    // changing the PIN itself takes the old one.
+    if (purpose !== "pin" && needsStrong(permissions)) return err(403,"step_up_strong_required")
+    if (!validPin(code)) return err(403,"step_up_required")
+    // Its own counter: a PIN neither counts on nor clears the limit the other methods share.
+    const tried = await checkPin((await auth.$context).secret, actor, code)
+    if ("refused" in tried) {
+      if (tried.refused === "wrong") throw new ManifestError(403, "step_up_pin_wrong", "step_up_pin_wrong", { left: tried.left })
+      return err(403, tried.refused === "none" ? "step_up_required" : `step_up_pin_${tried.refused}`)
+    }
+    return Object.assign(async (c: Reader) => {
+      if (!await pinStands(c, actor, tried.ok) || !await check(c)) return err(403,"step_up_required")
+      await fresh(c)
+    }, { proof: "pin" })
+  }
+  // The challenge for a proposal, or for what needs approval, has all of it in its name, so it is never found for anything else.
   // A passkey's `code` is the browser's assertion object; the library judges the rest of its shape.
   const credential = method === "passkey" ? (code as { id?: unknown } | null | undefined)?.id : undefined
   const assertion = typeof credential === "string" && /^[\w-]{1,1400}$/.test(credential) ? code as AuthenticationResponseJSON : undefined
-  const digits = (method === "totp" || method === "email") && typeof code === "string" && /^\d{6}$/.test(code) ? code : undefined
+  const digits = (method === "totp" || (method === "email" && typeof purpose === "string")) && typeof code === "string" && /^\d{6}$/.test(code) ? code : undefined
   if (!assertion && !digits) return err(403,"step_up_required")
   if (method === "email" && !emailFrom) return err(403,"step_up_email_unavailable")
-  // The code or challenge for a proposal, or for what needs approval, has all of it in its name, so it is never found for anything else.
-  const only = typeof mail === "object" ? mail.only : undefined
-  const mailed = `noov:step-up-${only ?? mail}:${actor}:${sid}`, challenged = `noov:step-up-passkey:${only ? `${only}:` : ""}${actor}:${sid}`
+  const mailed = `noov:step-up-code:${purpose}:${actor}:${sid}`, challenged = `noov:step-up-passkey:${typeof purpose === "object" ? `${purpose.only}:` : ""}${actor}:${sid}`
   // The row the code proves: the one enrolled authenticator, the live mailed issuance (row id + keyed hash), or this
   // session's live challenge together with the account's own passkey that answered it.
   // Exactly one factor row, or none (r1 #1): the provider's own verifier picks any row for the user and can fall back to
@@ -192,18 +217,14 @@ export async function stepUp(actor: string, sid: string, required: string | stri
     return { proof: row.proof }
   })
   if ("refused" in checked) return err(checked.refused==="step_up_rate_limit" ? 429 : 403, checked.refused)
-  const started = Date.now(), replay = `noov:step-up-used:${actor}:${createHmac("sha256",(await auth.$context).secret).update(digits ?? "").digest("base64url")}`
+  const replay = `noov:step-up-used:${actor}:${createHmac("sha256",(await auth.$context).secret).update(digits ?? "").digest("base64url")}`
   return Object.assign(async (c: Reader) => {
     const [row, extra] = await factor(c,true)
     if (!row || extra || checked.proof!==row.proof || !await check(c)) return err(403,"step_up_required")
-    const fresh = async () => {
-      if (!(await c.query(`select 1 from session where id=$1 and "userId"=$2 and "expiresAt">clock_timestamp()`, [sid, actor])).rowCount
-        || Date.now()-started>60_000) return err(403,"step_up_required")
-    }
     if (assertion) {
       // One challenge confirms one action: locked before it is spent, like the mailed code below.
       if (!(await c.query(`select id from verification where id=$1 and identifier=$2 for update`, [row.challenge_id, challenged])).rowCount) return err(403,"step_up_required")
-      await fresh()
+      await fresh(c)
       if ((await c.query(`delete from verification where id=$1 and identifier=$2 and "expiresAt">clock_timestamp() returning id`, [row.challenge_id, challenged])).rowCount !== 1) return err(403,"step_up_required")
       // Passkeys that count their uses must move forward (a copied key does not); synced ones always say 0.
       if (checked.counter && !(await c.query(`update passkey set counter=$2 where id=$1 and counter<$2`, [row.passkey_id, checked.counter])).rowCount) return err(403,"step_up_required")
@@ -213,7 +234,7 @@ export async function stepUp(actor: string, sid: string, required: string | stri
       // delete, under the row lock. An intervening miss below the limit doesn't change which issuance was checked.
       const { id, digest } = issuance(row.proof)
       if (!(await c.query(`select id from verification where id=$1 and identifier=$2 for update`, [id, mailed])).rowCount) return err(403,"step_up_required")
-      await fresh()
+      await fresh(c)
       if ((await c.query(`delete from verification where id=$1 and identifier=$2 and split_part(value,':',1)=$3
         and split_part(value,':',2) in ('0','1','2') and "expiresAt">clock_timestamp() returning id`, [id, mailed, digest])).rowCount !== 1) return err(403,"step_up_required")
     } else {
@@ -221,7 +242,7 @@ export async function stepUp(actor: string, sid: string, required: string | stri
       // commit, so a replay can arrive 150 s after the first one was spent: the marker outlives that whole window (r1 #2).
       if ((await c.query(`select 1 from verification where identifier=$1 and "expiresAt">clock_timestamp()`,[replay])).rowCount) return err(409,"step_up_replayed")
       await c.query(`delete from verification where starts_with(identifier,$1) and "expiresAt"<=clock_timestamp()`,[`noov:step-up-used:${actor}:`])
-      await fresh()
+      await fresh(c)
       await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'used',clock_timestamp()+interval '3 minutes',now(),now())`,[randomUUID(),replay])
     }
     await c.query(`delete from verification where identifier=$1`,[attempt])
@@ -256,24 +277,57 @@ async function passkeyChallenge(r: Request) {
   }))
 }
 
-/** A passkey confirms critical actions, so a session alone must not add one (CONSOLE §3): the request for registration
- *  options carries a confirmation of its own in `x-auth-confirm` (`{method, code}` as JSON), spent here. The provider's
- *  registration challenge, which only that request yields, then carries the permission to the write. */
-export async function confirmPasskeyEnrolment(userId: string, session: { id: string; createdAt: Date }, header: string | null) {
-  // The provider's own rule for this route, asked first: a sign-in it would call too old must not spend a code.
-  const { freshAge } = (await auth.$context).sessionConfig
-  if (freshAge && Date.now() - new Date(session.createdAt).getTime() >= freshAge * 1000) return err(403,"SESSION_NOT_FRESH")
-  let proof: { method?: unknown; code?: unknown } | null = null
-  try { proof = JSON.parse(header ?? "null") } catch { /* no proof */ }
-  await transaction(await stepUp(userId, session.id, [], proof?.method, proof?.code, async () => true))
+/** May this session set the account's first factor with nothing more? Only while there is none, and within ten minutes of
+ *  signing in. Ask again in the transaction that writes: another request may have set one meanwhile. */
+const firstFactor = async (c: Reader, userId: string, sid: string) => !await hasFactor(c, userId)
+  && !!(await c.query(`select 1 from session where id=$1 and "userId"=$2 and "expiresAt">clock_timestamp() and "createdAt">clock_timestamp()-interval '10 minutes'`, [sid, userId])).rowCount
+const given = (header: string | null) => {
+  try { const v = JSON.parse(header ?? "null"); if (v && typeof v === "object") return v as { method?: unknown; code?: unknown } } catch { /* no proof */ }
 }
 
-/** POST /v1/step-up/email-code: mail a code to the signed-in user: to confirm one critical action, or (`purpose:`
- *  "enroll"`) to enrol an authenticator on an account with no password (enrollment.ts verifies it on the provider routes),
- *  or (`"passkey"`) to add a passkey: the same code as "confirm", for every account and not only for operators,
- *  or (`"connect"`, with the approval page's signed `oauth_query`) to connect an MCP app client: a code of its own that
- *  confirms nothing else, for anyone who may use that client; or (`"proposal"`, with its ID and digest) to approve one
- *  proposal of an agent, for the person it belongs to.
+/** The provider's request for registration options, which alone yields a challenge: a confirmation in `x-auth-confirm`
+ *  (`{method, code}` as JSON) is spent here, or the account may set its first factor. The answer is stored in that challenge
+ *  (guards.ts) and read back when the passkey is saved: "first" is refused once a factor exists. */
+export async function confirmPasskeyEnrolment(userId: string, sid: string, header: string | null): Promise<"proved" | "first"> {
+  const proof = given(header)
+  if (!proof) return await readSnapshot((c) => firstFactor(c, userId, sid)) ? "first" : err(403,"step_up_required")
+  await transaction(await stepUp(userId, sid, [], proof.method, proof.code, async () => true, "passkey"))
+  return "proved"
+}
+/** Removing a passkey: the same proof as adding one, spent in the transaction that deletes it (signin-lock.ts). */
+export const confirmPasskeyRemoval = (userId: string, sid: string, header: string | null) => {
+  const proof = given(header)
+  return stepUp(userId, sid, [], proof?.method, proof?.code, async () => true, "passkey")
+}
+
+/** POST /v1/step-up/pin `{pin, method?, code?}`: set, change or reset the PIN of the signed-in person. The code and the new
+ *  PIN arrive together, so nothing is left half done, and an easy PIN is refused before a code is spent. */
+async function setPin(r: Request) {
+  if (r.headers.get("origin") !== origin) return err(403, "invalid_origin")
+  const { active: s } = await auth.api.noovLiveSession({ headers: r.headers })
+  if (!s || !await activeUser(s.user.id)) return err(401, "unauthorized")
+  const b = await data(r), userId = s.user.id, sid = s.session.id
+  if (Object.keys(b).some((k) => !["pin", "method", "code"].includes(k)) || !validPin(b.pin)) return err(400,"invalid_pin")
+  if (easyPin(b.pin)) return err(400,"easy_pin")
+  const pin = b.pin
+  return asActor({ actor: `user:${userId}`, userId, op: "step-up.pin" }, async () => {
+    const proven = b.method !== undefined
+    if (!proven && !await readSnapshot((c) => firstFactor(c, userId, sid))) return err(403,"step_up_required")
+    const verify = proven ? await stepUp(userId, sid, [], b.method, b.code, async () => true, "pin") : undefined
+    const stored = await hashPin((await auth.$context).secret, userId, pin)
+    const reset = await transaction(async (c) => {
+      if (verify) await verify(c)
+      else if (!await firstFactor(c, userId, sid)) return err(403,"step_up_required")
+      return storePin(c, userId, stored)
+    })
+    if (emailFrom) void sendMail(s.user.email, () => factorEmail(reset ? "pin-changed" : "pin-set"))
+    return reply({ ok: true })
+  })
+}
+
+/** POST /v1/step-up/email-code: mail a code to the signed-in user, for one `purpose`: "pin" to set or reset the PIN, "passkey"
+ *  to add or remove one, or "enroll" to enrol an authenticator on an account with no password (enrollment.ts verifies it on
+ *  the provider routes). It never confirms an action.
  *  One live code per session and purpose, five minutes, three wrong tries; a new one replaces the old. At most five
  *  mails per user in the trailing 15 minutes, and one per session and purpose every 30 seconds: SES is shared with
  *  sign-in. Each send leaves its own record for both, so the cooldown outlives the code it mailed and the budget does
@@ -284,35 +338,18 @@ async function mailStepUpCode(r: Request) {
   if (r.headers.get("origin") !== origin) return err(403, "invalid_origin")
   const { active: s } = await auth.api.noovLiveSession({ headers: r.headers })
   if (!s || !await activeUser(s.user.id)) return err(401, "unauthorized")
-  const text = (await boundedBody(r)).toString("utf8")
-  let purpose: unknown = "confirm", offer: unknown, proposal: unknown, digest: unknown
-  if (text) {
-    let b: unknown
-    try { b = JSON.parse(text) } catch { return err(400,"invalid_request") }
-    if (!b || typeof b !== "object" || Array.isArray(b) || Object.keys(b).some((k) => !["purpose", "oauth_query", "proposal", "digest"].includes(k))) return err(400,"invalid_request")
-    const body = b as Record<string, unknown>
-    purpose = body.purpose ?? "confirm"; offer = body.oauth_query; proposal = body.proposal; digest = body.digest
-  }
-  if (purpose !== "confirm" && purpose !== "enroll" && purpose !== "passkey" && purpose !== "connect" && purpose !== "proposal") return err(400,"invalid_request")
-  if ((offer !== undefined) !== (purpose === "connect") || (proposal !== undefined || digest !== undefined) !== (purpose === "proposal")) return err(400,"invalid_request")
-  const client = purpose === "connect" ? await appOffer(offer) : null
-  const bound = purpose === "proposal" ? await proposalBinding(s, proposal, digest) : null
+  const b = await data(r), purpose: unknown = b.purpose
+  if (Object.keys(b).length !== 1 || (purpose !== "pin" && purpose !== "passkey" && purpose !== "enroll")) return err(400,"invalid_request")
   const enroll = purpose === "enroll", userId = s.user.id, sid = s.session.id
-  const identifier = `noov:step-up-${enroll ? "enroll" : client ? "connect" : bound ? bound : "email"}:${userId}:${sid}`
+  const identifier = `noov:step-up-${enroll ? "enroll" : `code:${purpose}`}:${userId}:${sid}`
   const sends = `noov:step-up-send:${userId}`
   const code = String(randomInt(1_000_000)).padStart(6,"0")
   const value = `${createHmac("sha256",(await auth.$context).secret).update(code).digest("base64url")}:0`
   const issuance = randomUUID(), sent = randomUUID()
   return asActor({ actor: `user:${userId}`, userId, op: `step-up.email-code${enroll ? ".enroll" : ""}` }, async () => {
     await transaction(async (c) => {
-      // An account that has a password proves it with the password, and one already set up has nothing to enrol. Only an
-      // operator who can perform a critical action can have the platform send a confirmation code.
-      const allowed = enroll
-        ? !await hasPassword(userId,c) && !(await c.query(`select 1 from "twoFactor" where "userId"=$1 and verified is true`,[userId])).rowCount
-        : client ? await mcpKind(client,c) === "app" && await mayUseMcp(userId,"app",c)
-        : bound || purpose === "passkey" || (await platformPermissions(userId,c)).some((p) => STEP_UP_ACTIONS.includes(p))
-          || (await orgAccess(userId,null,c)).some((e) => e.permissions.includes("sso:connection:manage"))
-      if (!allowed) return err(403,"forbidden")
+      // An account that has a password proves it with the password, and one already set up has nothing to enrol.
+      if (enroll && (await hasPassword(userId,c) || (await c.query(`select 1 from "twoFactor" where "userId"=$1 and verified is true`,[userId])).rowCount)) return err(403,"forbidden")
       // Still this live session when it spends its budget (r2 C5): the lookup above ran before the body arrived.
       if (!(await c.query(`select 1 from session where id=$1 and "userId"=$2 and "expiresAt">clock_timestamp()`, [sid, userId])).rowCount) return err(401, "unauthorized")
       await c.query(`delete from verification where identifier=$1 and "createdAt"<=clock_timestamp()-interval '15 minutes'`, [sends])
@@ -327,17 +364,9 @@ async function mailStepUpCode(r: Request) {
       await pool.query(`delete from verification where id=any($1::text[])`, [[issuance, sent]])
       return err(503,"unavailable")
     }
+    await writeAudit(pool, `user:${userId}`, "code.sent", { userId, purpose })
     return reply({ ok: true })
   })
-}
-
-/** The client of a live signed request to the MCP address, as the approval page holds it. */
-async function appOffer(signed: unknown) {
-  if (typeof signed !== "string" || !await verifyOAuthQueryParams(signed, (await auth.$context).secret)) return err(400,"invalid_signature")
-  const p = new URLSearchParams(signed), resource = p.getAll("resource")
-  if (resource.length !== 1 || !forMcp(resource)) return err(400,"invalid_request")
-  if (!await assertOffer({ client_id: p.get("client_id"), redirect_uri: p.get("redirect_uri"), resource }).catch(nullIfRefused)) return err(400,"invalid_request")
-  return p.get("client_id")!
 }
 
 async function endSessions(tokens: string[]) {
@@ -400,7 +429,7 @@ async function revokeSession(actor: string, operatorSid: string, userId: string 
       `select token,"userId" user_id,"ipAddress" ip from session where id=$1${userId ? ` and "userId"=$2` : ""} and "expiresAt">clock_timestamp()`, params)
     if (!row) return err(404, "not_found")
     if (actor === row.user_id) return err(409, "current")
-    if (hasStaffRole((await pinnedRole(c, row.user_id))?.role ?? "")) return err(403, "protected_user")
+    await protectedUser(c, actor, row.user_id)
     const apps = (await sessionApps(c, [sid])).get(sid) ?? []
     const grants = apps.flatMap((app) => app.grant_ids).sort()
     if (expected && (expected.length !== grants.length || expected.some((id, index) => id !== grants[index]))) return err(409, "session_changed")
@@ -958,11 +987,8 @@ const checkUserLifecycle = async (c: Reader, actor: string, id: string, deleting
   if (!target) return err(404, "not_found")
   if (deleting && target.deleted_at) return err(409, "already_deleted")
   if (!deleting && !target.deleted_at) return err(409, "not_deleted")
-  if (deleting) {
-    const staffRole = (await pinnedRole(c,id))?.role ?? ""
-    if (await isUsableOwner(c, id)) return err(409, "owner_invariant")
-    if (actor === id || hasStaffRole(staffRole)) return err(403, "protected_user")
-  }
+  if (deleting && await isUsableOwner(c, id)) return err(409, "owner_invariant")
+  await protectedUser(c, actor, id)
 }
 const checkOrgLifecycle = async (c: Reader, actor: string, id: string, deleting: boolean) => {
   await platformManage(actor, "auth:org:manage", c)
@@ -1730,7 +1756,7 @@ export async function engine(r: Request) {
         return transaction(async (c) => {
           await verify(c)
           if (id===actor) return err(403,"protected_user")
-          if (!await activeUser(id,c)) return err(409,"inactive_user")
+          if (b.enabled && !await activeUser(id,c)) return err(409,"inactive_user")
           const pin = await platformOrgId(c)
           if (!pin) return err(409,"pinned_org_missing")
           const target = await pinnedRole(c,id)
@@ -1998,11 +2024,15 @@ export async function engine(r: Request) {
         }
         if (isUser) {
           if (!id || r.method !== "PATCH" || typeof b.suspended !== "boolean" || Object.keys(b).some((k) => !["suspended","method","code"].includes(k))) return err(400,"invalid_request")
-          const verify = await stepUp(actor,s.id,b.suspended ? ["auth:user:manage", "auth:session:revoke"] : "auth:user:manage",b.method,b.code)
+          const needs = b.suspended ? ["auth:user:manage", "auth:session:revoke"] : ["auth:user:manage"]
+          await readSnapshot(async (c) => {
+            for (const permission of needs) await platformManage(actor, permission, c)
+            await protectedUser(c, actor, id)
+          })
+          const verify = await stepUp(actor,s.id,needs,b.method,b.code)
           const tokens = await transaction(async (c) => {
             await verify(c)
-            const staffRole = (await pinnedRole(c,id))?.role ?? ""
-            if (actor===id || hasStaffRole(staffRole)) return err(403,"protected_user")
+            await protectedUser(c, actor, id)
             const target = (await c.query(`select banned,"banExpires" from "user" where id=$1`,[id])).rows[0]
             if (!target) return err(404,"not_found")
             const tokens = (await c.query<{token: string}>(`select token from session where "userId"=$1`,[id])).rows.map((row) => row.token)
@@ -2114,7 +2144,8 @@ export async function engine(r: Request) {
     return respond(failure(e))
   }
 }
-/** POST /v1/step-up/email-code and /v1/step-up/passkey (routed by main.ts). */
+/** POST /v1/step-up/email-code, /v1/step-up/passkey and /v1/step-up/pin (routed by main.ts). */
+export const stepUpPin = (r: Request) => setPin(r).catch(failure)
 export const stepUpEmailCode = (r: Request) => mailStepUpCode(r).catch(failure)
 export const stepUpPasskey = (r: Request) => passkeyChallenge(r).catch(failure)
 function failure(e: unknown) {

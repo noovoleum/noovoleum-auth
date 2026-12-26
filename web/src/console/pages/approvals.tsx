@@ -203,6 +203,6 @@ export function AccessRequests({ children }: { children: ReactNode }) {
       <DataTable table={historyTable} columnCount={historyColumns.length} tableClassName="w-full"
         rowAttrs={(row) => ({ "data-elevation-id": row.id, "data-elevation-status": row.status })} />
     </section>}
-    {action && <ConfirmUserAction action={action} blocked={query.isFetching} close={() => setAction(undefined)} refresh={refresh} />}
+    {action && <ConfirmUserAction action={{ ...action, strong: true }} blocked={query.isFetching} close={() => setAction(undefined)} refresh={refresh} />}
   </>
 }

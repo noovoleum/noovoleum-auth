@@ -198,7 +198,7 @@ function KeysSection() {
       </>}
     </QueryState>
     {requesting && <ConfirmUserAction
-      action={{ title: `Request ${requesting} key rotation`, url: "/v1/engine/system/key-rotation-requests", method: "POST", fields: { alg: requesting },
+      action={{ title: `Request ${requesting} key rotation`, url: "/v1/engine/system/key-rotation-requests", method: "POST", fields: { alg: requesting }, strong: true,
         description: "Create an audited request. The operator CLI publishes the key when it processes the request. The key can sign 24 hours after publication.",
         onSuccess: () => toast.success("Rotation request added") }}
       close={() => setRequesting(null)} refresh={refreshSystem} />}

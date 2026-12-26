@@ -969,6 +969,9 @@ export const afterHook = createAuthMiddleware(async (ctx) => {
   await orgAudit("member.remove", member.organizationId, { userId: member.userId, email, role: member.role, via: "leave" }) // evidence only: the trigger rows the leave
 })
 
+/** The engine's refusal in the provider's own shape. */
+export const asProviderError = (e: unknown) => e instanceof ManifestError ? new APIError(e.status as 403, { message: e.code, code: e.code }) : e
+
 export const beforeHook = createAuthMiddleware(async (ctx) => {
   // SSO §5 / §6.3: the plugin's own connection-management routes are refused outright (providersLimit: 0 answers
   // registration with "disabled"; the exact-path ones sit in disabledPaths too, and the parameterized ones are cut
@@ -998,14 +1001,18 @@ export const beforeHook = createAuthMiddleware(async (ctx) => {
     const target = await one<{ id: string }>(`select id from session where token=$1 and "userId"=$2`, [String(ctx.body?.token ?? ""), signedIn])
     if (target) await endAgentsWithSessions(signedIn, target.id)
   }
-  // A passkey confirms critical actions, so adding one takes a confirmation, never a session alone (engine.ts). Checked on
-  // the provider's own route match, and closed for any caller the bridge did not give a session.
+  // The proof decides, not the age of the session: the provider would refuse one over 24 hours old even with a code entered
+  // just now. This request's own copy of the setting; every other route keeps the rule.
+  if (ctx.path === "/passkey/generate-register-options" || ctx.path === "/passkey/verify-registration")
+    ctx.context.sessionConfig = { ...ctx.context.sessionConfig, freshAge: 0 }
+  // A passkey confirms critical actions, so a session alone adds none, except the first one right after signing in
+  // (engine.ts). Checked on the provider's own route match, and closed for any caller the bridge did not give a session.
   if (ctx.path === "/passkey/generate-register-options") {
     const confirm = actorCtx.getStore()?.confirmPasskey
     if (!confirm) throw new APIError("UNAUTHORIZED", { message: "Unauthorized", code: "UNAUTHORIZED" })
-    await confirm(ctx.headers?.get("x-auth-confirm") ?? null).catch((e: unknown) => {
-      throw e instanceof ManifestError ? new APIError(e.status as 403, { message: e.code, code: e.code }) : e
-    })
+    const how = await confirm(ctx.headers?.get("x-auth-confirm") ?? null).catch((e: unknown) => { throw asProviderError(e) })
+    // Always ours, whatever the caller sent: the provider keeps it in the challenge and gives it to passkeyMayBeSaved.
+    return { context: { query: { ...ctx.query, context: how } } }
   }
   const c = ctx as unknown as Ctx
   // R1: a signed oauth_query minted before this release can still carry dpop_jkt; consent would store it before the

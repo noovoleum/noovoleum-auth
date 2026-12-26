@@ -50,7 +50,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 otp_user = {"name": "Devi Pratama"}
                 def auth(route):
                     path, body = urlsplit(route.request.url).path, route.request.post_data_json
-                    posts.append((path, body))
+                    if not path.endswith("/passkey/generate-authenticate-options"):  # the page offers a known passkey by itself
+                        posts.append((path, body))
                     if path.endswith("/sign-in/send-magic-link"):
                         return route.fulfill(json={"success": True})
                     if path.endswith("/sign-in/magic-link"):

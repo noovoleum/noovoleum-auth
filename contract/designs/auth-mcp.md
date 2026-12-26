@@ -82,7 +82,7 @@ sequenceDiagram
      resource always gets `prompt=consent`, set before the guard returns early for someone who is not signed in. The provider's own re-entry after Allow does not, or the page would never end. It answers `prompt=none` with `consent_required`.
    - There is one connection per person, client and session it was approved in. Connecting again asks again, replaces it, and deletes its
      refresh tokens. A code from the earlier attempt no longer matches.
-   - The proof can be a passkey, an authenticator code or an emailed code, as for every critical action in the console. The route takes 16 KiB for a passkey
+   - The proof can be a passkey, an authenticator code or, unless a granted permission is one of the strong kind (`shared/step-up.ts`), a PIN, as for every critical action in the console. The route takes 16 KiB for a passkey
      answer, needs the Auth `Origin`, and never renews the session.
 7. **Every call checks live state, inside the transaction that does the work,** after taking the same lock as other access
    changes: the token (signature, issuer, `at+jwt`, ES256, exact single audience, not expired, no leeway, no unknown critical

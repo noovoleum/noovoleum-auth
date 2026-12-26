@@ -63,6 +63,8 @@ export const Me = Schema.Struct({
   authenticator: Schema.optional(Schema.Boolean),
   /** Has a passkey, which can confirm a critical action. */
   passkey: Schema.optional(Schema.Boolean),
+  /** Has a PIN, which confirms an action unless that takes a passkey or an authenticator. */
+  pin: Schema.optional(Schema.Boolean),
   sessionRead: Schema.optional(Schema.Boolean), sessionRevoke: Schema.optional(Schema.Boolean),
   devDocsRead: Schema.optional(Schema.Boolean), devDesignRead: Schema.optional(Schema.Boolean),
   /** Platform overview page and its `/v1/admin/overview` facts (`auth:platform:read`). */

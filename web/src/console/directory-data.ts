@@ -13,8 +13,14 @@ export class ApiError extends Error {
     this.name = "ApiError"
   }
 }
+/** Refusals after which only a new PIN helps; the confirmation shows them as its heading. */
+export const PIN_LOCKED = "PIN locked", PIN_STALE = "Set your PIN again"
 export const path = (kind: string, id?: string) => `/v1/engine/${kind}${id ? `/${encodeURIComponent(id)}` : ""}`
 export async function json<A>(url: string, options?: RequestInit): Promise<A> {
+  return (await answered(url, options)).json() as Promise<A>
+}
+/** The response itself, for an answer that is not JSON; every refusal is thrown in plain words. */
+export async function answered(url: string, options?: RequestInit): Promise<Response> {
   const res = await fetch(url, { ...options, cache: "no-store", redirect: "error", headers: { accept: "application/json", ...(options?.body ? {"content-type":"application/json"} : {}), ...(options?.headers as Record<string, string> | undefined) } })
   if (!res.ok) {
     // The body can be valid JSON `null` (only parse failures are caught above) — guard before reading .code (review F7).
@@ -29,15 +35,22 @@ export async function json<A>(url: string, options?: RequestInit): Promise<A> {
     if (code === "too_many_settings") throw fail("You can keep up to 1,000 of these choices.")
     if (code === "always_asks") throw fail("This action asks every time, so that choice can’t be saved.")
     if (code === "rate_limited") throw fail("Too many requests. Try again in a minute.")
-    if (code === "step_up_failed") throw fail("That code isn’t right. Check it and try again.")
+    if (code === "step_up_failed") throw fail("Wrong code. Try again.")
     // A locked mailed code cannot be retried: only a new one works.
     if (code === "step_up_locked") throw fail("Too many wrong tries. Send a new code.")
     if (code === "step_up_replayed") throw fail("That authenticator code was already used. Wait for the next one.")
     if (code === "step_up_passkey_failed") throw fail("That passkey didn’t confirm this. Try again, or use another way.")
     if (code === "step_up_passkey_unavailable") throw fail("This account has no passkey to use. Use another way.")
     if (code === "step_up_passkey_limit") throw fail("Too many passkey requests. Try again in a minute.")
+    if (code === "step_up_pin_wrong") throw fail(`Wrong PIN. ${body?.left === 1 ? "1 try" : `${body?.left} tries`} left.`)
+    if (code === "step_up_pin_locked") throw fail(PIN_LOCKED)
+    if (code === "step_up_pin_reset") throw fail(PIN_STALE)
+    if (code === "step_up_strong_required") throw fail("This needs a passkey or an authenticator.")
+    if (code === "easy_pin") throw fail("Too easy to guess. Pick another.")
+    if (code === "last_sign_in_method") throw fail("This is your only way to sign in. Add another one first.")
+    if (code === "last_factor") throw fail("Add another one first.")
     if (code === "SESSION_NOT_FRESH") throw fail("Sign in again first. This needs a sign-in from the last 24 hours.")
-    if (code === "step_up_email_unavailable") throw fail("Email codes aren’t available here. Use your authenticator app.")
+    if (code === "step_up_email_unavailable") throw fail("Email codes aren’t available here.")
     // The 30 s wait may belong to an earlier dialog or page, which showed no countdown.
     if (code === "step_up_send_limit") throw fail("Too many codes sent. Wait a few seconds, then send a new code.")
     if (code === "step_up_send_budget") throw fail("Too many codes were sent to this address in 15 minutes. Try again later.")
@@ -80,7 +93,7 @@ export async function json<A>(url: string, options?: RequestInit): Promise<A> {
     if (res.status === 429) throw fail("Too many attempts. Try again in five minutes.")
     throw fail(res.status===401 || res.status===403 ? "You don’t have access to this action." : res.status===409 ? "This change conflicts with current state." : res.status===404 ? "Not found." : "Could not complete the request.")
   }
-  return res.json() as Promise<A>
+  return res
 }
 
 export const directoryDetailQuery = (kind: "orgs" | "users", userId: string, id: string) => queryOptions({

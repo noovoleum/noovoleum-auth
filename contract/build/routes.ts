@@ -112,7 +112,7 @@ const OURS: Record<string, Class> = {
   "GET /v1/orgs/:orgId/audit/export": "public-v1", "POST /v1/orgs/:orgId/audit/export": "public-v1",
   "GET /v1/admin/overview": "public-v1", // F3a Platform overview (auth:platform:read)
   "GET /v1/me/orgs": "public-v1", "GET /v1/orgs/:id": "public-v1", // bearer user access token
-  "POST /v1/step-up/email-code": "public-v1", "POST /v1/step-up/passkey": "public-v1",
+  "POST /v1/step-up/email-code": "public-v1", "POST /v1/step-up/passkey": "public-v1", "POST /v1/step-up/pin": "public-v1",
   "GET /v1/developer/docs": "public-v1", "GET /v1/developer/design/*": "public-v1", // session + developer capability (server/developer.ts)
   // Machine tokens: the app's own backend only (CONSOLE §5 server-only; GET /v1/apps/:app is the same bearer).
   "PUT /v1/apps/:app": "server-only", "GET /v1/apps/:app": "server-only",

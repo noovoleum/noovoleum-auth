@@ -147,7 +147,7 @@ function RoleForm({ member, owners, canWrite, self = false, onDone }: { member: 
     } catch { setError("Could not complete the request.") } finally { setBusy(false) }
   }
   // The confirm dialog sits outside this form: a portal still bubbles React's submit event to its React ancestors.
-  return <>{action && <ConfirmUserAction action={action} blocked={!canWrite} close={() => setAction(undefined)} refresh={settled} />}
+  return <>{action && <ConfirmUserAction action={{ ...action, strong: true }} blocked={!canWrite} close={() => setAction(undefined)} refresh={settled} />}
   <form onSubmit={submit} className="space-y-3">
     <fieldset disabled={busy} className="space-y-2" aria-describedby={hint}>
       <legend className="text-sm font-medium">Instance roles</legend>

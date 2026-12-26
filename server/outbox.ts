@@ -26,6 +26,7 @@ const AUDIT_KEYS = new Set([
   "sink", "epoch", "first_seq", "last_seq", "url", "expires_at", "change_id", "detection", "detection_key", "lag_seconds",
   "type_set", "class_set", "subject_set", "provider_id", "domain", "issuer", "previous_domain", "domain_verified", "secret_rotated", "certificate_rotated", "links", "account_subject",
   "protocol", "idp_entity_id", "decision_deadline", "slug", "previous_slug", "mcp_client", "mcp_client_name", "mcp_tool", "ask", "asked", "asked_others",
+  "reset", "passkeys", "purpose",
 ])
 const CONTRACT_KEYS = new Set([
   "org_id", "user_id", "role", "permission", "permissions", "status", "previous_status", "affects_descendants", "session_id",
@@ -145,6 +146,9 @@ const valueRules: Record<string, ValueRule> = {
   mcp_client: text,
   mcp_client_name: text,
   mcp_tool: text,
+  reset: bool,
+  passkeys: bool,
+  purpose: text,
 }
 
 type EventRule = { required?: string[]; values?: Record<string, ValueRule> }
@@ -163,6 +167,11 @@ const auditEventRules: Record<string, EventRule> = {
   "org.invitation.cancelled": { required: ["org_id", "role"] },
   "platform.staff.roles_updated": { required: ["org_id", "user_id", "roles"] },
   "user.created": { required: ["user_id"] },
+  "pin.set": { required: ["user_id", "reset"] },
+  "pin.locked": { required: ["user_id"] },
+  "pin.reset": { required: ["user_id", "passkeys"] },
+  "authenticator.added": { required: ["user_id"] },
+  "code.sent": { required: ["user_id", "purpose"] },
   "user.deleted": { required: ["user_id"] },
   "user.restored": { required: ["user_id"] },
   "user.username_changed": { required: ["user_id"] },

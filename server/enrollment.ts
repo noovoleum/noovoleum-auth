@@ -16,6 +16,8 @@ import { Kysely, PostgresDialect } from "kysely"
 import type { PoolClient } from "pg"
 import { actorCtx, pool, readerOf, txReader, type Reader } from "./db.ts"
 import { hasPassword, mailedCode, tick, totpVerified } from "./guards.ts"
+import { writeAudit } from "./audit-write.ts"
+import { factorAdded } from "./factor-notice.ts"
 
 const plugin = twoFactor({ issuer: "Noovoleum Auth", allowPasswordless: true })
 const { enableTwoFactor, verifyTOTP } = plugin.endpoints
@@ -150,6 +152,12 @@ const enable = createAuthEndpoint(enableTwoFactor.path, { ...enableTwoFactor.opt
 const confirm = createAuthEndpoint(verifyTOTP.path, { ...verifyTOTP.options, use: [], metadata: { ...verifyTOTP.options.metadata, noStore: true } }, async (ctx) => {
   const active = live(), uid = active.user.id
   const binding = ctx.headers?.get("x-auth-enrollment")
+  let notify: (() => void) | undefined
+  // Not for the sinks: this transaction also ends the old session, and a row of ours there would replace that event.
+  const added = async (tx: Reader) => {
+    await writeAudit(tx, `user:${uid}`, "authenticator.added", { userId: uid }, undefined, false)
+    notify = await factorAdded(tx, uid, "authenticator")
+  }
   const result = await transact(ctx.context, async (tx, adapter) => {
     await fresh(tx, active)
     const { rows: [factor, extra] } = await pending(tx, uid)
@@ -173,6 +181,7 @@ const confirm = createAuthEndpoint(verifyTOTP.path, { ...verifyTOTP.options, use
       try {
         const native = await verifyTOTP({ ...ctx, context, asResponse: false, returnHeaders: true, returnStatus: false })
         if (!(await tx.query(`select 1 where $1::timestamptz > clock_timestamp()`, [current.expiresAt])).rowCount) throw unauthorized()
+        await added(tx)
         return native
       } finally {
         // The queued session-delete hook must not use a transaction that already committed.
@@ -185,6 +194,7 @@ const confirm = createAuthEndpoint(verifyTOTP.path, { ...verifyTOTP.options, use
     if ((await tx.query(`delete from verification where id=$1 and identifier=$2 and value=$3 and "expiresAt">clock_timestamp() returning id`,
       [email.id, email.identifier, email.value])).rowCount !== 1) throw enrolRefusal("required")
     if ((await tx.query(`update "twoFactor" set verified=true where id=$1 and verified is not true returning id`, [factor.id])).rowCount !== 1) throw stale()
+    await added(tx)
     // Pinned provider: backup codes are already stored by enable; only the user flag and session rotate at confirm.
     if (current.twoFactorEnabled) return { response: { token: active.session.token, user: parseUserOutput(ctx.context.options, active.user) } }
     const user = await ctx.context.internalAdapter.updateUser(uid, { twoFactorEnabled: true })
@@ -196,6 +206,7 @@ const confirm = createAuthEndpoint(verifyTOTP.path, { ...verifyTOTP.options, use
     return { response: { token: session.token, user: parseUserOutput(ctx.context.options, user) }, rotated: { session, user } }
   })
   if (result instanceof APIError) throw result
+  notify?.()
   if ("rotated" in result && result.rotated) await setSessionCookie(ctx, result.rotated)
   if ("headers" in result) for (const cookie of result.headers?.getSetCookie() ?? []) ctx.responseHeaders.append("set-cookie", cookie)
   if (binding != null) ctx.setHeader("x-auth-enrollment-confirmed", "true")

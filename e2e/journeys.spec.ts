@@ -311,7 +311,7 @@ test("add a passkey, then add a third owner with it: no approval, no code", asyn
   await page.getByRole("checkbox", { name: "Instance owner", exact: true }).click()
   await button(page, "Save roles").click()
   const confirm = page.getByRole("dialog", { name: `Change instance roles for ${PEOPLE.budi.name}` })
-  await button(confirm, "Use passkey").click()
+  await button(confirm, "Confirm with passkey").click()
   await expect(confirm).toBeHidden()
   await page.reload()
   await expect(page.getByRole("list", { name: "Instance admins" }).getByRole("listitem").filter({ hasText: PEOPLE.budi.email })).toContainText("Instance owner")

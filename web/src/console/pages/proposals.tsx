@@ -108,7 +108,7 @@ function Detail({ proposal: p }: { proposal: Proposal }) {
     {open && p.can_remember && <label className="flex w-fit cursor-pointer items-center gap-2.5 text-sm font-medium touch:min-h-11"><Checkbox checked={checked} disabled={busy} onCheckedChange={(on) => { setChecked(on === true); setError("") }} />Don’t ask again for this action</label>}
     {/* The key: a confirmation is for the box as it is ticked now, never as it was. */}
     {open && (confirming
-      ? <div className="border-t pt-4"><ConfirmIdentity key={String(remember)} busy={busy} error={error} setError={setError} attempt={attempt} submit="Approve" destructive={p.locked} cancel="Back" purpose={{ proposal: p.id, digest: p.digest!, ...(remember && { remember }) }}
+      ? <div className="border-t pt-4"><ConfirmIdentity key={String(remember)} busy={busy} error={error} setError={setError} attempt={attempt} submit="Approve" destructive={p.locked} cancel="Back" only={{ proposal: p.id, digest: p.digest!, ...(remember && { remember }) }}
           onProof={(proof) => void decide({ decision: "approve", ...proof })} onCancel={() => { setConfirming(false); setError("") }} /></div>
       : <>{error && <p role="alert" className="text-sm text-destructive">{error}</p>}
         <div className="flex gap-3"><Button variant="outline" className="max-sm:flex-1 touch:h-11" disabled={busy} onClick={() => void decide({ decision: "deny" })}>Deny</Button>
