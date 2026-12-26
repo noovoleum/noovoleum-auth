@@ -257,7 +257,7 @@ Auth, oauth-provider or `/v1` route has no mapping.
 | Users | `user.created\|updated\|banned\|unbanned\|deleted\|restored\|username_changed` |
 | Orgs | `org.created\|renamed\|reparented\|status_changed\|deleted\|restored`, `org.ceiling.updated` |
 | Members / roles | `member.added\|removed\|role_changed\|app_roles_changed`, `invitation.created\|accepted\|revoked\|expired`, `role.created\|updated\|deleted` |
-| Apps / clients | `app.registered\|audience\|permission_removed\|permission_restored`, `client.created\|updated\|secret_rotated\|disabled` |
+| Apps / clients | `app.registered\|audience\|permission_removed\|permission_restored`, `app.directory` (app, before, after), `client.created\|updated\|secret_rotated\|disabled` |
 | Platform | `platform.staff_changed`, `platform.owner_change_requested\|approved`, `recovery.enabled\|used`, `settings.updated`, `key.rotated`, `key_rotation.requested`, `key_rotation.completed`, `key_rotation.failed`, `impersonation.enabled\|started\|ended` |
 | Audit | `audit.exported`, `audit.archived`, `audit.checkpoint_verified\|failed`, `audit.pii_erased`, `audit.split` (the one-way PII split of historical rows, `{ rows }`), `audit.unknown` (an unknown event name), `security.alert` (deduplicated detection output) |
 
@@ -427,9 +427,9 @@ exactly one of:
   password reset and email change OTP routes are disabled. No other factor
   routes are exposed under the alias; factor enrollment stays on the Auth console.
 - `server-only`: reachable only from the cluster network (`/v1/decisions`, `/v1/sessions/{sid}/end`,
-  `PUT /v1/apps/*`);
+  `PUT /v1/apps/*`, `GET /v1/apps/{app}/directory` for opted-in backends (CONTRACT §8.2));
 - `public-v1`: bearer- or cookie-authenticated `/v1` routes on the canonical host (`/v1/me*`,
-  `GET /v1/orgs/{id}`, `GET /v1/apps/*`, console `/v1/admin/*` and org-admin `/v1/*`);
+  `GET /v1/orgs/{id}`, `GET /v1/apps`, console `/v1/admin/*` and org-admin `/v1/*`);
 - `disabled`: listed as **exact paths** in `disabledPaths`, because Better Auth matches exact normalized
   paths, not globs. This covers every `/admin/*` route, org create/delete, role and member mutations,
   invitation routes (acceptance goes through a guarded `/v1` adapter), and every `/oauth2/*client*`
