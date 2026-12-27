@@ -9,7 +9,7 @@ import { Effect } from "effect"
 import { McpProtocol, McpSchema, McpServer } from "effect/ai"
 import { HttpRouter } from "effect/http"
 import { callTool, listTools } from "../server/app-client.ts"
-import { callGateway, gatewayTools, joined, runApproved, type GatewayCaller } from "../server/gateway.ts"
+import { callGateway, gatewayTools, joined, runApproved, toolsOf, type GatewayCaller } from "../server/gateway.ts"
 import { ManifestError } from "../server/manifest-error.ts"
 
 // ---- the clock: moved forward for the 30 seconds of a list, and run fast for the 30 seconds of a request -----------------
@@ -456,14 +456,41 @@ check("rule P4: an approved call waits ahead of the agents in line, and is not c
   const work = crowd.flatMap((group, i) => group.flatMap((a) => [a.call(names[i]!), a.call(names[i]!)])) // all 32 places
   for (const x of h) await until(() => x.waiting.length === 8)
   let ended = 0
-  const line = waiters.flatMap((a) => Array.from({ length: 32 }, () => a.call("line0", "show").then((r) => { ended++; return r }))) // 128 in line
+  // The approved call is queued before the last agent, and that agent still waits: an approved call takes no room in the 128.
+  const line = waiters.flatMap((a, i) => Array.from({ length: i === 3 ? 31 : 32 }, () => a.call("line0", "show").then((r) => { ended++; return r }))) // 127 in line
   const approved = runApproved("same", async () => to("line0"), kept!).then((r) => r.status, () => "unknown")
+  const last = waiters[3]!.call("line0", "show").then((r) => { ended++; return r }) // the 128th
   await sleep(0)
   h[0]!.release() // the eight at work on the approved call's app end: an agent's call fits too now, but the approved one goes first
   assert.deepEqual([await approved, ended], ["done", 0]) // done before any of the agents in line
   for (let i = 0; i < 4; i++) apps[names[i]!] = plain(one)
   h.forEach((x) => x.release())
-  assert.deepEqual([new Set(await Promise.all([...work, ...line])), ended], [new Set(["ok"]), 128])
+  assert.deepEqual([new Set(await Promise.all([...work, ...line, last])), ended], [new Set(["ok"]), 128])
+})
+
+check("rule 7: the person's page waits behind an earlier agent and leaves the line with its browser", async () => {
+  const h = held(), p = person(["page"], { person: "same" })
+  apps.page = h.app
+  const work = [p.call("page"), p.call("page")]
+  await until(() => h.waiting.length === 2)
+  let opens = 0
+  const open = async () => { opens++; return to("page") }
+  const agent = p.call("page"), page = () => toolsOf("same", "page", open)
+  const first = page()
+  h.waiting.shift()!()
+  await until(() => asked("page", "tools/call") === 3)
+  assert.equal(opens, 0) // the agent got the only place
+  const pages = Array.from({ length: 30 }, page), gone = new AbortController()
+  const leaving = code(toolsOf("same", "page", open, gone.signal))
+  assert.equal(await p.call("page"), "busy")
+  gone.abort()
+  const left = await Promise.race([leaving, sleep(500).then(() => "still waiting")]), before = opens
+  const replacement = code(page()) // the cancelled request no longer counts towards the 32
+  h.release()
+  assert.deepEqual(await Promise.all([...work, agent]), ["ok", "ok", "ok"])
+  assert.ok((await Promise.all([first, ...pages])).every((t) => t.length === 1 && t[0]!.tool === "show"))
+  assert.deepEqual([left, before, await leaving, await replacement], ["cancelled", 0, "cancelled", "ok"])
+  assert.equal(opens, 32)
 })
 
 check("each read of an outcome leaves a record, also without access to the app any more", async () => {

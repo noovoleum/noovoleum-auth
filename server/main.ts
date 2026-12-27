@@ -766,10 +766,8 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
   }))
   yield* router.add("GET", "/v1/mcp/asks", (req) => db(async () =>
     HttpServerResponse.fromWeb(await listMcpAsks(new Request(await Effect.runPromise(HttpServerRequest.toWeb(req)))))))
-  yield* router.add("POST", "/v1/mcp/asks/:app", (req) => db(async () => {
-    const web = await Effect.runPromise(HttpServerRequest.toWeb(req))
-    return HttpServerResponse.fromWeb(await mcpAskTools(new Request(web), decodeURIComponent(new URL(web.url).pathname.split("/").at(-1)!)))
-  }))
+  yield* router.add("POST", "/v1/mcp/asks/:app", (req) => abortable(req, (web) =>
+    mcpAskTools(web, decodeURIComponent(new URL(web.url).pathname.split("/").at(-1)!))))
   yield* router.add("PUT", "/v1/mcp/asks/:app", (req) => db(async () => {
     const web = await Effect.runPromise(HttpServerRequest.toWeb(req))
     return HttpServerResponse.fromWeb(await changeMcpAsk(new Request(web), decodeURIComponent(new URL(web.url).pathname.split("/").at(-1)!)))

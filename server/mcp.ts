@@ -99,7 +99,7 @@ export const decideMcpProposal = (r: Request, proposal: string) => consoleReques
 
 /** GET /v1/mcp/asks, and POST and PUT /v1/mcp/asks/:app: what this person is asked about, an app's actions, and one change. */
 export const listMcpAsks = (r: Request) => consoleRequest(r, listAsks)
-export const mcpAskTools = (r: Request, app: string) => consoleRequest(r, (s) => askTools(s, app))
+export const mcpAskTools = (r: Request, app: string) => consoleRequest(r, (s) => askTools(s, app, r.signal))
 export const changeMcpAsk = (r: Request, app: string) => consoleRequest(r, (s) => changeAsk(s, r, app))
 
 // ---- the one confirmation (rule 6) --------------------------------------------------------------------------------------

@@ -19322,10 +19322,9 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     destroys = false
     try { expect([await renameThere(8), await renameThere(9)]).toEqual([expect.stringMatching(WAITS), "ran"]) } finally { destroys = true }
 
-    // With both of the person's places taken the page waits, ahead of agents and for at most ten seconds: no app is asked until a
-    // place frees, and then it is. The same above the rate. A name the audit log would take for an address is refused.
+    // The page waits for a place like any other request. Only the browser that stays gets a list and leaves a record.
     const reads = async () => Number((await q(`select count(*)::int n from acl_audit where what='mcp.actions_read' and detail->>'app'=$1`, [A]))[0].n), before = await reads()
-    const readActions = async () => (await req(host, `/v1/mcp/asks/${A}`, { method: "POST", jar, headers: { origin: ORIGIN } })).status
+    const readActions = async (signal?: AbortSignal) => (await req(host, `/v1/mcp/asks/${A}`, { method: "POST", jar, signal, headers: { origin: ORIGIN } })).status
     let on = 0, end = () => {}
     const over = new Promise<void>((r) => { end = r })
     onCall = async () => { on++; await over }
@@ -19333,8 +19332,11 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     try {
       const two = [tried(u, "ticket_show", { n: 11 }), tried(u, "ticket_show", { n: 12 })]
       for (let n = 0; on < 2; n++) { expect(n).toBeLessThan(1000); await Bun.sleep(5) }
+      const browser = new AbortController(), left = readActions(browser.signal).catch(() => null)
       page = readActions()
       await Bun.sleep(300)
+      browser.abort()
+      expect(await left).toBeNull()
       expect([await Promise.race([page, Bun.sleep(1).then(() => "waiting")]), await reads()]).toEqual(["waiting", before]) // nothing asked while both places are taken
       end()
       expect([await page, await Promise.all(two)]).toEqual([200, ["ran", "ran"]])

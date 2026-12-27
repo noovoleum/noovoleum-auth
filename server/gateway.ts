@@ -44,8 +44,8 @@ function refusal(e: unknown): ManifestError {
 const running = new Map<string, number>()
 const waiting = new Set<{ person: string; ahead: boolean; tryStart: () => void }>()
 /** Take all places before open(), so the check and token are fresh when the request leaves; a request that finds them full waits
- *  at most ten seconds, and only while its caller waits. Approved calls and the person's own page (`ahead`) wait ahead of agents'
- *  requests and are not counted in the line, so a yes is never crowded out by a line of agents. */
+ *  at most ten seconds, and only while its caller waits. Only approved calls (`ahead`) go first and do not count towards the
+ *  queue limits. A person has at most ten open proposals. */
 async function limited<T>(person: string, app: string, f: () => Promise<T>, o: { signal?: AbortSignal; ahead?: boolean } = {}): Promise<T> {
   const places: [string, number][] = [[`person ${person}`, 2], [`app ${app}`, 8], ["all", 32]]
   const take = () => {
@@ -57,6 +57,7 @@ async function limited<T>(person: string, app: string, f: () => Promise<T>, o: {
   if (signal?.aborted) return refuse(499, "cancelled")
   if (!take()) {
     const line = [...waiting]
+    // Agents and the person's page share the line. Approved calls have a `person` of their own.
     if (!o.ahead && (line.filter((w) => !w.ahead).length >= 128 || line.filter((w) => w.person === person).length >= 32)) return refuse(503, "busy")
     await new Promise<void>((resolve, reject) => {
       const until = performance.now() + 10_000
@@ -291,10 +292,10 @@ async function outcome(caller: GatewayCaller, proposal: string) {
   return new McpSchema.CallToolResult({ ...r, isError: false, content: [text(JSON.stringify({ proposal, status })), ...r?.content ?? []] })
 }
 
-/** Rule P16, for the person's own page: the app's actions as `open` lets it be asked. Waits for a place like an approved call: ahead
- *  of agents' requests, since a person is waiting for the page. */
-export const toolsOf = async (person: string, app: string, open: () => Promise<{ url: string; token: string }>) => {
-  return usable(await limited(person, app, async () => listTools(await open(), open), { ahead: true })).map((t) => {
+/** Rule P16, for the person's own page: the app's actions as `open` lets it be asked. Waits for a place like any agent request, and
+ *  leaves the line when the browser that asked leaves. */
+export const toolsOf = async (person: string, app: string, open: () => Promise<{ url: string; token: string }>, signal?: AbortSignal) => {
+  return usable(await limited(person, app, async () => listTools(await open(), open, signal), { signal })).map((t) => {
     const title = [...t.title.replace(/\s+/g, " ").trim() || t.name]
     return { tool: t.name, title: title.length > 80 ? `${title.slice(0, 79).join("")}…` : title.join(""), kind: kindOf(t) }
   })
