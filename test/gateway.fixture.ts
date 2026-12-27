@@ -493,22 +493,31 @@ check("rule 7: a waiting call sees a lost grant or a new approval setting, a wai
 check("rule 7: cancellation and the ten second deadline remove calls and lists before open", async () => {
   const h = held(), p = person(["block", "cold"]), gone = new AbortController()
   apps.block = h.app; apps.cold = plain(one)
-  const two = [p.call("block"), p.call("block")]
+  const call = (signal?: AbortSignal) => p.call("block", "show", {}, signal)
+  let two = [p.call("block"), p.call("block")]
   await until(() => h.waiting.length === 2)
   p.log.length = 0
-  const call = (signal?: AbortSignal) => p.call("block", "show", {}, signal)
   const cancelled = [call(gone.signal), p.call("cold", "show", {}, gone.signal)]
   await sleep(0); gone.abort(); await sleep(0)
-  const beforeRelease = p.log.slice().sort()
+  assert.deepEqual(p.log.slice().sort(), ["done block call show cancelled", "done cold call show cancelled"])
   hurry = true
   try { assert.equal(await call(), "busy") } finally { hurry = false }
+  const almost = call() // nine and a half seconds into its wait: not yet, so it runs once a place opens
+  await sleep(0); skipped += 9_500
+  assert.deepEqual(p.log.filter((l) => l.startsWith("open")), []) // nothing was opened while these waited
+  apps.block = plain(one); h.release()
+  assert.equal(await almost, "ok")
+  await Promise.all(two)
+  assert.deepEqual(await Promise.all(cancelled), ["cancelled", "cancelled"])
+  apps.block = h.app
+  two = [p.call("block"), p.call("block")]
+  await until(() => h.waiting.length === 2)
+  p.log.length = 0
   const expired = [call(), p.describe("cold", "show")]
   await sleep(0); skipped += 10_000
   apps.block = plain(one); h.release()
-  assert.deepEqual(await Promise.all([...cancelled, ...expired]), ["cancelled", "cancelled", "busy", { error: "busy" }])
+  assert.deepEqual([await Promise.all(expired), p.log.filter((l) => l.startsWith("open"))], [["busy", { error: "busy" }], []])
   await Promise.all(two)
-  assert.deepEqual(beforeRelease, ["done block call show cancelled", "done cold call show cancelled"])
-  assert.deepEqual(p.log.filter((l) => l.startsWith("open")), [])
   assert.equal(await p.call("cold"), "ok")
 })
 
@@ -529,14 +538,38 @@ check("rule 7: 32 waiting per person, 128 in all; a full app takes no places fro
   const perPerson = group[0]!.call("packed")
   await sleep(0)
   const other = await group[0]!.call("free")
+  // A cancelled request leaves the line at once: with one of the 32 gone, one more of that person waits, and runs afterwards.
+  gone.shift()!.abort()
+  const again = group[0]!.call("packed")
   fill(1); fill(2); fill(3)
   const all = group[4]!.call("packed")
   await sleep(0)
   for (const c of gone) c.abort()
   apps.packed = plain(one); h.release()
-  assert.deepEqual(await Promise.all([perPerson, all, other]), ["busy", "busy", "ok"])
+  assert.deepEqual(await Promise.all([perPerson, all, other, again]), ["busy", "busy", "ok", "ok"])
   assert.deepEqual(new Set(await Promise.all(pending)), new Set(["cancelled"]))
   assert.deepEqual(new Set(await Promise.all(eight)), new Set(["ok"]))
+})
+
+check("rule 7: the head of the line that lacks a place waits, and a later one that fits goes first", async () => {
+  const heldHead = held(), heldTail = held()
+  apps.head = heldHead.app; apps.tail = heldTail.app
+  const a = person(["head", "tail"]), crowd = Array.from({ length: 4 }, () => person(["tail"]))
+  for (const p of [a, ...crowd]) await p.describe("tail", "show")
+  await a.describe("head", "show")
+  const two = [a.call("head"), a.call("head")] // both of a's places at work
+  await until(() => heldHead.waiting.length === 2)
+  const third = a.call("head") // first in line: nothing free for its person
+  const eight = crowd.flatMap((p) => [p.call("tail"), p.call("tail")]) // all the other app has
+  await until(() => heldTail.waiting.length === 8)
+  const later = person(["tail"]).call("tail") // behind the head, and short of a place too
+  await sleep(0)
+  apps.tail = plain(one)
+  heldTail.waiting.shift()!() // one of the eight ends: a place opens that only the later one fits
+  assert.deepEqual([await Promise.race([later, sleep(1000).then(() => "still waiting")]), await Promise.race([third.then(() => "ran"), sleep(1000).then(() => "still waiting")])],
+    ["ok", "still waiting"])
+  apps.head = plain(one); heldHead.release(); heldTail.release()
+  assert.deepEqual(new Set(await Promise.all([...two, ...eight, third])), new Set(["ok"]))
 })
 
 check("rule 7: two requests per person, given back after success, refusal, error and cancelling", async () => {
