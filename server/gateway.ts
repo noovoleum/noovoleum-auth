@@ -150,19 +150,34 @@ async function fetchList(caller: GatewayCaller, app: string): Promise<List> {
   return { url, tools }
 }
 
+/** The fetch somebody else started, as far as this caller is concerned: cancelled at once when this caller goes, while the fetch
+ *  goes on for the others. */
+function waitsWith<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return p
+  if (signal.aborted) return refuse(499, "cancelled")
+  return new Promise<T>((resolve, reject) => {
+    const cancel = () => reject(new ManifestError(499, "cancelled"))
+    signal.addEventListener("abort", cancel, { once: true })
+    p.then((v) => { signal.removeEventListener("abort", cancel); resolve(v) }, (e) => { signal.removeEventListener("abort", cancel); reject(e) })
+  })
+}
+/** Why the first caller's fetch stopped is the first caller's own: its token, its count or its wait. */
+const ITS_OWN = new Set(["cancelled", "not_connected", "rate_limited", "busy"])
+
 /** One app's tools as this caller sees them, at most 30 seconds old. The app is asked only when there is no such list and nobody is
- * fetching it; that is not stopped when its caller goes away, because others may be waiting for it. */
-async function listed(caller: GatewayCaller, app: string, signal?: AbortSignal): Promise<List> {
+ * fetching it; that is not stopped when its caller goes away, because others may be waiting for it. A joined caller is not refused
+ *  for the first one's sake: it asks once more on its own, and never a third time, so ten seconds do not add up in a chain. */
+async function listed(caller: GatewayCaller, app: string, signal?: AbortSignal, again = true): Promise<List> {
   const key = keyOf(caller, app), kept = lists.get(key), shared = loading.get(key)
   if (kept && performance.now() - kept.at < LIST_MS) return kept
-  // A refusal of its own for everyone who waited: each request leaves its own record.
-  if (shared) return shared.catch((e) => {
+  // A refusal of its own for everyone who waited: each request leaves its own record. The once more is the caller's own: it joins
+  // no third fetch.
+  if (shared && again) return waitsWith(shared, signal).catch((e) => {
     const { status, code } = refusal(e)
-    // The first caller left before the fetch started. Another caller can still ask.
-    if (code === "cancelled" && !signal?.aborted) return listed(caller, app, signal)
+    if (ITS_OWN.has(code) && !signal?.aborted) return listed(caller, app, signal, false)
     throw new ManifestError(status, code)
   })
-  const fetching = limited(caller.person, app, () => fetchList(caller, app), { signal }).finally(() => loading.delete(key))
+  const fetching = limited(caller.person, app, () => fetchList(caller, app), { signal }).finally(() => { if (loading.get(key) === fetching) loading.delete(key) })
   loading.set(key, fetching)
   return fetching
 }

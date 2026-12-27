@@ -603,6 +603,25 @@ check("two requests that wait for the same list each leave a record of its failu
   assert.deepEqual(p.log, ["open both list null", "done both list null app_response_invalid", "done both list null app_response_invalid"])
 })
 
+check("a list that somebody else fetches: the first one's refusal is not the joined one's, and a joined caller who leaves is cancelled at once", async () => {
+  let first = true
+  apps.joine = plain(one)
+  const p = person(["joine"], { open: async (app, kind) => { if (kind === "list" && first) { first = false; throw new ManifestError(401, "not_connected") }; return to(app) } })
+  // The first caller's own connection ended while it waited: the joined one asks once more on its own, and gets the list.
+  const [left, right] = await Promise.all([p.describe("joine", "show"), p.describe("joine", "show")])
+  assert.deepEqual([left, right.tool, asked("joine", "tools/list")], [{ error: "not_connected" }, "show", 1])
+  let release = () => {}
+  apps.hanging = (m, res) => { release = () => send(res, answer(m, { resultType: "complete", tools: one })) }
+  const q = person(["hanging"]), early = q.describe("hanging", "show")
+  await until(() => asked("hanging", "tools/list") === 1)
+  const gone = new AbortController()
+  const late = q.use("describe", { app: "hanging", tool: "show" }, gone.signal).then((r) => JSON.parse((r.content[0] as { text: string }).text))
+  await sleep(0); gone.abort()
+  assert.deepEqual([await Promise.race([late, sleep(1000).then(() => "still waiting")]), asked("hanging", "tools/list")], [{ error: "cancelled" }, 1])
+  release()
+  assert.equal((await early).tool, "show") // the fetch went on for the others
+})
+
 check("at most 500 lists and 32 MB are kept, the oldest goes first", async () => {
   apps.small = plain(one)
   const first = person(["small"]), second = person(["small"]), lists = () => asked("small", "tools/list")
