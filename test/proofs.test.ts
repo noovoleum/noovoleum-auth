@@ -17601,10 +17601,10 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     return { status: r.status, body: await r.json() as Record<string, any> }
   }
   const exchange = (o: Offer, code: string) => post({ grant_type: "authorization_code", code, redirect_uri: REDIRECT, code_verifier: o.verifier })
-  const connect = async (permissions = ALL, who: Jar = jar) => {
+  const connect = async (permissions = ALL, who: Jar = jar, user = me, proofs = steps) => {
     const o = await offer({}, who)
     expect(o.url.pathname).toBe("/consent")
-    const c = await confirm(o, { permissions, ...await steps.next() }, who)
+    const c = await confirm(o, { permissions, ...await proofs.next() }, who, user)
     expect([c.status, await c.text()]).toEqual([200, JSON.stringify({ ok: true })])
     const back = await allow(o, who), t = await exchange(o, back.searchParams.get("code")!)
     expect([back.origin, t.status]).toEqual(["http://127.0.0.1:43110", 200])
@@ -17635,6 +17635,16 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     const s = connectTcp(Number(new URL(base).port), "127.0.0.1", () => s.write(`POST ${path} HTTP/1.1\r\nHost: ${h}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`))
     s.once("data", (d) => { done(Number(String(d).split(" ")[1])); s.destroy() }); s.once("error", fail)
   })
+  /** A request on a socket of its own, cut a moment after it was sent: the server sees its client leave while it waits for a place. */
+  const cut = (token: string) => new Promise<void>((sent) => {
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "server/discover", params: { _meta: META } })
+    const s = connectTcp(Number(new URL(base).port), "127.0.0.1", () => {
+      s.write("POST /mcp HTTP/1.1\r\nHost: " + MCP_HOST + "\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream" + "\r\nMCP-Protocol-Version: 2026-07-28\r\nMCP-Method: server/discover\r\nAuthorization: Bearer " + token + "\r\nContent-Length: " + Buffer.byteLength(body) + "\r\n\r\n" + body)
+      setTimeout(() => { s.destroy(); sent() }, 300)
+    })
+    s.on("error", () => {})
+  })
+  const forged = () => `${Buffer.from(JSON.stringify({ alg: "ES256", typ: "at+jwt", kid: randomBytes(6).toString("hex") })).toString("base64url")}.e30.AA`
   const setCeilingRows = (rows: { resource: string; action: string }[]) => cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(rows, (r) => r.resource)).map(([k, v]) => [k, v!.map((r) => r.action)]))))
 
   beforeAll(async () => {
@@ -17889,20 +17899,46 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
 
   test("one person's burst waits in a queue with an end, and gets 60 calls a minute", () => at(async () => {
     await fresh()
-    const t = await connect(), call = () => raw(t.access_token, { jsonrpc: "2.0", id: 1, method: "server/discover" }).then((r) => [r.status, r.headers.get("retry-after")] as const)
+    const them = await cli("user", `mcp-${hex}-other@noov.test`, "Mcp Other")
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), pin, them])
+    const their = await signIn(host, `mcp-${hex}-other@noov.test`), proofs = await enrollStepUp(host, their, them)
+    const t = await connect(), beside = await connect(ALL, their, them, proofs), call = (who: typeof t = t) => raw(who.access_token, { jsonrpc: "2.0", id: 1, method: "server/discover" }).then((r) => [r.status, r.headers.get("retry-after")] as const)
     const c = await db.connect()
-    let done = 0, burst: ReturnType<typeof call>[] = []
+    let done = 0, burst: ReturnType<typeof call>[] = [], other: Promise<Awaited<ReturnType<typeof call>>> | undefined
     try {
       await c.query("begin"); await c.query(`select revision from acl_revision where one for update`)
-      burst = Array.from({ length: 168 }, () => call().then((r) => { done++; return r }))
+      burst = Array.from({ length: 40 }, () => call().then((r) => { done++; return r }))
       for (let i = 0; i < 600 && done < 6; i++) await Bun.sleep(50)
-      expect(done).toBe(6) // two at work and 160 waiting; the rest hear so at once
+      expect(done).toBe(6) // two at work and 32 waiting, all of one person; the rest hear so at once
+      other = call(beside)
+      for (let i = 0; i < 10; i++) await Bun.sleep(20)
+      expect(done).toBe(6) // another person's call is not refused while this person's line is full: it waits too
       await c.query("commit")
       const all = await Promise.all(burst)
-      expect([all.filter(([s]) => s === 200).length, all.filter(([s, after]) => s === 503 && after === "1").length,
-        all.filter(([s, after]) => s === 429 && after === "60").length]).toEqual([60, 6, 102])
-    } finally { await c.query("rollback").catch(() => {}); c.release(); await Promise.allSettled(burst) } // none may count against the next test
+      expect([all.filter(([s]) => s === 200).length, all.filter(([s, after]) => s === 503 && after === "1").length, await other]).toEqual([34, 6, [200, null]])
+    } finally { await c.query("rollback").catch(() => {}); c.release(); await Promise.allSettled([...burst, ...(other ? [other] : [])]) } // none may count against the next test
+    for (let i = 0; i < 26; i++) expect((await call())[0]).toBe(200)
     expect(await call()).toEqual([429, "60"])
+    await fresh()
+  }), 120_000)
+
+  test("a request whose client left goes out of the line at the door", () => at(async () => {
+    await fresh()
+    const t = await connect(), call = () => raw(t.access_token, { jsonrpc: "2.0", id: 1, method: "server/discover" }).then((r) => [r.status, r.headers.get("retry-after")] as const)
+    const c = await db.connect()
+    let burst: ReturnType<typeof call>[] = [], later: Promise<Awaited<ReturnType<typeof call>>> | undefined
+    try {
+      await c.query("begin"); await c.query(`select revision from acl_revision where one for update`)
+      burst = Array.from({ length: 33 }, () => call())
+      await waitingFor("acl_revision", 2) // two at work
+      await Bun.sleep(200) // and the other 31 in line: none was refused
+      await cut(t.access_token) // the 32nd, on a socket of its own: its client leaves while it waits
+      later = call() // so one more of the same person has room
+      await Bun.sleep(200)
+      await c.query("commit")
+      const all = await Promise.all(burst)
+      expect([all.filter(([s]) => s === 200).length, await later]).toEqual([33, [200, null]])
+    } finally { await c.query("rollback").catch(() => {}); c.release(); await Promise.allSettled([...burst, ...(later ? [later] : [])]) }
     await fresh()
   }), 120_000)
 

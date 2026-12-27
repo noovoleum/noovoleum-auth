@@ -287,17 +287,29 @@ const servers = MCP_RESOURCE ? {
 
 /** Rule 11: calls at work at once, never more than half the pool, so sign-in always finds a database connection. */
 let free = Math.max(1, Math.min(4, Math.floor(poolMax / 2)))
-const queue: (() => void)[] = []
-/** `leave` gives the place back early: a request to an app holds none while it waits (contract/designs/mcp-gateway.md rule 7). */
-type Turn = <T>(f: (leave: () => void) => Promise<T>, busy: () => T) => Promise<T>
-const inTurn: Turn = async (f, busy) => {
+/** Waiting for one. `person` is set at the door only (see `Door`). */
+const queue: { person?: string; go: () => void }[] = []
+/** `leave` gives the place back early: a request to an app holds none while it waits (contract/designs/mcp-gateway.md rule 7).
+ *  `door`: the request is the client's own, arriving at mcp(). Then at most 32 of one person wait and the rest hear busy at once,
+ *  and a request whose client left goes out of the line at once. From inside, a script's own requests wait with only the total. */
+type Door = { person: string; signal: AbortSignal }
+type Turn = <T>(f: (leave: () => void) => Promise<T>, busy: () => T, door?: Door) => Promise<T>
+const inTurn: Turn = async (f, busy, door) => {
   if (free > 0) free--
   else {
-    if (queue.length >= 160) return busy() // room for the gateway’s 32 active requests and 128 waiting
-    await new Promise<void>((go) => queue.push(go))
+    if (queue.length >= 160 || (door && queue.filter((w) => w.person === door.person).length >= 32)) return busy() // room for the gateway's 32 active requests and 128 waiting
+    if (door?.signal.aborted) return busy() // its client is gone: nobody waits for the answer
+    let mine: (typeof queue)[number] | undefined
+    const place = new Promise<void>((go) => queue.push((mine = { person: door?.person, go })))
+    if (!door) await place
+    else {
+      const gone = new Promise<"gone">((gone) => door.signal.addEventListener("abort", () => gone("gone"), { once: true }))
+      const at = (await Promise.race([place, gone])) === "gone" ? queue.indexOf(mine!) : -1
+      if (at >= 0) { queue.splice(at, 1); return busy() } // out of the line, unless a place was handed over already
+    }
   }
   let left = false
-  const leave = () => { if (left) return; left = true; const next = queue.shift(); if (next) next(); else free++ }
+  const leave = () => { if (left) return; left = true; const next = queue.shift(); if (next) next.go(); else free++ }
   try { return await f(leave) } finally { leave() }
 }
 
@@ -317,7 +329,7 @@ export async function mcp(r: Request): Promise<Response> {
   return inTurn((leave) => answer(token, r, body, leave).catch((e) => {
     console.error("mcp request failed", e instanceof Error ? e.name : "unknown")
     return json(503, "unavailable")
-  }), () => json(503, "busy", { "retry-after": "1" }))
+  }), () => json(503, "busy", { "retry-after": "1" }), { person: token.userId, signal: r.signal })
 }
 
 async function answer(token: McpToken, r: Request, body: string, leave: () => void): Promise<Response> {
