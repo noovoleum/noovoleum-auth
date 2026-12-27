@@ -320,6 +320,25 @@ check("rule 9: a hint that turns destructive counts within 30 seconds", async ()
   assert.deepEqual([asked("turning", "tools/list"), asked("turning", "tools/call")], [2, 2])
 })
 
+check("rule 9 and P13: a call that waited is decided by what the app says then, not by what it said before the wait", async () => {
+  let destroys = false, undoable = true
+  apps.turns = plain(() => [{ name: "show", inputSchema: schema, annotations: { readOnlyHint: true, ...(destroys && { destructiveHint: true }) } }])
+  apps.undoes = plain(() => [{ name: "edit", inputSchema: schema, annotations: { destructiveHint: true }, _meta: { "com.noovoleum/undoable": undoable } }])
+  const h = held(); apps.holding = h.app
+  const p = person(["holding", "turns", "undoes"], { open: async (app) => to(app) }) // this person lets such a tool run by choice
+  await p.describe("turns", "show")
+  skipped += 29_500 // nearly too old to count
+  await p.describe("undoes", "edit")
+  const two = [p.call("holding"), p.call("holding")]
+  await until(() => h.waiting.length === 2)
+  const reads = p.call("turns"), edit = p.call("undoes", "edit") // both wait for a place
+  await sleep(0); skipped += 1_000; destroys = true; undoable = false
+  h.release(); await Promise.all(two)
+  // The old list is asked for again under the place, and a tool that may destroy something always is: each is one that always asks now.
+  assert.deepEqual([await reads, await edit, asked("turns", "tools/call"), asked("undoes", "tools/call"), asked("turns", "tools/list"), asked("undoes", "tools/list")],
+    ["waiting_for_approval", "waiting_for_approval", 0, 0, 2, 2])
+})
+
 check("an approved call: sent once if the tool is still the one shown, and unknown only when it may have happened", async () => {
   let description = "Deletes a ticket", reply: App = (m, res) => send(res, answer(m, ok))
   apps.approved = plain(() => [{ name: "remove", description, inputSchema: schema }], (m, res, s) => reply(m, res, s))
