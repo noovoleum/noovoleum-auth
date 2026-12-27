@@ -27,13 +27,13 @@ function Toaster({ side = "bottom", align = "end" }: { side?: "top" | "bottom"; 
             <ToastDescription className="mt-0.5 text-popover-foreground/85" />
             {(item.action || item.cancel) && (
               <div className="mt-2.5 flex gap-2">
-                {item.cancel && <ToastClose action={item.cancel.onCancel} className={buttonVariants({ size: "xs", variant: "secondary" })}>{item.cancel.label}</ToastClose>}
-                <ToastAction className={cn(buttonVariants({ size: "xs" }))} />
+                {item.cancel && <ToastClose action={item.cancel.onCancel} className={cn(buttonVariants({ size: "xs", variant: "secondary" }), "touch:min-h-10")}>{item.cancel.label}</ToastClose>}
+                <ToastAction className={cn(buttonVariants({ size: "xs" }), "touch:min-h-10")} />
               </div>
             )}
           </div>
           {item.dismissible !== false && (
-            <ToastClose aria-label="Close" className="-mt-1 -mr-1 rounded-sm p-1 opacity-60 hover:opacity-100 focus-visible:ring-2 focus-visible:ring-ring">
+            <ToastClose aria-label="Close" className="-mt-1 -mr-1 rounded-sm p-1 opacity-60 hover:opacity-100 focus-visible:ring-2 focus-visible:ring-ring touch:-mt-1.5 touch:-mr-1.5 touch:grid touch:h-11 touch:w-11 touch:place-items-center">
               <XIcon className="size-3.5" />
             </ToastClose>
           )}

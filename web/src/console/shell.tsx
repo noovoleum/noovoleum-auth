@@ -127,12 +127,17 @@ const approvalsEntry: Entry = { title: "Approvals", icon: ShieldCheck, at: "/app
 export const APPROVAL_SETTINGS = "Approval Settings"
 const approvalSettingsEntry: Entry = { title: APPROVAL_SETTINGS, icon: Settings, at: "/approvals/settings", link: { to: "/approvals/settings", search: { app: undefined } }, show: true, keywords: ["agents", "actions"] }
 const ACCOUNT = "Account settings"
+const connectionsEntry: Entry = { title: "Connections", icon: Plug, at: "/account/connections", link: { to: "/account/connections" }, show: true, keywords: ["agents", "mcp", "apps", "automations", "oauth"] }
 /** What is about the signed-in person, wherever they work. An area of its own, opened from the account menu. */
 const accountEntries: Entry[] = [
   { title: "General", icon: UserRound, at: "/account", exact: true, link: { to: "/account" }, show: true, keywords: ["profile", "name", "username", "avatar"] },
   { title: "Security", icon: Lock, at: "/account/security", link: { to: "/account/security" }, show: true, keywords: ["passkey", "authenticator", "sign-in"] },
-  { title: "Devices", icon: MonitorSmartphone, at: "/account/devices", link: { to: "/account/devices" }, show: true, keywords: ["sessions", "sign out", "agents", "mcp"] },
+  { title: "Devices", icon: MonitorSmartphone, at: "/account/devices", link: { to: "/account/devices" }, show: true, keywords: ["sessions", "sign out"] },
+  connectionsEntry,
 ]
+/** As they are shown: no Connections where Auth has no MCP address. The proposals request answers `null` then, from the same 404;
+ *  one that failed says nothing about it, so the page stays reachable. */
+const accountShown = (proposals: unknown) => accountEntries.filter((e) => e !== connectionsEntry || proposals !== null)
 const isAccount = (pathname: string) => /^\/account(\/|$)/.test(pathname)
 /** Developer is for people whose role includes it; its public pages stay reachable by address. */
 const isDeveloper = (me: Me) => !!(me.platformDeveloper || me.devDesignRead || me.devDocsRead)
@@ -254,6 +259,9 @@ function Frame() {
 
   const inOrg = org ? orgEntries(me, org) : []
   const inPlatform = platformEntries(me)
+  // One request for two menu entries, Approvals and Connections.
+  const proposals = useQuery(proposalsQuery(me.user.id))
+  const inAccount = accountShown(proposals.data)
   const platformHome = inPlatform.find((e) => e.show)
   const platform = isPlatform(pathname), account = isAccount(pathname)
 
@@ -267,8 +275,8 @@ function Frame() {
     if (orgPage) return [...sectionStep(inOrg, orgPage), { label: orgPage.title }]
     const own = [...personalEntries, approvalSettingsEntry, approvalsEntry].find((e) => isAt(e, pathname))
     if (own) return [{ label: own.title }]
-    const mine = accountEntries.find((e) => isAt(e, pathname))
-    if (mine) return [{ label: ACCOUNT, link: linkTo(accountEntries[0]!.link) }, { label: mine.title }]
+    const settings = accountEntries.find((e) => isAt(e, pathname))
+    if (settings) return [{ label: ACCOUNT, link: linkTo(accountEntries[0]!.link) }, { label: settings.title }]
     const page = inPlatform.find((e) => isAt(e, pathname))
     if (!page) return []
     const client = /^\/applications\/clients\/([^/]+)/.exec(pathname)?.[1]
@@ -293,7 +301,6 @@ function Frame() {
     const same = here < 0 ? undefined : pages.find((e) => e.title === inOrg[here]!.title)
     void navigate((same ?? pages[0]!).link as { to: "/" })
   }
-  const proposals = useQuery(proposalsQuery(me.user.id))
   const role = (o: Org) => orgRole(o.role) || "No organization role"
 
   return (
@@ -306,7 +313,7 @@ function Frame() {
             current={org && { id: org.id, name: orgName!, image: org.image, detail: member ? role(org) : me.orgRead ? "Viewing as instance admin" : "Not a member" }} />
         )}
         // My apps is in the app selector; Account settings are in the account menu.
-        nav={platform ? [backNav(me, left.app), { name: PLATFORM, items: toNav(inPlatform, pathname) }] : account ? [backNav(me, left.app), { name: ACCOUNT, items: toNav(accountEntries, pathname) }] : [
+        nav={platform ? [backNav(me, left.app), { name: PLATFORM, items: toNav(inPlatform, pathname) }] : account ? [backNav(me, left.app), { name: ACCOUNT, items: toNav(inAccount, pathname) }] : [
           ...(proposals.data ? [{ name: "Personal", items: toNav([approvalsEntry], pathname).map((n) => ({ ...n, count: waiting(proposals.data!).length })) }] : []),
           { name: "Organization", items: toNav(inOrg.filter((e) => !e.settings), pathname) },
           { name: "Settings", label: "Settings", items: toNav(inOrg.filter((e) => e.settings), pathname) },
@@ -329,7 +336,7 @@ export function Jump({ open, onOpenChange }: { open: boolean; onOpenChange: (ope
   const proposals = useQuery(proposalsQuery(me.user.id))
   const groups: { key: string; heading: string; orgId?: string; entries: Entry[] }[] = [
     { key: "personal", heading: "Personal", entries: proposals.data ? [...personalEntries, approvalsEntry, approvalSettingsEntry] : personalEntries },
-    { key: "account", heading: ACCOUNT, entries: accountEntries },
+    { key: "account", heading: ACCOUNT, entries: accountShown(proposals.data) },
     ...me.orgs.map((o) => ({ key: o.id, heading: o.name, orgId: o.id, entries: orgEntries(me, o) })),
     { key: "developer", heading: "Developer", entries: developerEntries(me) },
     { key: "platform", heading: PLATFORM, entries: platformEntries(me) },
@@ -373,11 +380,15 @@ export function Fatal({ message }: { message: string }) {
   return <div className="m-auto max-w-lg p-6 text-center text-sm text-destructive">{message}</div>
 }
 
-export function PageHeader({ title, description, actions }: { title: string; description?: React.ReactNode; actions?: React.ReactNode }) {
+export function PageHeader({ title, description, count, actions }: { title: string; description?: React.ReactNode; count?: React.ReactNode; actions?: React.ReactNode }) {
   return (
     <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
       <div className="min-w-0 flex-1 basis-72">
-        <h1 className="text-[26px] leading-tight font-semibold tracking-tight [overflow-wrap:anywhere]">{title}</h1>
+        <div className="flex flex-wrap items-baseline gap-x-3">
+          <h1 className="text-[26px] leading-tight font-semibold tracking-tight [overflow-wrap:anywhere]">{title}</h1>
+          {/* How many the page lists, beside its name: what is loaded, never a total nobody counted. */}
+          {count != null && <span className="text-sm text-muted-foreground tabular-nums">{count}</span>}
+        </div>
         {description && <p className="mt-1 max-w-2xl text-sm text-muted-foreground [overflow-wrap:anywhere]">{description}</p>}
       </div>
       {actions}

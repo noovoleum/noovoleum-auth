@@ -11,7 +11,7 @@ Living gallery: `https://auth.noovoleum.dev/dev/design-system#app-shell`.
 npm i @noovoleum/ui @fontsource-variable/inter
 ```
 
-Peer deps: `react`/`react-dom` 19, `tailwindcss` 4, `tw-animate-css`. Popups use `@ui-sdk/react` (headless, browser top layer).
+Peer deps: `react`/`react-dom` 19, `tailwindcss` 4, `tw-animate-css`. Popups use `@ui-sdk/react` (headless, browser top layer). `@noovoleum/ui/table` also needs `@tanstack/react-table` 9; the rest of the package does not.
 
 ## Setup
 
@@ -89,8 +89,8 @@ Other IDs use a generic grid; an app's `icon` overrides its mark.
 ## Using the controls
 
 1. Import controls and `cn` from `@noovoleum/ui`, not the underlying SDK or a private copy.
-2. Use `Table` for records and pickers for choices. Reserve side-by-side details for audit and approvals.
-3. Reuse `DropdownMenu`, `Badge`, `Pagination` and `toast` rather than rebuilding them on a page.
+2. Use `DataTable` from `@noovoleum/ui/table` for records and pickers for choices. Reserve side-by-side details for audit and approvals.
+3. Reuse `ListToolbar`, `RowMenu`, `Badge`, `QueryState` and `toast` rather than rebuilding them on a page.
 4. Mark selection with `bg-accent` and `aria-current` or `aria-selected`. Never add a left stripe, even with a shadow.
 5. Name each status in words. Never show Full access or Instance owner in green.
 6. Use at most one solid action. Before a destructive action, confirm the target and effect.
@@ -98,6 +98,31 @@ Other IDs use a generic grid; an app's `icon` overrides its mark.
 8. Keep desktop tools on one line. Keep every action available on phones and aim for 40px or larger targets.
 9. Use theme tokens, show keyboard focus and avoid nested frames around lists.
 10. Check loading, empty, failed, filtered and expanded states in both themes at 390px and 1440px.
+
+## Lists: the table's rules
+
+`@noovoleum/ui/table` holds `DataTable`, the one way to show records. The page owns its query, sorting, search, filters and
+permissions; the package owns the look of every list and never asks the server.
+
+1. Pass the table built with `useTable` and a `label` that names it. Rows need stable ids (`getRowId`) to open. Give the columns
+   their share of the width (`w-[16%]`) with `tableClassName="table-fixed"`: the free width spreads over the columns and a long
+   name is cut at its column instead of pushing the others together.
+2. A column's `meta.className` goes to its heading and its cells, and a heading starts where its column's text starts.
+   `meta.phone` is where a cell sits on a phone: `primary` and `time` on the first line, `secondary` and `status` on the second,
+   under the name, `menu` at the end. A column without `phone` is not drawn there, so the opened row repeats what it says.
+3. `detail` opens one row in place, under itself and under the name; the primary column's text is the button that opens it, so
+   that cell holds plain text. Escape on the name or inside the open row closes it and returns the focus to its name. The disclosure never
+   wraps the row menu or a copy button.
+4. `limit` draws the first rows. `footer={{ shown, total, onLoadMore }}` says what is shown and offers the rest: an exact
+   total only when the whole list is known, otherwise "50 loaded, more exist".
+5. Column titles sort when the column has an accessor; `aria-sort` names the order and it never goes away, it only turns.
+6. Views are a `ToggleGroup` in a `ListToolbar`: words with a line under the one in use, in the primary colour, each as wide
+   as its words. The toolbar stays as long as the list has records, so a search or a view with nothing to show can be left;
+   only the table gives way to "no results". The search covers what is loaded, and closing it on a phone clears it.
+7. `QueryState` draws loading, a failure with Retry, nothing yet and a list this person may only see. The page hides its write
+   actions in the last one.
+8. Status is a `Badge tone`: `neutral` for see-only, `info` when exporting is the strongest thing it can do, `warning` for
+   the rest. Each tone reads at least 4.5:1 in both themes, also on an open row. One destructive `Button` serves both themes.
 
 ## Version notes
 

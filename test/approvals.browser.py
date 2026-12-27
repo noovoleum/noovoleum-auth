@@ -207,6 +207,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(history.locator('[data-elevation-id="elev-cancelled"]')).to_contain_text("(withdrawn)")
                 expect(history.locator('[data-elevation-id="elev-expired"]')).to_contain_text("System expiry")
                 expect(self_row.get_by_role("button")).to_have_count(0)
+                # No phone layout here: the table scrolls sideways, so its headings stay at every width.
+                expect(history.get_by_role("columnheader", name="Person", exact=True)).to_be_visible()
                 shot("approvals-queue")
 
                 # 3. Approve goes out first with no proof (CONSOLE §3); the server asks, and the confirmation carries the

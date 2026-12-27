@@ -22,6 +22,9 @@
       "@/*": [
         "./web/src/*"
       ],
+      "@noovoleum/ui/table": [
+        "./packages/ui/src/data-table.tsx"
+      ],
       "@noovoleum/ui": [
         "./packages/ui/src/index.tsx"
       ]

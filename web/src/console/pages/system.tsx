@@ -3,11 +3,11 @@ import { useNavigate } from "@tanstack/react-router"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { KeyRound, LayoutGrid, ListChecks, ShieldCheck } from "lucide-react"
 import {
+  QueryState,
   Badge, Button, Card, EmptyState, Select, SelectContent, SelectItem, SelectTrigger, SelectValue, cn,
   columnHeadClass, toast,
 } from "@noovoleum/ui"
 import { SettingsLayout, type SettingsSectionDef } from "../components/settings-layout"
-import { QueryState } from "../components/query-state"
 import { canOpenSection, PageHeader, SectionHeader, useMe, built, versionOf } from "../shell"
 import { json } from "../directory-data"
 import { ConfirmUserAction } from "./access"

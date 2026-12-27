@@ -3,11 +3,11 @@ import { Link } from "@tanstack/react-router"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { MonitorSmartphone } from "lucide-react"
 import {
+  QueryState,
   Badge, Button, Card, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, EmptyState,
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow, toast,
 } from "@noovoleum/ui"
 import { useIsMobile } from "@/hooks/use-mobile"
-import { QueryState } from "../components/query-state"
 import { PageHeader, useMe } from "../shell"
 import { ConfirmUserAction } from "./access"
 import { ApiError, json } from "../directory-data"

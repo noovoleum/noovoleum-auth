@@ -4,11 +4,11 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import {
+  QueryState,
   AppIcon, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, EmptyRow,
   EmptyState, Field, FieldLabel, Input, NativeSelect, cn, toast,
 } from "@noovoleum/ui"
 import { ArrowUpRight, Building2, Fingerprint, LayoutGrid, Mail, Plus, SearchX, Users } from "lucide-react"
-import { QueryState } from "../components/query-state"
 import { PageHeader, SectionHeader, useAddress, useMe } from "../shell"
 import { ConfirmButton } from "../confirm"
 import { meAtom, metaAtom } from "../data"

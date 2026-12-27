@@ -4,12 +4,12 @@ import { useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { KeyRound, Plus } from "lucide-react"
 import {
+  QueryState,
   Button, Card, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, EmptyState, Field,
   FieldLabel, Input, ScrollArea, toast,
 } from "@noovoleum/ui"
 import { platformOrgGrantable, TEMPLATE_MAX } from "../../../../shared/grants.ts"
 import { AssignPicker } from "../components/assign-picker"
-import { QueryState } from "../components/query-state"
 import { ConfirmButton } from "../confirm"
 import { allows, appsAtom, ceilingAtom } from "../data"
 import { ApiError, appRolePath, appRolesQuery, changeMemberRoles, json, orgMembersQuery, useRefreshAccess, type AppRole, type OrgMember } from "../directory-data"

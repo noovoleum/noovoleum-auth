@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import {
   Alert, AlertDescription, AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger, AlertTitle,
@@ -10,6 +10,7 @@ import {
   FieldGroup, FieldLabel, FieldSet, Input, Label, Popover, PopoverContent, PopoverTrigger, ScrollArea, Select,
   SelectContent, SelectItem, SelectTrigger, SelectValue, Separator, Sheet, SheetContent, SheetDescription,
   SheetHeader, SheetTitle, SheetTrigger, Switch, Tabs, TabsContent, TabsList, TabsTrigger, toast,
+  ToggleGroup, ToggleGroupItem, ListToolbar, QueryState,
 } from "@noovoleum/ui"
 import {
   createColumnHelper, createFilteredRowModel, createPaginatedRowModel, createSortedRowModel,
@@ -19,9 +20,9 @@ import {
 import {
   AlertCircle, Bell, CheckCircle2, ChevronLeft, ChevronRight, ChevronsLeft,
   ChevronsRight, Copy, Download, Eye, Info, Loader2, MoreHorizontal, Pencil, Plus, RefreshCw, Search, Settings,
-  Trash2, Upload,
+  Trash2, Upload, Plug, SearchX,
 } from "lucide-react"
-import { DataTable } from "../../components/data-table"
+import { DataTable, RowMenu, type ColumnMeta } from "@noovoleum/ui/table"
 import { Page, Panel, StatusBadge, Sub } from "./shared"
 
 // ---------- buttons ----------
@@ -541,7 +542,7 @@ export function DataTablePage() {
         </div>
         <DataTable
           table={table}
-          columnCount={memberColumns.length}
+          label="Members"
           empty={
             <EmptyState tone="no-results" icon={Search} title="No members match"
               description="Adjust the search or role filter to see more rows." />
@@ -566,17 +567,137 @@ export function DataTablePage() {
             </div>
           }
         />
-        <Panel className="bg-muted/50">
-          <Sub>Rules</Sub>
-          <ul className="mt-2 space-y-1 text-sm text-muted-foreground">
-            <li>Search filters client-side for &lt;100 rows; server-side beyond (<code className="font-mono text-xs">manualFiltering</code> + query key).</li>
-            <li>Headers sort on click — text A→Z first, numbers high→low first, third click clears. MFA % sorts numerically, not as text.</li>
-            <li>Filtering or sorting resets to page 1 — the reader never lands on an empty page.</li>
-            <li>Row actions are icon buttons at 28px — never text links.</li>
-            <li>Destructive row actions route through the confirm dialog.</li>
-          </ul>
-        </Panel>
       </div>
+      <RowsOpenInPlace />
+      <Panel className="bg-muted/50">
+        <Sub>Rules</Sub>
+        <ul className="mt-2 space-y-1 text-sm text-muted-foreground">
+          <li>Search filters client-side for &lt;100 rows; server-side beyond (<code className="font-mono text-xs">manualFiltering</code> + query key).</li>
+          <li>Headers sort on click — text A→Z first, numbers high→low first, third click clears. MFA % sorts numerically, not as text.</li>
+          <li>Filtering or sorting resets to page 1 — the reader never lands on an empty page.</li>
+          <li>Row actions are icon buttons at 28px — never text links.</li>
+          <li>Destructive row actions route through the confirm dialog.</li>
+        </ul>
+      </Panel>
     </Page>
+  )
+}
+
+// ---------- rows that open in place, a row menu, the count with Load more, and every state ----------
+
+type Agent = { id: string; name: string; apps: string[]; access: string; used: string | null }
+const AGENTS: Agent[] = [
+  { id: "agt_7f3a9c21d4e8", name: "Hermes", apps: ["Noovoleum Auth"], access: "Can register", used: "2026-12-26T09:30:00Z" },
+  { id: "agt_1b2c3d4e5f60", name: "Executor", apps: ["Warden"], access: "Create & assign", used: "2026-12-26T06:00:00Z" },
+  { id: "agt_91aa00bb33cc", name: "Claude Code", apps: ["Warden", "Nexus"], access: "See only", used: "2026-12-25T10:00:00Z" },
+  { id: "agt_55dd66ee77ff", name: "Monthly stock report", apps: ["Warden", "Dashboard"], access: "Can export", used: "2026-12-21T10:00:00Z" },
+  { id: "agt_0a0b1c2d3e4f", name: "Claude Code", apps: ["Warden"], access: "See only", used: "2026-11-30T10:00:00Z" },
+  { id: "agt_8899aabbccdd", name: "Unnamed", apps: ["Nexus"], access: "See only", used: null },
+]
+const agentFeatures = tableFeatures({ rowSortingFeature, sortedRowModel: createSortedRowModel(), sortFns: { text: sortFn_text }, columnMeta: {} as ColumnMeta })
+const agent = createColumnHelper<typeof agentFeatures, Agent>()
+type TableState = "ready" | "loading" | "failed" | "nothing" | "no-result" | "read-only"
+
+export function RowsOpenInPlace() {
+  const [state, setState] = useState<TableState>("ready")
+  const [openId, setOpenId] = useState<string | null>(null)
+  const [removed, setRemoved] = useState<string[]>([])
+  const [asking, setAsking] = useState<string | null>(null)
+  const [limit, setLimit] = useState(4)
+  const rows = AGENTS.filter((a) => !removed.includes(a.id))
+  const readOnly = state === "read-only"
+  // The columns close over what the page may do, so they are made once per change of it.
+  const columns = useMemo(() => agent.columns([
+    agent.accessor("name", { header: "Connection", sortFn: "text", meta: { phone: "primary" }, cell: ({ row }) => row.original.name }),
+    agent.accessor((a) => a.apps.join(", "), { id: "apps", header: "Access to", sortFn: "text", meta: { className: "w-[24%]", phone: "secondary" }, cell: ({ row }) => <span className="block truncate">{row.original.apps.join(", ")}</span> }),
+    agent.display({ id: "access", header: "Permissions", meta: { className: "w-[20%]", phone: "status" }, cell: ({ row }) => <Badge tone={row.original.access === "See only" ? "neutral" : row.original.access === "Can export" ? "info" : "warning"}>{row.original.access}</Badge> }),
+    agent.accessor((a) => a.used ?? "", { id: "used", header: "Last used", sortFn: "text", meta: { className: "hidden w-[18%] xl:table-cell", phone: "time" }, cell: ({ row }) => row.original.used ? new Date(row.original.used).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) : <span className="text-tone-warning">Never used</span> }),
+    agent.display({
+      id: "actions", header: () => <span className="sr-only">Actions</span>, meta: { className: "w-12 text-right", phone: "menu" },
+      cell: ({ row }) => (
+        <RowMenu label={`Actions for ${row.original.name}`}>
+          <DropdownMenuItem>Copy connection ID</DropdownMenuItem>
+          {!readOnly && <DropdownMenuItem variant="destructive" onClick={() => { setOpenId(row.original.id); setAsking(row.original.id) }}>Disconnect</DropdownMenuItem>}
+        </RowMenu>
+      ),
+    }),
+  ]), [readOnly])
+  const table = useTable({ features: agentFeatures, columns, data: state === "no-result" ? [] : rows, getRowId: (a) => a.id, initialState: { sorting: [{ id: "used", desc: true }] }, enableSortingRemoval: false })
+  return (
+    <Page title="Rows that open in place" description="One record per row, sorted by its columns; a row opens under itself with the whole record and its actions, the menu holds the rest. On a phone the same row is two lines. The states every list needs are below. · organism"
+      composes={["DataTable", "RowMenu", "ListToolbar", "QueryState", "EmptyState", "Badge"]}>
+      <ListToolbar search={{ value: "", onChange: () => {}, label: "Search connections", placeholder: "Search connections" }}>
+        <ToggleGroup type="single" variant="underline" value="all" onValueChange={() => {}} aria-label="Show">
+          <ToggleGroupItem value="all">All <span className="rounded bg-muted px-1.5 text-xs leading-5 tabular-nums">{rows.length}</span></ToggleGroupItem>
+          <ToggleGroupItem value="see">See only <span className="rounded bg-muted px-1.5 text-xs leading-5 tabular-nums">{rows.filter((a) => a.access === "See only").length}</span></ToggleGroupItem>
+        </ToggleGroup>
+      </ListToolbar>
+      <div role="group" aria-label="Table state" className="flex flex-wrap gap-2">
+        {(["ready", "loading", "failed", "nothing", "no-result", "read-only"] as const).map((s) => (
+          <Button key={s} type="button" size="sm" variant={state === s ? "default" : "outline"} aria-pressed={state === s} onClick={() => { setState(s); setAsking(null) }}>{s}</Button>
+        ))}
+      </div>
+      <QueryState
+        pending={state === "loading"} pendingLabel="Loading connections" error={state === "failed" ? new Error("GET /v1/mcp/connections → 503 Service Unavailable") : null}
+        errorTitle="Could not load your connections" onRetry={() => setState("ready")}
+        isEmpty={state === "nothing" || (state !== "no-result" && rows.length === 0)}
+        empty={<EmptyState icon={Plug} title="Nothing is connected." description="When you approve an app, agent or automation, it shows here with what it may do." />}
+        readOnly={readOnly ? "You can see these connections, but only the person who approved them can end them." : undefined}
+      >
+        {/* As on the page: the toolbar stays while there are records; only the table gives way to "no results". */}
+        <DataTable
+          table={table}
+          label="Connections"
+          tableClassName="table-fixed"
+          limit={limit}
+          empty={state === "no-result" ? <EmptyState tone="no-results" icon={SearchX} title="No connection matches" description="Nothing matches “zzz”." action={<Button variant="outline" onClick={() => setState("ready")}>Clear search</Button>} /> : undefined}
+          rowAttrs={(a) => ({ "data-agent": a.id })}
+          footer={rows.length > limit ? { shown: limit, total: rows.length, onLoadMore: () => setLimit(rows.length) } : undefined}
+          detail={{ openId, onOpenChange: (id) => { if (!asking) setOpenId(id) }, content: (a) => (
+            <AgentDetail key={a.id} a={a} asking={asking === a.id} readOnly={readOnly}
+              onAsk={() => setAsking(a.id)} onCancel={() => setAsking(null)}
+              onDisconnect={() => { setRemoved((r) => [...r, a.id]); setAsking(null); setOpenId(null) }} />
+          ) }}
+        />
+      </QueryState>
+    </Page>
+  )
+}
+
+/** The opened row, as the Connections page draws it: the whole record, then the question that stays until it is answered. */
+function AgentDetail({ a, asking, readOnly, onAsk, onCancel, onDisconnect }: {
+  a: Agent; asking: boolean; readOnly: boolean; onAsk: () => void; onCancel: () => void; onDisconnect: () => void
+}) {
+  const tools = useRef<HTMLDivElement>(null)
+  const wasAsking = useRef(false)
+  useEffect(() => {
+    if (asking) { wasAsking.current = true; tools.current?.querySelector<HTMLElement>('[data-act="cancel"]')?.focus(); return }
+    if (!wasAsking.current) return
+    wasAsking.current = false
+    tools.current?.querySelector<HTMLElement>('[data-act="disconnect"]')?.focus()
+  }, [asking])
+  return (
+    <div className="space-y-3 py-1 text-sm" onKeyDown={(e) => { if (asking && e.key === "Escape") { e.stopPropagation(); onCancel() } }}>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <span className="font-medium">{a.name}</span>
+        <code className="ml-auto font-mono text-xs text-muted-foreground">{a.id}</code>
+      </div>
+      {asking ? (
+        <div className="flex flex-wrap items-center justify-between gap-3" role="group" aria-label={`Disconnect ${a.name}?`}>
+          <p>Disconnect {a.name}? Access to {a.apps.join(" and ")} stops immediately.</p>
+          <div ref={tools} className="flex gap-2">
+            <Button type="button" data-act="cancel" variant="outline" onClick={onCancel}>Cancel</Button>
+            <Button type="button" data-act="disconnect" variant="destructive" onClick={onDisconnect}>Disconnect</Button>
+          </div>
+        </div>
+      ) : (
+        <div className="flex flex-wrap items-start justify-between gap-6">
+          <div className="flex gap-x-11 gap-y-3 max-lg:w-full max-lg:grid max-lg:grid-cols-2 max-lg:gap-x-4">
+            {a.apps.map((app) => <div key={app}><p className="font-semibold">{app}</p><p className="mt-0.5 text-muted-foreground">See everything in {app}</p></div>)}
+          </div>
+          <div ref={tools}>{!readOnly && <Button type="button" data-act="disconnect" variant="outline" className="ml-auto text-tone-error hover:text-tone-error" onClick={onAsk}>Disconnect</Button>}</div>
+        </div>
+      )}
+    </div>
   )
 }

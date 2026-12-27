@@ -2,9 +2,9 @@ import { useState } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { Calendar, Plus, RefreshCw } from "lucide-react"
 import {
+  QueryState,
   Avatar, AvatarFallback, Badge, Button, Table, TableBody, TableCell, TableHead, TableHeader, TableRow, cn,
 } from "@noovoleum/ui"
-import { QueryState } from "../../components/query-state"
 import { PlaygroundErrorBoundary } from "../playground-error-boundary"
 import {
   Bomb, copyText, Initials, MEMBERS, Page, Spec, StatusBadge, Sub, useFakeQuery, type QueryMode,
