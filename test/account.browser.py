@@ -13,6 +13,9 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
+AUTH_THEME = os.environ.get("AUTH_THEME")
+assert AUTH_THEME in (None, "", "1440-light", "1440-dark", "390-light", "390-dark"), f"AUTH_THEME names no combination: {AUTH_THEME}"
+
 
 class Site(SimpleHTTPRequestHandler):
     def do_GET(self):
@@ -211,7 +214,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 def tall(*buttons):
                     if phone:
-                        page.wait_for_function("() => document.getAnimations().every((a) => a.playState !== 'running' || a.effect?.getComputedTiming().iterations === Infinity)")  # measure settled, not mid-scale
+                        page.wait_for_function("() => !document.querySelector('[data-starting-style],[data-ending-style]') && document.getAnimations().every((a) => a.playState !== 'running' || a.effect?.getComputedTiming().iterations === Infinity)")  # measure settled, not mid-scale
                         for b in buttons:
                             assert b.bounding_box()["height"] >= 44, (b, b.bounding_box())
 
@@ -528,6 +531,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert len(names()) == 8, names()
                 shot("account-connections")
 
+                # What a connection was given is said per thing, never more than it has; Escape on the name closes the row too.
+                hermes = table.get_by_role("button", name="Hermes", exact=True)
+                hermes.click()
+                expect(page.locator(f"[id='{hermes.get_attribute('aria-controls')}']").get_by_text("Register apps · See members and app roles", exact=True)).to_be_visible()
+                expect(hermes).to_be_focused()
+                page.keyboard.press("Escape")
+                expect(hermes).to_have_attribute("aria-expanded", "false")
+                expect(hermes).to_be_focused()
+
                 # An open row: everything the row says, in full, and the way to end it.
                 toggle = table.get_by_role("button", name="Claude Code", exact=True).first
                 toggle.click()
@@ -599,6 +611,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert ask.get_by_role("button", name="Disconnect", exact=True).evaluate("el => getComputedStyle(el).color") == page.evaluate("getComputedStyle(document.body).backgroundColor"), "destructive text is not the page background"
                 assert contrast(ask.get_by_role("button", name="Disconnect", exact=True)) >= 4.5, contrast(ask.get_by_role("button", name="Disconnect", exact=True))
                 shot("account-connections-disconnect")
+                toggle.click()  # neither its own name nor another row's takes the question away
+                table.get_by_role("button", name="Astra", exact=True).click()
+                expect(ask).to_be_visible()
                 ask.get_by_role("button", name="Cancel", exact=True).click()
                 expect(ask).to_have_count(0)
                 expect(detail.get_by_role("button", name="Disconnect", exact=True)).to_be_focused()
@@ -649,6 +664,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.keyboard.press("Enter")
                 expect(page.locator("[data-slot=toast]").filter(has_text="Executor disconnected.")).to_be_visible()
                 assert ended[-1] == origin + "/v1/mcp/connections/agt-executor", ended
+                # The focus goes to the row that took the ended one's place as drawn, not as answered; after the last one, to the page.
+                state["agents"] = [connection(f"agt-{n.lower()}", n, used, EDGE, grant("nexus", "Nexus", res("Stations", "See"))) for n, used in
+                                   (("Alpha", "2026-12-01T10:00:00Z"), ("Beta", "2026-12-20T10:00:00Z"), ("Gamma", "2026-12-10T10:00:00Z"))]
+                load("Connections")
+                for name, then in (("Beta", "Gamma"), ("Gamma", "Alpha"), ("Alpha", None)):
+                    row = table.get_by_role("button", name=name, exact=True)
+                    row.click()
+                    opened = page.locator(f"[id='{row.get_attribute('aria-controls')}']")
+                    opened.get_by_role("button", name="Disconnect", exact=True).click()
+                    opened.get_by_role("group").get_by_role("button", name="Disconnect", exact=True).click()
+                    if then:
+                        expect(table.get_by_role("button", name=then, exact=True)).to_be_focused()
+                    else:
+                        expect(page.get_by_role("heading", name="Nothing is connected.", exact=True)).to_be_visible()
+                        page.wait_for_function("document.activeElement !== document.body && document.activeElement.contains(document.querySelector('h1'))")
                 # 25 show, then Load more shows the rest; the count says what is shown.
                 state["agents"] = [connection(f"agt-{i:02d}", f"Report {i:02d}", f"2026-12-{26 - i // 2:02d}T0{i % 10}:00:00Z", None, grant("nexus", "Nexus", res("Stations", "See"))) for i in range(40)]
                 load("Connections")

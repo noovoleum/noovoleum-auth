@@ -15,12 +15,11 @@ type ListToolbarProps = {
   className?: string
 }
 
-function Field({ search, autoFocus, id }: { search: Search; autoFocus?: boolean; id?: string }) {
+function Field({ search, autoFocus }: { search: Search; autoFocus?: boolean }) {
   return (
     <div className="relative min-w-0">
       <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
       <Input
-        id={id}
         type="search"
         autoFocus={autoFocus}
         aria-label={search.label}
@@ -56,7 +55,7 @@ function ListToolbar({ children, actions, search, className }: ListToolbarProps)
           >
             <Search />
           </Button>
-          {open && <div id={id} className="basis-full lg:hidden"><Field search={search} autoFocus id={id} /></div>}
+          {open && <div id={id} className="basis-full lg:hidden"><Field search={search} autoFocus /></div>}
         </>
       )}
     </div>

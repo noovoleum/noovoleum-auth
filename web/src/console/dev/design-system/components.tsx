@@ -634,13 +634,13 @@ export function RowsOpenInPlace() {
       </ListToolbar>
       <div role="group" aria-label="Table state" className="flex flex-wrap gap-2">
         {(["ready", "loading", "failed", "nothing", "no-result", "read-only"] as const).map((s) => (
-          <Button key={s} type="button" size="sm" variant={state === s ? "default" : "outline"} aria-pressed={state === s} onClick={() => setState(s)}>{s}</Button>
+          <Button key={s} type="button" size="sm" variant={state === s ? "default" : "outline"} aria-pressed={state === s} onClick={() => { setState(s); setAsking(null) }}>{s}</Button>
         ))}
       </div>
       <QueryState
         pending={state === "loading"} pendingLabel="Loading connections" error={state === "failed" ? new Error("GET /v1/mcp/connections → 503 Service Unavailable") : null}
         errorTitle="Could not load your connections" onRetry={() => setState("ready")}
-        isEmpty={state === "nothing"}
+        isEmpty={state === "nothing" || (state !== "no-result" && rows.length === 0)}
         empty={<EmptyState icon={Plug} title="Nothing is connected." description="When you approve an app, agent or automation, it shows here with what it may do." />}
         readOnly={readOnly ? "You can see these connections, but only the person who approved them can end them." : undefined}
       >
@@ -653,7 +653,7 @@ export function RowsOpenInPlace() {
           empty={state === "no-result" ? <EmptyState tone="no-results" icon={SearchX} title="No connection matches" description="Nothing matches “zzz”." action={<Button variant="outline" onClick={() => setState("ready")}>Clear search</Button>} /> : undefined}
           rowAttrs={(a) => ({ "data-agent": a.id })}
           footer={rows.length > limit ? { shown: limit, total: rows.length, onLoadMore: () => setLimit(rows.length) } : undefined}
-          detail={{ openId, onOpenChange: (id) => { setOpenId(id); setAsking(null) }, content: (a) => (
+          detail={{ openId, onOpenChange: (id) => { if (!asking) setOpenId(id) }, content: (a) => (
             <AgentDetail key={a.id} a={a} asking={asking === a.id} readOnly={readOnly}
               onAsk={() => setAsking(a.id)} onCancel={() => setAsking(null)}
               onDisconnect={() => { setRemoved((r) => [...r, a.id]); setAsking(null); setOpenId(null) }} />

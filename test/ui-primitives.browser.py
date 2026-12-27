@@ -16,6 +16,8 @@ class Site(SimpleHTTPRequestHandler):
 design = Path(os.environ.get("AUTH_DESIGN", "dist/developer/design")).resolve()
 assert (design / "design.html").is_file(), "Build the private design bundle first (bun run build)"
 screenshots = os.environ.get("AUTH_SCREENSHOTS")
+AUTH_THEME = os.environ.get("AUTH_THEME")
+assert AUTH_THEME in (None, "", "1440-light", "1440-dark", "390-light", "390-dark"), f"AUTH_THEME names no combination: {AUTH_THEME}"
 if screenshots:
     Path(screenshots).mkdir(exist_ok=True)
 

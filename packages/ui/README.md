@@ -111,7 +111,7 @@ permissions; the package owns the look of every list and never asks the server.
    `meta.phone` is where a cell sits on a phone: `primary` and `time` on the first line, `secondary` and `status` on the second,
    under the name, `menu` at the end. A column without `phone` is not drawn there, so the opened row repeats what it says.
 3. `detail` opens one row in place, under itself and under the name; the primary column's text is the button that opens it, so
-   that cell holds plain text. Escape inside the open row closes it and returns the focus to its name. The disclosure never
+   that cell holds plain text. Escape on the name or inside the open row closes it and returns the focus to its name. The disclosure never
    wraps the row menu or a copy button.
 4. `limit` draws the first rows. `footer={{ shown, total, onLoadMore }}` says what is shown and offers the rest: an exact
    total only when the whole list is known, otherwise "50 loaded, more exist".

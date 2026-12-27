@@ -75,7 +75,7 @@ type DataTableProps<TFeatures extends TableFeatures, TData extends RowData> = {
   footer?: ReactNode | Count
   rowAttrs?: (row: TData) => Record<string, unknown> | undefined
   /** Opens one row in place, under the row. Rows need stable ids (`getRowId`). The primary column's text becomes the
-   *  button that opens it, so that cell must hold plain text; Escape inside the open row closes it. */
+   *  button that opens it, so that cell must hold plain text; Escape on that button or inside the open row closes it. */
   detail?: Detail<TData>
 }
 
@@ -90,7 +90,7 @@ function DataTable<TFeatures extends TableFeatures, TData extends RowData>({
   const colSpan = table.getHeaderGroups()[0]?.headers.reduce((n, header) => n + header.colSpan, 0) ?? table.getAllColumns().length
   const opensFirst = detail != null && metaOf(table.getAllColumns()[0]!)?.phone === "primary"
   // A popup takes its own Escape; the row closes on the next one.
-  const escape = (row: TData, rowId: string) => (event: KeyboardEvent<HTMLDivElement>) => {
+  const escape = (row: TData, rowId: string) => (event: KeyboardEvent<HTMLElement>) => {
     if (event.key !== "Escape" || event.defaultPrevented || !detail) return
     if ((event.target as HTMLElement).closest('[popover], [role="menu"], [role="dialog"], [role="alertdialog"]')) return
     if (document.querySelector('[data-slot="hover-card-content"], [data-slot="popover-content"]')) return
@@ -172,6 +172,7 @@ function DataTable<TFeatures extends TableFeatures, TData extends RowData>({
                               aria-expanded={open}
                               aria-controls={open ? `${id}-detail-${row.id}` : undefined}
                               onClick={() => detail.onOpenChange(open ? null : row.id)}
+                              onKeyDown={open ? escape(row.original, row.id) : undefined}
                               className="-mx-2 flex h-9 min-w-0 max-w-full items-center gap-2.5 rounded-sm px-2 text-left font-medium touch:-mt-3 touch:-mb-3 touch:h-11"
                             >
                               <ChevronRight className={cn("size-4 shrink-0 text-muted-foreground transition-transform", open && "rotate-90")} />

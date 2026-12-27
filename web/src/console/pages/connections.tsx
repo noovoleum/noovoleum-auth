@@ -33,11 +33,14 @@ const writes = (grants: Grant[]) => [...new Set(grants.flatMap((g) => g.resource
 const permission = (c: Connection) => { const w = writes(c.grants); return w.length === 0 ? "See only" : w.length === 1 ? `Can ${w[0]!.toLowerCase()}` : amp(w) }
 /** See-only is neutral; exporting alone is information (nothing changes, data leaves); anything else is a warning. */
 const toneOf = (c: Connection): Tone => { const w = writes(c.grants); return w.length === 0 ? "neutral" : w.every((l) => /export/i.test(l)) ? "info" : "warning" }
-/** One app's grant in a line: "See tickets and boxes", "Create & assign people and roles". */
+/** One app's grant in a line, each thing with only what is allowed there: "See tickets and boxes", "Register apps · See members". */
 const summary = (g: Grant) => {
-  const things = g.resources.map((r) => r.name.toLowerCase()).join(" and ")
-  const w = writes([g])
-  return w.length ? `${amp(w)} ${things}` : `See ${things}`
+  const does = new Map<string, string[]>()
+  for (const r of g.resources) {
+    const w = r.actions.filter((a) => !a.view).map((a) => a.label), what = w.length ? amp(w) : "See"
+    does.set(what, [...does.get(what) ?? [], r.name.toLowerCase()])
+  }
+  return [...does].map(([what, things]) => `${what} ${things.join(" and ")}`).join(" · ")
 }
 const short = (id: string) => id.length > 16 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id
 const copy = (text: string) => void navigator.clipboard.writeText(text).then(() => toast.success("Copied"), () => toast.error("Could not copy. Select the value and copy it manually."))
@@ -233,20 +236,20 @@ export function AccountConnections() {
   })
 
   // A connection that is gone (ended, or filtered out) takes its open row with it. After an ending, the focus goes to
-  // the row that took its place, else to the search; a filter typed into the search keeps the focus there.
+  // the row that took its place, else to the search, else to the page itself; a filter typed into the search keeps the focus there.
   useEffect(() => {
     if (openId == null || inView.some((c) => c.id === openId)) return
     setOpenId(null); setAskingId(null)
     requestAnimationFrame(() => {
       if (document.activeElement && document.activeElement !== document.body) return
       const toggles = root.current?.querySelectorAll<HTMLElement>("[data-slot=row-toggle]")
-      ;(toggles?.[Math.min(went.current, toggles.length - 1)] ?? root.current?.querySelector<HTMLElement>('input[type="search"]'))?.focus()
+      ;(toggles?.[Math.min(went.current, toggles.length - 1)] ?? root.current?.querySelector<HTMLElement>('input[type="search"]') ?? root.current)?.focus()
     })
   }, [openId, inView])
 
   const disconnect = async (c: Connection) => {
     if (busy) return
-    went.current = Math.max(0, inView.findIndex((x) => x.id === c.id))
+    went.current = Math.max(0, table.getRowModel().rows.findIndex((row) => row.id === c.id)) // as drawn, in the sorted order
     setBusy(true)
     try {
       await json(`/v1/mcp/connections/${encodeURIComponent(c.id)}`, { method: "DELETE" })
@@ -259,7 +262,7 @@ export function AccountConnections() {
   const filtered = needle !== "" || view !== "all"
 
   return (
-    <div ref={root} className="space-y-4">
+    <div ref={root} tabIndex={-1} className="space-y-4 outline-none">
       <PageHeader title="Connections" description="Connections end after 30 days without use." count={connections.isSuccess ? list.length : undefined} />
       <QueryState pending={connections.isPending} pendingLabel="Loading connections" error={connections.error} errorTitle="Could not load your connections"
         onRetry={() => void connections.refetch()} retrying={connections.isFetching}
@@ -281,7 +284,8 @@ export function AccountConnections() {
           empty={<EmptyState tone="no-results" icon={SearchX} title="No connection matches" description={needle ? `Nothing matches “${q.trim()}”.` : "Nothing has that permission."}
             action={<Button type="button" variant="outline" onClick={() => { setQ(""); setView("all") }}>Clear search</Button>} />}
           footer={inView.length > shown ? { shown, total: inView.length, filtered, onLoadMore: () => setShown(inView.length) } : undefined}
-          detail={{ openId, onOpenChange: (id) => { setOpenId(id); setAskingId(null) }, content: (c) => (
+          // An open question stays until Cancel, Escape or Disconnect: the names open and close nothing meanwhile.
+          detail={{ openId, onOpenChange: (id) => { if (!askingId) setOpenId(id) }, content: (c) => (
             <Detail c={c} asking={askingId === c.id} busy={busy}
               others={[...new Set(list.filter((o) => o.id !== c.id && o.name === c.name && !!o.browser && o.browser !== c.browser).map((o) => device(o.browser).browser))]}
               onAsk={() => setAskingId(c.id)} onCancel={() => setAskingId(null)} onDisconnect={() => void disconnect(c)} />
