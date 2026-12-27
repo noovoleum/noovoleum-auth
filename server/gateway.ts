@@ -141,15 +141,19 @@ const keyOf = (caller: GatewayCaller, app: string) => `${app} ${caller.cacheKey}
 const drop = (key: string) => { listBytes -= lists.get(key)?.bytes ?? 0; lists.delete(key) }
 
 /** Asks the app for its tools, the check right before the request, and keeps the answer for this caller. Takes no place of its own:
- *  `listed` takes one for it, and a call holds its own from its list to its answer. */
-async function fetchList(caller: GatewayCaller, app: string): Promise<List> {
+ *  `listed` takes one for it, and a call holds its own from its list to its answer. Only a call's own fetch ends when its caller goes
+ *  (`signal`); a shared fetch goes on for the others. Two fetches of one list can overlap: an older answer never replaces a newer one
+ *  in the cache, and its caller still gets it. */
+async function fetchList(caller: GatewayCaller, app: string, signal?: AbortSignal): Promise<List> {
   const key = keyOf(caller, app), at = performance.now()
-  const { url, raw } = await opened(caller, app, "list", null, async (to) => ({ url: to.url, raw: await listTools(to, () => caller.open(app, "list", null)) }))
+  const { url, raw } = await opened(caller, app, "list", null, async (to) => ({ url: to.url, raw: await listTools(to, () => caller.open(app, "list", null), signal) }))
   const tools = usable(raw), bytes = Buffer.byteLength(JSON.stringify(tools))
-  drop(key)
-  lists.set(key, { at, bytes, url, tools })
-  listBytes += bytes
-  for (const oldest of lists.keys()) if (lists.size > LISTS || listBytes > LIST_BYTES) drop(oldest); else break
+  if ((lists.get(key)?.at ?? -Infinity) <= at) {
+    drop(key)
+    lists.set(key, { at, bytes, url, tools })
+    listBytes += bytes
+    for (const oldest of lists.keys()) if (lists.size > LISTS || listBytes > LIST_BYTES) drop(oldest); else break
+  }
   return { url, tools }
 }
 
@@ -251,13 +255,14 @@ async function call(caller: GatewayCaller, name: string, toolName: string, args:
   try {
     // One place from the list to the answer, so nothing is read about the tool before a wait of up to ten seconds: the list is the
     // kept one while it is young enough, else asked for here. What may destroy something never runs by choice on what the app said
-    // before this call, as an approved call does not: for such a tool the app is asked again, right here, and it may be one now
-    // that always asks. Then nothing is sent, and it becomes a proposal.
+    // before this call, as an approved call does not: for such a tool a kept list is asked for again, right here, and it may be one
+    // now that always asks. Then nothing is sent, and it becomes a proposal.
     return await limited(caller.person, name, async () => {
       const kept = lists.get(key)
-      list = kept && performance.now() - kept.at < LIST_MS ? kept : await fetchList(caller, name)
+      list = kept && performance.now() - kept.at < LIST_MS ? kept : await fetchList(caller, name, signal)
       t = toolIn(list.tools, toolName); kind = kindOf(t)
-      if (kind === "asks") { list = await fetchList(caller, name); t = toolIn(list.tools, toolName); kind = kindOf(t) }
+      if (kind === "asks" && list === kept) { list = await fetchList(caller, name, signal); t = toolIn(list.tools, toolName); kind = kindOf(t) }
+      if (signal?.aborted) return refuse(499, "cancelled") // the client left while the list was on its way: nothing is opened, nothing proposed
       if (kind === "always") return refuse(409, "needs_approval")
       return opened(caller, name, "call", toolName, async (to) => {
         let unclear = false

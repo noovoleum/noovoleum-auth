@@ -62,9 +62,9 @@ async function request(to: AppAddress, method: string, params: Record<string, un
 }
 
 /** Every page of `tools/list`, as the app sent it. `again` is asked before each further page: access can end while one is on its
- *  way. The size and time limits are for the whole list. */
-export async function listTools(to: AppAddress, again: () => Promise<AppAddress>): Promise<unknown[]> {
-  const limit: Limit = { bytes: BYTES, until: Date.now() + MS }, tools: unknown[] = []
+ *  way. The size and time limits are for the whole list, and `signal` ends it when the caller goes. */
+export async function listTools(to: AppAddress, again: () => Promise<AppAddress>, signal?: AbortSignal): Promise<unknown[]> {
+  const limit: Limit = { bytes: BYTES, until: Date.now() + MS, signal }, tools: unknown[] = []
   let cursor: string | undefined
   for (let n = 0; n < PAGES; n++) {
     if (n) { const next = await again(); if (next.url !== to.url) throw moved(); to = next }

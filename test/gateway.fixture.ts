@@ -339,6 +339,57 @@ check("rule 9 and P13: a call that waited is decided by what the app says then, 
     ["waiting_for_approval", "waiting_for_approval", 0, 0, 2, 2])
 })
 
+check("rule P13: a kept list is asked for again before a call that may destroy, one asked for under this very place already was", async () => {
+  apps.once = plain(() => [{ name: "edit", inputSchema: schema, annotations: { destructiveHint: true }, _meta: { "com.noovoleum/undoable": true } }])
+  const p = person(["once"], { open: async (app) => to(app) }) // this person lets such a tool run by choice
+  assert.equal(await p.call("once", "edit"), "ok")
+  assert.deepEqual([asked("once", "tools/list"), asked("once", "tools/call")], [1, 1]) // cold: asked for once, under the place
+  assert.equal(await p.call("once", "edit"), "ok")
+  assert.deepEqual([asked("once", "tools/list"), asked("once", "tools/call")], [2, 2]) // kept: asked for again, right before the call
+})
+
+check("rule 7: a client that left after the list opens no call and proposes nothing", async () => {
+  for (const undoable of [true, false]) {
+    apps.late = plain([{ name: "edit", inputSchema: schema, annotations: { destructiveHint: true }, _meta: { "com.noovoleum/undoable": undoable } }])
+    const gone = new AbortController(), log: string[] = []
+    const p = person(["late"], {
+      open: async (app, kind) => { log.push(`open ${kind}`); return to(app) },
+      // The reply has arrived, but the call is still waiting for the list's record.
+      done: async (_, kind, _tool, status) => { log.push(`${kind} ${status}`); if (kind === "list") gone.abort() },
+      propose: async () => { log.push("proposed"); return { status: "waiting_for_approval" } },
+    })
+    assert.deepEqual([await p.call("late", "edit", {}, gone.signal), log, asked("late", "tools/call")],
+      ["cancelled", ["open list", "list ok", "call cancelled"], 0])
+  }
+})
+
+check("an older fetch of a list never replaces a newer one in the cache", async () => {
+  let release: (() => void) | undefined
+  apps.race = (m, res) => { release = () => send(res, answer(m, { tools: one })) }
+  const p = person(["race"]), old = p.call("race")
+  await until(() => !!release)
+  apps.race = plain([{ name: "show", inputSchema: schema }]) // now it always asks
+  assert.equal(await p.call("race"), "waiting_for_approval")
+  release!()
+  assert.equal(await old, "ok") // the first call goes by its own, older answer
+  assert.deepEqual([await p.call("race"), asked("race", "tools/list"), asked("race", "tools/call")], ["waiting_for_approval", 2, 1])
+})
+
+check("rule 7: a call whose list is slow gives its place back at once when its client leaves", async () => {
+  const h = held(), gone = new AbortController(), p = person(["crawl", "quick"])
+  apps.crawl = () => {} // no answer
+  apps.quick = h.app
+  const slow = p.call("crawl", "show", {}, gone.signal)
+  await until(() => asked("crawl", "tools/list") === 1)
+  gone.abort()
+  assert.deepEqual([await Promise.race([slow, sleep(1000).then(() => "still waiting")]), p.log],
+    ["cancelled", ["open crawl list null", "done crawl list null cancelled"]])
+  const two = [p.call("quick"), p.call("quick")]
+  await until(() => h.waiting.length === 2) // both places are free before the slow app answers
+  h.release()
+  assert.deepEqual(await Promise.all(two), ["ok", "ok"])
+})
+
 check("an approved call: sent once if the tool is still the one shown, and unknown only when it may have happened", async () => {
   let description = "Deletes a ticket", reply: App = (m, res) => send(res, answer(m, ok))
   apps.approved = plain(() => [{ name: "remove", description, inputSchema: schema }], (m, res, s) => reply(m, res, s))
@@ -680,6 +731,25 @@ check("a list that somebody else fetches: the first one's refusal is not the joi
   assert.deepEqual([await Promise.race([late, sleep(1000).then(() => "still waiting")]), asked("hanging", "tools/list")], [{ error: "cancelled" }, 1])
   release()
   assert.equal((await early).tool, "show") // the fetch went on for the others
+})
+
+check("a joined caller gets its own refusal and asks no third time", async () => {
+  let opens = 0, release = () => {}
+  const held = new Promise<void>((r) => { release = r })
+  apps.twice = plain(one)
+  const p = person(["twice"], { open: async (app) => {
+    if (++opens === 1) throw new ManifestError(401, "not_connected")
+    if (opens === 2) { await held; throw new ManifestError(429, "rate_limited") }
+    if (opens === 3) throw new ManifestError(503, "busy")
+    return to(app)
+  } })
+  // Two join the first fetch. Neither may join the other's retry, even when that retry is refused too.
+  const ask = () => p.describe("twice", "show")
+  const first = ask(), left = ask(), right = ask()
+  await sleep(0)
+  const started = opens
+  release()
+  assert.deepEqual([await first, await left, await right, started, opens], [{ error: "not_connected" }, { error: "rate_limited" }, { error: "busy" }, 3, 3])
 })
 
 check("at most 500 lists and 32 MB are kept, the oldest goes first", async () => {
