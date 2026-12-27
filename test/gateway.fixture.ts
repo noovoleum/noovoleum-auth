@@ -363,6 +363,25 @@ check("rule 7: a client that left after the list opens no call and proposes noth
   }
 })
 
+check("a client that leaves during the check of its call sends nothing, proposes nothing and leaves no mark", async () => {
+  apps.leaves = plain([{ name: "edit", inputSchema: schema, annotations: { destructiveHint: true }, _meta: { "com.noovoleum/undoable": true } }])
+  for (const [byChoice, want] of [[true, ["call cancelled", "settled its-own"]], [false, ["call cancelled"]]] as [boolean, string[]][]) {
+    const gone = new AbortController(), log: string[] = []
+    const p = person(["leaves"], {
+      open: async (app, kind) => {
+        if (kind === "list") return to(app)
+        gone.abort()
+        if (!byChoice) throw new ManifestError(409, "needs_approval")
+        return { ...to(app), mark: "its-own" }
+      },
+      settled: async (mark) => { log.push(`settled ${mark}`) },
+      done: async (_, kind, _tool, status) => { if (kind === "call") log.push(`${kind} ${status}`) },
+      propose: async () => { log.push("proposed"); return { status: "waiting_for_approval" } },
+    })
+    assert.deepEqual([await p.call("leaves", "edit", {}, gone.signal), log.sort(), asked("leaves", "tools/call")], ["cancelled", want, 0])
+  }
+})
+
 check("an older fetch of a list never replaces a newer one in the cache", async () => {
   let release: (() => void) | undefined
   apps.race = (m, res) => { release = () => send(res, answer(m, { tools: one })) }

@@ -128,9 +128,10 @@ export async function askTools(s: Session, app: string, signal?: AbortSignal) {
     for (const m of rows) {
       if (reached === 5) break
       const token = { userId, code: m.code, clientId: m.client_id, exp: Math.floor(Date.now() / 1000) + 60 }
-      let opens = 0 // one before each page of the list, so from the second on the app has answered
+      // `opens`: one before each page of the list, so from the second on the app has answered. `asked`: a request went to the app.
+      let opens = 0, asked = false
       try {
-        for (const t of await toolsOf(userId, app, () => { opens++; return openApp(token, app, false, null) }, signal)) {
+        for (const t of await toolsOf(userId, app, async () => { opens++; const to = await openApp(token, app, false, null); asked ||= !signal?.aborted; return to }, signal)) {
           const known = tools.get(t.tool)
           tools.set(t.tool, known ? { ...known, kind: joined(known.kind, t.kind) } : t)
         }
@@ -141,7 +142,7 @@ export async function askTools(s: Session, app: string, signal?: AbortSignal) {
         if (opens === 1 && code === "rate_limited") continue // no app was asked
         if (code === "busy") break // another connection has the same places
         if (code === "cancelled") {
-          if (opens > 1) reached++ // an earlier page of this list already came back
+          if (asked) reached++ // the browser left after the app was asked, answered or not
           break
         }
       }

@@ -269,6 +269,7 @@ async function call(caller: GatewayCaller, name: string, toolName: string, args:
         let unclear = false
         try {
           if (to.url !== list.url) { drop(key); throw moved() }
+          if (signal?.aborted) return refuse(499, "cancelled") // the client left during the check: nothing is sent, so the mark goes
           unclear = true
           const r = await callTool(to, toolName, args, signal)
           unclear = false
@@ -278,6 +279,7 @@ async function call(caller: GatewayCaller, name: string, toolName: string, args:
       }, kind === "reads" ? undefined : { asks: kind === "asks", args: sent })
     }, { signal })
   } catch (e) { if (!(e instanceof ManifestError && e.code === "needs_approval")) throw e } // nothing was sent
+  if (signal?.aborted) return refuse(499, "cancelled") // nobody is there to give the person the link
   const answer = await caller.propose({ app: name, tool: toolName, title: t.title, definition: definitionOf(list.url, t), args: sent, locked: kind === "always" })
   await caller.done(name, "call", toolName, "needs_approval")
   return new McpSchema.CallToolResult({ content: [text(JSON.stringify(answer))] })

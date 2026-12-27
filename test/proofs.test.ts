@@ -19372,14 +19372,19 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       expect([await page, await Promise.all(two)]).toEqual([200, ["ran", "ran"]])
     } finally { end(); onCall = async () => {} }
     expect(await reads()).toBe(before + 1)
+    // The browser leaves while the app is on its first page: the app was asked, so that is recorded.
+    const leaves = new AbortController()
+    onList = async () => { onList = async () => {}; leaves.abort(); await Bun.sleep(300) }
+    try { expect(await readActions(leaves.signal).catch(() => null)).toBeNull() } finally { onList = async () => {} }
+    for (let n = 0; await reads() < before + 2; n++) { expect(n).toBeLessThan(200); await Bun.sleep(10) }
     // The rate ends between two pages of the list: the app was asked, so that is recorded.
     await q(`delete from verification where identifier=$1`, [`noov:mcp:${me}:${client}`])
     await q(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'119',now()+interval '1 minute',now(),now())`, [randomUUID(), `noov:mcp:${me}:${client}`])
     paged = true
-    try { expect([await readActions(), await reads()]).toEqual([200, before + 2]) } finally { paged = false }
+    try { expect([await readActions(), await reads()]).toEqual([200, before + 3]) } finally { paged = false }
     await q(`delete from verification where identifier=$1`, [`noov:mcp:${me}:${client}`])
     await q(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'120',now()+interval '1 minute',now(),now())`, [randomUUID(), `noov:mcp:${me}:${client}`])
-    expect([await readActions(), await reads()]).toEqual([429, before + 2])
+    expect([await readActions(), await reads()]).toEqual([429, before + 3])
     expect((await change({ tool: "10.0.0.1", from: null, to: true }))[0]).toBe(400)
   }), 180_000)
 

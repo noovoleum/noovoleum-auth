@@ -197,7 +197,7 @@ the table can stay.
 |---|---|---|
 | A confirmation is stored on the connection row | It is a two minute row in `verification`, keyed by a hash of person, session, client, redirect and PKCE challenge | The table and its expiry sweep exist already; `mcp_connection` then only holds real connections |
 | Everything but two routes on the MCP host is 404 | A wrong method on those two is 405 | MCP clients expect 405 for the stream they may try to open |
-| Four calls at once, others wait | At most 160 wait, and 32 of one person at the door; more get a 503. Audit records always wait for a place | A queue without an end is its own flood |
+| Four calls at once, others wait | At most 160 wait, and 32 of one person at the door; more are refused as `busy`. Audit records always wait for a place | A queue without an end is its own flood |
 | A connection has all of the person's permissions | The person grants exact permissions on the approval page, starting with the ones that only read. They are part of the confirmation, and a call needs the permission to be both granted and still held | An agent should get only what its work needs |
 | An `admin` client's connection ends with the session, the client or the person | The person can also end it in Account settings, under Devices, from any session | Grants need a place to be seen and taken back |
 | Every way into authorize is tried for P4 | A service alias and a refresh that races a reconnect are not | They meet the same check as the others: codes are stored in one place, and exchanged only for a connection that names them |
