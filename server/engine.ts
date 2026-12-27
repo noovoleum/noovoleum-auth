@@ -8,6 +8,7 @@ import { factorEmail, ownerChangeEmail } from "./code-email.ts"
 import { activeUser, asActor, pool, readSnapshot, type Reader, transaction } from "./db.ts"
 export { transaction }
 import { checkPin, hasFactor, hashPin, pinStands, storePin, validPin } from "./pin.ts"
+import { device } from "../shared/device.ts"
 import { easyPin, needsStrong } from "../shared/step-up.ts"
 import { assertPlatformOwners, chains, ELEVATION_DECIDE, ELEVATION_REQUEST, ManifestError, orgAccess, pathCeiling, platformOrgId, platformRoleGrants, ceiling, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
 import { approvalOwnedWrite, platformOrgGrantable, TEMPLATE_MAX } from "../shared/grants.ts"
@@ -472,21 +473,25 @@ async function sessionApps(c: Reader, sids: string[]) {
   return map
 }
 
-/** The one console path that ends a browser session by row id. `userId` is present only on the older per-user URL;
- *  the platform sessions page reaches the same checks with the session id alone. */
-async function revokeSession(actor: string, operatorSid: string, userId: string | null, sid: string, action: Action, expectedInput: unknown) {
+/** Only the self-service route can select own scope. Both platform routes retain their staff and capability checks. */
+async function revokeSession(actor: string, operatorSid: string, scope: "own" | { userId: string | null }, sid: string, action: Action, expectedInput?: unknown) {
+  const userId = scope === "own" ? actor : scope.userId
   if (expectedInput !== undefined && (!Array.isArray(expectedInput) || expectedInput.length > 200
     || expectedInput.some((id) => typeof id !== "string" || id.length < 1 || id.length > 128))) return err(400, "invalid_request")
   const expected = expectedInput === undefined ? null : [...expectedInput as string[]].sort()
   // Capability first: without it every target answers the same 403, so session ids cannot be probed (r2 N1).
-  if (!await readSnapshot(async (c) => (await platformPermissions(actor, c)).includes("auth:session:revoke"))) return err(403, "forbidden")
+  if (scope !== "own" && !await readSnapshot(async (c) => (await platformPermissions(actor, c)).includes("auth:session:revoke"))) return err(403, "forbidden")
   const inspect = async (c: Reader) => {
-    const params = userId ? [sid, userId] : [sid]
+    const params = userId !== null ? [sid, userId] : [sid]
     const { rows: [row] } = await c.query<{ token: string; user_id: string; ip: string | null }>(
-      `select token,"userId" user_id,"ipAddress" ip from session where id=$1${userId ? ` and "userId"=$2` : ""} and "expiresAt">clock_timestamp()`, params)
+      `select token,"userId" user_id,"ipAddress" ip from session where id=$1${userId !== null ? ` and "userId"=$2` : ""} and "expiresAt">clock_timestamp()`, params)
     if (!row) return err(404, "not_found")
-    if (actor === row.user_id) return err(409, "current")
-    await protectedUser(c, actor, row.user_id)
+    if (scope === "own") {
+      if (sid === operatorSid) return err(409, "current")
+    } else {
+      if (actor === row.user_id) return err(409, "current")
+      await protectedUser(c, actor, row.user_id)
+    }
     const apps = (await sessionApps(c, [sid])).get(sid) ?? []
     const grants = apps.flatMap((app) => app.grant_ids).sort()
     if (expected && (expected.length !== grants.length || expected.some((id, index) => id !== grants[index]))) return err(409, "session_changed")
@@ -495,7 +500,9 @@ async function revokeSession(actor: string, operatorSid: string, userId: string 
   // Existence, freshness, ownership, staff protection and the shown grant set are all refusals of the target, so they
   // are decided before a code or one of the operator's five attempts is spent. The locked recheck below catches a race.
   await readSnapshot(inspect)
-  const verify = await stepUp(actor, operatorSid, "auth:session:revoke", action)
+  const verify = scope === "own"
+    ? await stepUp(actor, operatorSid, [], action, async () => true) // inspect binds the target to the actor under the same lock
+    : await stepUp(actor, operatorSid, "auth:session:revoke", action)
   const target = await transaction(async (c) => {
     await verify(c)
     const current = await inspect(c)
@@ -1098,12 +1105,13 @@ export async function engine(r: Request) {
     // accepts. Matches exactly when a segment of p is empty (leading, doubled or trailing slash, or no path at all).
     if (/(^|\/)(\/|$)/.test(u.pathname.slice("/v1/engine/".length))) return err(404, "not_found")
     // Cookie writes are same-origin only; no ambient cross-site CSRF or proxy-origin guessing. Checked before the session
-    // lookup. A step-up action looks at its session read-only, so it never renews or removes the session it checks
+    // lookup. Step-up actions and the device list read the session without renewing it or setting a session cookie
     // (r1 #5); every other route keeps the provider's own lookup, which renews a session that is due (r2 C2: a console
     // used only through the engine must not end seven days after sign-in).
     if (r.method !== "GET" && r.headers.get("origin") !== origin) return err(403, "invalid_origin")
     const rule = confirmationRoute(r.method, u.pathname)?.rule
-    const s = rule === "plain" || rule === "window" ? await auth.api.noovLiveSession({ headers: r.headers }).then(({ active }) =>
+    const listMine = r.method === "GET" && p[0] === "me" && p[1] === "sessions" && p.length === 2
+    const s = listMine || rule === "plain" || rule === "window" ? await auth.api.noovLiveSession({ headers: r.headers }).then(({ active }) =>
       active && { id: active.session.id, userId: active.user.id })
       : await auth.api.getSession({ headers: r.headers, returnHeaders: true }).then(({ response, headers }) => {
         cookies.push(...(headers?.getSetCookie() ?? []))
@@ -1169,6 +1177,18 @@ export async function engine(r: Request) {
       }
       const b = r.method === "GET" || r.method === "DELETE" ? {} : await data(r)
       const action = { request: r, body: b, cookies }
+      if (p[0] === "me" && p[1] === "sessions" && p.length === 2 && r.method === "GET") {
+        const { rows } = await pool.query<{ id: string; created_at: Date; expires_at: Date; ua: string | null }>(`
+          select id, "createdAt" created_at, "expiresAt" expires_at, "userAgent" ua from session
+          where "userId"=$1 and "expiresAt">clock_timestamp() order by (id=$2) desc, "createdAt" desc, id`, [s.userId, s.id])
+        return reply(rows.map(({ id, created_at, expires_at, ua }) => ({ id, created_at, expires_at, browser: device(ua).label, current: id === s.id })))
+      }
+      if (p[0] === "me" && p[1] === "sessions" && p.length === 4 && p[3] === "end" && r.method === "POST") {
+        const sid = p[2]!
+        if (!ID.test(sid)) return err(404, "not_found")
+        if (Object.keys(b).length) return err(400, "invalid_request")
+        return reply(await revokeSession(s.userId, s.id, "own", sid, action))
+      }
       if (p[0] === "me" && p.length === 1 && r.method === "PATCH") {
         if (Object.keys(b).some((k) => k !== "username") || typeof b.username !== "string" || !USERNAME.test(b.username)) return err(400,"invalid_username")
         return transaction(async (c) => {
@@ -1826,12 +1846,12 @@ export async function engine(r: Request) {
       if (p[0] === "sessions" && p.length === 3 && p[2] === "end" && r.method === "POST") {
         const [,sid] = p
         if (!sid || !ID.test(sid) || Object.keys(b).some((k) => !["method","code","expected"].includes(k))) return err(400,"invalid_request")
-        return reply(await revokeSession(s.userId, s.id, null, sid, action, b.expected))
+        return reply(await revokeSession(s.userId, s.id, { userId: null }, sid, action, b.expected))
       }
       if (p[0] === "users" && p.length === 4 && p[2] === "sessions" && r.method === "POST") {
         const [,id,,sid] = p
         if (!id || !sid || !ID.test(id) || !ID.test(sid) || Object.keys(b).some((k) => !["method","code"].includes(k))) return err(400,"invalid_request")
-        return reply(await revokeSession(s.userId, s.id, id, sid, action, undefined))
+        return reply(await revokeSession(s.userId, s.id, { userId: id }, sid, action))
       }
       if (p[0] === "users" && p.length === 3 && p[2] === "developer" && r.method === "PATCH") {
         const id = p[1], actor = s.userId

@@ -55,9 +55,9 @@ def fresh_state():
         "passkeys": [{"id": "pk-mac", "name": "MacBook Touch ID", "createdAt": "2026-10-04T08:00:00Z"},
                      {"id": "pk-phone", "name": None, "createdAt": "2026-11-20T08:00:00Z"}],
         "sessions": [
-            {"id": "s-here", "token": "tok-here", "createdAt": "2026-12-02T01:00:00Z", "expiresAt": "2026-12-09T01:00:00Z", "userAgent": MAC, "ipAddress": IP},
-            {"id": "s-phone", "token": "tok-phone", "createdAt": "2026-12-01T07:00:00Z", "expiresAt": "2026-12-08T07:00:00Z", "userAgent": IPHONE, "ipAddress": IP},
-            {"id": "s-win", "token": "tok-win", "createdAt": "2026-11-28T03:00:00Z", "expiresAt": "2026-12-05T03:00:00Z", "userAgent": FIREFOX, "ipAddress": IP},
+            {"id": "s-here", "current": True, "created_at": "2026-12-02T01:00:00Z", "expires_at": "2026-12-09T01:00:00Z", "browser": "Chrome on macOS"},
+            {"id": "s-phone", "current": False, "created_at": "2026-12-01T07:00:00Z", "expires_at": "2026-12-08T07:00:00Z", "browser": "Safari on iOS"},
+            {"id": "s-win", "current": False, "created_at": "2026-11-28T03:00:00Z", "expires_at": "2026-12-05T03:00:00Z", "browser": "Firefox on Windows"},
         ],
         "refuse": None,
         "mfa": True,
@@ -146,18 +146,25 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                            r.fulfill(status=500, json={"code": "unavailable"}) if state.get("proposals_down") else r.fulfill(json=[]))
                 page.route("**/v1/me/apps/overview", lambda r: r.fulfill(json=[]))
 
+                def end_session(r):
+                    assert r.request.method == "POST"
+                    path = urlsplit(r.request.url).path
+                    posts.append((path, r.request.post_data_json))
+                    state["sessions"] = [s for s in state["sessions"] if s["id"] != path.split("/")[-2]]
+                    r.fulfill(json={"ok": True, "failed": 0})
+
+                page.route("**/v1/engine/me/sessions", lambda r: r.fulfill(json=state["sessions"]))
+                page.route("**/v1/engine/me/sessions/*/end", end_session)
+
                 def auth(r):
                     path = urlsplit(r.request.url).path.removeprefix("/api/auth")
                     if r.request.method == "POST":
                         body = r.request.post_data_json
                         posts.append((path, body))
-                        # The pinned server answers SESSION_NOT_FRESH on these two routes only.
                         if state["stale"] and path == "/unlink-account":
                             return r.fulfill(**problem("SESSION_NOT_FRESH", "Session is not fresh", 403))
                         if state["refuse"] and path in ("/unlink-account", "/passkey/delete-passkey"):
                             return r.fulfill(**state["refuse"])
-                    if state["stale"] and path == "/list-sessions":
-                        return r.fulfill(**problem("SESSION_NOT_FRESH", "Session is not fresh", 403))
                     if path == "/list-accounts":
                         return r.fulfill(json=state["accounts"])
                     if path == "/passkey/generate-register-options":
@@ -171,19 +178,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         return r.fulfill(json={"id": "pk-new"})
                     if path == "/passkey/list-user-passkeys":
                         return r.fulfill(json=state["passkeys"])
-                    if path == "/list-sessions":
-                        return r.fulfill(json=state["sessions"])
-                    if path == "/get-session":
-                        return r.fulfill(json={"session": {"id": "s-here"}, "user": {"id": "ratna"}})
                     if path == "/passkey/delete-passkey":
                         removals.append(json.loads(r.request.headers["x-auth-confirm"]))
                         state["passkeys"] = [p for p in state["passkeys"] if p["id"] != body["id"]]
                         return r.fulfill(json={"status": True})
                     if path == "/unlink-account":
                         state["accounts"] = [a for a in state["accounts"] if a["id"] != body["accountId"]]
-                        return r.fulfill(json={"status": True})
-                    if path == "/revoke-session":
-                        state["sessions"] = [s for s in state["sessions"] if s["token"] != body["token"]]
                         return r.fulfill(json={"status": True})
                     if path == "/revoke-other-sessions":
                         state["sessions"] = [s for s in state["sessions"] if s["id"] == "s-here"]
@@ -271,9 +271,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_text("Chrome on macOS")).to_be_visible()
                 expect(page.get_by_text("Safari on iOS")).to_be_visible()
                 expect(page.get_by_text("Firefox on Windows")).to_be_visible()
-                here = page.locator("li").filter(has_text="Chrome on macOS")
-                expect(here.get_by_text("This device", exact=True)).to_be_visible()
-                expect(here.get_by_role("button")).to_have_count(0)  # no sign-out for the session you are using
+                here = page.get_by_role("table", name="Active sessions").locator("tbody tr").first
+                expect(here).to_contain_text("Chrome on macOS")
+                expect(here.get_by_text("Current session", exact=True)).to_be_visible()
+                expect(here.get_by_role("button", name=re.compile("Sign out"))).to_have_count(0)
                 assert IP not in page.inner_text("body"), "an IP address is on the page"
                 tall(page.get_by_role("button", name="Sign out Firefox on Windows"), page.get_by_role("button", name="Sign out everywhere else", exact=True))
                 shot("account-devices")
@@ -366,7 +367,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 load("Devices")
                 twice(page.get_by_role("button", name="Sign out Firefox on Windows"))
                 expect(page.get_by_role("status").filter(has_text="Device signed out.")).to_be_visible()
-                assert last_post() == ("/revoke-session", {"token": "tok-win"}), posts
+                assert last_post() == ("/v1/engine/me/sessions/s-win/end", {}), posts
                 expect(page.get_by_text("Firefox on Windows")).to_have_count(0)
                 shot("account-device-signed-out")
                 twice(page.get_by_role("button", name="Sign out everywhere else", exact=True))
@@ -766,12 +767,17 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(field).to_have_value("Ratna Wibowo-Putri")
                 shot("account-name-saved")
 
-                # 8. A sign-in older than 24 hours: the two routes that need a fresh one (unlink, list sessions) say so.
+                # 8. Thirty hours after sign-in Devices still works. Unlink still requires a fresh sign-in.
+                page.clock.set_fixed_time("2026-12-03T07:00:00Z")
                 state.update(stale=True, email=True, accounts=[{"id": "acc-google", "providerId": "google"}], passkeys=[])
                 load("Devices")
                 stale = "Sign in again first. This needs a sign-in from the last 24 hours."
-                expect(page.get_by_role("alert").filter(has_text=stale)).to_have_count(1)  # the sessions list
+                expect(page.get_by_text("Current session", exact=True)).to_be_visible()
+                expect(page.get_by_text("Firefox on Windows")).to_be_visible()
+                expect(page.get_by_role("alert").filter(has_text=stale)).to_have_count(0)
                 shot("account-stale-sessions")
+                twice(page.get_by_role("button", name="Sign out Firefox on Windows"))
+                expect(page.get_by_text("Firefox on Windows")).to_have_count(0)
                 load()
                 twice(page.get_by_role("button", name="Unlink Google"))
                 expect(page.get_by_role("alert").filter(has_text=stale)).to_have_count(1)  # and the unlink

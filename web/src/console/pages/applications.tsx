@@ -8,7 +8,7 @@ import {
   AppIcon, Badge, Button, EmptyRow, EmptyState, Field, FieldLabel, Input, Label, Skeleton, Textarea, cn,
   columnHeadClass, toast,
 } from "@noovoleum/ui"
-import { ChevronRight, LayoutGrid, Plus, RefreshCw, Search, SearchX } from "lucide-react"
+import { ChevronRight, Copy, LayoutGrid, Plus, RefreshCw, Search, SearchX } from "lucide-react"
 import { PageHeader, SectionHeader, tabLink, useMe } from "../shell"
 import { ConfirmButton } from "../confirm"
 import { appsAtom, metaAtom, myAppsAtom } from "../data"
@@ -280,7 +280,14 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
   const canEdit = appManage === true && !query.isRefetchError
   return <>
     {stepUp && <ConfirmUserAction action={{ ...stepUp, strong: true }} asked blocked={query.isRefetchError} close={() => setStepUp(undefined)} refresh={refreshDetail} />}
-    <PageHeader title={client.display_name ?? client.app} description={client.display_name && client.display_name !== client.app ? `${client.app} · OAuth client` : "OAuth client"} />
+    <PageHeader title={client.display_name ?? client.app} count={<Badge tone={client.disabled ? "warning" : "info"}>{client.disabled ? "Disabled" : "Enabled"}</Badge>}
+      description={<span className="flex flex-wrap gap-x-5 text-xs">
+        {([["app", client.app], ["client", client.client_id]] as const).map(([kind, value]) =>
+          <span key={kind} className="flex min-w-0 items-center gap-1.5">
+            <span className="shrink-0 capitalize">{kind} ID</span><code className="min-w-0 text-foreground">{value}</code>
+            <Button variant="ghost" size="icon-sm" aria-label={`Copy ${kind} ID`} onClick={() => void copy(value)}><Copy aria-hidden /></Button>
+          </span>)}
+      </span>} />
     <nav ref={sections} aria-label="Application sections" className="flex gap-6 overflow-x-auto border-b">
       {([[detailPath, "Overview"], [oauthPath, "OAuth"], [redirectsPath, "Redirect URIs"], [permissionsPath, "Permissions"], [agentsPath, "Agents"]] as const).map(([to, label]) =>
         <Link key={to} to={to} params={{ app }} search={{ q }} activeOptions={{ exact: true }} className={tabLink}>{label}</Link>)}
@@ -290,11 +297,7 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
       : current === "permissions" ? <Permissions key={app} client={client} canEdit={canEdit} patchApp={patchApp} />
       : current === "agents" ? <Agents key={app} client={client} canEdit={canEdit} confirm={setStepUp} />
       : <>{current === "overview" && <dl className="divide-y rounded-lg border bg-card text-sm">
-        <div className="grid gap-1 px-4 py-3 sm:grid-cols-[12rem_minmax(0,1fr)] sm:items-center">
-          <dt className="font-medium">Client ID</dt><dd className="flex min-w-0 items-center justify-between gap-2"><code className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{client.client_id}</code><Button variant="outline" size="sm" aria-label="Copy client ID" onClick={() => void copy(client.client_id)}>Copy</Button></dd>
-        </div>
         <div className="grid gap-1 px-4 py-3 sm:grid-cols-[12rem_minmax(0,1fr)]"><dt className="font-medium">API audience</dt><dd className="text-muted-foreground [overflow-wrap:anywhere]">{client.audience}</dd></div>
-        <div className="grid gap-1 px-4 py-3 sm:grid-cols-[12rem_minmax(0,1fr)]"><dt className="font-medium">Status</dt><dd className="text-muted-foreground">{client.disabled ? "Disabled" : "Enabled"}</dd></div>
       </dl>}<ClientManagement section={current} client={client} canEdit={appManage === true} stale={query.isRefetchError} pauseDetail={(paused) => { rotation.current = paused }} patchApp={patchApp} postApp={postApp} steppingUp={stepUp !== undefined} /></>}
   </>
 }

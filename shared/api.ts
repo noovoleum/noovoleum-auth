@@ -40,7 +40,7 @@ export const OrgAccess = Schema.Struct({
   permissions: Schema.Array(Schema.String),
 })
 export const Me = Schema.Struct({
-  user: Schema.Struct({ id: Schema.String, email: Schema.String, name: Schema.String, username: Schema.optional(Schema.String), image: Schema.optional(Schema.String), platformAdmin: Schema.Boolean }),
+  user: Schema.Struct({ id: Schema.String, email: Schema.String, name: Schema.String, username: Schema.optional(Schema.String), usernamesUsed: Schema.optional(Schema.Number), image: Schema.optional(Schema.String), platformAdmin: Schema.Boolean }),
   orgs: Schema.Array(OrgAccess),
   platformOwner: Schema.optional(Schema.Boolean),
   platformDeveloper: Schema.optional(Schema.Boolean),

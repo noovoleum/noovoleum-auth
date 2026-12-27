@@ -158,7 +158,7 @@ const sections = (entries: Entry[]) => {
 const toNav = (entries: Entry[], pathname: string): NavGroup["items"] =>
   sections(entries).map((s) => ({ title: s[0]!.title, icon: s[0]!.icon, active: s.some((e) => isAt(e, pathname)), link: linkTo(s[0]!.link) }))
 
-export const tabLink = "-mb-px inline-flex min-h-11 shrink-0 items-center border-b-2 border-transparent text-sm text-muted-foreground hover:text-foreground aria-[current=page]:border-primary aria-[current=page]:font-semibold aria-[current=page]:text-foreground"
+export const tabLink = "inline-flex min-h-11 shrink-0 items-center border-b-2 border-transparent text-sm text-muted-foreground hover:text-foreground aria-[current=page]:border-primary aria-[current=page]:font-semibold aria-[current=page]:text-foreground"
 /** The other pages of this section, on each of its own pages but not on a record below one. */
 function SectionTabs({ entries, pathname }: { entries: Entry[]; pathname: string }) {
   const tabs = sections(entries).find((s) => s.length > 1 && s.some((e) => e.at === pathname))

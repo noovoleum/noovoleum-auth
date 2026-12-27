@@ -590,6 +590,20 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("heading", name="Partner Portal", exact=True)).to_be_visible()
             expect(page.get_by_text("Client secret", exact=True)).to_have_count(0)
             expect(page.get_by_role("heading", name="Branding", exact=True)).to_be_visible()
+            def facts():
+                nav = page.get_by_role("navigation", name="Application sections")
+                expect(nav.locator('[aria-current="page"]')).to_be_visible()
+                assert nav.evaluate("el => el.scrollHeight === el.clientHeight"), "vertical tab overflow"
+                expect(page.get_by_text("Enabled", exact=True).first).to_be_visible()
+                for kind, key in (("client", "client_id"), ("app", "app")):
+                    value = apps["partner-portal"][key]
+                    button = page.get_by_role("button", name=f"Copy {kind} ID", exact=True)
+                    expect(button.locator("..").locator("code")).to_have_text(value)
+                    button.click()
+                    page.wait_for_function("async value => (await navigator.clipboard.readText()) === value", arg=value)
+                dismiss_toasts()
+
+            facts()
             shot("client-management")
             aud_input = page.get_by_label("API audience", exact=True)
             expect(aud_input).to_have_value("https://api.partner-portal.example")
@@ -662,6 +676,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # Scopes and credentials live on the OAuth tab.
             page.get_by_role("navigation", name="Application sections").get_by_role("link", name="OAuth", exact=True).click()
             expect(page.get_by_role("heading", name="OAuth / OIDC", exact=True)).to_be_visible()
+            facts()
             page.get_by_role("checkbox", name="email", exact=True).uncheck()
             page.get_by_role("button", name="Save scopes", exact=True).click()
             scopes_step_up = page.get_by_role("dialog", name="Update user scopes for Partner Portal")
@@ -752,6 +767,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("link", name="Redirect URIs", exact=True).click()
             edit = page.get_by_role("button", name="Edit redirect URIs", exact=True)
             expect(edit).to_be_visible()
+            facts()
             if width < 800:
                 assert edit.bounding_box()["height"] >= 44
             shot("redirects")
@@ -781,6 +797,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert writes[-1] == ("PATCH", "partner-portal", {"redirects": ["https://partner.example/new/callback"], "method": "totp", "code": "000000"})
             page.get_by_role("navigation", name="Application sections").get_by_role("link", name="Permissions", exact=True).click()
             expect(page.get_by_role("heading", name="Permission source", exact=True)).to_be_visible()
+            facts()
             fetch_permissions = page.get_by_role("button", name="Fetch permissions", exact=True)
             expect(fetch_permissions).to_be_visible()
             fetch_permissions.click()
@@ -854,6 +871,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("navigation", name="Application sections").get_by_role("link", name="Agents", exact=True).click()
             expect(page.get_by_role("heading", name="Agent clients", exact=True)).to_be_visible()
             page.wait_for_function("() => { const el = document.querySelector('nav[aria-label=\"Application sections\"] [aria-current=page]'); if (!el) return false; const r = el.getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth }")
+            facts()
             expect(page.get_by_text("Public client, PKCE required, no secret", exact=False)).to_be_visible()
             expect(page.get_by_text("No machine scopes or sensitive-action approval", exact=False)).to_be_visible()
             # #76: "by <display name>"; a registrant who is gone (null) shows no "by".

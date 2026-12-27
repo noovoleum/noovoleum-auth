@@ -1,6 +1,6 @@
 // Connections (Account settings): what acts as the person — apps, agents and automations approved in any of their
 // sign-ins — with what each was given and the way to end one. One list over the whole answer: 25 show, then "Load more".
-import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
+import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react"
 import { useQuery } from "@tanstack/react-query"
 import {
   createColumnHelper, createSortedRowModel, rowSortingFeature, sortFn_basic, sortFn_text, tableFeatures, useTable,
@@ -12,16 +12,13 @@ import {
 } from "@noovoleum/ui"
 import { DataTable, RowMenu, type ColumnMeta } from "@noovoleum/ui/table"
 import { json } from "../directory-data"
+import { clock, day, When } from "../components/when"
 import { PageHeader } from "../shell"
 import type { Grant } from "../components/grant-picker"
-import { connectionsQuery, device, type Connection } from "./account-security"
+import { device } from "../../../../shared/device.ts"
+import { connectionsQuery, type Connection } from "./account-security"
 
 const PAGE = 25
-const when = (iso: string, options: Intl.DateTimeFormatOptions) => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? "—" : d.toLocaleString("en-GB", options) }
-const day = (iso: string) => when(iso, { day: "numeric", month: "short", year: "numeric" })
-const clock = (iso: string) => when(iso, { hour: "2-digit", minute: "2-digit" })
-/** The hover card's answer to "when exactly?": the date, the time to the second, and the zone it is in. */
-const exact = (iso: string) => when(iso, { day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", timeZoneName: "short" })
 const nameOf = (c: Connection) => c.name || "Unnamed"
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
 /** "Create & assign": the first label leads, the rest follow in lower case. */
@@ -86,16 +83,6 @@ function Apps({ c }: { c: Connection }) {
     <HoverCard openDelay={200}>
       <HoverCardTrigger asChild><button type="button" className={trigger}>{c.grants.length} apps</button></HoverCardTrigger>
       <HoverCardContent align="start" className="w-80 divide-y p-0">{c.grants.map((g) => <AppLine key={g.app} g={g} />)}</HoverCardContent>
-    </HoverCard>
-  )
-}
-
-/** A date; hover or focus gives the exact time. */
-function When({ iso, children }: { iso: string; children: ReactNode }) {
-  return (
-    <HoverCard openDelay={200}>
-      <HoverCardTrigger asChild><button type="button" className={trigger}>{children}</button></HoverCardTrigger>
-      <HoverCardContent align="start"><time dateTime={iso} className="text-sm">{exact(iso)}</time></HoverCardContent>
     </HoverCard>
   )
 }

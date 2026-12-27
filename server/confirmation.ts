@@ -32,6 +32,7 @@ export const confirmationRoutes: Row[] = [
   { operation: "PATCH /v1/engine/me", rule: "session" },
   { operation: "DELETE /v1/engine/me/avatar", rule: "session" },
   { operation: "PUT /v1/engine/me/avatar", rule: "session" },
+  { operation: "POST /v1/engine/me/sessions/:id/end", rule: "plain" },
   { operation: "POST /v1/engine/orgs", rule: "session" },
   { operation: "PATCH /v1/engine/orgs/:id", rule: "plain", when: (b) => b.status !== "active" },
   { operation: "PATCH /v1/engine/orgs/:id", rule: "window" },

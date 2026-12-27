@@ -262,7 +262,7 @@
   {
     "method": "GET",
     "path": "/api/auth/list-sessions",
-    "class": "public-canonical"
+    "class": "disabled"
   },
   {
     "method": "POST",
@@ -1017,6 +1017,16 @@
   {
     "method": "PUT",
     "path": "/v1/engine/me/avatar",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/engine/me/sessions",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/engine/me/sessions/:id/end",
     "class": "public-v1"
   },
   {

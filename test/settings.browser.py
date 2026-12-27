@@ -36,7 +36,7 @@ def run(browser, origin, width, theme):
     page.add_init_script(f"localStorage.theme={json.dumps(theme)}")
     errors, writes = [], []
     page.on("pageerror", lambda e: errors.append(str(e)))
-    user = {"id": UID, "name": "Devi Lestari", "email": "devi@nusantara.example", "username": "devi-lestari-4f2a", "platformAdmin": False}
+    user = {"id": UID, "name": "Devi Lestari", "email": "devi@nusantara.example", "username": "devi-lestari-4f2a", "usernamesUsed": 4, "platformAdmin": False}
     me = {"user": user, "orgs": [org()], "mfaEnabled": True, "authenticator": True}
     taken = {"slug": False}
 
@@ -102,8 +102,7 @@ def run(browser, origin, width, theme):
     fixture("**/v1/meta", {"issuer": origin + "/api/auth", "sso": False, "ssoProvider": "authentik", "emailCode": True, "social": [], "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000})
     fixture("**/api/auth/organization/get-full-organization?*", lambda: {**me["orgs"][0], "members": []})
     fixture("**/api/auth/organization/list-roles?*", [])
-    fixture("**/api/auth/list-sessions", [{"id": "s1", "token": "a", "createdAt": "2026-12-24T01:00:00Z", "expiresAt": "2027-01-23T01:00:00Z", "userAgent": "Mozilla/5.0 (X11; Linux x86_64) Chrome/143.0 Safari/537.36"}])
-    fixture("**/api/auth/get-session", {"session": {"id": "s1"}})
+    fixture("**/v1/engine/me/sessions", [{"id": "s1", "current": True, "created_at": "2026-12-24T01:00:00Z", "expires_at": "2027-01-23T01:00:00Z", "browser": "Chrome on Linux"}])
     fixture("**/api/auth/list-accounts", [])
     fixture("**/api/auth/passkey/list-user-passkeys", [])
     fixture("**/v1/mcp/connections", [])
@@ -132,16 +131,32 @@ def run(browser, origin, width, theme):
     page.goto(origin + "/account")
     heading("General")
     expect(save).to_be_disabled()
-    username = page.get_by_label("Username")
+    username = page.get_by_role("textbox", name="Username", exact=True)
+    dialog = page.get_by_role("dialog", name="Change username?")
+    change = dialog.get_by_role("button", name="Change username", exact=True)
     username.fill("taken")
     save.click()
+    expect(dialog).to_contain_text("devi-lestari-4f2a to taken")
+    expect(dialog).to_contain_text("Links with your old username will keep working")
+    expect(dialog).to_contain_text("4 of 10 usernames used")
+    expect(dialog).not_to_contain_text("Confirm it’s you")
+    shot("account-rename")
+    dialog.get_by_role("button", name="Cancel").click()
+    expect(dialog).to_have_count(0)
+    expect(username).to_have_value("taken")
+    assert not writes, writes
+    save.click()
+    change.click()
     expect(page.locator("p[role=alert]")).to_contain_text("That username is taken")
     expect(username).to_have_value("taken")
     username.fill("devi")
     save.click()
+    expect(dialog).to_contain_text("devi-lestari-4f2a to devi")
+    change.click()
     expect(page.get_by_text("Saved.", exact=True)).to_be_visible()
     page.get_by_label("Display name").fill("Devi L")
     save.click()
+    expect(dialog).to_have_count(0)
     expect(save).to_be_disabled()
     assert writes == [("PATCH", "/v1/engine/me", {"username": "taken"}), ("PATCH", "/v1/engine/me", {"username": "devi"}), ("POST", "/api/auth/update-user", {"name": "Devi L"})], writes
 

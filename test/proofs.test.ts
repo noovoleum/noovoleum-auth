@@ -4923,6 +4923,7 @@ describe("P25 step-up v2: a critical action takes a passkey, an authenticator co
       await check("POST /v1/audit/export", "window")
       await check("POST /v1/orgs/:orgId/audit/export", "window")
       await check("POST /v1/engine/system/key-rotation-requests", "window", { alg: "ES256" })
+      await check("POST /v1/engine/me/sessions/:id/end", "plain", {}, 200, { id: await sessionOf(await signIn(A_HOST, operator)) })
       await check("PATCH /v1/engine/me", "session", { username: `window-${hex}` })
       await check("POST /v1/engine/orgs", "session", { name: "New", slug: `new-${hex}` }, 201)
       await check("PUT /v1/orgs/:orgId/ceiling", "session", { permissions: {} })
@@ -9655,6 +9656,7 @@ describe("F5 account: self-service sign-in methods, sessions and name", () => {
     expect(await set(a.jar, { username: `d-${hex}-more` })).toEqual([409, "username_limit"])
     expect((await set(a.jar, { username: `d-${hex}` }))[0]).toBe(200)
     const logged = await q(`select detail from acl_audit where what='user.username_changed' and actor=$1`, [`user:${a.id}`])
+    expect((await (await req(A_HOST, "/v1/me", { jar: a.jar })).json()).user.usernamesUsed).toBe(10)
     expect(logged).toHaveLength(11)
     expect(logged[0]).toEqual({ detail: { userId: a.id } }) // no name in the log
     if (/^[a-z0-9][a-z0-9-]{0,37}[a-z0-9]$/.test(b.id)) expect(await set(a.jar, { username: b.id })).toEqual([409, "username_taken"])
@@ -9662,26 +9664,35 @@ describe("F5 account: self-service sign-in methods, sessions and name", () => {
 
   test("my sessions: list, sign out one device, sign out the others; never another user's", async () => {
     const email = `f5-${hex}-sess@noov.test`, id = await cli("user", email, "F5 sess")
-    const here = await signIn(A_HOST, email), second = await signIn(A_HOST, email), third = await signIn(A_HOST, email)
-    const stranger = await signIn(A_HOST, `f5-${hex}-name@noov.test`)
-    const list = async (who: Jar) => (await (await req(A_HOST, "/api/auth/list-sessions", { jar: who })).json()) as { id: string; token: string }[]
-    const mine = await list(here)
-    expect(mine).toHaveLength(3)
-    // Another user's token revokes nothing.
-    expect((await auth("/revoke-session", { token: mine[0]!.token }, stranger)).status).toBe(200)
-    expect(await list(here)).toHaveLength(3)
-    // One device: the one `second` holds.
-    const secondId = ((await (await req(A_HOST, "/api/auth/get-session", { jar: second })).json()).session as { id: string }).id
-    const other = mine.find((s) => s.id === secondId)!
-    // One device.
-    expect((await auth("/revoke-session", { token: other.token }, here)).status).toBe(200)
-    expect(await q(`select 1 from session where "userId"=$1`, [id])).toHaveLength(2)
-    // The others.
+    const here = await signIn(A_HOST, email)
+    const path = "/v1/engine/me/sessions"
+    const sid = async (jar: Jar) => (await (await req(A_HOST, "/api/auth/get-session", { jar })).json()).session.id as string
+    const another = async () => sid(await signIn(A_HOST, email))
+    const current = await sid(here), other = await another(), last = await another(), expired = await another()
+    const foreign = await sid((await passwordless("foreign")).who)
+    const end = (target: string) => req(A_HOST, `${path}/${target}/end`, { method: "POST", jar: here, headers: { ...json(0), origin: ORIGIN }, body: "{}" })
+    expect((await req(A_HOST, "/api/auth/list-sessions", { jar: here })).status).toBe(404)
+    expect((await req(A_HOST, path)).status).toBe(401)
+    await qa(`update session set "expiresAt"=now()-interval '1 minute' where id=$1`, [expired])
+    await qa(`update session set "createdAt"=now()-interval '30 hours', "expiresAt"=now()+interval '5 days',
+      "ipAddress"='192.0.2.91', "userAgent"='Firefox/123 Windows 192.0.2.91' where id=$1`, [current])
+    const response = await req(A_HOST, path, { jar: here }), body = await response.text()
+    expect(response.status).toBe(200)
+    expect(response.headers.getSetCookie()).toEqual([])
+    for (const { token } of await q<{ token: string }>(`select token from session where "userId"=$1 or id=$2`, [id, foreign])) expect(body.includes(token)).toBe(false)
+    expect(body).not.toContain("192.0.2.91")
+    const mine = JSON.parse(body) as { id: string; current: boolean; browser: string; created_at: string; expires_at: string }[]
+    expect(mine.map((s) => s.id).sort()).toEqual([current, other, last].sort())
+    expect(mine[0]).toEqual({ id: current, current: true, browser: "Firefox on Windows", created_at: expect.any(String), expires_at: expect.any(String) })
+    expect(mine.slice(1).every((s) => !s.current)).toBe(true)
+    for (const target of [foreign, randomUUID(), expired]) expect(await outcome(await end(target))).toEqual([404, "not_found"])
+    expect(await outcome(await end(current))).toEqual([409, "current"])
+    expect((await end(other)).status).toBe(200)
+    expect(await outcome(await end(other))).toEqual([404, "not_found"])
+    expect((await q(`select id from session where id=any($1)`, [[foreign, current, other, last]])).map((r) => r.id).sort()).toEqual([foreign, current, last].sort())
+    expect(await q(`select actor from acl_audit where what='session.ended' and detail->>'sessionId'=$1`, [other])).toEqual([{ actor: `user:${id}` }])
     expect((await auth("/revoke-other-sessions", {}, here)).status).toBe(200)
-    const remaining = await q<{ id: string }>(`select id from session where "userId"=$1`, [id])
-    expect(remaining).toHaveLength(1)
-    expect((await req(A_HOST, "/v1/me", { jar: here })).status).toBe(200)
-    void third
+    expect(await q(`select id from session where "userId"=$1 and "expiresAt">now()`, [id])).toEqual([{ id: current }])
   })
 })
 
@@ -19451,8 +19462,10 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     try {
       // One device: the agents approved there, by the person or by an admin; the others go on.
       const lost = spare.shift()!, here = await agentIn(jar)
-      const there = await agentIn(lost), token = (await q<{ token: string }>(`select token from session where id=$1`, [await sidOf(lost)]))[0]!.token
-      expect((await own("/revoke-session", { token })).status).toBe(200)
+      const there = await agentIn(lost)
+      expect((await req(host, `/v1/engine/me/sessions/${await sidOf(lost)}/end`, {
+        method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: "{}",
+      })).status).toBe(200)
       expect([await goesOn(there), await goesOn(here)]).toEqual([ENDED, GOES_ON])
       const seized = spare.shift()!, taken = await agentIn(seized)
       expect(await asBoss(`sessions/${await sidOf(seized)}/end`, {})).toBe(200)

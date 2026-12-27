@@ -272,7 +272,7 @@ export const auth = betterAuth({
   // CONSOLE §0/§5: native routes outside the allow-list are off (exact paths; BA does not glob, api/index.mjs:169).
   // Console/admin actions go through /v1 adapters or the CLI. /token = the jwt plugin's session->JWT endpoint.
   disabledPaths: [
-    "/token",
+    "/token", "/list-sessions",
     "/oauth2/client/rotate-secret", "/oauth2/client/rotate-keys", // M4: would collapse the two-secret pair
     "/oauth2/create-client", "/oauth2/update-client", "/oauth2/delete-client", "/oauth2/register",
     "/oauth2/update-consent", "/oauth2/delete-consent", // OIDC-PARITY C4/§7: no native consent mutators

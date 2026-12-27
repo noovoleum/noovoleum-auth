@@ -2,9 +2,12 @@ import { useState, type FormEvent } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
-import { Building2, Fingerprint, Monitor, Smartphone } from "lucide-react"
+import { createColumnHelper, tableFeatures, useTable } from "@tanstack/react-table"
+import { Building2, Fingerprint, Monitor } from "lucide-react"
+import { DataTable, type ColumnMeta } from "@noovoleum/ui/table"
+import { clock, day, When } from "../components/when"
 import {
-  Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Field, FieldLabel, Input,
+  Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, EmptyState, Field, FieldLabel, Input, QueryState,
 } from "@noovoleum/ui"
 import { ConfirmButton } from "../confirm"
 import { CopyValue, SettingRow, SettingsCard } from "../components/setting-row"
@@ -52,19 +55,37 @@ export function AccountGeneral() {
   const refreshMe = useAtomRefresh(meAtom)
   const { busy, done, error, run } = useAction()
   const [name, setName] = useState(user.name), [username, setUsername] = useState(user.username ?? "")
-  const changed = name.trim() !== user.name || username !== (user.username ?? "")
+  const [asking, setAsking] = useState(false)
+  const rename = username !== (user.username ?? "")
+  const changed = name.trim() !== user.name || rename
+  const save = () => run(async () => {
+    if (!name.trim()) throw new Error("Enter a name.")
+    if (rename) await json("/v1/engine/me", { method: "PATCH", body: JSON.stringify({ username }) })
+    try {
+      if (name.trim() !== user.name) await call("/update-user", { name: name.trim() })
+      setName(name.trim())
+      return "Saved."
+    } finally { refreshMe() }
+  })
   return <>
     <PageHeader title="General" description="Your profile in every Noovoleum app." />
+    <Dialog open={asking} onOpenChange={setAsking}><DialogContent>
+      <DialogHeader>
+        <DialogTitle>Change username?</DialogTitle>
+        <DialogDescription className="[overflow-wrap:anywhere]">
+          Change <strong>{user.username}</strong> to <strong>{username}</strong>? Links with your old username will keep working.
+        </DialogDescription>
+      </DialogHeader>
+      <p className="text-sm">{user.usernamesUsed != null ? `${user.usernamesUsed} of 10 usernames used.` : "You can use up to 10 usernames."} You can reuse a previous name.</p>
+      <DialogFooter>
+        <Button variant="outline" onClick={() => setAsking(false)}>Cancel</Button>
+        <Button onClick={() => { setAsking(false); void save() }}>Change username</Button>
+      </DialogFooter>
+    </DialogContent></Dialog>
     <form onSubmit={(event) => {
       event.preventDefault()
-      void run(async () => {
-        if (!name.trim()) throw new Error("Enter a name.")
-        if (username !== (user.username ?? "")) await json("/v1/engine/me", { method: "PATCH", body: JSON.stringify({ username }) })
-        if (name.trim() !== user.name) await call("/update-user", { name: name.trim() })
-        setName(name.trim())
-        refreshMe()
-        return "Saved."
-      })
+      if (rename && name.trim()) setAsking(true)
+      else void save()
     }}>
       <SettingsCard footer={<><Notes done={done} error={error} /><Button className="ml-auto" disabled={busy || !changed}>{busy ? "Saving…" : "Save changes"}</Button></>}>
         <SettingRow label="Avatar" hint="Shown in Auth, cropped to a square">
@@ -72,7 +93,7 @@ export function AccountGeneral() {
         </SettingRow>
         <SettingRow label="Display name" htmlFor="account-name"><Input id="account-name" value={name} onChange={(e) => setName(e.target.value)} maxLength={120} autoComplete="name" required className="max-w-sm" /></SettingRow>
         <SettingRow label="Username" htmlFor="account-username" hint="Lowercase letters, numbers and hyphens">
-          <Input id="account-username" value={username} onChange={(e) => setUsername(e.target.value.toLowerCase())} maxLength={39} autoCapitalize="none" spellCheck={false} className="max-w-sm font-mono text-sm" />
+          <Input id="account-username" required={rename} minLength={2} value={username} onChange={(e) => setUsername(e.target.value.toLowerCase())} maxLength={39} autoCapitalize="none" spellCheck={false} className="max-w-sm font-mono text-sm" />
         </SettingRow>
         <SettingRow label="Email address" hint="You sign in with this, so it can’t be changed here"><span className="[overflow-wrap:anywhere]">{user.email}</span></SettingRow>
         <SettingRow label="User ID" hint="For support and integrations"><CopyValue value={user.id} label="user ID" /></SettingRow>
@@ -197,52 +218,50 @@ function SignInMethods({ email }: { email: string }) {
   </section>
 }
 
-/** Browser and system from the user agent: enough to recognise a device, never the address it came from. */
-export const device = (ua?: string | null) => {
-  const browser = !ua ? "Browser" : /Edg\//.test(ua) ? "Edge" : /OPR\//.test(ua) ? "Opera" : /Firefox\/|FxiOS/.test(ua) ? "Firefox" : /Chrome\/|CriOS/.test(ua) ? "Chrome" : /Safari\//.test(ua) ? "Safari" : "Browser"
-  const system = !ua ? "" : /iPhone|iPad/.test(ua) ? "iOS" : /Android/.test(ua) ? "Android" : /Windows/.test(ua) ? "Windows" : /Mac OS X/.test(ua) ? "macOS" : /CrOS/.test(ua) ? "ChromeOS" : /Linux/.test(ua) ? "Linux" : ""
-  return { browser, label: system ? `${browser} on ${system}` : browser, phone: /iPhone|Android.*Mobile/.test(ua ?? "") }
+type MySession = { id: string; created_at: string; expires_at: string; browser: string; current: boolean }
+const features = tableFeatures({ columnMeta: {} as ColumnMeta })
+const col = createColumnHelper<typeof features, MySession>()
+const sessionsPath = "/v1/engine/me/sessions"
+
+function SessionTime({ label, iso }: { label: string; iso: string }) {
+  return <When iso={iso}><span className="lg:hidden">{label} </span>{day(iso)} <span className="text-muted-foreground">{clock(iso)}</span></When>
 }
 
-const when = (iso: string) => new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })
-
-/** Where you're signed in, with sign-out for one device or for all the others. The page never shows an IP address. */
 export function AccountDevices() {
-  const sessions = useQuery({
-    queryKey: ["my-sessions"],
-    queryFn: async () => {
-      const [list, current] = await Promise.all([
-        call<{ id: string; token: string; createdAt: string; expiresAt: string; userAgent?: string | null }[]>("/list-sessions"),
-        call<{ session?: { id: string } } | null>("/get-session"),
-      ])
-      return { list: Array.isArray(list) ? list : [], current: current?.session?.id }
-    },
-  })
+  const { user } = useMe()
+  const sessions = useQuery({ queryKey: ["my-sessions", user.id], queryFn: () => json<MySession[]>(sessionsPath) })
   const connections = useQuery(connectionsQuery)
   const { busy, done, error, run } = useAction()
-  const list = sessions.data?.list ?? []
-  // No MCP address answers an empty list: then nothing can be connected.
+  const list = sessions.data ?? []
+  const refresh = () => Promise.all([sessions.refetch(), connections.refetch()])
+  const columns = col.columns([
+    col.display({ id: "browser", header: "Browser and system", meta: { phone: "primary", className: "font-medium whitespace-normal" },
+      cell: ({ row }) => row.original.browser }),
+    col.display({ id: "start", header: "Signed in", meta: { phone: "secondary", className: "w-[24%] max-lg:!pl-0 max-lg:text-xs" },
+      cell: ({ row }) => <div className="grid justify-items-start gap-1">
+        <SessionTime label="Signed in" iso={row.original.created_at} />
+        <span className="lg:hidden"><SessionTime label="Expires" iso={row.original.expires_at} /></span>
+      </div> }),
+    col.display({ id: "expiry", header: "Expires", meta: { className: "w-[24%]" },
+      cell: ({ row }) => <SessionTime label="Expires" iso={row.original.expires_at} /> }),
+    col.display({ id: "action", header: () => <span className="sr-only">Sign out</span>,
+      meta: { phone: "time", className: "w-48 text-right max-lg:col-span-2 max-lg:row-span-2 max-lg:mr-4" },
+      cell: ({ row: { original: s } }) => s.current ? <Badge tone="info">Current session</Badge>
+        : <ConfirmButton size="sm" variant="outline" mode="double" label="Sign out" aria-label={`Sign out ${s.browser}`} disabled={busy}
+            className="max-lg:w-24 max-lg:whitespace-normal max-lg:leading-tight max-lg:h-11"
+            description="Apps and agents approved in this sign-in disconnect."
+            onConfirm={() => run(async () => { await json(`${sessionsPath}/${encodeURIComponent(s.id)}/end`, { method: "POST", body: "{}" }); await refresh(); return "Device signed out." })} /> }),
+  ])
+  const table = useTable({ features, columns, data: list, getRowId: (s) => s.id })
   const someConnection = connections.data?.some((a) => a.kind === "app") ?? false
-  return <><PageHeader title="Devices" description="Where you’re signed in. Sign out any you don’t recognize." /><section className="max-w-3xl space-y-3 rounded-lg border bg-card p-4">
-    {sessions.isPending ? <p role="status" className="text-sm text-muted-foreground">Loading sessions…</p>
-      : sessions.isError ? <p role="alert" className="text-sm text-destructive">{sessions.error instanceof Error ? sessions.error.message : "Could not load your sessions."}</p>
-      : <ul className="divide-y rounded-md border">
-        {list.map((s) => {
-          const { label, phone } = device(s.userAgent), here = s.id === sessions.data?.current, Icon = phone ? Smartphone : Monitor
-          return <li key={s.id} className="flex flex-wrap items-center gap-3 p-3 text-sm">
-            <Icon aria-hidden className="size-4" />
-            <span className="min-w-0 flex-1">{label}{here && <span className="ml-2 rounded-full border px-2 py-0.5 text-xs">This device</span>}
-              <span className="block text-xs text-muted-foreground">Signed in {when(s.createdAt)} · expires {when(s.expiresAt)}</span></span>
-            {!here && <ConfirmButton size="sm" variant="outline" mode="double" label="Sign out" aria-label={`Sign out ${label}`} disabled={busy}
-              description="Apps and agents approved in this sign-in disconnect."
-              onConfirm={() => run(async () => { await call("/revoke-session", { token: s.token }); await Promise.all([sessions.refetch(), connections.refetch()]); return "Device signed out." })} />}
-          </li>
-        })}
-      </ul>}
-    {/* The list fails when this sign-in is older than a day; ending the others still works then, and also when the connections cannot be read. */}
+  return <><PageHeader title="Devices" description="Where you’re signed in. Sign out any you don’t recognize." /><section className="space-y-4">
+    <QueryState pending={sessions.isPending} pendingLabel="Loading sessions" error={sessions.error} errorTitle="Could not load your sessions"
+      onRetry={() => void sessions.refetch()} retrying={sessions.isFetching} isEmpty={!list.length} empty={<EmptyState icon={Monitor} title="No active sessions" description="Sign in to see your devices." />}>
+      <DataTable table={table} label="Active sessions" tableClassName="table-fixed" />
+    </QueryState>
     {(list.length > 1 || sessions.isError || connections.isError || someConnection) && <ConfirmButton variant="outline" mode="double" label="Sign out everywhere else" disabled={busy}
       description="Also disconnects apps and agents with access to your apps."
-      onConfirm={() => run(async () => { await call("/revoke-other-sessions", {}); await Promise.all([sessions.refetch(), connections.refetch()]); return "Signed out everywhere else." })} />}
+      onConfirm={() => run(async () => { await call("/revoke-other-sessions", {}); await refresh(); return "Signed out everywhere else." })} />}
     <Notes done={done} error={error} />
   </section></>
 }
