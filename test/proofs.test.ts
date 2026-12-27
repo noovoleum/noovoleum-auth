@@ -18440,8 +18440,8 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     return t.body as { access_token: string; refresh_token: string; scope: string }
   }
   const META = { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}, "io.modelcontextprotocol/clientInfo": { name: "proof", version: "1" } }
-  const rpc = async (token: string, method: string, params: { name?: string; arguments?: unknown } = {}) => {
-    const r = await req(MCP_HOST, "/mcp", { method: "POST", headers: { ...json(0), accept: "application/json, text/event-stream", "mcp-protocol-version": "2026-07-28", "mcp-method": method, ...(params.name && { "mcp-name": params.name }), authorization: `Bearer ${token}` },
+  const rpc = async (token: string, method: string, params: { name?: string; arguments?: unknown } = {}, signal?: AbortSignal) => {
+    const r = await req(MCP_HOST, "/mcp", { method: "POST", signal, headers: { ...json(0), accept: "application/json, text/event-stream", "mcp-protocol-version": "2026-07-28", "mcp-method": method, ...(params.name && { "mcp-name": params.name }), authorization: `Bearer ${token}` },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: { ...params, _meta: META } }) })
     const t = await r.text()
     return { status: r.status, body: JSON.parse(r.headers.get("content-type")?.includes("event-stream") ? t.trim().split("\n").findLast((l) => l.startsWith("data:"))!.slice(5) : t) as Record<string, any> }
@@ -18775,6 +18775,36 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     const [last, before] = await q<{ detail: Record<string, any> }>(`select detail from acl_audit where what='mcp.call' and detail->>'app'=$1 order by id desc limit 2`, [A])
     expect(before!.detail).toMatchObject({ app: A, operation: "ticket_close", status: "started" }) // written before the request leaves
     expect(last!.detail).toMatchObject({ app: A, operation: "ticket_close", status: "ok", mcpClient: client, mcpClientName: "Hermes", mcpTool: "call" })
+
+    // Hold both places for this person. Cancel the calls behind them together, with their audit writes blocked so we can count them.
+    await fresh()
+    const blocker = await db.connect(), gone = new AbortController()
+    const cancelled = async () => (await q(`select 1 from acl_audit where what='mcp.call' and detail->>'app'=$1 and detail->>'status'='cancelled'`, [A])).length
+    const writers = async () => (await q(`select 1 from pg_stat_activity where datname=current_database() and wait_event_type='Lock' and query like '%insert into acl_audit(%'`)).length
+    const start = await cancelled()
+    let running = 0, release = () => {}
+    const held = new Promise<void>((r) => { release = r })
+    onCall = async () => { running++; await held }
+    const two = [call(t.access_token, A, "ticket_show"), call(t.access_token, A, "ticket_show")]
+    try {
+      for (let n = 0; running < 2; n++) { expect(n).toBeLessThan(1000); await Bun.sleep(5) }
+      const line = Array.from({ length: 8 }, () => rpc(t.access_token, "tools/call", { name: "call", arguments: { app: A, tool: "ticket_show" } }, gone.signal).catch(() => null))
+      for (let n = 0; (await q(`select value from verification where identifier=$1`, [`noov:mcp:${me}:${client}`]))[0]?.value !== "10"; n++) {
+        expect(n).toBeLessThan(1000); await Bun.sleep(5)
+      }
+      await blocker.query("begin"); await blocker.query("lock table acl_audit in share mode")
+      gone.abort(); await Promise.all(line)
+      for (let n = 0; await writers() < 2; n++) { expect(n).toBeLessThan(1000); await Bun.sleep(5) }
+      await Bun.sleep(100)
+      expect(await writers()).toBe(2) // half of this server's pool of four
+      await blocker.query("commit")
+      for (let n = 0; await cancelled() < start + line.length; n++) { expect(n).toBeLessThan(1000); await Bun.sleep(5) }
+      expect(await cancelled()).toBe(start + line.length)
+    } finally {
+      gone.abort(); await blocker.query("rollback").catch(() => {}); blocker.release()
+      release(); await Promise.allSettled(two); onCall = async () => {}
+    }
+
     for (const table of ["acl_audit", "acl_audit_pii", "audit_event", "event_outbox"]) expect([table, (await q(`select 1 from ${table} x where to_jsonb(x)::text like $1 limit 1`, [`%${SECRET}%`])).length]).toEqual([table, 0])
   }), 120_000)
 
