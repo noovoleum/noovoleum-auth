@@ -33,10 +33,11 @@
   --warning: oklch(0.7 0.15 70);
   --oil: oklch(0.75 0.16 65);
   --flame: oklch(0.6 0.18 290);
-  /* Status tones — text-grade (≥4.5:1 on --popover/--card): toast icons, map markers, popups. */
+  /* Status tones — text-grade (≥4.5:1 on --popover/--card, light also on --accent and on a 9% tint of itself): toast icons,
+     badges, map markers, popups. Warning is amber darkened with 16% of the foreground: plain #b45309 is 3.9:1 on a selected row. */
   --tone-success: #0a5914;
   --tone-error: #b91c1c;
-  --tone-warning: #b45309;
+  --tone-warning: #994709;
   --tone-info: #1d4ed8;
   --tone-neutral: #71717a;
   /* Map tile palette (map template; hand-rolled SVG tiles). */

@@ -3,11 +3,10 @@ import { AsyncResult } from "effect/reactivity"
 import { useQuery } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
 import { Boxes, Building2, ChartLine, Check, Fingerprint, KeyRound, Minus, Radio, Truck, Users, UsersRound, type LucideIcon } from "lucide-react"
-import { Button, Card, CardContent, CardDescription, CardHeader, CardTitle, EmptyState, cn } from "@noovoleum/ui"
+import { QueryState, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, EmptyState, cn } from "@noovoleum/ui"
 import { orgRef, PageHeader, SectionHeader, useMe } from "../shell"
 import { appsAtom, splitPermission } from "../data"
 import { directoryDetailQuery, membersSource, orgMembersQuery, orgRole, orgRolesQuery, rolesSource } from "../directory-data"
-import { QueryState } from "../components/query-state"
 import { OrgAppsNote } from "./ceiling"
 
 export const APP_ICON: Record<string, LucideIcon> = { nexus: Radio, warden: Truck, wellspring: ChartLine, ucoapp: UsersRound }

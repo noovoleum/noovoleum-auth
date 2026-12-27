@@ -5,11 +5,11 @@ import {
 import { ChevronDown, Download, Eraser, FileClock, Search, SearchX } from "lucide-react"
 import { useMemo, useState, type ChangeEvent } from "react"
 import {
+  QueryState,
   Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, EmptyState, Field,
   FieldLabel, Input, Select, SelectContent, SelectItem, SelectTrigger, SelectValue, cn,
 } from "@noovoleum/ui"
-import { DataTable } from "../components/data-table"
-import { QueryState } from "../components/query-state"
+import { DataTable, ResultCount } from "@noovoleum/ui/table"
 import { ConfirmIdentity, type Proof } from "./access"
 import { PageHeader, useMe } from "../shell"
 import { ApiError, answered, json } from "../directory-data"
@@ -238,13 +238,13 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
         </div>
         <DataTable
           table={table}
-          columnCount={auditColumns.length}
+          label="Audit events"
           className="max-sm:hidden"
           tableClassName="w-full table-fixed"
           rowAttrs={(row) => ({ "data-audit-row": row.what })}
         />
         <div className="flex items-center justify-between gap-3">
-          <p className="text-sm text-muted-foreground">{rows.length} event{rows.length === 1 ? "" : "s"}{shownFilters.length ? " matching the filters" : ""}</p>
+          <p className="text-sm text-muted-foreground"><ResultCount shown={rows.length} filtered={shownFilters.length > 0} noun="event" /></p>
           {query.hasNextPage && <Button variant="secondary" disabled={query.isFetchingNextPage} onClick={() => void query.fetchNextPage()}>{query.isFetchingNextPage ? "Loading…" : "Load more"}</Button>}
         </div>
       </>}

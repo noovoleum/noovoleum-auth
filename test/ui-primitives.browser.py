@@ -16,6 +16,8 @@ class Site(SimpleHTTPRequestHandler):
 design = Path(os.environ.get("AUTH_DESIGN", "dist/developer/design")).resolve()
 assert (design / "design.html").is_file(), "Build the private design bundle first (bun run build)"
 screenshots = os.environ.get("AUTH_SCREENSHOTS")
+AUTH_THEME = os.environ.get("AUTH_THEME")
+assert AUTH_THEME in (None, "", "1440-light", "1440-dark", "390-light", "390-dark"), f"AUTH_THEME names no combination: {AUTH_THEME}"
 if screenshots:
     Path(screenshots).mkdir(exist_ok=True)
 
@@ -23,7 +25,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=design)
     Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_port}/design.html"
     with sync_playwright() as pw, pw.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH")) as browser:
-        for width, theme in [(1440, "light"), (1440, "dark"), (390, "light"), (390, "dark")]:
+        # AUTH_THEME="390-light" runs one combination only (mutation checks); CI runs all four.
+        for width, theme in [c for c in [(1440, "light"), (1440, "dark"), (390, "light"), (390, "dark")] if not os.environ.get("AUTH_THEME") or f"{c[0]}-{c[1]}" == os.environ["AUTH_THEME"]]:
             page = browser.new_page(viewport={"width": width, "height": 900}, color_scheme=theme)
             page.set_default_timeout(4000)
             page.add_init_script(f"localStorage.theme = {json.dumps(theme)}")
@@ -31,7 +34,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=design)
             page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
 
             def settle():
-                page.wait_for_function("() => !document.querySelector('[data-starting-style],[data-ending-style]') && document.getAnimations().every((a) => a.playState !== 'running')")
+                page.wait_for_function("() => !document.querySelector('[data-starting-style],[data-ending-style]') && document.getAnimations().every((a) => a.playState !== 'running' || a.effect?.getComputedTiming().iterations === Infinity)")
 
             def shot(name):
                 settle()
@@ -171,6 +174,109 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=design)
             page.get_by_role("button", name="Dago Atas", exact=True).click()
             expect(page.get_by_role("navigation", name="Breadcrumb").locator("[aria-current=page]")).to_have_text("Dago Atas")
 
+            # Data table (@noovoleum/ui/table): the column titles sort, and the sort is named.
+            section("data-table")
+            if width >= 400:  # column titles sort where they are drawn; a phone sorts through its own tools, not here
+                member = page.get_by_role("table", name="Members").get_by_role("columnheader", name="Member")
+                member.get_by_role("button").click()
+                expect(member).to_have_attribute("aria-sort", "ascending")
+                expect(page.get_by_role("table", name="Members").get_by_role("row").nth(1)).to_contain_text("Ari Pratama")
+                member.get_by_role("button").click()
+                expect(member).to_have_attribute("aria-sort", "descending")
+
+            # Rows that open in place: sorted by a column, opened under itself, the row menu, Load more, the phone form,
+            # and every state a list needs: loading, failed, nothing yet, no result, and one this person may only see.
+            section("rows-open")
+            table = page.get_by_role("table", name="Connections")
+            rows = table.locator("tbody tr[data-slot=table-row]")
+            names = lambda: [t.strip() for t in table.locator("tr[data-slot=table-row] [data-slot=row-toggle]").all_inner_texts()]
+            expect(rows).to_have_count(4)
+            assert names()[:4] == ["Hermes", "Executor", "Claude Code", "Monthly stock report"], names()  # the latest use first, four of six
+            expect(table.locator("tr[data-agent=agt_7f3a9c21d4e8]")).to_be_visible()  # a page's own row attributes land on its rows
+            expect(page.get_by_text("4 of 6 shown", exact=True)).to_be_visible()
+            expect(table.get_by_text("Can register", exact=True)).to_have_css("padding-left", "8px")  # a toned badge keeps the badge's padding
+            extents = page.get_by_role("group", name="Show").evaluate('g => [...g.children].map((b) => { const range = document.createRange(); range.selectNodeContents(b); const words = range.getBoundingClientRect(); return { box: b.getBoundingClientRect().width, words: words.right - words.left, left: words.left, right: words.right } })')
+            assert all(e["box"] - e["words"] <= 2 for e in extents), extents  # each view as wide as its words
+            assert all(extents[i]["right"] < extents[i + 1]["left"] for i in range(len(extents) - 1)), extents  # no overlap
+            page.get_by_role("button", name="Load more", exact=True).click()
+            expect(rows).to_have_count(6)
+            expect(page.get_by_role("button", name="Load more", exact=True)).to_have_count(0)
+            if width >= 400:
+                table.get_by_role("columnheader", name="Connection").get_by_role("button").click()
+                assert names()[:2] == ["Claude Code", "Claude Code"], names()
+            toggle = table.get_by_role("button", name="Claude Code", exact=True).first
+            toggle.click()
+            expect(toggle).to_have_attribute("aria-expanded", "true")
+            expect(toggle.locator("xpath=ancestor::tr[1]")).to_have_attribute("aria-current", "true")
+            detail = page.locator(f"[id='{toggle.get_attribute('aria-controls')}']")
+            expect(detail.get_by_text("See everything in Warden", exact=True)).to_be_visible()
+            expect(detail.get_by_text("See everything in Nexus", exact=True)).to_be_visible()
+            shot("rows-open-detail")
+            table.get_by_role("button", name="Actions for Executor", exact=True).click()
+            menu = page.get_by_role("menu")
+            expect(menu.get_by_role("menuitem", name="Copy connection ID", exact=True)).to_be_visible()
+            if width < 400:
+                for item in menu.get_by_role("menuitem").all():
+                    assert item.bounding_box()["height"] >= 40, (item, item.bounding_box())
+            page.keyboard.press("Escape")
+            expect(menu).to_have_count(0)
+            detail.get_by_role("button", name="Disconnect", exact=True).focus()
+            page.keyboard.press("Escape")  # inside the open row: it closes and the focus returns to its name
+            expect(detail).to_have_count(0)
+            expect(toggle).to_be_focused()
+            if width < 400:  # two lines per row, no heading row, and the actions still at hand
+                expect(table.get_by_role("columnheader")).to_have_count(0)
+                expect(toggle.get_by_text("Claude Code", exact=True)).to_be_visible()  # the name leads the first line, whatever width its column has on desktop
+                for b in (toggle, table.get_by_role("button", name="Actions for Executor", exact=True)):
+                    assert b.bounding_box()["height"] >= 40, (b, b.bounding_box())
+                row = toggle.locator("xpath=ancestor::tr[1]")
+                assert row.get_by_text("See only", exact=True).bounding_box()["y"] > toggle.bounding_box()["y"], "the second line is under the first"
+            shot("rows-open")
+            state = page.get_by_role("group", name="Table state")
+            state.get_by_role("button", name="loading", exact=True).click()
+            expect(page.get_by_role("status", name="Loading connections", exact=True)).to_be_visible()
+            shot("rows-loading")
+            state.get_by_role("button", name="failed", exact=True).click()
+            failed = page.get_by_role("alert").filter(has_text="Could not load your connections")
+            expect(failed).to_be_visible()
+            shot("rows-failed")
+            failed.get_by_role("button", name="Retry", exact=True).click()
+            expect(table).to_be_visible()
+            state.get_by_role("button", name="nothing", exact=True).click()
+            expect(page.get_by_role("heading", name="Nothing is connected.", exact=True)).to_be_visible()
+            shot("rows-nothing")
+            state.get_by_role("button", name="no-result", exact=True).click()
+            expect(page.get_by_role("heading", name="No connection matches", exact=True)).to_be_visible()
+            if width >= 1024:
+                expect(page.get_by_role("searchbox", name="Search connections")).to_be_visible()  # the toolbar stays; only the table gave way
+            page.get_by_role("button", name="Clear search", exact=True).click()
+            expect(table).to_be_visible()
+            state.get_by_role("button", name="read-only", exact=True).click()
+            notice = page.get_by_role("status").filter(has_text="only the person who approved them can end them")
+            expect(notice).to_be_visible()
+            toggle.click()  # the row still opens, but nothing in it or in its menu ends the connection
+            detail = page.locator(f"[id='{toggle.get_attribute('aria-controls')}']")
+            expect(detail.get_by_text("See everything in Warden", exact=True)).to_be_visible()
+            expect(detail.get_by_role("button", name="Disconnect", exact=True)).to_have_count(0)
+            table.get_by_role("button", name="Actions for Executor", exact=True).click()
+            expect(page.get_by_role("menu").get_by_role("menuitem", name="Disconnect", exact=True)).to_have_count(0)
+            page.keyboard.press("Escape")
+            shot("rows-read-only")
+            # Ending one from the opened row: the question stays until Cancel, Escape or Disconnect.
+            state.get_by_role("button", name="ready", exact=True).click()
+            if toggle.get_attribute("aria-expanded") != "true":
+                toggle.click()  # the row that was open under read-only stayed open
+            detail = page.locator(f"[id='{toggle.get_attribute('aria-controls')}']")
+            detail.get_by_role("button", name="Disconnect", exact=True).click()
+            ask = detail.get_by_role("group", name="Disconnect Claude Code?", exact=True)
+            expect(ask.get_by_role("button", name="Cancel", exact=True)).to_be_focused()
+            page.keyboard.press("Escape")
+            expect(ask).to_have_count(0)
+            detail.get_by_role("button", name="Disconnect", exact=True).click()
+            ask.get_by_role("button", name="Disconnect", exact=True).click()
+            expect(rows).to_have_count(5)
+            expect(detail).to_have_count(0)
+
             assert not errors, errors
             page.close()
-            print(f"PASS primitives {width}px {theme}: dialog, alert dialog, sheet, popover, menu, select, switch, tabs, collapsible, radio, toggle group, tooltip, command, toast, app shell")
+            print(f"PASS primitives {width}px {theme}: dialog, alert dialog, sheet, popover, menu, select, switch, tabs, collapsible, radio, toggle group, tooltip, command, toast, app shell, data table, rows that open in place")

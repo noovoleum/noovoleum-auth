@@ -8,6 +8,7 @@ import { findOrg, Shell, useAddress, useMe } from "./shell"
 import { directoryDetailQuery } from "./directory-data"
 import { Directory, DirectoryDetail, MyApps } from "./pages/access"
 import { AccountDevices, AccountGeneral, AccountSecurity } from "./pages/account-security"
+import { AccountConnections } from "./pages/connections"
 import { Overview } from "./pages/overview"
 import { MemberRoles, Members } from "./pages/members"
 import { Roles } from "./pages/roles"
@@ -37,6 +38,7 @@ const index = createRoute({ getParentRoute: () => shell, path: "/", component: M
 const account = createRoute({ getParentRoute: () => shell, path: "/account", component: AccountGeneral })
 const accountSecurity = createRoute({ getParentRoute: () => shell, path: "/account/security", component: AccountSecurity })
 const accountDevices = createRoute({ getParentRoute: () => shell, path: "/account/devices", component: AccountDevices })
+const accountConnections = createRoute({ getParentRoute: () => shell, path: "/account/connections", component: AccountConnections })
 const org = createRoute({ getParentRoute: () => shell, path: "/orgs/$orgId", component: OrgScope })
 const OrgId = createContext("")
 /** Addresses carry the slug and pages work with the id. An id or an earlier slug moves to the address in use now. */
@@ -127,7 +129,7 @@ const publicDocs = createRoute({ getParentRoute: () => devLayout, path: "/integr
 const devApi = createRoute({ getParentRoute: () => devLayout, path: "/api", component: () => <ApiReferencePage className="h-full" heading={false} /> })
 
 export const router = createRouter({
-  routeTree: root.addChildren([signIn, consent, setup, devLayout.addChildren([devIndex, devDesign, devDocs, publicDocs, devApi]), shell.addChildren([index, account, accountSecurity, accountDevices, org.addChildren([orgIndex, overview, members, memberRoles, roles, ceiling, sso, orgSettings, orgAudit]), applications, register, client, oauth, redirects, permissions, agents, users, user, organizations, organization, organizationApps, staff, approvals, asks, sessions, systemOverview, systemSettings, system, apps, audit])]),
+  routeTree: root.addChildren([signIn, consent, setup, devLayout.addChildren([devIndex, devDesign, devDocs, publicDocs, devApi]), shell.addChildren([index, account, accountSecurity, accountDevices, accountConnections, org.addChildren([orgIndex, overview, members, memberRoles, roles, ceiling, sso, orgSettings, orgAudit]), applications, register, client, oauth, redirects, permissions, agents, users, user, organizations, organization, organizationApps, staff, approvals, asks, sessions, systemOverview, systemSettings, system, apps, audit])]),
   defaultPreload: "intent",
 })
 
