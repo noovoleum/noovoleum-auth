@@ -42,19 +42,22 @@ function refusal(e: unknown): ManifestError {
 
 // ---- limits (rule 7) ----------------------------------------------------------------------------------------------------
 const running = new Map<string, number>()
-const waiting = new Set<{ person: string; tryStart: () => void }>()
-/** Only agent requests queue. Take all places before open() so the check and token are fresh when the request leaves. */
-async function limited<T>(person: string, app: string, f: () => Promise<T>, wait?: { signal?: AbortSignal }): Promise<T> {
+const waiting = new Set<{ person: string; ahead: boolean; tryStart: () => void }>()
+/** Take all places before open(), so the check and token are fresh when the request leaves; a request that finds them full waits
+ *  at most ten seconds, and only while its caller waits. Approved calls and the person's own page (`ahead`) wait ahead of agents'
+ *  requests and are not counted in the line, so a yes is never crowded out by a line of agents. */
+async function limited<T>(person: string, app: string, f: () => Promise<T>, o: { signal?: AbortSignal; ahead?: boolean } = {}): Promise<T> {
   const places: [string, number][] = [[`person ${person}`, 2], [`app ${app}`, 8], ["all", 32]]
   const take = () => {
     if (places.some(([k, most]) => (running.get(k) ?? 0) >= most)) return false
     for (const [k] of places) running.set(k, (running.get(k) ?? 0) + 1)
     return true
   }
-  const signal = wait?.signal
+  const signal = o.signal
   if (signal?.aborted) return refuse(499, "cancelled")
   if (!take()) {
-    if (!wait || waiting.size >= 128 || [...waiting].filter((w) => w.person === person).length >= 32) return refuse(503, "busy")
+    const line = [...waiting]
+    if (!o.ahead && (line.filter((w) => !w.ahead).length >= 128 || line.filter((w) => w.person === person).length >= 32)) return refuse(503, "busy")
     await new Promise<void>((resolve, reject) => {
       const until = performance.now() + 10_000
       const finish = (error?: ManifestError) => {
@@ -66,7 +69,7 @@ async function limited<T>(person: string, app: string, f: () => Promise<T>, wait
       const cancel = () => finish(new ManifestError(499, "cancelled"))
       const expire = () => finish(new ManifestError(503, "busy"))
       const timer = setTimeout(expire, 10_000)
-      const entry = { person, tryStart() {
+      const entry = { person, ahead: !!o.ahead, tryStart() {
         if (performance.now() >= until) expire()
         else if (take()) finish()
       } }
@@ -79,8 +82,8 @@ async function limited<T>(person: string, app: string, f: () => Promise<T>, wait
     return await f()
   } finally {
     for (const [k] of places) if (running.get(k) === 1) running.delete(k); else running.set(k, running.get(k)! - 1)
-    // In arrival order, skipping only requests that still lack a place.
-    for (const w of waiting) w.tryStart()
+    // Approved calls first, then agents, each in arrival order, skipping only requests that still lack a place.
+    for (const ahead of [true, false]) for (const w of waiting) if (w.ahead === ahead) w.tryStart()
   }
 }
 
@@ -283,16 +286,19 @@ async function outcome(caller: GatewayCaller, proposal: string) {
   return new McpSchema.CallToolResult({ ...r, isError: false, content: [text(JSON.stringify({ proposal, status })), ...r?.content ?? []] })
 }
 
-/** Rule P16, for the person's own page: the app's actions as `open` lets it be asked. */
+/** Rule P16, for the person's own page: the app's actions as `open` lets it be asked. Waits for a place like an approved call: ahead
+ *  of agents' requests, since a person is waiting for the page. */
 export const toolsOf = async (person: string, app: string, open: () => Promise<{ url: string; token: string }>) => {
-  return usable(await limited(person, app, async () => listTools(await open(), open))).map((t) => {
+  return usable(await limited(person, app, async () => listTools(await open(), open), { ahead: true })).map((t) => {
     const title = [...t.title.replace(/\s+/g, " ").trim() || t.name]
     return { tool: t.name, title: title.length > 80 ? `${title.slice(0, 79).join("")}…` : title.join(""), kind: kindOf(t) }
   })
 }
 
 /** Rules P4 and P5: one approved call, checked before the list and again before it is sent. It has
- *  places of its own, so agents' calls cannot use them up, and keeps one from the list to the answer. Throws when nobody can say whether it happened; until it is sent, it has not. */
+ *  places of its own, so agents' calls cannot use them up, and keeps one from the list to the answer. It waits for a place like
+ *  the others, at most ten seconds, but ahead of agents' requests and not counted in the line: a person's yes is not crowded out.
+ *  Throws when nobody can say whether it happened; until it is sent, it has not. */
 export async function runApproved(person: string, open: () => Promise<{ url: string; token: string }>, p: Parameters<Runner>[1]): ReturnType<Runner> {
   let sent = false
   try {
@@ -304,7 +310,7 @@ export async function runApproved(person: string, open: () => Promise<{ url: str
       sent = true
       const r = await callTool(to, p.tool, args)
       return { status: r.isError ? "failed" : "done", result: JSON.stringify(r) }
-    })
+    }, { ahead: true })
   } catch (e) {
     const { code } = refusal(e)
     if (!sent) return { status: code === "app_address_changed" ? "tool_changed" : "not_sent", result: null }

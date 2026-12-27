@@ -380,12 +380,39 @@ check("an approved call has places of its own, which no agent's calls can use up
   assert.equal(await run(), "done")
   h.release()
   assert.deepEqual(new Set(await Promise.all(eight)), new Set(["ok"]))
-  // While one waits, another keeps its place between its list and its call: a third cannot take it.
+  // While one waits, another keeps its place between its list and its call: a third has to wait for them, and gives up after its ten seconds.
   let go = () => {}, opens = 0, third = ""
   const gate = new Promise<void>((r) => { go = r }), waits = run(async () => { await gate; return to("crowded") })
-  const first = await run(async () => { if (++opens === 2) third = await run(); return to("crowded") })
-  go()
-  assert.deepEqual([first, third, await waits], ["done", "not_sent", "done"])
+  hurry = true
+  try {
+    const first = await run(async () => { if (++opens === 2) third = await run(); return to("crowded") })
+    go()
+    assert.deepEqual([first, third, await waits], ["done", "not_sent", "done"])
+  } finally { hurry = false }
+})
+
+check("rule P4: an approved call waits ahead of the agents in line, and is not counted in it", async () => {
+  const h = Array.from({ length: 4 }, held), names = h.map((_, i) => `line${i}`)
+  let kept: Parameters<GatewayCaller["propose"]>[0] | undefined
+  apps.line0 = (m, res, s) => m.method === "tools/call" && m.params.name === "remove" ? send(res, answer(m, ok)) : m.method === "tools/list" ? plain([...one, { name: "remove", inputSchema: schema }])(m, res, s) : h[0]!.app(m, res, s)
+  for (let i = 1; i < 4; i++) apps[names[i]!] = h[i]!.app
+  const p = person(["line0"], { person: "same", propose: async (c) => { kept = c; return { status: "waiting_for_approval" } } })
+  await p.call("line0", "remove") // so there is a proposal to approve
+  const waiters = Array.from({ length: 4 }, () => person(["line0"]))
+  for (const a of waiters) await a.describe("line0", "show")
+  const crowd = h.map((_, i) => Array.from({ length: 4 }, () => person([names[i]!])))
+  for (const [i, group] of crowd.entries()) for (const a of group) await a.describe(names[i]!, "show")
+  const work = crowd.flatMap((group, i) => group.flatMap((a) => [a.call(names[i]!), a.call(names[i]!)])) // all 32 places
+  for (const x of h) await until(() => x.waiting.length === 8)
+  let ended = 0
+  const line = waiters.flatMap((a) => Array.from({ length: 32 }, () => a.call("line0", "show").then((r) => { ended++; return r }))) // 128 in line
+  const approved = runApproved("same", async () => to("line0"), kept!).then((r) => r.status, () => "unknown")
+  await sleep(0)
+  h[0]!.release() // the eight at work on the approved call's app end: an agent's call fits too now, but the approved one goes first
+  assert.deepEqual([await approved, ended], ["done", 0]) // done before any of the agents in line
+  for (let i = 0; i < 4; i++) apps[names[i]!] = plain(one)
+  h.forEach((x) => x.release())
+  assert.deepEqual([new Set(await Promise.all([...work, ...line])), ended], [new Set(["ok"]), 128])
 })
 
 check("each read of an outcome leaves a record, also without access to the app any more", async () => {

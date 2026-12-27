@@ -17635,7 +17635,6 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     const s = connectTcp(Number(new URL(base).port), "127.0.0.1", () => s.write(`POST ${path} HTTP/1.1\r\nHost: ${h}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`))
     s.once("data", (d) => { done(Number(String(d).split(" ")[1])); s.destroy() }); s.once("error", fail)
   })
-  const forged = () => `${Buffer.from(JSON.stringify({ alg: "ES256", typ: "at+jwt", kid: randomBytes(6).toString("hex") })).toString("base64url")}.e30.AA`
   const setCeilingRows = (rows: { resource: string; action: string }[]) => cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(rows, (r) => r.resource)).map(([k, v]) => [k, v!.map((r) => r.action)]))))
 
   beforeAll(async () => {
@@ -19287,28 +19286,32 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     destroys = false
     try { expect([await renameThere(8), await renameThere(9)]).toEqual([expect.stringMatching(WAITS), "ran"]) } finally { destroys = true }
 
-    // With both of the person's places taken no app is asked, so nothing is recorded. The same above the rate. A name the audit log would
-    // take for an address is refused.
+    // With both of the person's places taken the page waits, ahead of agents and for at most ten seconds: no app is asked until a
+    // place frees, and then it is. The same above the rate. A name the audit log would take for an address is refused.
     const reads = async () => Number((await q(`select count(*)::int n from acl_audit where what='mcp.actions_read' and detail->>'app'=$1`, [A]))[0].n), before = await reads()
     const readActions = async () => (await req(host, `/v1/mcp/asks/${A}`, { method: "POST", jar, headers: { origin: ORIGIN } })).status
     let on = 0, end = () => {}
     const over = new Promise<void>((r) => { end = r })
     onCall = async () => { on++; await over }
+    let page: Promise<number> | undefined
     try {
       const two = [tried(u, "ticket_show", { n: 11 }), tried(u, "ticket_show", { n: 12 })]
       for (let n = 0; on < 2; n++) { expect(n).toBeLessThan(1000); await Bun.sleep(5) }
-      expect([await readActions(), await reads()]).toEqual([503, before])
+      page = readActions()
+      await Bun.sleep(300)
+      expect([await Promise.race([page, Bun.sleep(1).then(() => "waiting")]), await reads()]).toEqual(["waiting", before]) // nothing asked while both places are taken
       end()
-      expect(await Promise.all(two)).toEqual(["ran", "ran"])
+      expect([await page, await Promise.all(two)]).toEqual([200, ["ran", "ran"]])
     } finally { end(); onCall = async () => {} }
+    expect(await reads()).toBe(before + 1)
     // The rate ends between two pages of the list: the app was asked, so that is recorded.
     await q(`delete from verification where identifier=$1`, [`noov:mcp:${me}:${client}`])
     await q(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'119',now()+interval '1 minute',now(),now())`, [randomUUID(), `noov:mcp:${me}:${client}`])
     paged = true
-    try { expect([await readActions(), await reads()]).toEqual([200, before + 1]) } finally { paged = false }
+    try { expect([await readActions(), await reads()]).toEqual([200, before + 2]) } finally { paged = false }
     await q(`delete from verification where identifier=$1`, [`noov:mcp:${me}:${client}`])
     await q(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'120',now()+interval '1 minute',now(),now())`, [randomUUID(), `noov:mcp:${me}:${client}`])
-    expect([await readActions(), await reads()]).toEqual([429, before + 1])
+    expect([await readActions(), await reads()]).toEqual([429, before + 2])
     expect((await change({ tool: "10.0.0.1", from: null, to: true }))[0]).toBe(400)
   }), 180_000)
 
