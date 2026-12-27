@@ -103,8 +103,9 @@ function DataTable<TFeatures extends TableFeatures, TData extends RowData>({
     <div data-slot="data-table" className={cn("min-w-0", className)}>
       {all.length === 0 && empty != null ? empty : (
         <>
-          <Table aria-label={label} className={cn("max-lg:block", tableClassName)}>
-            <TableHeader className="max-lg:hidden">
+          <Table aria-label={label} className={cn(phone && "max-lg:block", tableClassName)}>
+            {/* Only a table with a phone layout drops its headings there; the others scroll sideways and need them. */}
+            <TableHeader className={cn(phone && "max-lg:hidden")}>
               {table.getHeaderGroups().map((headerGroup) => (
                 <TableRow key={headerGroup.id} className="bg-muted hover:bg-muted">
                   {headerGroup.headers.map((header, i) => {
@@ -140,7 +141,7 @@ function DataTable<TFeatures extends TableFeatures, TData extends RowData>({
                 </TableRow>
               ))}
             </TableHeader>
-            <TableBody className="max-lg:block">
+            <TableBody className={cn(phone && "max-lg:block")}>
               {rows.map((row) => {
                 const open = detail != null && row.id === detail.openId
                 return [

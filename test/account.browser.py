@@ -427,6 +427,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     expect(table.get_by_text("09:30", exact=True)).to_be_hidden()  # the date alone on a phone: the name keeps its room
                     monthly = table.get_by_role("button", name="Monthly stock report", exact=True)
                     assert monthly.locator("span").evaluate("el => el.scrollWidth <= el.clientWidth"), "a short name is cut on the phone"
+                    apps = monthly.locator("xpath=ancestor::tr[1]").locator("td").nth(1).locator("span").first
+                    assert apps.evaluate("el => el.scrollWidth <= el.clientWidth"), "a desktop width cuts the apps on the phone"
                 if theme == "light":
                     for text in ("Can register", "Never used"):
                         assert contrast(table.get_by_text(text, exact=True)) >= 4.5, (text, contrast(table.get_by_text(text, exact=True)))
