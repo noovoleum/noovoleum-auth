@@ -209,6 +209,9 @@ def check(image, platform):
             db = Path(folder) / 'dbip-city-lite.mmdb'
             run('docker', 'cp', f'{app}:/app/geoip/dbip-city-lite.mmdb', str(db))
             assert hashlib.sha256(db.read_bytes()).hexdigest() == geo_sha256, 'image database differs from the pin'
+        # The server opened that database as the node user at start: no "not loaded" line in its log.
+        logs = run('docker', 'logs', app, stderr=subprocess.STDOUT)
+        assert 'geoip: city database not loaded' not in logs, logs[-2000:]
         check_console(base, origin, app)
         print('IMAGE_ACCEPTANCE_PASS', platform, 'PG18 migrate/platform, restricted pool2, health, web, exact issuer, Node24/nonroot, PNG, protected Developer content, pinned geoip database')
     finally:

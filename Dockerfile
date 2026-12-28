@@ -1,15 +1,16 @@
 # Build tooling is independent of the deployed Node runtime. Both pins are multiarch indexes.
 FROM --platform=$BUILDPLATFORM oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18 AS build
 WORKDIR /app
-COPY package.json bun.lock ./
-RUN bun install --frozen-lockfile
 # DB-IP City Lite 2026-12 (CC BY 4.0, see NOTICE): monthly file pinned by URL and SHA-256. Update month, URL and both hashes together.
+# Fetched before the dependencies, so a dependency change does not download it again.
 ADD https://download.db-ip.com/free/dbip-city-lite-2026-12.mmdb.gz /tmp/dbip-city-lite.mmdb.gz
 RUN echo "9d04994aff5295a26485012de9ef78510b62d2855f23b770f6934235afc12ae4  /tmp/dbip-city-lite.mmdb.gz" | sha256sum -c - \
     && mkdir -p /app/geoip \
     && gunzip -c /tmp/dbip-city-lite.mmdb.gz > /app/geoip/dbip-city-lite.mmdb \
     && echo "dc396b232a99182db699de768ac8348556b8c6a4c7c5b2bd50620c521560a9dd  /app/geoip/dbip-city-lite.mmdb" | sha256sum -c - \
     && rm /tmp/dbip-city-lite.mmdb.gz
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile
 COPY . .
 # The console shows it as its version.
 ARG CREATED
@@ -31,9 +32,10 @@ LABEL org.opencontainers.image.title="noovoleum-auth" \
       org.opencontainers.image.created=$CREATED \
       org.opencontainers.image.version="sha-$SOURCE_SHA"
 WORKDIR /app
-COPY --from=build --chown=node:node /app/dist ./dist
-COPY --from=build --chown=node:node /app/geoip ./geoip
+# The rarely-changing layers first, so a code change does not copy the 125 MB database again.
 COPY NOTICE ./NOTICE
+COPY --from=build --chown=node:node /app/geoip ./geoip
+COPY --from=build --chown=node:node /app/dist ./dist
 USER node
 EXPOSE 3998
 CMD ["node", "dist/server/server/main.js"]

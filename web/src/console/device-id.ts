@@ -1,6 +1,7 @@
 // A random label for this browser, kept in a first-party cookie so a sign-in carries it. The server stores it on the
-// session to mark "This device"; it is a label only, never a trust, step-up or permission input.
-const COOKIE = "noov_device_id"
+// session to mark "This device"; it is a label only, never a trust, step-up or permission input. On HTTPS the name is
+// `__Host-` (Secure, path /, no Domain), which no sibling subdomain can set for this host.
+const COOKIE = `${location.protocol === "https:" ? "__Host-" : ""}noov_device_id`
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 let saved: string | undefined
 

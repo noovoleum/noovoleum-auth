@@ -27,12 +27,12 @@ import { locate } from "./geo.ts"
 
 const env = process.env
 const list = (v?: string) => (v ? v.split(",").map((s) => s.trim()).filter(Boolean) : [])
-/** The browser's device label cookie: a UUID only, anything else is null. A label, never a trust input. */
-const DEVICE_COOKIE = "noov_device_id"
+/** The browser's device label cookie: a UUID only, anything else is null. A label, never a trust input. On HTTPS it is
+ *  `__Host-` like our other cookies, so no sibling subdomain can set it for this host. */
 const UUID36 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-const deviceCookie = (ctx: { headers?: Headers; request?: Request } | null | undefined): string | null => {
+const deviceCookie = (ctx: { headers?: Headers; request?: Request; context?: { baseURL?: string } } | null | undefined): string | null => {
   const header = ctx?.headers?.get?.("cookie") ?? ctx?.request?.headers?.get?.("cookie") ?? ""
-  const value = parseCookies(header).get(DEVICE_COOKIE)
+  const value = parseCookies(header).get(`${ctx?.context?.baseURL?.startsWith("https:") ? "__Host-" : ""}noov_device_id`)
   return value && UUID36.test(value) ? value : null
 }
 /** App audiences + the two machine audiences (§8.1, §7.4). */
@@ -332,8 +332,9 @@ export const auth = betterAuth({
   },
   advanced: {
     ...(env.COOKIE_DOMAIN && { crossSubDomainCookies: { enabled: true, domain: env.COOKIE_DOMAIN } }),
-    // Rate limits key on the client IP. Only the edge in front of this deployment may set the header it names
-    // (cf-connecting-ip behind Cloudflare Tunnel); unset = Better Auth's x-forwarded-for default.
+    // Rate limits key on the client IP, and Devices shows it. Only the edge in front of this deployment may set the header
+    // it names (cf-connecting-ip behind Cloudflare Tunnel); unset = Better Auth's x-forwarded-for default, which names
+    // several addresses behind two proxies, and Better Auth then stores none.
     ...(env.CLIENT_IP_HEADER && { ipAddress: { ipAddressHeaders: [env.CLIENT_IP_HEADER.toLowerCase()] } }),
   },
   hooks: { before: beforeHook, after: afterHook },

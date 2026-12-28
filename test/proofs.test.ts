@@ -9703,7 +9703,10 @@ describe("F5 account: self-service sign-in methods, sessions and name", () => {
 
   test("a sign-in stores city, region and country from its address; private, unknown and a missing database are null", async () => {
     const port = await freePort()
-    const places = { "203.0.113.5": { city: "Jakarta", region: "DKI Jakarta", country: "Indonesia" }, "10.0.0.1": { city: "Local", region: "Local", country: "Local" } }
+    const places = { "203.0.113.5": { city: "Jakarta", region: "DKI Jakarta", country: "Indonesia" },
+      "10.0.0.1": { city: "Local", region: "Local", country: "Local" }, "100.64.0.1": { city: "Local", region: "Local", country: "Local" },
+      "0000:0000:0000:0000:0000:0000:0000:0001": { city: "Local", region: "Local", country: "Local" }, "0000:0000:0000:0000:0000:0000:0000:0000": { city: "Local", region: "Local", country: "Local" },
+      "::ffff:10.0.0.1": { city: "Local", region: "Local", country: "Local" } }
     const srv = await spawn(port, { GEOIP_MAP: JSON.stringify(places), GEOIP_DB: "" })
     try {
       reqBase = `http://127.0.0.1:${port}`
@@ -9717,8 +9720,9 @@ describe("F5 account: self-service sign-in methods, sessions and name", () => {
       }
       const known = await signInFrom("203.0.113.5")
       expect((await q(`select city, region, country from session where id=$1`, [known]))[0]).toEqual({ city: "Jakarta", region: "DKI Jakarta", country: "Indonesia" })
-      // A private address stays null even if the lookup maps it; an unknown address is null.
-      for (const ip of ["10.0.0.1", "198.51.100.7"]) {
+      // A private, shared or loopback address stays null even if the lookup maps it, in the spelling Better Auth stores
+      // (IPv4-mapped becomes dotted IPv4, other IPv6 is expanded and cut to its first 64 bits); an unknown address is null.
+      for (const ip of ["10.0.0.1", "100.64.0.1", "0000:0000:0000:0000:0000:0000:0000:0001", "::ffff:10.0.0.1", "198.51.100.7"]) {
         const sid = await signInFrom(ip)
         expect((await q(`select city, region, country from session where id=$1`, [sid]))[0]).toEqual({ city: null, region: null, country: null })
       }
@@ -9771,6 +9775,11 @@ describe("F5 account: self-service sign-in methods, sessions and name", () => {
     expect(listed.status).toBe(200)
     expect((await listed.json() as { id: string; device_id: string | null }[]).find((s) => s.id === sid)?.device_id).toBe(device)
     expect(await q(`select id,"deviceId","updatedAt" from session where "userId"=$1 order by id`, [id])).toEqual(before)
+    // No route body writes the four fields: the provider refuses them and the row stays as it was made.
+    const written = await req(A_HOST, "/api/auth/update-session", { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` },
+      body: JSON.stringify({ city: "Jakarta", country: "Indonesia", deviceId: randomUUID() }) })
+    expect(written.status).toBe(400)
+    expect((await q(`select "deviceId", city, country from session where id=$1`, [sid]))[0]).toEqual({ deviceId: device, city: null, country: null })
   })
 
   test("migration: schema 14 adds session deviceId, city, region and country as nullable text, keeping rows", async () => {

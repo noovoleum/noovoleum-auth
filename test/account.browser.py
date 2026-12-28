@@ -273,6 +273,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 # 1. The pages: profile, methods with their passkeys, sessions with their place, address and ids.
                 load("General")
+                # The browser's own device label is set when the console first loads, before any page asks for sessions.
+                assert [c["name"] for c in context.cookies(origin) if c["name"] == "noov_device_id"] == ["noov_device_id"], "the device cookie must exist after the first page"
                 expect(page.get_by_label("Display name", exact=True)).to_have_value("Ratna Wibowo")
                 expect(page.get_by_text(EMAIL, exact=True)).to_be_visible()
                 expect(page.get_by_text("can’t be changed here", exact=False)).to_be_visible()
