@@ -16,6 +16,7 @@ import { ManifestError, getManifest, ceiling, loadCatalog, migrate, orgAccess, r
 import { instanceAdmin, requireInstanceAdminDomains } from "./instance-admin.ts"
 import { activeUser, asActor, discoveryPool, pool, readSnapshot, type Actor } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
+import { openGeo } from "./geo.ts"
 import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, MAX_AUTH_AGE_MS, mcpHeld, mcpKind, nullIfRefused, offerRedirect, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { besideGrants, changeMcpAsk, confirmMcpConnection, decideMcpProposal, endMcpConnection, grantsFor, listMcpAsks, listMcpConnections, listMcpProposals, mcp, mcpAskTools, mcpMetadata } from "./mcp.ts"
 import { appsUnasked } from "./mcp-ask.ts"
@@ -939,6 +940,7 @@ const boot = Effect.promise(async () => {
     await loadCatalog()
     await writeAudit(pool, "system", "boot", { version: "0.2.0" })
   })
+  await openGeo()
   startRegistryRefresh()
   startOutboxWorker()
   startDetectionWorker()

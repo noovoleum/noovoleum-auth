@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """CI-only image acceptance. No source/dependencies are mounted into the container."""
 import json
+import hashlib
 import re
 import secrets
 import struct
@@ -200,8 +201,16 @@ def check(image, platform):
         actual = run('docker', 'exec', app, 'node', '-e',
                      'if(process.getuid()===0||process.versions.node.split(".")[0]!=="24")process.exit(1);process.stdout.write(process.platform+"/"+({x64:"amd64",arm64:"arm64"}[process.arch]))')
         assert actual == platform, (actual, platform)
+        # The image carries the pinned DB-IP City Lite database, byte for byte.
+        geo_sha256 = 'dc396b232a99182db699de768ac8348556b8c6a4c7c5b2bd50620c521560a9dd'
+        dockerfile = (Path(__file__).resolve().parents[2] / 'Dockerfile').read_text()
+        assert geo_sha256 in dockerfile and 'dbip-city-lite-2026-12.mmdb.gz' in dockerfile, 'Dockerfile pin differs'
+        with tempfile.TemporaryDirectory() as folder:
+            db = Path(folder) / 'dbip-city-lite.mmdb'
+            run('docker', 'cp', f'{app}:/app/geoip/dbip-city-lite.mmdb', str(db))
+            assert hashlib.sha256(db.read_bytes()).hexdigest() == geo_sha256, 'image database differs from the pin'
         check_console(base, origin, app)
-        print('IMAGE_ACCEPTANCE_PASS', platform, 'PG18 migrate/platform, restricted pool2, health, web, exact issuer, Node24/nonroot, PNG, protected Developer content')
+        print('IMAGE_ACCEPTANCE_PASS', platform, 'PG18 migrate/platform, restricted pool2, health, web, exact issuer, Node24/nonroot, PNG, protected Developer content, pinned geoip database')
     finally:
         subprocess.run(['docker', 'rm', '-f', app, pg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
         subprocess.run(['docker', 'network', 'rm', network], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)

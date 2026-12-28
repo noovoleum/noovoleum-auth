@@ -1,0 +1,19 @@
+Third-party notices
+===================
+
+DB-IP IP to City Lite database (2026-12)
+-----------------------------------------
+The image contains the DB-IP IP to City Lite database, used to place a sign-in
+session's address at city level. No address leaves the server.
+
+The free IP to City Lite database by DB-IP is licensed under a Creative Commons
+Attribution 4.0 International License (https://creativecommons.org/licenses/by/4.0/).
+Source and licence: https://db-ip.com/db/download/ip-to-city-lite
+
+IP Geolocation by DB-IP (https://db-ip.com)
+
+maxmind
+-------
+The database is read with the maxmind npm package (MIT License,
+https://github.com/runk/node-maxmind), which depends on mmdb-lib (MIT) and
+tiny-lru (BSD-3-Clause).

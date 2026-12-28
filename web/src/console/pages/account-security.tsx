@@ -18,6 +18,8 @@ import { Code, SOCIAL, passkeySupported, ssoDomain } from "../sign-in"
 import { AddPasskey, ConfirmIdentity, MailedCodePrompt, PinForm, useMailedCode, type Proof } from "./access"
 import { ApiError, json } from "../directory-data"
 import type { Grant } from "../components/grant-picker"
+import type { MySession } from "../../../../shared/api.ts"
+import { deviceId } from "../device-id"
 
 const call = async <A,>(path: string, body?: unknown): Promise<A> => {
   const r = await fetch(`/api/auth${path}`, { method: body === undefined ? "GET" : "POST", cache: "no-store", headers: { "content-type": "application/json" }, ...(body !== undefined && { body: JSON.stringify(body) }) })
@@ -218,7 +220,6 @@ function SignInMethods({ email }: { email: string }) {
   </section>
 }
 
-type MySession = { id: string; created_at: string; expires_at: string; browser: string; current: boolean }
 const features = tableFeatures({ columnMeta: {} as ColumnMeta })
 const col = createColumnHelper<typeof features, MySession>()
 const sessionsPath = "/v1/engine/me/sessions"
@@ -227,37 +228,74 @@ function SessionTime({ label, iso }: { label: string; iso: string }) {
   return <When iso={iso}><span className="lg:hidden">{label} </span>{day(iso)} <span className="text-muted-foreground">{clock(iso)}</span></When>
 }
 
+/** "City, Country"; "Region, Country" without a city; "Country" alone; "—" when nothing is known. */
+function place(s: MySession) {
+  const parts = s.city ? [s.city, s.country] : s.region ? [s.region, s.country] : [s.country]
+  const shown = parts.filter((p): p is string => !!p)
+  return shown.length ? shown.join(", ") : "—"
+}
+
+/** The opened row: the session's own id and its browser label, both copyable, and the address in full. */
+function SessionDetail({ s }: { s: MySession }) {
+  const mine = deviceId()
+  return <div className="space-y-2 py-1 text-sm">
+    <div className="grid gap-x-8 gap-y-2 sm:grid-cols-2">
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <span className="text-muted-foreground">Session ID</span>
+        <CopyValue value={s.id} label="session ID" />
+      </div>
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <span className="text-muted-foreground">Device ID</span>
+        {s.device_id ? <CopyValue value={s.device_id} label="device ID" /> : <span className="text-muted-foreground">—</span>}
+      </div>
+    </div>
+    <div className="flex flex-wrap items-center gap-x-6 gap-y-1 text-xs text-muted-foreground">
+      <span>IP address <code className="font-mono text-foreground [overflow-wrap:anywhere]">{s.ip ?? "—"}</code></span>
+      {mine && s.device_id === mine && <span className="lg:hidden"><Badge tone="neutral">This device</Badge></span>}
+      <span className="lg:hidden"><SessionTime label="Signed in" iso={s.created_at} /></span>
+      <span className="lg:hidden"><SessionTime label="Expires" iso={s.expires_at} /></span>
+    </div>
+  </div>
+}
+
 export function AccountDevices() {
   const { user } = useMe()
+  const mine = deviceId()
   const sessions = useQuery({ queryKey: ["my-sessions", user.id], queryFn: () => json<MySession[]>(sessionsPath) })
   const connections = useQuery(connectionsQuery)
   const { busy, done, error, run } = useAction()
+  const [openId, setOpenId] = useState<string | null>(null)
   const list = sessions.data ?? []
   const refresh = () => Promise.all([sessions.refetch(), connections.refetch()])
   const columns = col.columns([
     col.display({ id: "browser", header: "Browser and system", meta: { phone: "primary", className: "font-medium whitespace-normal" },
       cell: ({ row }) => row.original.browser }),
-    col.display({ id: "start", header: "Signed in", meta: { phone: "secondary", className: "w-[24%] max-lg:!pl-0 max-lg:text-xs" },
-      cell: ({ row }) => <div className="grid justify-items-start gap-1">
-        <SessionTime label="Signed in" iso={row.original.created_at} />
-        <span className="lg:hidden"><SessionTime label="Expires" iso={row.original.expires_at} /></span>
-      </div> }),
-    col.display({ id: "expiry", header: "Expires", meta: { className: "w-[24%]" },
+    col.display({ id: "location", header: "Location", meta: { phone: "secondary", className: "w-[18%] max-lg:!pl-0 max-lg:text-xs" },
+      cell: ({ row: { original: s } }) => <span className="block truncate">{place(s)}</span> }),
+    col.display({ id: "ip", header: "IP address", meta: { phone: "status", className: "w-[16%]" },
+      cell: ({ row: { original: s } }) => <span className="block truncate font-mono text-xs max-lg:ml-auto max-lg:max-w-[6.5rem]">{s.ip ?? "—"}</span> }),
+    col.display({ id: "start", header: "Signed in", meta: { className: "w-[13%]" },
+      cell: ({ row }) => <SessionTime label="Signed in" iso={row.original.created_at} /> }),
+    col.display({ id: "expiry", header: "Expires", meta: { className: "w-[13%]" },
       cell: ({ row }) => <SessionTime label="Expires" iso={row.original.expires_at} /> }),
+    col.display({ id: "marker", header: () => <span className="sr-only">This device</span>,
+      meta: { className: "w-24 text-right" },
+      cell: ({ row: { original: s } }) => mine && s.device_id === mine ? <Badge tone="neutral">This device</Badge> : null }),
     col.display({ id: "action", header: () => <span className="sr-only">Sign out</span>,
-      meta: { phone: "time", className: "w-48 text-right max-lg:col-span-2 max-lg:row-span-2 max-lg:mr-4" },
+      meta: { phone: "time", className: "w-36 text-right max-lg:w-auto max-lg:mr-2" },
       cell: ({ row: { original: s } }) => s.current ? <Badge tone="info">Current session</Badge>
         : <ConfirmButton size="sm" variant="outline" mode="double" label="Sign out" aria-label={`Sign out ${s.browser}`} disabled={busy}
             className="max-lg:w-24 max-lg:whitespace-normal max-lg:leading-tight max-lg:h-11"
             description="Apps and agents approved in this sign-in disconnect."
-            onConfirm={() => run(async () => { await json(`${sessionsPath}/${encodeURIComponent(s.id)}/end`, { method: "POST", body: "{}" }); await refresh(); return "Device signed out." })} /> }),
+            onConfirm={() => run(async () => { await json(`${sessionsPath}/${encodeURIComponent(s.id)}/end`, { method: "POST", body: "{}" }); if (openId === s.id) setOpenId(null); await refresh(); return "Device signed out." })} /> }),
   ])
   const table = useTable({ features, columns, data: list, getRowId: (s) => s.id })
   const someConnection = connections.data?.some((a) => a.kind === "app") ?? false
   return <><PageHeader title="Devices" description="Where you’re signed in. Sign out any you don’t recognize." /><section className="space-y-4">
     <QueryState pending={sessions.isPending} pendingLabel="Loading sessions" error={sessions.error} errorTitle="Could not load your sessions"
       onRetry={() => void sessions.refetch()} retrying={sessions.isFetching} isEmpty={!list.length} empty={<EmptyState icon={Monitor} title="No active sessions" description="Sign in to see your devices." />}>
-      <DataTable table={table} label="Active sessions" tableClassName="table-fixed" />
+      <DataTable table={table} label="Active sessions" tableClassName="table-fixed"
+        detail={{ openId, onOpenChange: setOpenId, content: (s) => <SessionDetail s={s} /> }} />
     </QueryState>
     {(list.length > 1 || sessions.isError || connections.isError || someConnection) && <ConfirmButton variant="outline" mode="double" label="Sign out everywhere else" disabled={busy}
       description="Also disconnects apps and agents with access to your apps."

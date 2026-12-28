@@ -1178,10 +1178,14 @@ export async function engine(r: Request) {
       const b = r.method === "GET" || r.method === "DELETE" ? {} : await data(r)
       const action = { request: r, body: b, cookies }
       if (p[0] === "me" && p[1] === "sessions" && p.length === 2 && r.method === "GET") {
-        const { rows } = await pool.query<{ id: string; created_at: Date; expires_at: Date; ua: string | null }>(`
-          select id, "createdAt" created_at, "expiresAt" expires_at, "userAgent" ua from session
+        const { rows } = await pool.query<{ id: string; created_at: Date; expires_at: Date; ua: string | null; ip: string | null;
+          city: string | null; region: string | null; country: string | null; device_id: string | null }>(`
+          select id, "createdAt" created_at, "expiresAt" expires_at, "userAgent" ua, "ipAddress" ip, city, region, country, "deviceId" device_id from session
           where "userId"=$1 and "expiresAt">clock_timestamp() order by (id=$2) desc, "createdAt" desc, id`, [s.userId, s.id])
-        return reply(rows.map(({ id, created_at, expires_at, ua }) => ({ id, created_at, expires_at, browser: device(ua).label, current: id === s.id })))
+        return reply(rows.map(({ id, created_at, expires_at, ua, ip, city, region, country, device_id }) => ({
+          id, created_at, expires_at, browser: device(ua).label, current: id === s.id,
+          ip: ip || null, city, region, country, device_id,
+        })))
       }
       if (p[0] === "me" && p[1] === "sessions" && p.length === 4 && p[3] === "end" && r.method === "POST") {
         const sid = p[2]!

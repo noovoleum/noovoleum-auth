@@ -81,6 +81,12 @@ export const RegisteredApp = Schema.Struct({
 const LauncherApp = Schema.Struct({ id: Schema.String, title: Schema.String, href: Schema.String })
 export const PersonalApp = Schema.Struct({ id: Schema.String, title: Schema.String, href: Schema.NullOr(Schema.String),
   icon: Schema.NullOr(Schema.String), organizations: Schema.Array(Schema.Struct({ id: Schema.String, name: Schema.String })) })
+/** `GET /v1/engine/me/sessions`: the signed-in person's live sessions, current first. `ip`, `city`, `region` and
+ *  `country` come from the session's own address; `device_id` is the browser's label, never a trust or permission input. */
+export type MySession = {
+  id: string; created_at: string; expires_at: string; browser: string; current: boolean
+  ip: string | null; city: string | null; region: string | null; country: string | null; device_id: string | null
+}
 export const RegisterApp = Schema.Struct({
   manifest_version: Schema.Number, display_name: Schema.String,
   permissions: Schema.Record(Schema.String, Schema.Struct({ actions: Schema.Array(Schema.String), description: Schema.optional(Schema.String) })),

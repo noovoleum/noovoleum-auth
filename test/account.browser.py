@@ -6,6 +6,7 @@ Set AUTH_SCREENSHOTS=<dir> for 1440 and 390 captures, light and dark, of each st
 import json
 import os
 import re
+import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -39,7 +40,7 @@ ORG = {"id": "nusantara", "slug": "nusantara", "name": "Nusantara Energi", "role
 MAC = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1"
 FIREFOX = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0"
-IP = "203.0.113.77"  # a documentation address: the page must never show it
+IP = "203.0.113.77"  # a documentation address: shown on the Devices page only
 EDGE = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36 Edg/140.0"
 
 
@@ -55,9 +56,14 @@ def fresh_state():
         "passkeys": [{"id": "pk-mac", "name": "MacBook Touch ID", "createdAt": "2026-10-04T08:00:00Z"},
                      {"id": "pk-phone", "name": None, "createdAt": "2026-11-20T08:00:00Z"}],
         "sessions": [
-            {"id": "s-here", "current": True, "created_at": "2026-12-02T01:00:00Z", "expires_at": "2026-12-09T01:00:00Z", "browser": "Chrome on macOS"},
-            {"id": "s-phone", "current": False, "created_at": "2026-12-01T07:00:00Z", "expires_at": "2026-12-08T07:00:00Z", "browser": "Safari on iOS"},
-            {"id": "s-win", "current": False, "created_at": "2026-11-28T03:00:00Z", "expires_at": "2026-12-05T03:00:00Z", "browser": "Firefox on Windows"},
+            {"id": "s-here", "current": True, "created_at": "2026-12-02T01:00:00Z", "expires_at": "2026-12-09T01:00:00Z", "browser": "Chrome on macOS",
+             "ip": IP, "city": "Jakarta", "region": "DKI Jakarta", "country": "Indonesia", "device_id": None, "mine": True},
+            {"id": "s-phone", "current": False, "created_at": "2026-12-01T07:00:00Z", "expires_at": "2026-12-08T07:00:00Z", "browser": "Safari on iOS",
+             "ip": "198.51.100.24", "city": None, "region": "California", "country": "United States", "device_id": None, "mine": True},
+            {"id": "s-win", "current": False, "created_at": "2026-11-28T03:00:00Z", "expires_at": "2026-12-05T03:00:00Z", "browser": "Firefox on Windows",
+             "ip": "2001:db8:85a3:8d3:1319:8a2e:370:7348", "city": None, "region": None, "country": "Singapore", "device_id": "11111111-2222-4333-8444-555555555555"},
+            {"id": "s-unknown", "current": False, "created_at": "2026-11-27T03:00:00Z", "expires_at": "2026-12-04T03:00:00Z", "browser": "Edge on Windows",
+             "ip": None, "city": None, "region": None, "country": None, "device_id": None},
         ],
         "refuse": None,
         "mfa": True,
@@ -153,7 +159,19 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     state["sessions"] = [s for s in state["sessions"] if s["id"] != path.split("/")[-2]]
                     r.fulfill(json={"ok": True, "failed": 0})
 
-                page.route("**/v1/engine/me/sessions", lambda r: r.fulfill(json=state["sessions"]))
+                def sessions(r):
+                    # This browser's cookie is the device label the server stores; the fixture marks rows as "mine" with it.
+                    found = re.search(r"(?:^|;\s*)noov_device_id=([^;]+)", r.request.headers.get("cookie", ""))
+                    device = found.group(1) if found else None
+                    rows = []
+                    for s in state["sessions"]:
+                        row = {k: v for k, v in s.items() if k != "mine"}
+                        if s.get("mine"):
+                            row["device_id"] = device
+                        rows.append(row)
+                    r.fulfill(json=rows)
+
+                page.route("**/v1/engine/me/sessions", sessions)
                 page.route("**/v1/engine/me/sessions/*/end", end_session)
 
                 def auth(r):
@@ -253,7 +271,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if phone:
                     assert page.evaluate("matchMedia('(pointer: coarse)').matches"), "phone run must emulate a coarse pointer"
 
-                # 1. The pages: profile, methods with their passkeys, sessions. No IP address anywhere.
+                # 1. The pages: profile, methods with their passkeys, sessions with their place, address and ids.
                 load("General")
                 expect(page.get_by_label("Display name", exact=True)).to_have_value("Ratna Wibowo")
                 expect(page.get_by_text(EMAIL, exact=True)).to_be_visible()
@@ -268,16 +286,100 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 tall(page.get_by_role("button", name="Remove MacBook Touch ID"), page.get_by_role("button", name="Unlink Google"), page.get_by_role("button", name="Link", exact=True))
                 shot("account-overview")
                 load("Devices")
+                table = page.get_by_role("table", name="Active sessions")
+                rows = table.locator("tbody tr[data-slot=table-row]")
+                expect(rows).to_have_count(4)
                 expect(page.get_by_text("Chrome on macOS")).to_be_visible()
                 expect(page.get_by_text("Safari on iOS")).to_be_visible()
                 expect(page.get_by_text("Firefox on Windows")).to_be_visible()
-                here = page.get_by_role("table", name="Active sessions").locator("tbody tr").first
+                expect(page.get_by_text("Edge on Windows")).to_be_visible()
+                # The browser's own device label: a random UUID in a long-lived first-party cookie, sent with the API request.
+                cookies = [c for c in context.cookies(origin) if c["name"] == "noov_device_id"]
+                assert len(cookies) == 1, cookies
+                mine = cookies[0]["value"]
+                assert re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", mine), mine
+                assert cookies[0]["path"] == "/" and cookies[0]["sameSite"] == "Lax", cookies[0]
+                assert cookies[0]["expires"] > time.time() + 300 * 86400, cookies[0]
+                here = rows.nth(0)
                 expect(here).to_contain_text("Chrome on macOS")
+                expect(here).to_contain_text("Jakarta, Indonesia")
+                expect(here).to_contain_text(IP)
                 expect(here.get_by_text("Current session", exact=True)).to_be_visible()
                 expect(here.get_by_role("button", name=re.compile("Sign out"))).to_have_count(0)
-                assert IP not in page.inner_text("body"), "an IP address is on the page"
+                # Location forms: region only, country only, unknown; on a phone the mark repeats in the opened row.
+                expect(rows.nth(1)).to_contain_text("California, United States")
+                expect(rows.nth(2)).to_contain_text("Singapore")
+                expect(rows.nth(2)).to_contain_text("2001:db8:85a3:8d3:1319:8a2e:370:7348")
+                expect(rows.nth(3)).to_contain_text("—")
+                if phone:
+                    assert table.locator("tbody").get_by_text("This device", exact=True).evaluate_all("els => els.filter(e => e.offsetParent !== null).length") == 0
+                else:
+                    expect(here.get_by_text("This device", exact=True)).to_be_visible()
+                    expect(rows.nth(1).get_by_text("This device", exact=True)).to_be_visible()
+                    expect(rows.nth(2).get_by_text("This device", exact=True)).to_have_count(0)
+                    expect(rows.nth(3).get_by_text("This device", exact=True)).to_have_count(0)
+                    assert table.locator("tbody").get_by_text("This device", exact=True).count() == 2
+                # The place stays readable at 390; a long IPv6 address truncates in the row and never widens the table.
+                for index, text in ((0, "Jakarta, Indonesia"), (1, "California, United States"), (2, "Singapore")):
+                    assert rows.nth(index).get_by_text(text, exact=True).evaluate("el => el.scrollWidth <= el.clientWidth + 1"), text
+                assert table.evaluate("t => t.parentElement.scrollWidth <= t.parentElement.clientWidth + 1"), "a long IPv6 address widens the table"
+                if not phone:
+                    for name in ("Location", "IP address", "Signed in", "Expires"):
+                        expect(table.get_by_role("columnheader", name=name)).to_be_visible()
+                # A row opens in place: session id and device id, both copyable; the address in full; never the token.
+                toggle = table.get_by_role("button", name="Chrome on macOS", exact=True)
+                toggle.click()
+                expect(toggle).to_have_attribute("aria-expanded", "true")
+                detail = page.locator(f"[id='{toggle.get_attribute('aria-controls')}']")
+                expect(detail.get_by_text("Session ID", exact=True)).to_be_visible()
+                expect(detail.locator("code").nth(0)).to_have_text("s-here")
+                expect(detail.get_by_text("Device ID", exact=True)).to_be_visible()
+                expect(detail.locator("code").nth(1)).to_have_text(mine)
+                expect(detail.locator("code").nth(2)).to_have_text(IP)
+                if phone:
+                    expect(detail.get_by_text("This device", exact=True)).to_be_visible()
+                page.evaluate("window.copied = []; navigator.clipboard.writeText = (text) => { window.copied.push(text); return Promise.resolve() }")
+                detail.get_by_role("button", name="Copy session ID", exact=True).click()
+                detail.get_by_role("button", name="Copy device ID", exact=True).click()
+                page.wait_for_function("window.copied.includes('s-here') && window.copied.includes(" + json.dumps(mine) + ")")
+                shot("account-devices-open")
+                toggle.click()
+                expect(detail).to_have_count(0)
+                # The long IPv6 address is shown in full in its opened row; its device id is not this browser.
+                toggle = table.get_by_role("button", name="Firefox on Windows", exact=True)
+                toggle.click()
+                firefox_detail = page.locator(f"[id='{toggle.get_attribute('aria-controls')}']")
+                expect(firefox_detail.locator("code").nth(1)).to_have_text("11111111-2222-4333-8444-555555555555")
+                expect(firefox_detail.locator("code").nth(2)).to_have_text("2001:db8:85a3:8d3:1319:8a2e:370:7348")
+                expect(firefox_detail.get_by_text("This device", exact=True)).to_have_count(0)
+                page.keyboard.press("Escape")
+                expect(firefox_detail).to_have_count(0)
+                if phone:
+                    # A second sign-in of this browser is marked in its opened row on a phone.
+                    toggle = table.get_by_role("button", name="Safari on iOS", exact=True)
+                    toggle.click()
+                    safari_detail = page.locator(f"[id='{toggle.get_attribute('aria-controls')}']")
+                    expect(safari_detail.get_by_text("This device", exact=True)).to_be_visible()
+                    page.keyboard.press("Escape")
+                    expect(safari_detail).to_have_count(0)
+                # A session with no device label shows a dash and offers no copy button.
+                toggle = table.get_by_role("button", name="Edge on Windows", exact=True)
+                toggle.click()
+                unknown_detail = page.locator(f"[id='{toggle.get_attribute('aria-controls')}']")
+                expect(unknown_detail.get_by_text("Device ID", exact=True)).to_be_visible()
+                expect(unknown_detail.get_by_role("button", name="Copy device ID", exact=True)).to_have_count(0)
+                expect(unknown_detail.get_by_text("This device", exact=True)).to_have_count(0)
+                page.keyboard.press("Escape")
+                expect(unknown_detail).to_have_count(0)
                 tall(page.get_by_role("button", name="Sign out Firefox on Windows"), page.get_by_role("button", name="Sign out everywhere else", exact=True))
                 shot("account-devices")
+                # The cookie survives a reload; when it is missing the page makes a new label.
+                load("Devices")
+                assert [c["value"] for c in context.cookies(origin) if c["name"] == "noov_device_id"] == [mine]
+                page.evaluate("document.cookie = 'noov_device_id=; path=/; max-age=0'")
+                load("Devices")
+                fresh = [c["value"] for c in context.cookies(origin) if c["name"] == "noov_device_id"]
+                assert len(fresh) == 1 and fresh[0] != mine and re.fullmatch(r"[0-9a-f-]{36}", fresh[0]), fresh
                 load()
 
                 # 2. Remove a passkey: it takes a confirmation, and removes exactly that passkey.

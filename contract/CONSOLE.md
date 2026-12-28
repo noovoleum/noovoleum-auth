@@ -245,6 +245,9 @@ checkpoint job, key adapter). A page shows "unknown", never green, when its sour
     Changing only the display name asks nothing. Security and Devices let a person remove
     passkeys, unlink Google/Microsoft, list their sessions and sign out one or all others. Signing out one device also disconnects the apps and
     agents approved in that sign-in. Devices reads `GET /v1/engine/me/sessions` (current session first, then newest) and
+    shows each sign-in's browser and system, location (city, region or country as known, else —), IP address, and
+    "This device" when its device label matches this browser's cookie; a row opens to show the copyable session ID and
+    device ID, never the session token. It
     uses `POST /v1/engine/me/sessions/:id/end` with `{}` and the `plain` rule: no identity confirmation, the same locked
     checks on the signed-in person, session-end audit and grant cleanup as other session endings. The provider's
     `/api/auth/list-sessions` is disabled. "Sign out everywhere else" ends the connections of app clients (those have no session of their own and
