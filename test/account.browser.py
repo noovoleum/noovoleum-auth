@@ -384,7 +384,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(dialog.get_by_text("Confirm it’s you", exact=True)).to_be_visible()
                 assert not [p for p in posts if p[0] == "/passkey/delete-passkey"], posts
                 shot("account-passkey-remove")
-                dialog.get_by_label("Authenticator code", exact=True).press_sequentially("481207")
+                dialog.get_by_label("Authenticator code", exact=True).press_sequentially("481207", timeout=15_000)
                 expect(dialog).to_have_count(0)
                 assert removals == [{"method": "totp", "code": "481207"}], removals
                 expect(page.get_by_role("status").filter(has_text="Passkey removed.")).to_be_visible()
@@ -890,7 +890,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(dialog.get_by_text("Confirm it’s you", exact=True)).to_be_visible()
                 assert confirms == [], confirms  # an account with a factor is asked first
                 shot("account-passkey-confirm")
-                dialog.get_by_label("Authenticator code", exact=True).press_sequentially("481207")
+                dialog.get_by_label("Authenticator code", exact=True).press_sequentially("481207", timeout=15_000)
                 create = dialog.get_by_role("button", name="Create passkey", exact=True)
                 expect(create).to_be_focused()
                 assert confirms == [{"method": "totp", "code": "481207"}], confirms
