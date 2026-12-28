@@ -266,16 +266,17 @@ export function AccountDevices() {
   const refresh = () => Promise.all([sessions.refetch(), connections.refetch()])
   const columns = col.columns([
     // The browser's own sign-ins are marked beside the name, on every width; the action column then holds one thing only.
-    // A block flex box as wide as the cell, so a long name wraps on a phone instead of being cut without an ellipsis.
-    col.display({ id: "browser", header: "Browser and system", meta: { phone: "primary", className: "font-medium whitespace-normal" },
-      cell: ({ row: { original: s } }) => <span className="flex min-w-0 flex-wrap items-center gap-2"><span>{s.browser}</span>
-        {mine && s.device_id === mine && <Badge tone="neutral">This device</Badge>}</span> }),
+    // Inline content, so the row toggle's own truncation ends a long name with an ellipsis instead of cutting it.
+    col.display({ id: "browser", header: "Browser and system", meta: { phone: "primary", className: "font-medium" },
+      cell: ({ row: { original: s } }) => <>{s.browser}
+        {mine && s.device_id === mine && <Badge tone="neutral" className="ml-2 align-middle">This device</Badge>}</> }),
     // On a phone the row also says when the sign-in happened; the exact time is one tap away.
     col.display({ id: "location", header: "Location", meta: { phone: "secondary", className: "w-[18%] max-lg:!pl-0 max-lg:text-xs" },
       cell: ({ row: { original: s } }) => <span className="block truncate"><span>{place(s)}</span><span className="lg:hidden"> · {day(s.created_at)}</span></span> }),
+    // On a phone the address takes at most 7rem, so the name column keeps room for a long browser name.
     col.display({ id: "ip", header: "IP address", meta: { phone: "status", className: "w-[15%]" },
       cell: ({ row: { original: s } }) => s.ip
-        ? <span className="block truncate font-mono text-xs max-lg:ml-auto max-lg:max-w-[9rem]">{shownIp(s.ip)}</span>
+        ? <span className="block truncate font-mono text-xs max-lg:ml-auto max-lg:max-w-[7rem]">{shownIp(s.ip)}</span>
         : <span className="block max-lg:text-right">—</span> }),
     col.display({ id: "start", header: "Signed in", meta: { className: "w-[14%]" },
       cell: ({ row }) => <SessionTime label="Signed in" iso={row.original.created_at} /> }),
