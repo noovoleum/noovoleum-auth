@@ -331,7 +331,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     for name in ("Location", "IP address", "Signed in", "Expires"):
                         expect(table.get_by_role("columnheader", name=name)).to_be_visible()
                 # A row opens in place: session id and device id, both copyable; the address in full; never the token.
-                toggle = table.get_by_role("button", name="Chrome on macOS", exact=True)
+                # The browser's own rows carry the "This device" mark inside the row's name, so the name is matched by its start.
+                toggle = table.get_by_role("button", name=re.compile(r"^Chrome on macOS"))
                 toggle.click()
                 expect(toggle).to_have_attribute("aria-expanded", "true")
                 detail = page.locator(f"[id='{toggle.get_attribute('aria-controls')}']")
