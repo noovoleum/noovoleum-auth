@@ -9755,8 +9755,10 @@ describe("F5 account: self-service sign-in methods, sessions and name", () => {
   test("a sign-in stores the device cookie's UUID once; malformed values and later cookies change nothing", async () => {
     const email = `f5-${hex}-device@noov.test`, id = await cli("user", email, "F5 device")
     const path = "/v1/engine/me/sessions"
-    const signInWith = async (device?: string) => {
-      const jar: Jar = device ? { noov_device_id: device } : {}
+    // This server is HTTPS, so the browser's label cookie is __Host-noov_device_id, as the console sets it.
+    const DEVICE = "__Host-noov_device_id"
+    const signInWith = async (device?: string, name: string = DEVICE) => {
+      const jar: Jar = device ? { [name]: device } : {}
       const r = await req(A_HOST, "/api/auth/sign-in/email", { method: "POST", jar,
         headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ email, password: PW }) })
       expect(r.status).toBe(200)
@@ -9769,9 +9771,12 @@ describe("F5 account: self-service sign-in methods, sessions and name", () => {
       const one = await signInWith(bad)
       expect((await q(`select "deviceId" from session where id=$1`, [one.id]))[0]).toEqual({ deviceId: null })
     }
+    // A cookie under the plain name, which a sibling subdomain could set, is not read on an HTTPS server.
+    const tossed = await signInWith(randomUUID(), "noov_device_id")
+    expect((await q(`select "deviceId" from session where id=$1`, [tossed.id]))[0]).toEqual({ deviceId: null })
     // No row is updated after creation: a later request with another device cookie changes neither the label nor the row.
     const before = await q(`select id,"deviceId","updatedAt" from session where "userId"=$1 order by id`, [id])
-    const listed = await req(A_HOST, path, { headers: { cookie: cookie({ ...jar, noov_device_id: randomUUID() }) } })
+    const listed = await req(A_HOST, path, { headers: { cookie: cookie({ ...jar, [DEVICE]: randomUUID() }) } })
     expect(listed.status).toBe(200)
     expect((await listed.json() as { id: string; device_id: string | null }[]).find((s) => s.id === sid)?.device_id).toBe(device)
     expect(await q(`select id,"deviceId","updatedAt" from session where "userId"=$1 order by id`, [id])).toEqual(before)

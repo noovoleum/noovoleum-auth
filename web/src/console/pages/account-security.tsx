@@ -237,7 +237,7 @@ function place(s: MySession) {
 
 /** The address as the provider stores it. It cuts an IPv6 address to its first 64 bits, so that one is shown compressed
  *  (`2001:db8:85a3:8d3::`); anything else is shown as it is. */
-const shownIp = (ip: string) => /^([0-9a-f]{1,4}:){8}$/i.test(ip) ? ip.replace(/(^|:)0+(?=[0-9a-f])/g, "$1").replace(/(:0){4}$/, "::") : ip
+const shownIp = (ip: string) => /^([0-9a-f]{1,4}:){7}[0-9a-f]{1,4}$/i.test(ip) ? ip.replace(/(^|:)0+(?=[0-9a-f])/g, "$1").replace(/(:0){4}$/, "::") : ip
 
 /** The opened row: the session's own id and its browser label, both copyable, and the address. */
 function SessionDetail({ s }: { s: MySession }) {
