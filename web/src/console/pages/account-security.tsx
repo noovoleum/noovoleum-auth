@@ -235,23 +235,20 @@ function place(s: MySession) {
   return shown.length ? shown.join(", ") : "—"
 }
 
-/** The opened row: the session's own id and its browser label, both copyable, and the address in full. */
+/** The address as the provider stores it. It cuts an IPv6 address to its first 64 bits, so that one is shown compressed
+ *  (`2001:db8:85a3:8d3::`); anything else is shown as it is. */
+const shownIp = (ip: string) => /^([0-9a-f]{1,4}:){8}$/i.test(ip) ? ip.replace(/(^|:)0+(?=[0-9a-f])/g, "$1").replace(/(:0){4}$/, "::") : ip
+
+/** The opened row: the session's own id and its browser label, both copyable, and the address. */
 function SessionDetail({ s }: { s: MySession }) {
-  const mine = deviceId()
   return <div className="space-y-2 py-1 text-sm">
-    <div className="grid gap-x-8 gap-y-2 sm:grid-cols-2">
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <span className="text-muted-foreground">Session ID</span>
-        <CopyValue value={s.id} label="session ID" />
-      </div>
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <span className="text-muted-foreground">Device ID</span>
-        {s.device_id ? <CopyValue value={s.device_id} label="device ID" /> : <span className="text-muted-foreground">—</span>}
-      </div>
+    <div className="flex min-w-0 flex-wrap items-center gap-x-8 gap-y-2">
+      <span className="flex items-center gap-2"><span className="text-muted-foreground">Session ID</span><CopyValue value={s.id} label="session ID" /></span>
+      <span className="flex items-center gap-2"><span className="text-muted-foreground">Device ID</span>
+        {s.device_id ? <CopyValue value={s.device_id} label="device ID" /> : <span className="text-muted-foreground">—</span>}</span>
     </div>
     <div className="flex flex-wrap items-center gap-x-6 gap-y-1 text-xs text-muted-foreground">
-      <span>IP address <code className="font-mono text-foreground [overflow-wrap:anywhere]">{s.ip ?? "—"}</code></span>
-      {mine && s.device_id === mine && <span className="lg:hidden"><Badge tone="neutral">This device</Badge></span>}
+      <span>IP address <code className="font-mono text-foreground [overflow-wrap:anywhere]">{s.ip ? shownIp(s.ip) : "—"}</code></span>
       <span className="lg:hidden"><SessionTime label="Signed in" iso={s.created_at} /></span>
       <span className="lg:hidden"><SessionTime label="Expires" iso={s.expires_at} /></span>
     </div>
@@ -268,19 +265,21 @@ export function AccountDevices() {
   const list = sessions.data ?? []
   const refresh = () => Promise.all([sessions.refetch(), connections.refetch()])
   const columns = col.columns([
+    // The browser's own sign-ins are marked beside the name, on every width; the action column then holds one thing only.
     col.display({ id: "browser", header: "Browser and system", meta: { phone: "primary", className: "font-medium whitespace-normal" },
-      cell: ({ row }) => row.original.browser }),
+      cell: ({ row: { original: s } }) => <span className="inline-flex flex-wrap items-center gap-2">{s.browser}
+        {mine && s.device_id === mine && <Badge tone="neutral">This device</Badge>}</span> }),
+    // On a phone the row also says when the sign-in happened; the exact time is one tap away.
     col.display({ id: "location", header: "Location", meta: { phone: "secondary", className: "w-[18%] max-lg:!pl-0 max-lg:text-xs" },
-      cell: ({ row: { original: s } }) => <span className="block truncate">{place(s)}</span> }),
-    col.display({ id: "ip", header: "IP address", meta: { phone: "status", className: "w-[16%]" },
-      cell: ({ row: { original: s } }) => <span className="block truncate font-mono text-xs max-lg:ml-auto max-lg:max-w-[6.5rem]">{s.ip ?? "—"}</span> }),
-    col.display({ id: "start", header: "Signed in", meta: { className: "w-[13%]" },
+      cell: ({ row: { original: s } }) => <span className="block truncate"><span>{place(s)}</span><span className="lg:hidden"> · {day(s.created_at)}</span></span> }),
+    col.display({ id: "ip", header: "IP address", meta: { phone: "status", className: "w-[15%]" },
+      cell: ({ row: { original: s } }) => s.ip
+        ? <span className="block truncate font-mono text-xs max-lg:ml-auto max-lg:max-w-[9rem]">{shownIp(s.ip)}</span>
+        : <span className="block max-lg:text-right">—</span> }),
+    col.display({ id: "start", header: "Signed in", meta: { className: "w-[14%]" },
       cell: ({ row }) => <SessionTime label="Signed in" iso={row.original.created_at} /> }),
-    col.display({ id: "expiry", header: "Expires", meta: { className: "w-[13%]" },
+    col.display({ id: "expiry", header: "Expires", meta: { className: "w-[14%]" },
       cell: ({ row }) => <SessionTime label="Expires" iso={row.original.expires_at} /> }),
-    col.display({ id: "marker", header: () => <span className="sr-only">This device</span>,
-      meta: { className: "w-24 text-right" },
-      cell: ({ row: { original: s } }) => mine && s.device_id === mine ? <Badge tone="neutral">This device</Badge> : null }),
     col.display({ id: "action", header: () => <span className="sr-only">Sign out</span>,
       meta: { phone: "time", className: "w-36 text-right max-lg:w-auto max-lg:mr-2" },
       cell: ({ row: { original: s } }) => s.current ? <Badge tone="info">Current session</Badge>

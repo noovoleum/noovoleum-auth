@@ -61,7 +61,7 @@ def fresh_state():
             {"id": "s-phone", "current": False, "created_at": "2026-12-01T07:00:00Z", "expires_at": "2026-12-08T07:00:00Z", "browser": "Safari on iOS",
              "ip": "198.51.100.24", "city": None, "region": "California", "country": "United States", "device_id": None, "mine": True},
             {"id": "s-win", "current": False, "created_at": "2026-11-28T03:00:00Z", "expires_at": "2026-12-05T03:00:00Z", "browser": "Firefox on Windows",
-             "ip": "2001:db8:85a3:8d3:1319:8a2e:370:7348", "city": None, "region": None, "country": "Singapore", "device_id": "11111111-2222-4333-8444-555555555555"},
+             "ip": "2001:0db8:85a3:08d3:0000:0000:0000:0000", "city": None, "region": None, "country": "Singapore", "device_id": "11111111-2222-4333-8444-555555555555"},
             {"id": "s-unknown", "current": False, "created_at": "2026-11-27T03:00:00Z", "expires_at": "2026-12-04T03:00:00Z", "browser": "Edge on Windows",
              "ip": None, "city": None, "region": None, "country": None, "device_id": None},
         ],
@@ -308,24 +308,26 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(here).to_contain_text(IP)
                 expect(here.get_by_text("Current session", exact=True)).to_be_visible()
                 expect(here.get_by_role("button", name=re.compile("Sign out"))).to_have_count(0)
-                # Location forms: region only, country only, unknown; on a phone the mark repeats in the opened row.
+                # Location forms: region only, country only, unknown. The browser's own sign-ins are marked beside the
+                # browser name on every width, and only the action column holds "Current session" or "Sign out".
                 expect(rows.nth(1)).to_contain_text("California, United States")
                 expect(rows.nth(2)).to_contain_text("Singapore")
-                expect(rows.nth(2)).to_contain_text("2001:db8:85a3:8d3:1319:8a2e:370:7348")
                 expect(rows.nth(3)).to_contain_text("—")
-                if phone:
-                    assert table.locator("tbody").get_by_text("This device", exact=True).evaluate_all("els => els.filter(e => e.offsetParent !== null).length") == 0
-                else:
-                    expect(here.get_by_text("This device", exact=True)).to_be_visible()
-                    expect(rows.nth(1).get_by_text("This device", exact=True)).to_be_visible()
-                    expect(rows.nth(2).get_by_text("This device", exact=True)).to_have_count(0)
-                    expect(rows.nth(3).get_by_text("This device", exact=True)).to_have_count(0)
-                    assert table.locator("tbody").get_by_text("This device", exact=True).count() == 2
-                # The place stays readable at 390; a long IPv6 address truncates in the row and never widens the table.
+                for row in (here, rows.nth(1)):
+                    expect(row.get_by_text("This device", exact=True)).to_be_visible()
+                for row in (rows.nth(2), rows.nth(3)):
+                    expect(row.get_by_text("This device", exact=True)).to_have_count(0)
+                assert table.locator("tbody").get_by_text("This device", exact=True).count() == 2
+                # The provider stores an IPv6 address cut to its first 64 bits; the row shows it compressed, so it fits.
+                expect(rows.nth(2)).to_contain_text("2001:db8:85a3:8d3::")
+                # The place stays readable at 390; a long address never widens the table.
                 for index, text in ((0, "Jakarta, Indonesia"), (1, "California, United States"), (2, "Singapore")):
                     assert rows.nth(index).get_by_text(text, exact=True).evaluate("el => el.scrollWidth <= el.clientWidth + 1"), text
                 assert table.evaluate("t => t.parentElement.scrollWidth <= t.parentElement.clientWidth + 1"), "a long IPv6 address widens the table"
-                if not phone:
+                if phone:
+                    # A phone row also says when the sign-in happened.
+                    assert re.search(r"Jakarta, Indonesia · \d{1,2} \w{3}", rows.nth(0).inner_text()), rows.nth(0).inner_text()
+                else:
                     for name in ("Location", "IP address", "Signed in", "Expires"):
                         expect(table.get_by_role("columnheader", name=name)).to_be_visible()
                 # A row opens in place: session id and device id, both copyable; the address in full; never the token.
@@ -338,8 +340,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(detail.get_by_text("Device ID", exact=True)).to_be_visible()
                 expect(detail.locator("code").nth(1)).to_have_text(mine)
                 expect(detail.locator("code").nth(2)).to_have_text(IP)
-                if phone:
-                    expect(detail.get_by_text("This device", exact=True)).to_be_visible()
+                expect(detail.get_by_text("This device", exact=True)).to_have_count(0)  # the mark sits in the row, not the opened detail
                 page.evaluate("window.copied = []; navigator.clipboard.writeText = (text) => { window.copied.push(text); return Promise.resolve() }")
                 detail.get_by_role("button", name="Copy session ID", exact=True).click()
                 detail.get_by_role("button", name="Copy device ID", exact=True).click()
@@ -347,23 +348,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 shot("account-devices-open")
                 toggle.click()
                 expect(detail).to_have_count(0)
-                # The long IPv6 address is shown in full in its opened row; its device id is not this browser.
+                # The compressed IPv6 address is the same in its opened row; its device id is not this browser.
                 toggle = table.get_by_role("button", name="Firefox on Windows", exact=True)
                 toggle.click()
                 firefox_detail = page.locator(f"[id='{toggle.get_attribute('aria-controls')}']")
                 expect(firefox_detail.locator("code").nth(1)).to_have_text("11111111-2222-4333-8444-555555555555")
-                expect(firefox_detail.locator("code").nth(2)).to_have_text("2001:db8:85a3:8d3:1319:8a2e:370:7348")
+                expect(firefox_detail.locator("code").nth(2)).to_have_text("2001:db8:85a3:8d3::")
                 expect(firefox_detail.get_by_text("This device", exact=True)).to_have_count(0)
                 page.keyboard.press("Escape")
                 expect(firefox_detail).to_have_count(0)
-                if phone:
-                    # A second sign-in of this browser is marked in its opened row on a phone.
-                    toggle = table.get_by_role("button", name="Safari on iOS", exact=True)
-                    toggle.click()
-                    safari_detail = page.locator(f"[id='{toggle.get_attribute('aria-controls')}']")
-                    expect(safari_detail.get_by_text("This device", exact=True)).to_be_visible()
-                    page.keyboard.press("Escape")
-                    expect(safari_detail).to_have_count(0)
                 # A session with no device label shows a dash and offers no copy button.
                 toggle = table.get_by_role("button", name="Edge on Windows", exact=True)
                 toggle.click()
