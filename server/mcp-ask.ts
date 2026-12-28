@@ -128,25 +128,25 @@ export async function askTools(s: Session, app: string, signal?: AbortSignal) {
     for (const m of rows) {
       if (reached === 5) break
       const token = { userId, code: m.code, clientId: m.client_id, exp: Math.floor(Date.now() / 1000) + 60 }
-      // `opens`: one before each page of the list, so from the second on the app has answered. `asked`: a request went to the app.
-      let opens = 0, asked = false
+      let asked = false
+      const open = async () => ({ ...await openApp(token, app, false, null), sent: () => { asked = true } })
       try {
-        for (const t of await toolsOf(userId, app, async () => { opens++; const to = await openApp(token, app, false, null); asked ||= !signal?.aborted; return to }, signal)) {
+        for (const t of await toolsOf(userId, app, open, signal)) {
           const known = tools.get(t.tool)
           tools.set(t.tool, known ? { ...known, kind: joined(known.kind, t.kind) } : t)
         }
       } catch (e) {
         const code = e instanceof ManifestError ? e.code : "unavailable"
-        if (opens === 1 && (code === "not_connected" || code === "app_not_granted")) continue
+        if (!asked && (code === "not_connected" || code === "app_not_granted")) continue
         error = code
-        if (opens === 1 && code === "rate_limited") continue // no app was asked
-        if (code === "busy") break // another connection has the same places
-        if (code === "cancelled") {
-          if (asked) reached++ // the browser left after the app was asked, answered or not
+        if (code === "busy" || code === "cancelled") break
+        if (!asked && code !== "rate_limited") {
+          if (!reached) throw e
           break
         }
+      } finally {
+        if (asked) reached++ // one per connection, even if the browser left during the first page
       }
-      reached++
     }
     if (reached) await writeAudit(pool, `user:${userId}`, "mcp.actions_read", { userId, app, status: error ?? "ok" })
   })

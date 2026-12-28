@@ -799,6 +799,13 @@ check("a joined caller gets its own refusal and asks no third time", async () =>
 })
 
 check("at most 500 lists and 32 MB are kept, the oldest goes first", async () => {
+  // A newer fetch wins, even if its entry is evicted before the older answer arrives.
+  let release: (() => void) | undefined
+  apps.evicted = (m, res) => { release = () => send(res, answer(m, { tools: one })) }
+  const p = person(["evicted"]), old = p.call("evicted")
+  await until(() => !!release)
+  apps.evicted = plain([{ name: "show", inputSchema: schema }])
+  assert.equal(await p.call("evicted"), "waiting_for_approval")
   apps.small = plain(one)
   const first = person(["small"]), second = person(["small"]), lists = () => asked("small", "tools/list")
   await first.search("show"); await second.search("show")
@@ -806,6 +813,9 @@ check("at most 500 lists and 32 MB are kept, the oldest goes first", async () =>
   assert.equal(lists(), 501)
   await second.search("show"); assert.equal(lists(), 501)
   await first.search("show"); assert.equal(lists(), 502)
+  release!()
+  assert.equal(await old, "ok")
+  assert.deepEqual([await p.call("evicted"), asked("evicted", "tools/list")], ["waiting_for_approval", 3])
   apps.big = plain([{ name: "show", inputSchema: { type: "object", pad: "x".repeat(3.5 * 1024 * 1024) }, annotations: read }])
   const crowd = Array.from({ length: 10 }, () => person(["big"]))
   for (const p of crowd) await p.search("show")

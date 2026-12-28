@@ -23,24 +23,38 @@ test("rule 11: at most 160 wait, and the rest hear busy at once", async () => {
 test("rule 11: at the door at most 32 of one person wait, another person has room of their own, and a client that is already gone takes no place", async () => {
   const turn = queueOf(1), busy = () => "busy", here = () => new AbortController().signal, gone = new AbortController(); gone.abort()
   expect(await turn(async () => "ran", busy, { person: "p", signal: gone.signal })).toBe("busy")
-  const first = turn(async () => { await sleep(20); return "ran" })
+  const hold = Promise.withResolvers<void>()
+  const first = turn(async () => { await hold.promise; return "ran" })
   const line = Array.from({ length: 32 }, () => turn(async () => "ran", busy, { person: "p", signal: here() }))
-  await sleep(5)
-  expect(await turn(async () => "ran", busy, { person: "p", signal: here() })).toBe("busy") // the 33rd of the person
-  expect(await turn(async () => "ran", busy, { person: "q", signal: here() })).toBe("ran") // another person still waits
+  try {
+    expect(await turn(async () => "ran", busy, { person: "p", signal: here() })).toBe("busy")
+    line.push(turn(async () => "ran", busy, { person: "q", signal: here() }))
+  } finally { hold.resolve() }
   expect((await Promise.all([first, ...line])).every((r) => r === "ran")).toBe(true)
 })
 
 test("rule 11: at the door a client that leaves while waiting goes out of the line at once", async () => {
-  const turn = queueOf(1), busy = () => "busy", here = () => new AbortController()
-  const first = turn(async () => { await sleep(300); return "ran" })
-  const gone = here()
-  const line = Array.from({ length: 31 }, () => turn(async () => "ran", busy, { person: "p", signal: here().signal }))
-  const leaving = turn(async () => "ran", busy, { person: "p", signal: gone.signal })
-  await sleep(5); gone.abort()
-  expect(await leaving).toBe("busy")
-  expect(await Promise.race([turn(async () => "ran", busy, { person: "p", signal: here().signal }), sleep(50).then(() => "still waiting")])).toBe("still waiting") // 31 left of 32
-  expect(await turn(async () => "ran", busy, { person: "p", signal: here().signal })).toBe("busy") // and the 33rd
-  expect((await Promise.all(line)).every((r) => r === "ran")).toBe(true)
-  expect(await first).toBe("ran")
+  const turn = queueOf(1), hold = Promise.withResolvers<void>(), gone = new AbortController()
+  const first = turn(async () => { await hold.promise; return "ran" })
+  const enter = (signal = new AbortController().signal) => turn(async () => "ran", () => "busy", { person: "p", signal })
+  const line = Array.from({ length: 31 }, () => enter())
+  try {
+    const leaving = enter(gone.signal)
+    gone.abort()
+    expect(await leaving).toBe("busy")
+    line.push(enter()) // the replacement gets the 32nd place
+    expect(await enter()).toBe("busy")
+  } finally { hold.resolve() }
+  expect((await Promise.all([first, ...line])).every((r) => r === "ran")).toBe(true)
+})
+
+test("rule 11: a client gone at hand-over passes the place on without running", async () => {
+  const turn = queueOf(1), gone = new AbortController()
+  let release!: () => void
+  const first = turn(async (leave) => { release = leave })
+  const waiting = turn(async () => "ran", () => "busy", { person: "p", signal: gone.signal })
+  const next = turn(async () => "next")
+  release(); gone.abort()
+  await first
+  expect(await Promise.all([waiting, next])).toEqual(["busy", "next"])
 })

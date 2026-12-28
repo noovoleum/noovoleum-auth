@@ -1,10 +1,11 @@
 // The tools of an app client (contract/designs/mcp-gateway.md rules 7 to 9 and 16): find, read and call the tools of the apps a
 // person granted. Who that person is, what they may use and the token for an app all come from `GatewayCaller`.
 import { createHash } from "node:crypto"
+import { channel } from "node:diagnostics_channel"
 import { isIP } from "node:net"
 import { McpSchema } from "effect/ai"
 import { z } from "zod"
-import { callTool, listTools, moved, type AppResult } from "./app-client.ts"
+import { callTool, listTools, moved, type AppAddress, type AppResult } from "./app-client.ts"
 import { ManifestError } from "./manifest-error.ts"
 import type { Runner } from "./proposals.ts"
 
@@ -41,6 +42,7 @@ function refusal(e: unknown): ManifestError {
 }
 
 // ---- limits (rule 7) ----------------------------------------------------------------------------------------------------
+const queueEvent = channel("noov.mcp.queue")
 const running = new Map<string, number>()
 const waiting = new Set<{ person: string; ahead: boolean; tryStart: () => void }>()
 /** Take all places before open(), so the check and token are fresh when the request leaves; a request that finds them full waits
@@ -63,6 +65,7 @@ async function limited<T>(person: string, app: string, f: () => Promise<T>, o: {
       const until = performance.now() + 10_000
       const finish = (error?: ManifestError) => {
         waiting.delete(entry)
+        if (error?.code === "cancelled") queueEvent.publish("gateway:cancel")
         clearTimeout(timer)
         signal?.removeEventListener("abort", cancel)
         if (error) reject(error); else resolve()
@@ -75,6 +78,7 @@ async function limited<T>(person: string, app: string, f: () => Promise<T>, o: {
         else if (take()) finish()
       } }
       waiting.add(entry)
+      queueEvent.publish("gateway:wait")
       signal?.addEventListener("abort", cancel)
     })
   }
@@ -137,6 +141,8 @@ const LIST_MS = 30_000, LISTS = 500, LIST_BYTES = 32 * 1024 * 1024
 /** With the address it came from: what one says about its tools does not count for another. */
 type List = { url: string; tools: Listed[] }
 const lists = new Map<string, List & { at: number; bytes: number }>(), loading = new Map<string, Promise<List>>()
+// Only the latest fetch may fill the cache, even after eviction. At most one marker per active key.
+const latest = new Map<string, symbol>()
 let listBytes = 0
 const keyOf = (caller: GatewayCaller, app: string) => `${app} ${caller.cacheKey}`
 const drop = (key: string) => { listBytes -= lists.get(key)?.bytes ?? 0; lists.delete(key) }
@@ -146,16 +152,20 @@ const drop = (key: string) => { listBytes -= lists.get(key)?.bytes ?? 0; lists.d
  *  (`signal`); a shared fetch goes on for the others. Two fetches of one list can overlap: an older answer never replaces a newer one
  *  in the cache, and its caller still gets it. */
 async function fetchList(caller: GatewayCaller, app: string, signal?: AbortSignal): Promise<List> {
-  const key = keyOf(caller, app), at = performance.now()
-  const { url, raw } = await opened(caller, app, "list", null, async (to) => ({ url: to.url, raw: await listTools(to, () => caller.open(app, "list", null), signal) }))
-  const tools = usable(raw), bytes = Buffer.byteLength(JSON.stringify(tools))
-  if ((lists.get(key)?.at ?? -Infinity) <= at) {
-    drop(key)
-    lists.set(key, { at, bytes, url, tools })
-    listBytes += bytes
-    for (const oldest of lists.keys()) if (lists.size > LISTS || listBytes > LIST_BYTES) drop(oldest); else break
-  }
-  return { url, tools }
+  const key = keyOf(caller, app), at = performance.now(), mine = Symbol()
+  latest.set(key, mine)
+  try {
+    const { url, raw } = await opened(caller, app, "list", null, async (to) => ({ url: to.url, raw: await listTools(to, () => caller.open(app, "list", null), signal) }))
+    const tools = usable(raw)
+    if (latest.get(key) === mine) {
+      const bytes = Buffer.byteLength(JSON.stringify(tools))
+      drop(key)
+      lists.set(key, { at, bytes, url, tools })
+      listBytes += bytes
+      for (const oldest of lists.keys()) if (lists.size > LISTS || listBytes > LIST_BYTES) drop(oldest); else break
+    }
+    return { url, tools }
+  } finally { if (latest.get(key) === mine) latest.delete(key) }
 }
 
 /** The fetch somebody else started, as far as this caller is concerned: cancelled at once when this caller goes, while the fetch
@@ -268,7 +278,12 @@ async function call(caller: GatewayCaller, name: string, toolName: string, args:
       return opened(caller, name, "call", toolName, async (to) => {
         let unclear = false
         try {
-          if (to.url !== list.url) { drop(key); throw moved() }
+          if (to.url !== list.url) {
+            if (lists.get(key)?.url === list.url) drop(key)
+            latest.delete(key) // a fetch still in flight may be for the old address
+            loading.delete(key)
+            throw moved()
+          }
           if (signal?.aborted) return refuse(499, "cancelled") // the client left during the check: nothing is sent, so the mark goes
           unclear = true
           const r = await callTool(to, toolName, args, signal)
@@ -296,7 +311,7 @@ async function outcome(caller: GatewayCaller, proposal: string) {
 
 /** Rule P16, for the person's own page: the app's actions as `open` lets it be asked. Waits for a place like any agent request, and
  *  leaves the line when the browser that asked leaves. */
-export const toolsOf = async (person: string, app: string, open: () => Promise<{ url: string; token: string }>, signal?: AbortSignal) => {
+export const toolsOf = async (person: string, app: string, open: () => Promise<AppAddress>, signal?: AbortSignal) => {
   return usable(await limited(person, app, async () => listTools(await open(), open, signal), { signal })).map((t) => {
     const title = [...t.title.replace(/\s+/g, " ").trim() || t.name]
     return { tool: t.name, title: title.length > 80 ? `${title.slice(0, 79).join("")}…` : title.join(""), kind: kindOf(t) }

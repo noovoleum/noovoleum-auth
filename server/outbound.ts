@@ -20,7 +20,7 @@ export function appMcpUrl(value: unknown): string {
 export type Outbound = { status: number; headers: Record<string, string | string[] | undefined>; body: Buffer }
 
 /** One POST. Fails with a fixed code; what the other side sent never ends up in an error. */
-export async function post(target: string, body: string, headers: Record<string, string>, limit: { bytes: number; ms: number; signal?: AbortSignal }, resolve?: Parameters<typeof allowedAddresses>[1]): Promise<Outbound> {
+export async function post(target: string, body: string, headers: Record<string, string>, limit: { bytes: number; ms: number; signal?: AbortSignal; sent?: () => void }, resolve?: Parameters<typeof allowedAddresses>[1]): Promise<Outbound> {
   const url = new URL(appMcpUrl(target)), unavailable = () => new ManifestError(502, "app_unavailable")
   let end!: (e: ManifestError) => void
   const ended = new Promise<never>((_, no) => { end = no }) // out of time, or nobody waits for the answer any more
@@ -58,6 +58,7 @@ export async function post(target: string, body: string, headers: Record<string,
       req.on("close", () => no(unavailable())) // no effect once the answer is complete
       req.on("error", () => no(unavailable()))
       req.end(body)
+      limit.sent?.()
     })
   } finally {
     clearTimeout(timer)

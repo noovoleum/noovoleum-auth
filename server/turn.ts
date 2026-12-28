@@ -1,5 +1,8 @@
 // The line in front of the database places of the MCP endpoint (contract/designs/auth-mcp.md rule 11). It knows no database, so
 // that it can be checked on its own (test/turn.test.ts).
+import { channel } from "node:diagnostics_channel"
+
+const queueEvent = channel("noov.mcp.queue")
 /** `leave` gives the place back early: a request to an app holds none while it waits (contract/designs/mcp-gateway.md rule 7).
  *  `busy` refuses when the line is full; a caller without one only waits, however many there are: a record is never refused.
  *  `door`: the request is the client's own, arriving at mcp(). Then at most 32 of one person wait and the rest hear busy at once,
@@ -22,13 +25,14 @@ export const queueOf = (places: number): Turn => {
       const place = new Promise<void>((go) => queue.push((mine = { person: door?.person, go })))
       if (!door) await place
       else {
+        queueEvent.publish("door:wait")
         const gone = new Promise<"gone">((gone) => door.signal.addEventListener("abort", () => gone("gone"), { once: true }))
         const at = (await Promise.race([place, gone])) === "gone" ? queue.indexOf(mine!) : -1
-        if (at >= 0) { queue.splice(at, 1); return busy!() } // out of the line, unless a place was handed over already
+        if (at >= 0) { queue.splice(at, 1); queueEvent.publish("door:cancel"); return busy!() } // out of the line, unless a place was handed over already
       }
     }
     let left = false
     const leave = () => { if (left) return; left = true; const next = queue.shift(); if (next) next.go(); else free++ }
-    try { return await f(leave) } finally { leave() }
+    try { return door?.signal.aborted ? busy!() : await f(leave) } finally { leave() }
   }
 }
