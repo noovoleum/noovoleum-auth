@@ -266,8 +266,9 @@ export function AccountDevices() {
   const refresh = () => Promise.all([sessions.refetch(), connections.refetch()])
   const columns = col.columns([
     // The browser's own sign-ins are marked beside the name, on every width; the action column then holds one thing only.
+    // A block flex box as wide as the cell, so a long name wraps on a phone instead of being cut without an ellipsis.
     col.display({ id: "browser", header: "Browser and system", meta: { phone: "primary", className: "font-medium whitespace-normal" },
-      cell: ({ row: { original: s } }) => <span className="inline-flex flex-wrap items-center gap-2">{s.browser}
+      cell: ({ row: { original: s } }) => <span className="flex min-w-0 flex-wrap items-center gap-2"><span>{s.browser}</span>
         {mine && s.device_id === mine && <Badge tone="neutral">This device</Badge>}</span> }),
     // On a phone the row also says when the sign-in happened; the exact time is one tap away.
     col.display({ id: "location", header: "Location", meta: { phone: "secondary", className: "w-[18%] max-lg:!pl-0 max-lg:text-xs" },
