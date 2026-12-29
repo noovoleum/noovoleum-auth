@@ -71,7 +71,7 @@ const App = z.string().regex(/^[a-z][a-z0-9_-]{1,31}$/)
 const Tool = z.string().regex(/^[A-Za-z0-9_.-]{0,128}$/).refine((v) => !isIP(v))
 const Value = z.enum(["allow", "ask", "block"])
 const Change = z.strictObject({ tool: Tool, reads: z.boolean(), from: Value.nullable(), to: Value,
-  shown: z.array(Tool.min(1)).max(1000).optional() })
+  shown: z.array(Tool.min(1)).max(1000).optional() }).refine((x) => x.tool || x.to !== "allow" || x.shown?.length)
 // Older consoles send booleans. Turning off the group restores defaults, not a blanket allow.
 const legacy = z.strictObject({ tool: Tool, from: z.boolean().nullable(), to: z.boolean() }).refine((x) => x.from !== x.to && (!!x.tool || x.from !== null))
   .transform((x) => ({ tool: x.tool, reads: false, from: x.from ? "ask" : x.from === null || !x.tool ? null : "allow", to: x.to ? "ask" : "allow" } as const))
@@ -136,7 +136,7 @@ export async function changeAsk(s: Session, r: Request, app: string) {
     const before = await readSnapshot(current)
     // The app's own word on what may run comes before any proof: with nothing connected, no code and no attempt is spent and
     // nothing is saved, and a group is never loosened on an empty or failed list.
-    if (changes.some((x) => x.to === "allow" && (x.tool || x.shown?.length))) {
+    if (changes.some((x) => x.to === "allow")) {
       const { connected, error, tools } = await (await askTools(s, app, r.signal)).json() as { connected: boolean; error: string | null; tools: { tool: string; kind: Asks }[] }
       if (!connected) return refuse(409, "app_not_connected")
       if (error) return refuse(503, error)
@@ -144,7 +144,10 @@ export async function changeAsk(s: Session, r: Request, app: string) {
       for (const x of changes) if (x.to === "allow") {
         const allowed = (name: string) => tools.some((t) => t.tool === name && t.kind !== "always" && (t.kind === "reads") === x.reads)
         if (x.tool && !allowed(x.tool)) return refuse(400, "invalid_request")
-        if (x.shown) x.shown = [...new Set(x.shown.filter(allowed))]
+        if (x.shown) {
+          x.shown = [...new Set(x.shown.filter(allowed))]
+          if (!x.shown.length) return refuse(400, "invalid_request")
+        } else if (!x.tool && !tools.length) return refuse(400, "invalid_request")
       }
     }
     const verify = await stepUp(userId, s.session.id, before.held, { request: r, body: { method, code }, cookies, locked: before.locked }, async () => true)
