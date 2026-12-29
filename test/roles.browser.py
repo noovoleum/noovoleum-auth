@@ -847,6 +847,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("link", name="New role", exact=True).click()
             expect(page).to_have_url(origin + "/orgs/nusantara/roles/-/new")
             page.get_by_label("Name", exact=True).fill("new")
+            page.locator('section[aria-label="Nexus"] button[aria-expanded]').first.click()  # a new role starts with only the first app open
             page.get_by_role("checkbox", name="nexus:box:read", exact=True).click()
             page.get_by_role("button", name="Save role", exact=True).click()
             expect(page).to_have_url(origin + "/orgs/nusantara/roles")
