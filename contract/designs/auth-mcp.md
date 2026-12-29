@@ -96,7 +96,7 @@ sequenceDiagram
    `tools/list` runs the same checks. Rotation revokes the old row just before it adds the new one, so a call in between
    gets a 401 and the client tries again. The 10 second reuse window never counts as live.
 8. **What ends a connection:** the endings in mcp-gateway.md rule 18, including explicitly ending the approving session but not ordinary sign-out, disabling or unlinking the client, suspending or deleting
-   the person, revoking the token, or removing a platform role carrying a granted permission. The latter deletes the connection and its tokens in the membership transaction. Losing one permission through the organization ceiling stops that action, not the other grants. Devices lists only connections that
+   the person, revoking the token, or removing a platform role carrying a granted permission. The latter deletes the connection and its tokens in the membership transaction, also when a role the person keeps carries the same permission. Losing one permission through the organization ceiling stops that action, not the other grants. Devices lists only connections that
    still have a working refresh token, and those whose approved code can still be exchanged (10 minutes), so a person can end them. A spent refresh token used again after the 10 seconds ends only the connection it
    came from (CONTRACT §7.2); the person's other computers stay connected.
 9. **No rule twice, and no bypass flag.** The code behind each console action is moved, unchanged, into a function that takes
@@ -157,7 +157,8 @@ The encrypted result expires 15 minutes after first retrieval or 24 hours after 
 The browser submits its displayed digest from a live session on the Auth origin. Registration and enabling an app use a ten-minute
 confirmation with a passkey or authenticator. Other changes require a click. The server derives that decision from the console route.
 At approval it compares the sealed request with current account, role, grant and app details under the access lock.
-A mismatch cancels the request (`state_changed`). A refused operation rolls back to a savepoint and ends `failed`;
+A mismatch cancels the request (`state_changed`) before the proof is spent: no code is used up and the confirmation window stays as it was.
+A refused operation rolls back to a savepoint and ends `failed`;
 a database failure rolls back the approval too. Audit events attribute the operation to the person and name the agent.
 
 `app_change` takes `app` and either or both of `display_name` and `icon` (base64 PNG, at most 40 KiB decoded, non-interlaced,

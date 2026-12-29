@@ -164,7 +164,8 @@ export async function migrate(backfillAudit = false) {
       arguments=case when status='open' then null else arguments end, finished_at=case when status='open' then now() else finished_at end,
       status=case when status='open' then 'cancelled' else status end where critical is null;
     create unique index if not exists mcp_registration_key on mcp_proposal(public_key_hash) where public_key_hash is not null;
-    create or replace function noov_forget_results() returns trigger language plpgsql as $$
+    create or replace function noov_forget_results() returns trigger language plpgsql
+      set search_path = pg_catalog, public, pg_temp as $$
     begin
       update mcp_proposal set result=null where connection_id=old.id and kind='admin' and result is not null;
       return old;
@@ -679,10 +680,12 @@ const AUDIT_TRIGGERS = `
         select u.v, u.n, null::bigint from (
           select distinct on (s2.v->>'t', s2.v->>'s', s2.v->>'rid', (s2.v->'d') - 'audit_event_id') s2.v, s2.n
           from jsonb_array_elements(st) with ordinality as s2(v, n)
-          where s2.v->>'k' = 'audit' and not claimed and (s2.v ? 'x' or not exists (
+          where s2.v->>'k' = 'audit' and (s2.v ? 'x' or not exists (
             select 1 from jsonb_array_elements(st) as typed_in_table(v)
             where typed_in_table.v->>'k' = 'audit' and typed_in_table.v ? 'x' and typed_in_table.v->>'tbl' = s2.v->>'tbl'
             and typed_in_table.v->>'rid' = s2.v->>'rid'))
+            and exists (select 1 from jsonb_array_elements(st) with ordinality as s3(v, n)
+              where s3.v->>'k' = 'semantic' and s3.n > s2.n) -- claimed by a semantic entry staged after it
           order by s2.v->>'t', s2.v->>'s', s2.v->>'rid', (s2.v->'d') - 'audit_event_id', s2.n) u
       ) w order by w.n;
     return null;
@@ -994,7 +997,6 @@ export async function applyRegistryCandidate(app: string, clientId: string, cand
     // raw row after it. A refusal below rolls the whole transaction back, this with it.
     await c.query(`update acl_registry set candidate=null,base_etag=null,error=null,error_at=null,updated_at=now() where app=$1`, [app])
     const result = await storeManifest(c, app, row, staged.candidate, confirmations, actor, "registry.apply", { app, hash: candidateHash })
-    await c.query(`update acl_registry set candidate=null,base_etag=null,error=null,error_at=null,updated_at=now() where app=$1`, [app])
     if (!result.changed) await writeAudit(c, actor, "registry.apply", { app, hash: candidateHash, unchanged: true })
     await c.query("commit")
     if (result.changed) await loadCatalog(c)

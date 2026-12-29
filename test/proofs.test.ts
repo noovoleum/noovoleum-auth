@@ -18559,6 +18559,45 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     } finally { await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,$5)`, [membership.id, pin, me, membership.role, membership.createdAt]) }
   }), 180_000)
 
+  test("migration 15 from a version 14 state, run twice", () => at(async () => {
+    await fresh(); await steps.reset()
+    const t = (await connect()).access_token, app = `mig${hex}`
+    const open = await pendingFor(t, "app_register", { app, audience: `https://${app}.test`, secret_key: newKey() })
+    // Version 14: choices in the old table with a group row overriding one of its own, an open request without the new columns,
+    // and an admin connection that hangs on a session, with a refresh token.
+    await qa(`insert into mcp_ask(user_id,app,tool,ask) values($1,'auth','',true),($1,'auth','apps_list',false) on conflict do nothing`, [me])
+    const sid = (await q(`select id from session where "userId"=$1 order by "createdAt" desc limit 1`, [me]))[0]!.id
+    await qa(`update mcp_proposal set session_id=$1 where session_id is null`, [sid]) // every request hung on a session then
+    await qa(`update mcp_connection set session_id=approved_in where id=(select id from mcp_connection where user_id=$1 and approved_in is not null order by created_at desc limit 1)`, [me])
+    const code = (await q(`select code_identifier from mcp_connection where user_id=$1 and session_id is not null limit 1`, [me]))[0]!.code_identifier
+    await qa(`insert into "oauthRefreshToken" select (jsonb_populate_record(t,jsonb_build_object('id',$2::text,'token',$2::text))).* from "oauthRefreshToken" t where t."authorizationCodeId"=$1 limit 1`, [code, randomUUID()])
+    await q(`drop trigger noov_staff_agents on member`)
+    await q(`drop index mcp_registration_key`)
+    await q(`alter table mcp_proposal drop column public_key_hash cascade, drop column first_read_at, drop column facts, drop column proof, drop column irreversible, drop column critical`)
+    await q(`alter table mcp_proposal alter column session_id set not null`)
+    await q(`drop table mcp_setting`)
+    await qa(`update noov_schema_version set version=14`)
+    await cli("migrate")
+    const { MIGRATION_VERSION } = await import("../server/acl.ts")
+    expect((await q(`select version from noov_schema_version where one`))[0].version).toBe(MIGRATION_VERSION)
+    expect(await q(`select tool,setting from mcp_setting where user_id=$1 and app='auth' order by tool`, [me])).toEqual([{ tool: "", setting: "ask" }]) // the group row, not the one it overrides
+    expect(await q(`select status,arguments,critical,irreversible,proof from mcp_proposal where id=$1`, [open.id])).toEqual([{ status: "cancelled", arguments: null, critical: true, irreversible: true, proof: "window" }])
+    expect(await q(`select 1 from mcp_connection where user_id=$1 and session_id is not null`, [me])).toEqual([])
+    expect(await q(`select 1 from "oauthRefreshToken" where "authorizationCodeId"=$1`, [code])).toEqual([])
+    expect((await q<{ proconfig: string[] }>(`select proconfig from pg_proc where proname='noov_forget_results'`))[0]!.proconfig).toContain("search_path=pg_catalog, public, pg_temp")
+    expect(await q(`select 1 from pg_trigger where tgname='noov_staff_agents'`)).toHaveLength(1)
+    // Again: a choice and an open request made since stay as they are.
+    const other = `migb${hex}`
+    await newApp(other)
+    const t2 = (await connect()).access_token
+    const kept = await pendingFor(t2, "app_disable", { app: other, disabled: true })
+    await qa(`insert into mcp_setting(user_id,app,reads,tool,setting) values($1,'auth',true,'app_get','block')`, [me])
+    await cli("migrate")
+    expect(await q(`select status from mcp_proposal where id=$1`, [kept.id])).toEqual([{ status: "open" }])
+    expect(await q(`select tool,setting from mcp_setting where user_id=$1 and app='auth' order by tool`, [me])).toEqual([{ tool: "", setting: "ask" }, { tool: "app_get", setting: "block" }])
+    await qa(`delete from mcp_setting where user_id=$1`, [me]); await qa(`delete from mcp_ask where user_id=$1`, [me])
+  }), 180_000)
+
   test("a connection can do only what it was granted, and its person can end it", () => at(async () => {
     await fresh()
     // Refused before the code is spent: nothing, twice the same, more than the page offers, and what the person does not hold.
