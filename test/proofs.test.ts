@@ -18037,8 +18037,11 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
   }
   const outcome = async (token: string, proposal: string) => (await tool(token, "proposal_get", { proposal })).value
   const approved = async (token: string, name: string, args: object) => {
+    const writes = () => q(`select id from audit_event where operation=$1 order by id`, [`mcp:${name}`])
+    const before = await writes()
     const pending = await tool(token, name, args)
     expect([name, pending.value.status]).toEqual([name, "waiting_for_approval"])
+    expect(await writes()).toEqual(before)
     const match = (await requests()).filter((p) => p.id === pending.value.proposal)
     expect(match).toHaveLength(1)
     const p = match[0]
@@ -18078,7 +18081,9 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     pin = await ORG("noovoleum")
     ceilingBefore = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
     await ensureUsableOwner(pin)
-    await setCeilingRows([...["app:read", "app:manage", "org:read", "org:manage", "org.ceiling:manage", "audit:read"].map((p) => ({ resource: `auth:${p.split(":")[0]}`, action: p.split(":")[1]! })), { resource: "nexus:box", action: "read" }])
+    await qa(`insert into acl_app(app,audience) values('sampledesk','https://sampledesk.test')`)
+    await qa(`insert into acl_permission(app,resource,action) values('sampledesk','sampledesk:item','read'),('sampledesk','sampledesk:item','edit')`)
+    await setCeilingRows([...["app:read", "app:manage", "org:read", "org:manage", "org.ceiling:manage", "audit:read"].map((p) => ({ resource: `auth:${p.split(":")[0]}`, action: p.split(":")[1]! })), { resource: "sampledesk:item", action: "read" }])
     me = await cli("user", `mcp-${hex}@noov.test`, "Mcp Admin")
     await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), pin, me])
     await withoutOwnerCheck(() => sh([NODE, "dist/server/server/cli.js", "migrate"], extra))
@@ -18238,15 +18243,15 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     expect((await tool(t.access_token, "app_get", { app: "nosuchapp" })).value).toEqual({ error: "not_found" })
 
     // Allowed permissions: exact app permissions only, and everything not named stays.
-    for (const add of [["auth:app:manage"], ["platform:x:y"], ["sso:connection:manage"], ["*:*"], ["nexus:*"]]) expect((await tool(t.access_token, "allowed_permissions_change", { add })).value).toEqual({ error: "invalid_permission" })
+    for (const add of [["auth:app:manage"], ["platform:x:y"], ["sso:connection:manage"], ["*:*"], ["sampledesk:*"]]) expect((await tool(t.access_token, "allowed_permissions_change", { add })).value).toEqual({ error: "invalid_permission" })
     expect((await tool(t.access_token, "allowed_permissions_change", { remove: ["auth:app:manage"] })).value).toEqual({ error: "invalid_permission" })
     const before = (await tool(t.access_token, "allowed_permissions_get")).value.permissions as string[]
-    expect((await approved(t.access_token, "allowed_permissions_change", { add: ["nexus:box:command"] })).value.changed).toBe(true)
-    expect((await tool(t.access_token, "allowed_permissions_get")).value.permissions).toEqual([...before, "nexus:box:command"].sort())
+    expect((await approved(t.access_token, "allowed_permissions_change", { add: ["sampledesk:item:edit"] })).value.changed).toBe(true)
+    expect((await tool(t.access_token, "allowed_permissions_get")).value.permissions).toEqual([...before, "sampledesk:item:edit"].sort())
 
     // An app role, given to a new member; the console refuses the same things for the same reasons.
     const role = `mcp-${hex}`
-    expect((await approved(t.access_token, "app_role_save", { role, name: "Box", permissions: ["nexus:box:read"], version: 1 })).value).toEqual({ id: role, version: 1 })
+    expect((await approved(t.access_token, "app_role_save", { role, name: "Reader", permissions: ["sampledesk:item:read"], version: 1 })).value).toEqual({ id: role, version: 1 })
     expect((await tool(t.access_token, "app_role_save", { role: "bad", name: "Bad", permissions: ["auth:app:manage"], version: 1 })).value).toEqual({ error: "invalid_template" })
     const console_ = await req(host, `/v1/engine/orgs/${pin}/templates/bad`, { method: "PUT", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ name: "Bad", permissions: ["auth:app:manage"], version: 1 }) })
     expect([console_.status, (await console_.json() as any).code]).toEqual([400, "invalid_template"])
@@ -18316,6 +18321,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
 
   test("admin settings use the action permission even with a PIN window", () => at(async () => {
     await fresh(); await steps.reset()
+    const token = (await connect()).access_token
     const pin = { method: "pin", code: "824617" }
     expect((await req(host, "/v1/step-up/pin", { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ pin: pin.code, ...await steps.next() }) })).status).toBe(200)
     const save = async (tool: string, from: string | null, to: string, proof = {}) => {
@@ -18327,7 +18333,13 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
       expect(await save("member_add", null, "block")).toEqual([200, "ok"])
       expect(await save("member_add", "block", "ask", pin)).toEqual([200, "ok"])
       expect(jar["__Host-noov.confirm.pin"]).toBeTruthy()
+      const { publicKey } = generateKeyPairSync("rsa", { modulusLength: 3072, publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" } })
+      const app = `proof${hex}`
+      const pending = (await tool(token, "app_register", { app, audience: `https://${app}.test`, secret_key: publicKey })).value
+      const p = (await requests()).find((p) => p.id === pending.proposal)
+      expect(await decideAdmin(p)).toEqual([403, "step_up_required"])
       expect(await save("app_register", null, "block")).toEqual([200, "ok"])
+      expect(await decideAdmin(p)).toEqual([409, "proposal_cancelled"])
       expect(await save("app_register", "block", "ask")).toEqual([403, "step_up_required"])
       expect(await save("app_register", "block", "ask", pin)).toEqual([403, "step_up_strong_required"])
       expect(await save("app_register", "block", "allow", await steps.peek())).toEqual([400, "invalid_request"])
@@ -18406,9 +18418,9 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     const offered = context.grants.flatMap((g: any) => g.resources.flatMap((r: any) => r.actions.map((a: any) => a.permission)))
     expect([context.kind, offered.sort()]).toEqual(["admin", [...ALL].sort()])
     // Asked for by name, an app's permission is no more shown here than one of Auth's that its tools do not use (mcp-gateway.md rule 17).
-    const asking = await offer({ scope: "mcp offline_access auth:org:manage auth:user:read nexus:box:read" }), named = await (await req(host, `/v1/consent-context?${asking.query}`, { jar })).json() as any
-    expect([named.asked, named.lacking, JSON.stringify(named).includes("nexus")]).toEqual([["auth:org:manage"], [], false])
-    for (const permissions of [undefined, [], ["auth:app:read", "auth:app:read"], ["auth:user:read"], ["auth:app:read", "nexus:box:read"], ["*"], "auth:app:read"]) {
+    const asking = await offer({ scope: "mcp offline_access auth:org:manage auth:user:read sampledesk:item:read" }), named = await (await req(host, `/v1/consent-context?${asking.query}`, { jar })).json() as any
+    expect([named.asked, named.lacking, JSON.stringify(named).includes("sampledesk")]).toEqual([["auth:org:manage"], [], false])
+    for (const permissions of [undefined, [], ["auth:app:read", "auth:app:read"], ["auth:user:read"], ["auth:app:read", "sampledesk:item:read"], ["*"], "auth:app:read"]) {
       const r = await confirm(o, { permissions, ...await steps.peek() })
       expect([permissions, r.status, (await r.json() as any).code]).toEqual([permissions, 400, "invalid_permissions"])
     }
@@ -18428,7 +18440,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     try {
       const left = await answer(await raw(both.access_token, { jsonrpc: "2.0", id: 1, method: "tools/list" }))
       expect(left.result.tools.map((x: any) => x.name)).toEqual(["apps_list", "app_get", "proposal_get"])
-      expect((await tool(both.access_token, "allowed_permissions_change", { add: ["nexus:box:read"] })).value).toEqual({ error: "no_permission" })
+      expect((await tool(both.access_token, "allowed_permissions_change", { add: ["sampledesk:item:read"] })).value).toEqual({ error: "no_permission" })
     } finally { await setCeilingRows(limit) }
     const mine = async (who = jar) => { const r = await req(host, "/v1/mcp/connections", { jar: who }); return [r.status, r.status === 200 ? await r.json() : null] as [number, any] }
     const [status, list] = await mine()
@@ -18450,7 +18462,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     const t = await connect(), rows = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
     await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
     try {
-      expect((await approved(t.access_token, "allowed_permissions_change", { add: ["nexus:box:command"] })).value).toEqual(expect.objectContaining({ changed: false, everything: true }))
+      expect((await approved(t.access_token, "allowed_permissions_change", { add: ["sampledesk:item:edit"] })).value).toEqual(expect.objectContaining({ changed: false, everything: true }))
       expect(await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])).toEqual([{ resource: "*", action: "*" }])
     } finally { await setCeilingRows(rows) }
   }), 90_000)
@@ -18794,7 +18806,8 @@ describe("App directory", () => {
     await q(`alter table acl_template drop column uid`)
     await qa(`update noov_schema_version set version=13`)
     await cli("migrate")
-    expect((await q(`select version from noov_schema_version where one`))[0].version).toBeGreaterThan(13)
+    const { MIGRATION_VERSION } = await import("../server/acl.ts")
+    expect((await q(`select version from noov_schema_version where one`))[0].version).toBe(MIGRATION_VERSION)
     const roles = () => q(`select id,uid from acl_template where org_id=$1 order by id`, [pin])
     const before = await roles()
     expect(before.length).toBeGreaterThan(1)
