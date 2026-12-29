@@ -12,7 +12,7 @@ import { writeAudit } from "./audit-write.ts"
 import { auth } from "./auth.ts"
 import { activeUser, asActor, pool, poolMax, readSnapshot, type Actor, type Reader } from "./db.ts"
 import { boundedBody, stepUp, transaction } from "./engine.ts"
-import { callGateway, gatewayTools, runApproved, type GatewayApp } from "./gateway.ts"
+import { callGateway, gatewayTools, runApproved, type Asks, type GatewayApp } from "./gateway.ts"
 import { assertOffer, endTokens, mayUseMcp, mcpConfirmation, mcpConnection, mcpHeld, mcpInSession, mcpKind, mcpReach, mcpSignedIn, mcpTick, verifyMcpToken, type McpConfirmed, type McpKind, type McpToken } from "./guards.ts"
 import { origin } from "./keys.ts"
 import { appGrants, appsOf, openApp } from "./mcp-apps.ts"
@@ -216,7 +216,7 @@ async function callApps(caller: Caller["Service"], name: string, input: unknown)
         const live = await mcpConnection(c, token)
         if (!live?.permissions.some((p) => p.startsWith(`${app}:`))) return refuse(403, "no_permission")
         const rows = await settings(c, token.userId, app)
-        return (tool, kind) => decide(rows, tool, kind)
+        return (tool: string, kind: Asks) => decide(rows, tool, kind)
       })),
       propose: (call) => inPlace(() => propose(token, call)),
       outcome: (id) => inPlace(() => proposalOutcome(token, id)),

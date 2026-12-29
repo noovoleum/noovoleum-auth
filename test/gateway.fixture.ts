@@ -261,7 +261,10 @@ check("rule P13: a destructive call by choice uses a fresh list, and is settled 
   apps.settle = plain(() => [{ name: "rename", inputSchema: schema, annotations: { destructiveHint: true }, _meta: { "com.noovoleum/undoable": undoable } }], (m, res, s) => reply(m, res, s))
   // `before`: what happens between the list and the call, and where the app is by then.
   let before = async () => "settle"
-  const p = person(["settle"], { open: async (app, kind, _tool, change) => ({ ...to(app === "settle" && kind === "call" ? await before() : app), ...(change?.kind === "asks" && { mark: "its-own" }) }) }), settled = () => p.log.filter((l) => l === "settled its-own").length
+  const p = person(["settle"], { open: async (app, kind, _tool, change) => {
+    if (change?.kind === "always") throw new ManifestError(409, "needs_approval")
+    return { ...to(app === "settle" && kind === "call" ? await before() : app), ...(change?.kind === "asks" && { mark: "its-own" }) }
+  } }), settled = () => p.log.filter((l) => l === "settled its-own").length
   for (const [want, clear, app] of [["ok", 1, reply], ["ok", 1, (m, res) => send(res, answer(m, { ...ok, isError: true }))], ["app_refused", 1, (_, res) => send(res, "", 403)],
     ["app_response_invalid", 0, (_, res) => send(res, "no")]] as [string, number, App][]) {
     const had = settled(); reply = app
@@ -285,7 +288,7 @@ check("rule P13: a list that was already on its way when the call came is not a 
     const said = answer(m, { resultType: "complete", tools: tools() })
     go = () => send(res, said)
   }
-  const p = person(["joined"], { open: async () => to("joined") }), early = p.describe("joined", "rename")
+  const p = person(["joined"]), early = p.describe("joined", "rename")
   await until(() => go !== undefined)
   undoable = false
   const late = p.call("joined", "rename")
@@ -296,7 +299,7 @@ check("rule P13: a list that was already on its way when the call came is not a 
 check("rule P13: a kept list is not a fresh one either when the server's clock is set back", async () => {
   let undoable = true
   apps.clock = plain(() => [{ name: "rename", inputSchema: schema, annotations: { destructiveHint: true }, _meta: { "com.noovoleum/undoable": undoable } }])
-  const p = person(["clock"], { open: async () => to("clock") })
+  const p = person(["clock"])
   await p.describe("clock", "rename")
   undoable = false; setBack = 300_000
   try { assert.deepEqual([await p.call("clock", "rename"), asked("clock", "tools/list"), asked("clock", "tools/call")], ["waiting_for_approval", 2, 0]) } finally { setBack = 0 }
@@ -422,9 +425,9 @@ check("an approved call: sent once if the tool is still the one shown, and unkno
   for (const [want, app] of cases) { const before = sent(); reply = app; assert.deepEqual([await run(), sent() - before], [want, 1]) }
   assert.deepEqual(seen.approved!.at(-1)!.message.params.arguments, { id: 7 })
   const before = sent()
-  assert.equal(await run(async () => { throw new ManifestError(403, "app_not_granted") }), "not_sent")
+  assert.equal(await run(async () => { throw new ManifestError(403, "no_permission") }), "not_sent")
   let checks = 0 // the second check, between the list and the call
-  assert.equal(await run(async () => { if (++checks === 2) throw new ManifestError(403, "app_not_granted"); return to("approved") }), "not_sent")
+  assert.equal(await run(async () => { if (++checks === 2) throw new ManifestError(403, "no_permission"); return to("approved") }), "not_sent")
   checks = 0 // the app moved after its tool was compared
   assert.equal(await run(async () => to(++checks === 2 ? "wire" : "approved")), "tool_changed")
   checks = 0 // or between two pages of its list
@@ -570,7 +573,7 @@ check("rule 7: a waiting call sees a lost grant or a new approval setting, a wai
   const p = person(["hold", "live", "later"], { open: async (app, kind, tool, change) => {
     opened.push(`${app} ${kind}`)
     if (changed && app === "later") throw new ManifestError(401, "not_connected")
-    if (changed && tool === "show") throw new ManifestError(403, "app_not_granted")
+    if (changed && tool === "show") throw new ManifestError(403, "no_permission")
     if (changed && change) throw new ManifestError(409, "needs_approval")
     return to(app)
   } })
@@ -581,7 +584,7 @@ check("rule 7: a waiting call sees a lost grant or a new approval setting, a wai
   const pending = [p.call("live"), p.call("live", "edit"), p.describe("later", "show")]
   await sleep(0)
   changed = true; h.release(); await Promise.all(two)
-  assert.deepEqual(await Promise.all(pending), ["app_not_granted", "waiting_for_approval", { error: "not_connected" }])
+  assert.deepEqual(await Promise.all(pending), ["no_permission", "waiting_for_approval", { error: "not_connected" }])
   assert.deepEqual([opened.length, asked("live", "tools/call"), asked("later", "tools/list")], [3, 0, 0])
   changed = false
   assert.deepEqual(await Promise.all([p.call("live"), p.call("live", "edit")]), ["ok", "ok"])
