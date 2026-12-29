@@ -410,7 +410,8 @@ export function RolesTable({
   )
 }
 
-/** Sticky bar at the bottom of the role editor while changes are unsaved. */
+/** Sticky bar at the bottom of the role editor while changes are unsaved. `note` sits above the summary (the Apps and features
+ *  page says there what taking features away does), `reach` replaces the reach sentence, `saveLabel` names the save. */
 export function UnsavedBar({
   added,
   removed,
@@ -422,6 +423,9 @@ export function UnsavedBar({
   busy,
   onDiscard,
   onSave,
+  note,
+  reach,
+  saveLabel = "Save role",
 }: {
   added: number
   removed: number
@@ -433,12 +437,15 @@ export function UnsavedBar({
   busy: boolean
   onDiscard: () => void
   onSave: () => void
+  note?: ReactNode
+  reach?: ReactNode
+  saveLabel?: string
 }) {
   const parts = isNew
     ? [selectedCount > 0 ? `${selectedCount} ${selectedCount === 1 ? "permission" : "permissions"} selected` : "New role"]
     : [added && `${added} added`, removed && `${removed} removed`, nameChanged && "name changed"].filter(Boolean) as string[]
 
-  const reach = isNew
+  const reachText = isNew
     ? "You can add people after saving."
     : peopleCount === undefined
       ? "Changes reach members within 5 minutes."
@@ -453,19 +460,22 @@ export function UnsavedBar({
       <div
         role="region"
         aria-label="Unsaved changes"
-        className="flex flex-wrap items-center gap-3 rounded-xl border bg-popover px-3.5 py-2.5 shadow-lg"
+        className={cn("flex flex-wrap items-center gap-3 rounded-xl border bg-popover px-3.5 py-2.5 shadow-lg", note && "flex-col items-stretch")}
       >
-        <div className="min-w-0 flex-1 text-sm">
-          <p className="font-medium text-foreground">{parts.join(", ")}</p>
-          <p className="text-xs text-muted-foreground">{reach}</p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button type="button" variant="outline" disabled={busy} onClick={onDiscard}>
-            Discard
-          </Button>
-          <Button type="button" disabled={busy || !canSave} onClick={onSave}>
-            {busy ? "Saving…" : "Save role"}
-          </Button>
+        {note}
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="min-w-0 flex-1 text-sm">
+            <p className="font-medium text-foreground">{parts.join(", ")}</p>
+            <p className="text-xs text-muted-foreground">{reach ?? reachText}</p>
+          </div>
+          <div className="flex items-center gap-2">
+            <Button type="button" variant="outline" disabled={busy} onClick={onDiscard}>
+              Discard
+            </Button>
+            <Button type="button" disabled={busy || !canSave} onClick={onSave}>
+              {busy ? "Saving…" : saveLabel}
+            </Button>
+          </div>
         </div>
       </div>
     </div>

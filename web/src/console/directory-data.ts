@@ -180,6 +180,19 @@ export const appRolesQuery = (orgId: string, userId: string) => queryOptions({
 export const changeMemberRoles = (orgId: string, memberId: string, add: string[], remove: string[]) =>
   json(`${path("orgs", orgId)}/members/${encodeURIComponent(memberId)}/roles`, { method: "PATCH", body: JSON.stringify({ add, remove }) })
 
+/** Who uses an organization's apps and features: its roles and those of the organizations below it. `permissions` are the ones
+ *  inside today's limit; `holders` are user ids, so a person with two roles counts once. `builtin` rows are the owners and the
+ *  administrators of an organization, who hold everything allowed there. App roles (templates) are named only with
+ *  auth:org:manage, and `app_roles_included` says whether they are. */
+export type OrgUsageRole = { id: string; name: string; kind: "builtin" | "custom" | "template"; org_id: string; org_slug: string; org_name: string; permissions: string[]; holders: string[] }
+export type OrgUsage = { app_roles_included: boolean; roles: { total: number; items: OrgUsageRole[] } }
+export const orgUsageQuery = (orgId: string, me: Me) => queryOptions({
+  queryKey: ["org", orgId, "usage", me.user.id, me.orgRead === true, me.orgManage === true],
+  enabled: me.orgRead === true,
+  retry: false,
+  queryFn: async ({ signal }) => json<OrgUsage>(`${path("orgs", orgId)}/usage`, { signal }),
+})
+
 /** After any change to an organization, its members or its roles: refetches every page's copy of them, and the shell's own
  *  view of who you are (a change can add you to an organization, or close one you are in). It does not wait for that view:
  *  `meAtom` is `waiting` until it is in, and whoever offers changes by it holds them back that long. Pass `false` for a

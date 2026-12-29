@@ -466,6 +466,7 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
                 stored={snapshot?.permissions}
                 allowed={(p) => allows(ceiling.value, p)}
                 orgId={orgId}
+                orgName={org?.name}
                 canOpenAppsAndFeatures={!!me.orgRead}
                 readOnly={!canEdit || busy || !!conflict}
                 onToggle={toggle}

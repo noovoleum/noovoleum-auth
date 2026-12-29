@@ -570,6 +570,9 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
   const sections = useRef<HTMLElement>(null)
   const [stepUp, setStepUp] = useState<UserAction>()
   const [iconRevision, setIconRevision] = useState(0)
+  // Unsaved redirect lines and scope ticks: kept here, so switching tabs keeps them instead of dropping them without a word.
+  const [redirectDraft, setRedirectDraft] = useState<string | null>(null)
+  const [scopePicks, setScopePicks] = useState<{ profile: boolean; email: boolean } | null>(null)
   const query = useQuery({ queryKey: [...registryKey, app], queryFn: ({ signal }) => request(Client, app, { signal }), enabled: () => appRead === true && !rotation.current, retry: false, staleTime: 0 })
   const usageQuery = useQuery({
     queryKey: [...registryKey, app, "usage", orgRead === true, orgManage === true, userRead === true],
@@ -691,7 +694,7 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
         {query.isRefetchError && <LoadFailure error={query.error} message="Could not refresh this application. Retry before making more changes." retry={() => void query.refetch()} />}
         {current === "permissions" ? <Permissions key={app} client={client} canEdit={canEdit} patchApp={patchApp} />
           : current === "agents" ? <Agents key={app} client={client} canEdit={canEdit} confirm={setStepUp} />
-          : <ClientManagement section={current} client={client} canEdit={appManage === true} stale={query.isRefetchError} pauseDetail={(paused) => { rotation.current = paused }} patchApp={patchApp} postApp={postApp} steppingUp={stepUp !== undefined} iconRevision={iconRevision} setIconRevision={setIconRevision} />}
+          : <ClientManagement section={current} client={client} canEdit={appManage === true} stale={query.isRefetchError} pauseDetail={(paused) => { rotation.current = paused }} patchApp={patchApp} postApp={postApp} steppingUp={stepUp !== undefined} iconRevision={iconRevision} setIconRevision={setIconRevision} redirectDraft={redirectDraft} setRedirectDraft={setRedirectDraft} scopePicks={scopePicks} setScopePicks={setScopePicks} />}
       </div>
       <WhereUsedCard
         appName={appName}
@@ -813,16 +816,21 @@ function OverviewEditForm({ client, locked, save, setError }: {
   </form>
 }
 
-function EditableScopesCard({ client, locked, save }: {
+function EditableScopesCard({ client, locked, save, picks, onPicks }: {
   client: Client
   locked: boolean
   save: (body: Record<string, unknown>, meta: { title: string; description: string }) => Promise<void>
+  /** The ticks not saved yet; null while they are the saved ones. Held above, so a tab change keeps them. */
+  picks: { profile: boolean; email: boolean } | null
+  onPicks: (picks: { profile: boolean; email: boolean } | null) => void
 }) {
   const id = useId()
   const savedProfile = (client.scopes ?? []).includes("profile")
   const savedEmail = (client.scopes ?? []).includes("email")
-  const [profile, setProfile] = useState(savedProfile)
-  const [email, setEmail] = useState(savedEmail)
+  const profile = picks?.profile ?? savedProfile
+  const email = picks?.email ?? savedEmail
+  const setProfile = (on: boolean) => onPicks({ profile: on, email })
+  const setEmail = (on: boolean) => onPicks({ profile, email: on })
   const dirty = profile !== savedProfile || email !== savedEmail
   const nextScopes = [...(profile ? ["profile"] : []), ...(email ? ["email"] : [])]
   return (
@@ -856,7 +864,7 @@ function EditableScopesCard({ client, locked, save }: {
             Sign-in identity (<code className="font-mono">openid</code>) and session renewal (<code className="font-mono">offline_access</code>) are always included and cannot be turned off here. Removing a scope can cause existing refresh requests to fail; issued tokens stay unchanged. New sign-ins may receive an added scope without a consent prompt.
           </p>
           <div className="flex flex-wrap items-center justify-end gap-2">
-            {dirty && <Button type="button" variant="outline" size="sm" disabled={locked} onClick={() => { setProfile(savedProfile); setEmail(savedEmail) }}>Discard</Button>}
+            {dirty && <Button type="button" variant="outline" size="sm" disabled={locked} onClick={() => onPicks(null)}>Discard</Button>}
             <Button size="sm" disabled={locked || !dirty}>Save scopes</Button>
           </div>
         </fieldset>
@@ -867,7 +875,7 @@ function EditableScopesCard({ client, locked, save }: {
 
 type RunOutcome = void | typeof Rotation.Type | "step_up"
 
-function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchApp, postApp, steppingUp, iconRevision, setIconRevision }: {
+function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchApp, postApp, steppingUp, iconRevision, setIconRevision, redirectDraft, setRedirectDraft, scopePicks, setScopePicks }: {
   section: "oauth" | "general"
   client: Client
   canEdit: boolean
@@ -878,6 +886,10 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchA
   steppingUp: boolean
   iconRevision: number
   setIconRevision: (n: number) => void
+  redirectDraft: string | null
+  setRedirectDraft: (draft: string | null) => void
+  scopePicks: { profile: boolean; email: boolean } | null
+  setScopePicks: (picks: { profile: boolean; email: boolean } | null) => void
 }) {
   const cache = useQueryClient()
   const id = useId()
@@ -943,9 +955,9 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchA
   return <div className="space-y-5">
     {section === "oauth" && <>
       <ConnectionDetailsCard client={client} />
-      <Redirects key={client.app} client={client} canEdit={canEdit && !locked} patchApp={patchApp} />
+      <Redirects key={client.app} client={client} canEdit={canEdit && !locked} patchApp={patchApp} draft={redirectDraft} onDraft={setRedirectDraft} />
       {canEdit && Array.isArray(client.scopes) && (
-        <EditableScopesCard key={scopes.join(" ")} client={client} locked={locked} save={save} />
+        <EditableScopesCard client={client} locked={locked} save={save} picks={scopePicks} onPicks={setScopePicks} />
       )}
       <section className="overflow-hidden rounded-lg border bg-card" aria-labelledby={`${id}-behavior`}>
         <div className="border-b px-4 py-3">
@@ -1369,9 +1381,9 @@ function Permissions({ client, canEdit, patchApp }: { client: Client; canEdit: b
   </div>
 }
 
-function Redirects({ client, canEdit, patchApp }: { client: Client; canEdit: boolean; patchApp: PatchApp }) {
+function Redirects({ client, canEdit, patchApp, draft, onDraft }: { client: Client; canEdit: boolean; patchApp: PatchApp; draft: string | null; onDraft: (draft: string | null) => void }) {
   const cache = useQueryClient()
-  const [draft, setDraft] = useState<string | null>(null)
+  const setDraft = onDraft
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState("")
   const id = useId()

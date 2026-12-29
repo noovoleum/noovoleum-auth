@@ -32,6 +32,11 @@ export type PickerApp = {
 
 export type ExtraPermKind = "unregistered" | "not-grantable" | "wildcard"
 
+/** Who uses an app or one of its features, for the Apps and features page: the roles that grant something of it inside the
+ *  organization's limit, with the page of a role that has one, and the people holding them, counted once each. */
+export type PickerUsageRole = { key: string; name: string; people: number; link?: { orgId: string; roleId: string } }
+export type PickerUsage = { roles: readonly PickerUsageRole[]; people: number }
+
 /** One shared classification for stored permissions outside the grantable catalog.
  *  Used identically by the page alert, app header badges, and extra removable rows. */
 export function classifyExtraPermission(
@@ -218,6 +223,38 @@ function ResourceDescription({ description, kind }: { description: string; kind:
   )
 }
 
+/** "2 roles · 5 people" on an app, "3 roles" on a feature: the roles behind it on hover, focus and tap, each with its people. */
+function UsageBadge({ usage, label }: { usage: PickerUsage; label: string }) {
+  return (
+    <HoverCard openDelay={200}>
+      <HoverCardTrigger asChild>
+        <button
+          type="button"
+          className="inline-flex min-h-6 touch:min-h-10 shrink-0 items-center gap-1.5 rounded-md bg-muted px-2 py-0.5 text-xs font-medium text-foreground hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <span>{label}</span>
+          <span className="text-muted-foreground">· {usage.people} {usage.people === 1 ? "person" : "people"}</span>
+        </button>
+      </HoverCardTrigger>
+      <HoverCardContent align="end" className="w-72 p-3 text-xs">
+        <p className="mb-1.5 font-medium text-foreground">{label} · {usage.people} {usage.people === 1 ? "person" : "people"}</p>
+        <ul className="max-h-72 space-y-1.5 overflow-y-auto">
+          {usage.roles.map((r) => (
+            <li key={r.key} className="flex items-baseline justify-between gap-2">
+              <span className="min-w-0 truncate">
+                {r.link
+                  ? <Link to="/orgs/$orgId/roles/$roleId" params={r.link} search={{ tab: "permissions" }} className="underline underline-offset-4 hover:text-primary">{r.name}</Link>
+                  : r.name}
+              </span>
+              <span className="shrink-0 text-muted-foreground">{r.people} {r.people === 1 ? "person" : "people"}</span>
+            </li>
+          ))}
+        </ul>
+      </HoverCardContent>
+    </HoverCard>
+  )
+}
+
 export function PermissionPicker({
   apps,
   registered,
@@ -229,7 +266,9 @@ export function PermissionPicker({
   onToggleMany,
   allowed,
   orgId,
+  orgName,
   canOpenAppsAndFeatures,
+  usage,
   readOnly,
 }: {
   /** Grantable apps and their grantable permissions (decides what may be ticked). */
@@ -247,7 +286,11 @@ export function PermissionPicker({
   onToggleMany?: (changes: ReadonlyArray<{ permission: string; on: boolean }>) => void
   allowed?: (permission: string) => boolean
   orgId?: string
+  /** The organization's name, for the sentence under a feature it may not use. */
+  orgName?: string
   canOpenAppsAndFeatures?: boolean
+  /** Who uses an app (`resource` null) or one of its features; absent while unknown, and nothing is shown then. */
+  usage?: (app: string, resource: string | null) => PickerUsage | undefined
   readOnly?: boolean
 }) {
   const [query, setQuery] = useState("")
@@ -498,6 +541,7 @@ export function PermissionPicker({
         <div className="divide-y border-b">
           {filteredSections.map((section) => {
             const info = names.get(section.app) ?? { name: section.app, text: section.app }
+            const appUsage = usage?.(section.app, null)
             const isOpen = words.length > 0 || openApps.has(section.app)
             const fullSection = sections.find((x) => x.app === section.app) ?? section
             const grantable = fullSection.registeredPermissions.filter(isAllowed)
@@ -534,6 +578,9 @@ export function PermissionPicker({
                       )}
                     </span>
                   </button>
+                  {appUsage && (appUsage.roles.length
+                    ? <UsageBadge usage={appUsage} label={`${appUsage.roles.length} ${appUsage.roles.length === 1 ? "role" : "roles"}`} />
+                    : <span className="shrink-0 rounded-md border px-2 py-1 text-xs font-medium text-muted-foreground">0 roles</span>)}
 
                   {total > 0 && (!readOnly && grantable.length > 0 ? (
                     <DropdownMenu>
@@ -578,15 +625,21 @@ export function PermissionPicker({
                         className="grid grid-cols-1 items-center gap-x-4 gap-y-1.5 border-t border-dashed py-2.5 pr-1.5 pl-3 @[560px]:grid-cols-[minmax(0,10.5rem)_minmax(0,1fr)_auto] @[560px]:pl-8"
                       >
                         <div className="min-w-0">
-                          <div
-                            title={res.fullResource}
-                            className={cn(
-                              "truncate text-sm font-medium",
-                              res.kind === "unregistered" && "text-muted-foreground line-through decoration-destructive/60",
-                              (res.kind === "not-grantable" || res.kind === "wildcard") && "text-muted-foreground",
-                            )}
-                          >
-                            {resourceTitle(res.id)}
+                          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                            <div
+                              title={res.fullResource}
+                              className={cn(
+                                "min-w-0 truncate text-sm font-medium",
+                                res.kind === "unregistered" && "text-muted-foreground line-through decoration-destructive/60",
+                                (res.kind === "not-grantable" || res.kind === "wildcard") && "text-muted-foreground",
+                              )}
+                            >
+                              {resourceTitle(res.id)}
+                            </div>
+                            {res.kind === "normal" && (() => {
+                              const u = usage?.(section.app, res.id)
+                              return u?.roles.length ? <UsageBadge usage={u} label={`${u.roles.length} ${u.roles.length === 1 ? "role" : "roles"}`} /> : null
+                            })()}
                           </div>
                           {res.kind === "unregistered" && (
                             <span className="text-xs text-tone-warning">No longer registered</span>
@@ -654,6 +707,15 @@ export function PermissionPicker({
                             )
                           })}
                         </div>
+                        {res.kind === "normal" && res.actions.every((a) => !isAllowed(a.permission)) && (
+                          // Visible without a hover, so a phone reads the reason too; the link only for those who may open the page.
+                          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-dashed bg-muted/40 px-2.5 py-2 text-xs text-muted-foreground @[560px]:col-span-3">
+                            <span>{orgName ? `${orgName} may not use this.` : "This organization may not use this."}</span>
+                            {canOpenAppsAndFeatures && orgId
+                              ? <Link to="/system/organizations/$id/apps" params={{ id: orgId }} className="font-medium text-foreground underline underline-offset-4 hover:text-primary">Allow in Apps and features →</Link>
+                              : <span>To add it, contact Noovoleum.</span>}
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>
