@@ -553,14 +553,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # After a failed read the next save does not bring the old copy back either.
             failed = page.get_by_text("Could not load custom roles.")
             down[0] = True
-            visit("/orgs/nusantara/roles/new")
+            visit("/orgs/nusantara/roles/-/new")
             page.get_by_label("Name", exact=True).fill("sorter")
             page.get_by_role("button", name="Save role", exact=True).click()
             expect(page).to_have_url(origin + "/orgs/nusantara/roles")
             expect(failed).to_be_visible()
             expect(dispatcher_link).to_have_count(0)
             down[0], hold_next[0] = False, "roles"
-            visit("/orgs/nusantara/roles/new")
+            visit("/orgs/nusantara/roles/-/new")
             page.get_by_label("Name", exact=True).fill("packer")
             page.get_by_role("button", name="Save role", exact=True).click()
             wait_parked("the roles")

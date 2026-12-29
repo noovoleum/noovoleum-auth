@@ -194,9 +194,9 @@ export function RoleAccessCell({
 
 function RolePeopleCell({ people, count, more }: { people?: readonly RolePerson[]; count?: number; more?: boolean }) {
   const n = count ?? people?.length
-  if (n === undefined) return <span className="text-muted-foreground">—</span>
+  if (n === undefined || (n === 0 && more)) return <span className="text-muted-foreground">—</span>
   if (n === 0) return <span className="text-muted-foreground">Nobody</span>
-  const label = `${n}${more ? "+" : ""} ${n === 1 ? "person" : "people"}`
+  const label = more ? `${n}+ people` : `${n} ${n === 1 ? "person" : "people"}`
   const first = people?.[0]
   const content = (
     <span className="inline-flex items-center gap-2 whitespace-nowrap tabular-nums">
@@ -389,7 +389,7 @@ export function RolesTable({
 
   return (
     <div className="space-y-3">
-      {rows.length > 5 && (
+      {(rows.length > 5 || q) && (
         <ListToolbar search={{ value: q, onChange: setQ, label: "Search roles", placeholder: "Search roles" }} />
       )}
       <DataTable

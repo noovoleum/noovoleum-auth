@@ -59,8 +59,8 @@ const orgIndex = createRoute({ getParentRoute: () => org, path: "/", component: 
 const overview = createRoute({ getParentRoute: () => org, path: "/overview", component: orgPage(Overview) })
 const members = createRoute({ getParentRoute: () => org, path: "/members", component: orgPage(Members) })
 const roles = createRoute({ getParentRoute: () => org, path: "/roles", component: orgPage(Roles) })
-const roleNew = createRoute({ getParentRoute: () => org, path: "/roles/new",
-  component: () => { const orgId = useContext(OrgId); return <RolePage key={`${orgId}/new`} orgId={orgId} roleId={null} tab="permissions" /> } })
+const roleNew = createRoute({ getParentRoute: () => org, path: "/roles/-/new",
+  component: () => { const orgId = useContext(OrgId); return <RolePage key={`${orgId}/-/new`} orgId={orgId} roleId={null} tab="permissions" /> } })
 const roleTabSearch = (search: Record<string, unknown>) => ({ tab: (search.tab === "people" ? "people" : "permissions") as "permissions" | "people" })
 const roleDetail = createRoute({ getParentRoute: () => org, path: "/roles/$roleId", validateSearch: roleTabSearch,
   component: () => { const orgId = useContext(OrgId), { roleId } = roleDetail.useParams(), { tab } = roleDetail.useSearch(); return <RolePage key={`${orgId}/${roleId}`} orgId={orgId} roleId={roleId} tab={tab} /> } })

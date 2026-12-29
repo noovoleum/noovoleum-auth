@@ -6,7 +6,7 @@ import { ChevronDown, ChevronRight, Lock, Search } from "lucide-react"
 import {
   Badge, Button, Checkbox, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator,
   DropdownMenuTrigger, HoverCard, HoverCardContent, HoverCardTrigger, Popover, PopoverContent, PopoverTrigger,
-  Skeleton, cn,
+  cn,
 } from "@noovoleum/ui"
 import { appDisplayNames, splitPermission } from "../data"
 
@@ -58,6 +58,18 @@ export function countExtraPermissions(
     else if (kind === "not-grantable" || kind === "wildcard") disallowed++
   }
   return { unregistered, disallowed, total: unregistered + disallowed }
+}
+
+export function extraNoticeText(unregistered: number, disallowed: number) {
+  const uWord = unregistered === 1 ? "permission" : "permissions"
+  const dWord = disallowed === 1 ? "permission" : "permissions"
+  if (unregistered > 0 && disallowed > 0) {
+    return `This role includes ${unregistered} ${uWord} no longer registered and ${disallowed} that can’t be part of a role. Uncheck to remove before saving.`
+  }
+  if (unregistered > 0) {
+    return `This role includes ${unregistered} ${uWord} no longer registered by ${unregistered === 1 ? "its app" : "their apps"}. Uncheck to remove before saving.`
+  }
+  return `This role includes ${disallowed} ${dWord} that can’t be part of a role. Uncheck to remove before saving.`
 }
 
 type ResourceRow = {
@@ -213,7 +225,6 @@ export function PermissionPicker({
   selected,
   stored,
   hideWildcards,
-  loading,
   onToggle,
   onToggleMany,
   allowed,
@@ -223,8 +234,8 @@ export function PermissionPicker({
 }: {
   /** Grantable apps and their grantable permissions (decides what may be ticked). */
   apps: readonly PickerApp[]
-  /** Unfiltered set of every registered permission across all apps; defaults to permissions in `apps`. */
-  registered?: ReadonlySet<string>
+  /** Unfiltered set of every registered permission across all apps. */
+  registered: ReadonlySet<string>
   /** Optional unfiltered app list for resolving display names of apps whose permissions are all non-grantable. */
   allApps?: ReadonlyArray<{ app: string; displayName?: string }>
   selected: ReadonlySet<string>
@@ -232,8 +243,6 @@ export function PermissionPicker({
   stored?: readonly string[]
   /** Ceiling editor keeps `*` represented via covered permissions rather than as extra rows. */
   hideWildcards?: boolean
-  /** True while the apps catalog is still loading. */
-  loading?: boolean
   onToggle?: (permission: string, on: boolean) => void
   onToggleMany?: (changes: ReadonlyArray<{ permission: string; on: boolean }>) => void
   allowed?: (permission: string) => boolean
@@ -244,7 +253,6 @@ export function PermissionPicker({
   const [query, setQuery] = useState("")
 
   const grantableSet = useMemo(() => new Set(apps.flatMap((a) => a.permissions)), [apps])
-  const registeredSet = useMemo(() => registered ?? grantableSet, [registered, grantableSet])
   const displayNameByApp = useMemo(() => {
     const map = new Map<string, string | undefined>()
     for (const a of allApps ?? []) map.set(a.app, a.displayName)
@@ -260,7 +268,7 @@ export function PermissionPicker({
 
     const extraByApp = new Map<string, { permission: string; kind: ExtraPermKind }[]>()
     for (const p of [...extraAll].sort()) {
-      const kind = classifyExtraPermission(p, grantableSet, registeredSet)
+      const kind = classifyExtraPermission(p, grantableSet, registered)
       if (!kind) continue
       const app = p.split(":")[0]!
       extraByApp.set(app, [...(extraByApp.get(app) ?? []), { permission: p, kind }])
@@ -283,7 +291,7 @@ export function PermissionPicker({
       const extraByResourceAndKind = new Map<string, { resId: string; kind: ExtraPermKind; acts: { action: string; permission: string }[] }>()
       for (const { permission: p, kind } of extras) {
         const [fullRes, act] = splitPermission(p)
-        const resId = fullRes.startsWith(`${app}:`) ? fullRes.slice(app.length + 1) : fullRes
+        const resId = p === "*" ? "*" : fullRes.startsWith(`${app}:`) ? fullRes.slice(app.length + 1) : fullRes
         const bucketKey = `${resId}\0${kind}`
         let bucket = extraByResourceAndKind.get(bucketKey)
         if (!bucket) { bucket = { resId, kind, acts: [] }; extraByResourceAndKind.set(bucketKey, bucket) }
@@ -338,7 +346,7 @@ export function PermissionPicker({
       if (!knownApps.has(app)) out.push(buildSection(app, displayNameByApp.get(app), [], undefined, extras))
     }
     return out
-  }, [apps, grantableSet, registeredSet, selected, stored, hideWildcards, displayNameByApp])
+  }, [apps, grantableSet, registered, selected, stored, hideWildcards, displayNameByApp])
 
   const names = useMemo(() => appDisplayNames(sections), [sections])
 
@@ -440,10 +448,6 @@ export function PermissionPicker({
     ),
     [filteredSections, allowed],
   )
-
-  if (loading && sections.length === 0) {
-    return <Skeleton className="h-32 w-full" aria-label="Loading permissions" />
-  }
 
   return (
     <div className="@container space-y-2">
@@ -596,26 +600,7 @@ export function PermissionPicker({
                         <div className="flex max-w-full flex-wrap justify-start gap-x-3.5 gap-y-1 rounded-lg border px-2.5 py-1.5 @[560px]:max-w-[19.5rem] @[560px]:justify-end @[560px]:justify-self-end">
                           {res.actions.map(({ action, permission, kind }) => {
                             const checked = selected.has(permission)
-                            if (kind === "unregistered") {
-                              return (
-                                <label
-                                  key={permission}
-                                  className={cn(
-                                    "inline-flex min-h-6 touch:min-h-10 items-center gap-2 whitespace-nowrap text-sm text-muted-foreground select-none",
-                                    !readOnly && "cursor-pointer",
-                                  )}
-                                >
-                                  <Checkbox
-                                    checked={checked}
-                                    disabled={readOnly}
-                                    aria-label={permission}
-                                    onCheckedChange={(v) => applyOne(permission, v === true)}
-                                  />
-                                  <span className="line-through decoration-destructive/60">{niceLabel(action)}</span>
-                                </label>
-                              )
-                            }
-                            if (kind === "not-grantable" || kind === "wildcard") {
+                            if (kind !== "normal") {
                               return (
                                 <label
                                   key={permission}
@@ -630,7 +615,9 @@ export function PermissionPicker({
                                     aria-label={permission}
                                     onCheckedChange={(v) => { if (v !== true && checked) applyOne(permission, false) }}
                                   />
-                                  <span>{niceLabel(action)}</span>
+                                  <span className={cn(kind === "unregistered" && "line-through decoration-destructive/60")}>
+                                    {niceLabel(action)}
+                                  </span>
                                 </label>
                               )
                             }
