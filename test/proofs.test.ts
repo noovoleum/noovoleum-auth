@@ -3069,7 +3069,7 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
     const email = `r5-member-${randomBytes(4).toString("hex")}@cendana.test`
     await cli("user", email, "R5 Member")
     await cli("member", "cendana", email, "member") // native addMember (afterAddMember hook)
-    const [target] = await q(`select m.id from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and u.email=$2`, [agr, email])
+    const [target] = await q(`select m.id, m."userId" from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and u.email=$2`, [agr, email])
     expect((await post(owner, "update-member-role", { organizationId: agr, memberId: target.id, role: "site_manager" })).status).toBe(200)
     expect((await post(owner, "update-member-role", { organizationId: agr, memberId: target.id, role: "member" })).status).toBe(200)
     const invited = await post(owner, "invite-member", { organizationId: agr, email: "r5-invitee@cendana.test", role: "member" })
@@ -3102,14 +3102,28 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
     const kinds = rows.map((r) => r.what)
     for (const what of ["member.add", "member.remove", "member.role", "invitation.create", "invitation.cancel"]) expect(kinds).toContain(what)
     const ownerActor = `user:${ids["owner@cendana.test"]}`
-    expect(rows.find((r) => r.what === "member.add" && r.detail.email === `r***@cendana.test`)?.detail).toMatchObject({ orgId: agr, email: `r***@cendana.test`, role: "member" })
-    expect(rows.find((r) => r.what === "member.remove" && r.detail.via !== "leave")).toMatchObject({ actor: ownerActor, detail: { orgId: agr, email: `r***@cendana.test` } })
-    expect(rows.find((r) => r.what === "member.remove" && r.detail.via === "leave")).toMatchObject({ detail: { orgId: agr, email: `r***@cendana.test`, role: "member" } })
+    const outside = "Someone outside this organization"
+    // Organization view: no sidecar address in detail; the CLI actor is a system actor (no label) and the member was removed by read time.
+    const memberAdd = rows.find((r) => r.what === "member.add" && r.detail.userId === target.userId)!
+    expect(memberAdd).toMatchObject({ actor: "system:cli", personName: outside, detail: { orgId: agr, role: "member" } })
+    expect(memberAdd).not.toHaveProperty("actorName")
+    expect(memberAdd).not.toHaveProperty("personEmail")
+    expect(memberAdd.detail).not.toHaveProperty("email")
+    const removed = rows.find((r) => r.what === "member.remove" && r.detail.via !== "leave")!
+    expect(removed).toMatchObject({ actor: ownerActor, personName: outside, detail: { orgId: agr } })
+    expect(removed.detail).not.toHaveProperty("email")
+    expect(removed).not.toHaveProperty("personEmail")
+    const left = rows.find((r) => r.what === "member.remove" && r.detail.via === "leave")!
+    expect(left).toMatchObject({ detail: { orgId: agr, role: "member" }, personName: outside })
+    expect(left.detail).not.toHaveProperty("email")
+    expect(left).not.toHaveProperty("personEmail")
     expect(rows.filter((r) => r.what === "member.role" && r.actor === ownerActor).map((r) => [r.detail.previousRole, r.detail.role]))
       .toEqual([["site_manager", "member"], ["member", "site_manager"]])
     expect(rows.filter((r) => r.what === "member.role" && r.actor === `user:${ids["admin@noov.test"]}`).map((r) => [r.detail.previousRole, r.detail.role]))
       .toEqual([["admin", "member"], ["member", "admin"]])
-    expect(rows.find((r) => r.what === "invitation.create")).toMatchObject({ actor: ownerActor, detail: { orgId: agr, email: "r***@cendana.test", role: "member" } })
+    const inviteRow = rows.find((r) => r.what === "invitation.create")!
+    expect(inviteRow).toMatchObject({ actor: ownerActor, personEmail: "r5-invitee@cendana.test", detail: { orgId: agr, role: "member" } })
+    expect(inviteRow.detail).not.toHaveProperty("email")
     expect(JSON.stringify(rows)).not.toContain(invitationId)
   })
 
