@@ -678,14 +678,14 @@ const AUDIT_TRIGGERS = `
         ) linked where v->>'k'='semantic'
         union all
         select u.v, u.n, null::bigint from (
+          with unclaimed as (
+            select v,n from jsonb_array_elements(st) with ordinality as x(v,n)
+            where v->>'k'='audit' and n > (select coalesce(max(i),0) from jsonb_array_elements(st) with ordinality as e(item,i) where item->>'k'='semantic')
+          )
           select distinct on (s2.v->>'t', s2.v->>'s', s2.v->>'rid', (s2.v->'d') - 'audit_event_id') s2.v, s2.n
-          from jsonb_array_elements(st) with ordinality as s2(v, n)
-          where s2.v->>'k' = 'audit' and (s2.v ? 'x' or not exists (
-            select 1 from jsonb_array_elements(st) as typed_in_table(v)
-            where typed_in_table.v->>'k' = 'audit' and typed_in_table.v ? 'x' and typed_in_table.v->>'tbl' = s2.v->>'tbl'
-            and typed_in_table.v->>'rid' = s2.v->>'rid'))
-            and exists (select 1 from jsonb_array_elements(st) with ordinality as s3(v, n)
-              where s3.v->>'k' = 'semantic' and s3.n > s2.n) -- claimed by a semantic entry staged after it
+          from unclaimed s2
+          where s2.v ? 'x' or not exists (
+            select 1 from unclaimed typed where typed.v ? 'x' and typed.v->>'tbl' = s2.v->>'tbl' and typed.v->>'rid' = s2.v->>'rid')
           order by s2.v->>'t', s2.v->>'s', s2.v->>'rid', (s2.v->'d') - 'audit_event_id', s2.n) u
       ) w order by w.n;
     return null;
