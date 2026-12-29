@@ -13,6 +13,7 @@ export type AuditFilters = {
   toExclusive?: boolean
   actor?: string
   actorInvalidSyntax?: boolean
+  group?: keyof typeof groups
   action?: string
   type?: string
   class?: string
@@ -24,11 +25,30 @@ export type AuditFilters = {
  *  or `full` (stored copies, with `auth:audit.pii:read`). */
 export type AuditView = "none" | "organization" | "full"
 export const OUTSIDE_ORGANIZATION = "Someone outside this organization"
-export type AuditRow = { id: string; at: string; actor: string; what: string; type: string; class: string; subject: string; detail: unknown
+export type AuditRow = { id: string; at: string; actor: string; actor_id?: string; what: string; type: string; class: string; subject: string; detail: unknown
   // Organization view only; present when the query ran with it.
-  org_actor_uid?: string | null; org_actor_erased?: boolean; org_actor_name?: string | null; org_actor_email?: string | null
-  org_person_uid?: string | null; org_person_erased?: boolean; org_person_name?: string | null; org_person_email?: string | null
+  org_actor_uid?: string | null; org_actor_name?: string | null; org_actor_email?: string | null
+  org_person_uid?: string | null; org_person_name?: string | null; org_person_email?: string | null
   org_invite_email?: string | null }
+
+// Match evidence names, not prefixes or the text in a record. Unclassified events remain visible under All.
+const groups = {
+  people: ["bootstrap-owner", "member.add", "member.remove", "member.role", "invitation.create", "invitation.cancel",
+    "user.suspended", "user.reactivated", "user.created", "user.deleted", "user.restored", "user.username_changed",
+    "confirmation.used", "pin.set", "pin.locked", "pin.reset", "authenticator.added", "code.sent", "auth.login.failed",
+    "session.end_requested", "session.ended", "session.end_failed", "oauth.consent.granted", "member.invited"],
+  roles: ["role.create", "role.update", "member.app_roles", "staff.roles", "platform.elevation.requested",
+    "platform.elevation.approved", "platform.elevation.self_approved", "platform.elevation.denied", "platform.elevation.cancelled",
+    "platform.elevation.expired", "role.changed", "permission.updated", "permission.added", "permission.removed"],
+  agents: ["mcp.connected", "mcp.disconnected", "mcp.refused", "mcp.call", "mcp.proposed", "mcp.approved", "mcp.denied",
+    "mcp.expired", "mcp.cancelled", "mcp.outcome", "mcp.actions_read"],
+  settings: ["ceiling", "org.deleted", "org.restored", "org.reparented", "organization.status", "organization.rename",
+    "settings.updated", "register", "app.created", "app.audience", "app.directory", "app.mcp_url", "mcp.ask_changed",
+    "app.custom_permissions", "registry.pull", "registry.pull_error", "registry.apply", "key_rotation.requested",
+    "key_rotation.completed", "key_rotation.failed", "sso.connection.created", "sso.connection.updated", "sso.connection.challenge",
+    "sso.connection.verified", "sso.connection.deleted", "sso.connection.linked", "org.created", "org.status.changed",
+    "app.registered", "app.merged", "launch.updated", "app.name_changed", "app.icon_changed", "app.enabled", "app.disabled"],
+}
 
 const bad = (code: string, detail = code): never => { throw new ManifestError(400, code, detail) }
 const CONTROL = /[\u0000-\u001f\u007f]/
@@ -124,6 +144,11 @@ export function auditFilters(input: URLSearchParams | Record<string, string | un
     if (actor.length > 200 || CONTROL.test(actor)) out.actorInvalidSyntax = true
     out.actor = actor
   }
+  const group = get("group")
+  if (group !== undefined) {
+    if (!Object.hasOwn(groups, group)) bad("invalid_filter")
+    out.group = group as keyof typeof groups
+  }
   const action = get("action")
   if (action) {
     if (action.length > 128 || CONTROL.test(action)) bad("invalid_action")
@@ -197,6 +222,7 @@ function where(f: AuditFilters, orgId: string | undefined, view: AuditView, init
   if (f.from) add((n) => `a.at >= $${n}::timestamptz`, f.from)
   if (f.to) add((n) => `a.at ${f.toExclusive ? "<" : "<="} $${n}::timestamptz`, f.to)
   if (f.actor) add((n) => full ? `(a.actor = $${n} or author.pii->>'email' = $${n} or author.pii->>'ip' = $${n})` : `a.actor = $${n}`, f.actor)
+  if (f.group) add((n) => `a.what = any($${n}::text[])`, groups[f.group])
   if (f.action) add((n) => `starts_with(a.what, $${n})`, f.action)
   if (f.type) add((n) => `${TYPE_SQL} = $${n}`, f.type)
   if (f.class && f.class !== "audit") sql.push(`false`)
@@ -215,7 +241,7 @@ function where(f: AuditFilters, orgId: string | undefined, view: AuditView, init
 }
 
 const PROJECTION = `a.id::text as id, to_char((a.at at time zone 'UTC'), 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as at,
-  coalesce(author.pii->>'email', author.pii->>'ip', a.actor) as actor, a.what, ${TYPE_SQL} as type, 'audit' as class, ${SUBJECT_SQL} as subject,
+  a.actor as actor_id, coalesce(author.pii->>'email', author.pii->>'ip', a.actor) as actor, a.what, ${TYPE_SQL} as type, 'audit' as class, ${SUBJECT_SQL} as subject,
   case when subject.audit_id is null and not (author.audit_id is not null and author.pii is null) then a.detail
     else coalesce(a.detail,'{}'::jsonb) || coalesce(subject.pii,'{}'::jsonb) ||
       case when (author.audit_id is not null and author.pii is null) or (subject.audit_id is not null and subject.pii is null)
@@ -236,12 +262,10 @@ const orgQuery = (w: { sql: string; values: unknown[] }, limit: number) => `with
 )
 select a.id::text as id, to_char((a.at at time zone 'UTC'), 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as at,
   a.actor as actor, a.what, ${TYPE_SQL} as type, 'audit' as class, ${SUBJECT_SQL} as subject,
-  coalesce(a.detail,'{}'::jsonb) || (coalesce(subject.pii,'{}'::jsonb) - 'email' - 'name') as detail,
+  coalesce(a.detail,'{}'::jsonb) || case when subject.pii ? 'ip' then jsonb_build_object('ip', subject.pii->>'ip') else '{}'::jsonb end as detail,
   ids.actor_uid as org_actor_uid,
-  ((author.audit_id is not null and author.pii is null) or (ea.last_at is not null and ea.last_at >= a.at)) as org_actor_erased,
   oa.name as org_actor_name, oa.email as org_actor_email,
   ids.person_uid as org_person_uid,
-  ((subject.audit_id is not null and subject.pii is null) or (ep.last_at is not null and ep.last_at >= a.at)) as org_person_erased,
   case when a.what in ('invitation.create','invitation.cancel') and a.detail->>'orgId' = $1 and subject.pii is not null then subject.pii->>'email' end as org_invite_email,
   op.name as org_person_name, op.email as org_person_email
 from page a
@@ -258,6 +282,7 @@ from page a
     select u.name, u.email from "user" u
     join member m on m."userId" = u.id and m."organizationId" = $1
     where u.id = ids.actor_uid and u.deleted_at is null and m."createdAt" <= a.at
+      and (author.audit_id is null or author.pii is not null)
       and (ea.last_at is null or ea.last_at < a.at)
     limit 1
   ) oa on true
@@ -265,6 +290,7 @@ from page a
     select u.name, u.email from "user" u
     join member m on m."userId" = u.id and m."organizationId" = $1
     where u.id = ids.person_uid and u.deleted_at is null and m."createdAt" <= a.at
+      and (subject.audit_id is null or subject.pii is not null)
       and (ep.last_at is null or ep.last_at < a.at)
     limit 1
   ) op on true
@@ -284,11 +310,10 @@ export async function selectAuditPage(c: Reader, f: AuditFilters, orgId?: string
   return { kind: "page", items, next: rows.length > f.limit ? encodeCursor(items.at(-1)!) : null }
 }
 
-export async function selectAuditExport(c: Reader, f: AuditFilters, orgId?: string, view: AuditView = "none"): Promise<AuditSelection> {
-  const org = view === "organization" && !!orgId
-  const w = where({ ...f, before: undefined, limit: 10_000 }, orgId, view, org ? [orgId] : [])
+export async function selectAuditExport(c: Reader, f: AuditFilters, orgId?: string, view: "none" | "full" = "none"): Promise<AuditSelection> {
+  const w = where({ ...f, before: undefined }, orgId, view)
   if ("error" in w) return { kind: "invalid", error: w.error! }
-  const sql = org ? orgQuery(w, 10001) : `select ${PROJECTION} ${FROM} ${w.sql} order by a.at desc, a.id desc limit 10001`
+  const sql = `select ${PROJECTION} ${FROM} ${w.sql} order by a.at desc, a.id desc limit 10001`
   const { rows } = await c.query<AuditRow>(sql, w.values)
   return { kind: "rows", rows: rows.slice(0, 10_000) }
 }
@@ -370,7 +395,7 @@ export function maskPii(value: unknown): unknown {
 const withBudget = <T>(work: () => T): T => { budget = RESPONSE_BUDGET; try { return work() } finally { budget = RESPONSE_BUDGET } }
 export const isAuditIdentifier = (value: string) => withBudget(() => maskString(value) === value)
 export type PresentedAudit = { at: string; actor: string; what: string; type: string; class: string; subject: string; detail: unknown
-  actorName?: string; actorEmail?: string; personName?: string; personEmail?: string }
+  actorId?: string; actorName?: string; actorEmail?: string; personName?: string; personEmail?: string }
 export const presentAudit = (row: AuditRow, view: AuditView): PresentedAudit => {
   const full = view === "full"
   const shown: PresentedAudit = {
@@ -383,18 +408,20 @@ export const presentAudit = (row: AuditRow, view: AuditView): PresentedAudit => 
     detail: full ? row.detail : maskPii(row.detail && typeof row.detail === "object" && Object.hasOwn(row.detail, "name")
       ? { ...row.detail, name: "[redacted]" } : row.detail),
   }
+  // An email (including a masked one) is not the ID needed to filter the log.
+  if (row.actor_id && row.actor_id !== shown.actor && /^user:[A-Za-z0-9_-]+$/.test(row.actor_id)) shown.actorId = row.actor_id
   if (view !== "organization") return shown
   // Organization view: a user row with no name to show always gets the outside label (erased or not); system and client
   // actors keep none. An invitation row shows only its stored address, and only when the row is this organization's.
   if (row.org_actor_uid) {
-    if (!row.org_actor_erased && row.org_actor_email != null) {
-      shown.actorName = row.org_actor_name ?? row.org_actor_email
+    if (row.org_actor_email != null) {
+      shown.actorName = row.org_actor_name?.trim() || row.org_actor_email
       shown.actorEmail = row.org_actor_email
     } else shown.actorName = OUTSIDE_ORGANIZATION
   }
   if (row.org_person_uid) {
-    if (!row.org_person_erased && row.org_person_email != null) {
-      shown.personName = row.org_person_name ?? row.org_person_email
+    if (row.org_person_email != null) {
+      shown.personName = row.org_person_name?.trim() || row.org_person_email
       shown.personEmail = row.org_person_email
     } else shown.personName = OUTSIDE_ORGANIZATION
   } else if (row.org_invite_email != null) shown.personEmail = row.org_invite_email
@@ -427,5 +454,6 @@ export const auditReceipt = (f: AuditFilters, orgId: string | undefined, rows: n
   ["typeSet", !!f.type],
   ["classSet", !!f.class],
   ["subjectSet", !!f.subject],
+  ["groupSet", !!f.group],
   ["rows", rows],
 ])

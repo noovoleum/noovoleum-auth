@@ -9915,6 +9915,7 @@ describe("F4 audit", () => {
     expect(detail.items.map((r) => r.what)).toEqual([`${marker}.gamma`])
     const inWhat = await page(await list(securityJar, "/v1/audit", { q: `${marker}.beta` }))
     expect(inWhat.items.map((r) => r.what)).toEqual([`${marker}.beta`])
+    expect((await list(securityJar, "/v1/audit", { group: "invalid" })).status).toBe(400)
     const tooLong = await list(securityJar, "/v1/audit", { q: "x".repeat(101) })
     expect([tooLong.status, (await tooLong.json()).code]).toEqual([400, "invalid_query"])
     for (const [params, code] of [
@@ -10211,11 +10212,13 @@ describe("F4 audit", () => {
     // Instance staff without auth:audit.pii:read: none view.
     const none = await rowOf(readerJar)
     expect(none).toMatchObject({ actor: "f***@luar.test", detail: { orgId: f.orgId, userId: member.id, note: "hello", email: "f***@nusantara.test", ip: "203.0.113.x" } })
+    expect(none.actorId).toBe(`user:${member.id}`)
     expect(none).not.toHaveProperty("actorName")
     expect(none).not.toHaveProperty("personName")
     // Instance staff with auth:audit.pii:read: full view.
     const full = await rowOf(securityJar)
     expect(full).toMatchObject({ actor: actorSidecar, detail: { orgId: f.orgId, userId: member.id, note: "hello", email: member.email, ip: "203.0.113.45" } })
+    expect(full.actorId).toBe(`user:${member.id}`)
     expect(full).not.toHaveProperty("actorName")
     expect(full).not.toHaveProperty("personName")
     // Org owner only: organization view; stored pseudonym, no sidecar address, names from user.
@@ -10224,6 +10227,11 @@ describe("F4 audit", () => {
     expect(org.detail).toEqual({ orgId: f.orgId, userId: member.id, note: "hello", ip: "203.0.113.x" })
     expect(JSON.stringify(org)).not.toContain("luar.test")
     expect(JSON.stringify(org)).not.toContain(actorSidecar.split("@")[0]!)
+    // Also staff, but without personal data access: still an organization admin.
+    const limited = await f.addUser("limited", "Limited Reader", "noovoleum.test")
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'admin',now()-interval '2 hours')`, [randomUUID(), f.orgId, limited.id])
+    await cli("member", "noovoleum", limited.email, "platform_admin")
+    expect(await rowOf(await signIn(host(), limited.email))).toEqual(org)
     // Both roles (org admin + instance staff with pii:read): full view.
     const both = await f.addUser("both", "Bima Both", "noovoleum.test")
     await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'admin',now()-interval '2 hours')`, [randomUUID(), f.orgId, both.id])
@@ -10233,6 +10241,33 @@ describe("F4 audit", () => {
     expect(bothRow).toMatchObject({ actor: actorSidecar, detail: { email: member.email, ip: "203.0.113.45" } })
     expect(bothRow).not.toHaveProperty("actorName")
     expect(bothRow).not.toHaveProperty("personName")
+  })
+
+  test("org audit pages keep the actor and person erasures independent and take only the stored IP", async () => {
+    const f = await orgAuditFixture("Copies")
+    const person = await f.addMember("person", "Kai Member")
+    const at = new Date(Date.now() - 60_000).toISOString()
+    const actor = `user:${f.ownerId}`, detail = { orgId: f.orgId, userId: person.id }
+    const first = await f.row(at, actor, "member.add", detail)
+    await f.sidecar(first, "actor", f.ownerId, { email: f.ownerEmail })
+    await f.sidecar(first, "detail", person.id, null)
+    await f.row(at, actor, "member.add.extra", detail)
+    const last = await f.row(at, actor, "member.role", detail)
+    await f.sidecar(last, "actor", f.ownerId, null)
+    await f.sidecar(last, "detail", person.id, { name: "Stored name", email: person.email, ip: "203.0.113.45", other: "private" })
+    await f.row(at, actor, "role.create", detail)
+    const filters = { group: "people", actor, limit: "1" }
+    const a = await page(await list(f.owner, f.path, filters))
+    expect(a.items.map((r) => r.what)).toEqual(["member.role"])
+    expect(a.items[0]).toMatchObject({ actorName: f.outside, personName: person.name, personEmail: person.email })
+    expect(a.items[0]).not.toHaveProperty("actorEmail")
+    expect(a.items[0]!.detail).toEqual({ ...detail, ip: "203.0.113.x" })
+    expect(a.next).toBeTruthy()
+    const b = await page(await list(f.owner, f.path, { ...filters, before: a.next! }))
+    expect(b.items.map((r) => r.what)).toEqual(["member.add"])
+    expect(b.items[0]).toMatchObject({ actorName: f.ownerName, actorEmail: f.ownerEmail, personName: f.outside })
+    expect(b.items[0]).not.toHaveProperty("personEmail")
+    expect(b.next).toBeNull()
   })
 
   test("org audit resolves an actor through author.user_id and never carries a sidecar address in the answer", async () => {
@@ -10314,6 +10349,9 @@ describe("F4 audit", () => {
     expect(receipt!.detail).not.toHaveProperty("action")
     expect(receipt!.detail).not.toHaveProperty("filters")
 
+    const grouped = await postExport(securityJar, `${systemPath}&group=people`)
+    expect(grouped.status).toBe(200)
+    expect(await grouped.text()).toBe("id,at,actor,what,detail\n")
     const orgPath = `/v1/orgs/${nusantara}/audit/export?${new URLSearchParams({ action: marker })}`
     expect((await postExport(nusantaraJar, orgPath)).status).toBe(403) // tenant admin, but no auth:audit:export
     const period = Math.floor(Date.now() / 30_000)
@@ -11615,7 +11653,7 @@ describe("F4B audit pseudonymous", () => {
       for (const redacted of ["f***@brantika.test", "203.0.113.x", "[redacted]"]) expect(csv).toContain(redacted)
       for (const hidden of [email, subjectEmail, ip, name]) expect(csv.includes(hidden)).toBe(false)
       const [exportReceipt] = await q(`select id::text,detail from acl_audit where actor=$1 and what='audit.exported' order by acl_audit.id desc limit 1`, [`user:${actorId}`])
-      expect(exportReceipt.detail).toEqual({ scope: "system", rows: 1, actionSet: true, actorSet: true, qSet: false, typeSet: false, classSet: false, subjectSet: false })
+      expect(exportReceipt.detail).toEqual({ scope: "system", rows: 1, actionSet: true, actorSet: true, qSet: false, typeSet: false, classSet: false, subjectSet: false, groupSet: false })
       expect(await q(`select 1 from acl_audit_pii where audit_id=$1`, [exportReceipt.id])).toEqual([])
 
       await cli("ceiling", "noovoleum", JSON.stringify({ "auth:audit": ["read", "export"], "auth:audit.pii": ["read"] }))
@@ -14549,7 +14587,7 @@ describe("f7 audit page: exact filters stay scope-frozen, masked and exportable"
   }, 90_000)
 
   test("CSV export applies the exact filters inside the caller's frozen scope and records which filters were frozen", async () => {
-    const filters = { type: "org.ceiling.updated", class: "audit", subject: `org:${parent}` }
+    const filters = { type: "org.ceiling.updated", class: "audit", subject: `org:${parent}`, group: "settings" }
     const exported = await exportCsv(readerJar, `/v1/audit/export?${new URLSearchParams(filters)}`, totp(secret))
     expect(exported.status).toBe(200)
     expect(exported.headers.get("content-disposition")).toContain("attachment")
@@ -14559,7 +14597,7 @@ describe("f7 audit page: exact filters stay scope-frozen, masked and exportable"
     expect(rows).toBeGreaterThanOrEqual(2)
     expect(lines).toHaveLength(rows + 1)
     expect(lines.slice(1).every((line) => line.includes('"ceiling"'))).toBe(true)
-    expect(await receipt("actor=$1", [`user:${readerId}`])).toMatchObject({ actor: `user:${readerId}`, detail: { scope: "system", typeSet: true, classSet: true, subjectSet: true, actionSet: false, actorSet: false, qSet: false, rows } })
+    expect(await receipt("actor=$1", [`user:${readerId}`])).toMatchObject({ actor: `user:${readerId}`, detail: { scope: "system", typeSet: true, classSet: true, subjectSet: true, groupSet: true, actionSet: false, actorSet: false, qSet: false, rows } })
 
     // Under an org's scope the same subject filter cannot reach another org: frozen to the child, so zero rows, still audited.
     const scoped = await exportCsv(readerJar, `/v1/orgs/${child}/audit/export?${new URLSearchParams({ type: filters.type, subject: filters.subject })}`, totp(secret, Math.floor(Date.now() / 30_000) + 1))
