@@ -232,6 +232,26 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return r.fulfill(status=503, json={"error": "fixture_unavailable"})
                 if not app:
                     return r.fulfill(json={"items": list(apps.values())})
+                if app.endswith("/usage"):
+                    target = app[:-len("/usage")]
+                    if target not in apps:
+                        return r.fulfill(status=404, json={"error": "not_found"})
+                    body = {}
+                    if authority.get("orgRead"):
+                        body["organizations"] = {"total": 2, "items": [
+                            {"id": "cedar", "slug": "cedar", "name": "Cedar Logistics", "allowed": 2, "total": 2},
+                            {"id": "willow", "slug": "willow", "name": "Willow Services", "allowed": 1, "total": 2},
+                        ]}
+                        body["roles"] = {"total": 2, "items": [
+                            {"id": "dispatcher", "name": "dispatcher", "kind": "custom", "org_id": "willow", "org_slug": "willow", "org_name": "Willow Services", "permissions": 1},
+                            {"id": "portal_ops", "name": "Portal operator", "kind": "template", "org_id": "cedar", "org_slug": "cedar", "org_name": "Cedar Logistics", "permissions": 2},
+                        ]}
+                    if authority.get("userRead"):
+                        body["people"] = {"total": 3, "items": [
+                            {"id": "user-1", "name": "Nara Putri", "email": "nara@willow.example", "org_name": "Willow Services", "org_count": 2},
+                            {"id": "actor", "name": "Ayu Nara", "email": "ayu@cedar.example", "org_name": "Cedar Logistics", "org_count": 1},
+                        ]}
+                    return r.fulfill(json=body)
                 return r.fulfill(json=apps[app]) if app in apps else r.fulfill(status=404, json={"error": "not_found"})
 
             def permission_catalog(r):
@@ -588,9 +608,78 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("link", name="inventory-sync", exact=True)).to_have_count(0)
             partner.click()
             expect(page.get_by_role("heading", name="Partner Portal", exact=True)).to_be_visible()
-            expect(page.get_by_text("Client secret", exact=True)).to_have_count(0)
-            expect(page.get_by_role("heading", name="Branding", exact=True)).to_be_visible()
-            shot("client-management")
+            expect(page.get_by_text("Client secret", exact=True)).to_be_visible()
+            expect(page.get_by_text(placeholder, exact=True)).to_have_count(0)
+            app_tabs = page.get_by_role("navigation", name="Application sections")
+            expect(app_tabs.get_by_role("link")).to_have_count(4)
+
+            def check_facts_and_tabs(expected_audience, expected_address=None):
+                facts = page.get_by_role("region", name="Application facts")
+                expect(facts).to_be_visible()
+                expect(facts.get_by_text("partner-portal", exact=True)).to_be_visible()
+                expect(facts.get_by_text(apps["partner-portal"]["client_id"], exact=True)).to_be_visible()
+                expect(facts.get_by_role("button", name="Copy client ID", exact=True)).to_be_visible()
+                expect(facts.get_by_text("Enabled", exact=True)).to_be_visible()
+                expect(facts.get_by_text(expected_audience, exact=True)).to_be_visible()
+                if expected_address:
+                    expect(facts.get_by_text(expected_address, exact=True)).to_be_visible()
+                # No scrollbar on the tab selector at either 390 or 1440; on desktop all tabs fit without horizontal scroll.
+                tab_metrics = app_tabs.evaluate("el => ({ sw: el.scrollWidth, cw: el.clientWidth, sh: el.scrollHeight, ch: el.clientHeight, sb: getComputedStyle(el).scrollbarWidth })")
+                assert tab_metrics["sh"] <= tab_metrics["ch"], tab_metrics
+                assert tab_metrics["sb"] == "none", tab_metrics
+                if width >= 1024:
+                    assert tab_metrics["sw"] <= tab_metrics["cw"], tab_metrics
+                facts_box = facts.bounding_box()
+                tabs_box = app_tabs.bounding_box()
+                assert facts_box and tabs_box
+                if width >= 1024:
+                    assert facts_box["x"] >= tabs_box["x"] + tabs_box["width"] - 2, (facts_box, tabs_box)
+                else:
+                    assert facts_box["y"] + facts_box["height"] <= tabs_box["y"] + 2, (facts_box, tabs_box)
+
+            check_facts_and_tabs("https://api.partner-portal.example")
+            # OAuth tab is the default: Connection details shows Client ID, Issuer and Discovery URL together.
+            conn = page.get_by_role("region", name="Connection details")
+            expect(conn).to_be_visible()
+            expect(conn.get_by_text(apps["partner-portal"]["client_id"], exact=True)).to_be_visible()
+            expect(conn.get_by_text(META["issuer"], exact=True)).to_be_visible()
+            expect(conn.get_by_text(META["issuer"] + "/.well-known/openid-configuration", exact=True)).to_be_visible()
+            verify_copy(page.get_by_role("region", name="Application facts").get_by_role("button", name="Copy client ID", exact=True), apps["partner-portal"]["client_id"])
+            dismiss_toasts()
+            verify_copy(conn.get_by_role("button", name="Copy all (.env)", exact=True),
+                        f"AUTH_CLIENT_ID={apps['partner-portal']['client_id']}\nAUTH_ISSUER={META['issuer']}\nAUTH_DISCOVERY_URL={META['issuer']}/.well-known/openid-configuration")
+            dismiss_toasts()
+            behavior = page.get_by_role("region", name="Client behavior (read-only)")
+            expect(behavior.get_by_text("authorization_code", exact=True)).to_be_visible()
+            expect(behavior.get_by_text("client_secret_basic", exact=True)).to_be_visible()
+            expect(behavior.get_by_text("PKCE S256", exact=True)).to_be_visible()
+            # Where it is used in the side pane: orgs, roles and people with links to their pages.
+            used = page.get_by_role("region", name="Where it is used")
+            expect(used).to_be_visible()
+            expect(used.get_by_role("button", name="Organizations with Partner Portal 2", exact=True)).to_be_visible()
+            expect(used.get_by_role("button", name="Roles granting Partner Portal 2", exact=True)).to_be_visible()
+            expect(used.get_by_role("button", name="People with access 3", exact=True)).to_be_visible()
+            used.get_by_role("button", name="Organizations with Partner Portal 2", exact=True).click()
+            org_dialog = page.get_by_role("dialog", name="Organizations with Partner Portal (2)")
+            expect(org_dialog.get_by_role("link", name="Open", exact=True).first).to_have_attribute("href", "/system/organizations/cedar/apps")
+            page.keyboard.press("Escape")
+            expect(org_dialog).to_have_count(0)
+            used.get_by_role("button", name="Roles granting Partner Portal 2", exact=True).click()
+            role_dialog = page.get_by_role("dialog", name="Roles granting Partner Portal (2)")
+            expect(role_dialog.get_by_role("link", name="Open", exact=True).first).to_have_attribute("href", "/orgs/willow/roles/dispatcher?tab=permissions")
+            page.keyboard.press("Escape")
+            expect(role_dialog).to_have_count(0)
+            used.get_by_role("button", name="People with access 3", exact=True).click()
+            people_dialog = page.get_by_role("dialog", name="People with access (3)")
+            expect(people_dialog.get_by_role("link", name="Open", exact=True).first).to_have_attribute("href", "/system/users/user-1")
+            expect(people_dialog.get_by_text("Showing 2 of 3 people with access.", exact=True)).to_be_visible()
+            page.keyboard.press("Escape")
+            expect(people_dialog).to_have_count(0)
+            shot("client-management", full=True)
+            # General tab: branding, launch URL, API audience and icon.
+            app_tabs.get_by_role("link", name="General", exact=True).click()
+            expect(page.get_by_role("heading", name="Branding and addresses", exact=True)).to_be_visible()
+            check_facts_and_tabs("https://api.partner-portal.example")
             aud_input = page.get_by_label("API audience", exact=True)
             expect(aud_input).to_have_value("https://api.partner-portal.example")
             expect(page.get_by_text("Changing it breaks tokens and agent clients issued for the old audience; re-provision agent clients after.", exact=False)).to_be_visible()
@@ -639,8 +728,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert writes[-1] == ("PATCH", "partner-portal", {"audience": "https://api.partner-portal.noovoleum.example", "method": "totp", "code": "000000"}), writes[-1]
             dismiss_toasts()
             shot("app-audience")
-            # Editing another overview field (launch URL) keeps plain click (no hold), omits untouched audience (M1), and still steps up (B1).
-            page.get_by_label("Launch URL", exact=True).fill("https://portal.partner.example")
+            # Editing another general field (launch URL) keeps plain click (no hold), omits untouched audience (M1), and still steps up (B1).
+            page.get_by_label("Environment address (Launch URL)", exact=True).fill("https://portal.partner.example")
             page.get_by_role("button", name="Save changes", exact=True).click()
             launch_step_up = page.get_by_role("dialog", name="Update Partner Portal")
             expect(launch_step_up).to_be_visible()
@@ -649,30 +738,32 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert writes[-2] == ("PATCH", "partner-portal", {"launch_url": "https://portal.partner.example"}), writes[-2]
             assert writes[-1] == ("PATCH", "partner-portal", {"launch_url": "https://portal.partner.example", "method": "totp", "code": "000000"}), writes[-1]
             dismiss_toasts()
+            check_facts_and_tabs("https://api.partner-portal.noovoleum.example", "portal.partner.example")
             page.get_by_role("button", name="Upload icon", exact=True).scroll_into_view_if_needed()
             shot("client-branding")
             icon_input = page.get_by_label("App icon", exact=True)
-            icon = page.get_by_role("region", name="Branding").locator("img")
+            icon = page.get_by_role("region", name="Branding and addresses").locator("img")
             old_src = icon.get_attribute("src")
             icon_input.set_input_files({"name": "fixture.png", "mimeType": "image/png", "buffer": png})
             page.get_by_role("button", name="Upload icon", exact=True).click()
             expect(icon).not_to_have_attribute("src", old_src)
             page.wait_for_function("src => [...document.images].some(img => img.getAttribute('src') !== src && img.getAttribute('src')?.startsWith(src) && img.complete && img.naturalWidth > 0)", arg=old_src)
             assert len(set(icon_gets)) == 2
-            # Scopes and credentials live on the OAuth tab.
-            page.get_by_role("navigation", name="Application sections").get_by_role("link", name="OAuth", exact=True).click()
-            expect(page.get_by_role("heading", name="OAuth / OIDC", exact=True)).to_be_visible()
-            page.get_by_role("checkbox", name="email", exact=True).uncheck()
+            dismiss_toasts()
+            # Scopes, redirect URIs and credentials live on the OAuth tab.
+            app_tabs.get_by_role("link", name="OAuth", exact=True).click()
+            expect(page.get_by_role("heading", name="Connection details", exact=True)).to_be_visible()
+            page.get_by_role("checkbox", name="Email address (email)", exact=True).uncheck()
             page.get_by_role("button", name="Save scopes", exact=True).click()
             scopes_step_up = page.get_by_role("dialog", name="Update user scopes for Partner Portal")
             expect(scopes_step_up).to_be_visible()
             scopes_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
             expect(scopes_step_up).to_have_count(0)
-            expect(page.get_by_text("openid, offline_access, profile", exact=True)).to_be_visible()
+            expect(behavior.get_by_text("Sign-in identity, session renewal, and name and picture", exact=True)).to_be_visible()
             assert writes[-1] == ("PATCH", "partner-portal", {"scopes": ["profile"], "method": "totp", "code": "000000"})
-            # On phones the "Application updated" toast sits over Credentials, now right below the scopes form.
+            # On phones the "Application updated" toast sits over Secret and access below.
             dismiss_toasts()
-            credentials = page.get_by_role("region", name="Credentials")
+            credentials = page.get_by_role("region", name="Secret and access")
             credentials.get_by_role("button", name="Rotate secret", exact=True).click()
             confirmation = credentials.get_by_role("group", name="Confirm credential change")
             expect(confirmation.get_by_text("The previous secret stays active", exact=False)).to_be_visible()
@@ -747,10 +838,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert writes[-2] == ("POST", "partner-portal/revoke-old", {}), writes[-2]
             assert writes[-1] == ("POST", "partner-portal/revoke-old", {"method": "totp", "code": "000000"}), writes[-1]
             # The refresh after the revoke must land: one valid secret left, so the pending-rotation copy is gone.
-            expect(credentials.get_by_text("No rotation in progress.", exact=True)).to_be_visible()
+            expect(credentials.get_by_text("No rotation in progress.", exact=False)).to_be_visible()
             dismiss_toasts()
-            page.get_by_role("link", name="Redirect URIs", exact=True).click()
+            # Redirect URIs now live on the OAuth tab; old /oauth and /redirects addresses redirect here.
             edit = page.get_by_role("button", name="Edit redirect URIs", exact=True)
+            edit.scroll_into_view_if_needed()
             expect(edit).to_be_visible()
             if width < 800:
                 assert edit.bounding_box()["height"] >= 44
@@ -779,8 +871,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(redir_step_up).to_have_count(0)
             expect(page.get_by_text("https://partner.example/new/callback", exact=True)).to_be_visible()
             assert writes[-1] == ("PATCH", "partner-portal", {"redirects": ["https://partner.example/new/callback"], "method": "totp", "code": "000000"})
+            # Old addresses redirect to the merged OAuth tab while keeping ?q=.
+            page.goto(origin + "/applications/clients/partner-portal/oauth?q=54f636a2")
+            expect(page).to_have_url(origin + "/applications/clients/partner-portal?q=54f636a2")
+            expect(page.get_by_role("heading", name="Connection details", exact=True)).to_be_visible()
+            page.goto(origin + "/applications/clients/partner-portal/redirects?q=54f636a2")
+            expect(page).to_have_url(origin + "/applications/clients/partner-portal?q=54f636a2#redirects")
+            expect(page.get_by_text("https://partner.example/new/callback", exact=True)).to_be_visible()
             page.get_by_role("navigation", name="Application sections").get_by_role("link", name="Permissions", exact=True).click()
             expect(page.get_by_role("heading", name="Permission source", exact=True)).to_be_visible()
+            check_facts_and_tabs("https://api.partner-portal.noovoleum.example", "portal.partner.example")
             fetch_permissions = page.get_by_role("button", name="Fetch permissions", exact=True)
             expect(fetch_permissions).to_be_visible()
             fetch_permissions.click()
@@ -853,6 +953,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 "added": ["partner-portal:box:audit"], "changed": [], "removed": ["partner-portal:box:scan"], "restores": []}
             page.get_by_role("navigation", name="Application sections").get_by_role("link", name="Agents", exact=True).click()
             expect(page.get_by_role("heading", name="Agent clients", exact=True)).to_be_visible()
+            check_facts_and_tabs("https://api.partner-portal.noovoleum.example", "portal.partner.example")
             page.wait_for_function("() => { const el = document.querySelector('nav[aria-label=\"Application sections\"] [aria-current=page]'); if (!el) return false; const r = el.getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth }")
             expect(page.get_by_text("Public client, PKCE required, no secret", exact=False)).to_be_visible()
             expect(page.get_by_text("No machine scopes or sensitive-action approval", exact=False)).to_be_visible()
@@ -1064,16 +1165,32 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("applications-viewer")
             page.goto(origin + "/applications/clients/partner-portal")
             expect(page.get_by_text("https://api.partner-portal.noovoleum.example", exact=True)).to_be_visible()
-            expect(page.get_by_label("API audience", exact=True)).to_have_count(0)
-            expect(page.get_by_role("button", name="Save changes", exact=True)).to_have_count(0)
-            page.goto(origin + "/applications/clients/partner-portal/oauth")
             expect(credentials.get_by_text("Two secrets are currently valid.", exact=False)).to_be_visible()
             for label in ("Rotate secret", "Revoke previous secret", "Copy secret"):
                 expect(credentials.get_by_role("button", name=label, exact=True)).to_have_count(0)
             expect(credentials.get_by_text(rotated_placeholder, exact=True)).to_have_count(0)
-            page.get_by_role("link", name="Redirect URIs", exact=True).click()
             expect(page.get_by_text("https://partner.example/new/callback", exact=True)).to_be_visible()
             expect(edit).to_have_count(0)
+            # Where it is used respects each right individually: orgs+roles need orgRead, people needs userRead.
+            authority.update(orgRead=True, userRead=False)
+            page.reload()
+            expect(used.get_by_role("button", name="Organizations with Partner Portal 2", exact=True)).to_be_visible()
+            expect(used.get_by_role("button", name="Roles granting Partner Portal 2", exact=True)).to_be_visible()
+            expect(used.get_by_role("button", name="People with access", exact=False)).to_have_count(0)
+            authority.update(orgRead=False, userRead=True)
+            page.reload()
+            expect(used.get_by_role("button", name="People with access 3", exact=True)).to_be_visible()
+            expect(used.get_by_role("button", name="Organizations with Partner Portal", exact=False)).to_have_count(0)
+            expect(used.get_by_role("button", name="Roles granting Partner Portal", exact=False)).to_have_count(0)
+            authority.update(orgRead=False, userRead=False)
+            page.reload()
+            expect(page.get_by_role("heading", name="Partner Portal", exact=True)).to_be_visible()
+            expect(used).to_have_count(0)
+            authority.update(orgRead=True, userRead=True)
+            page.goto(origin + "/applications/clients/partner-portal/general")
+            expect(page.get_by_text("https://api.partner-portal.noovoleum.example", exact=True)).to_be_visible()
+            expect(page.get_by_label("API audience", exact=True)).to_have_count(0)
+            expect(page.get_by_role("button", name="Save changes", exact=True)).to_have_count(0)
             # A reader sees the staged diff but no fetch or apply controls.
             page.get_by_role("navigation", name="Application sections").get_by_role("link", name="Permissions", exact=True).click()
             staged = page.get_by_role("group", name="Staged registry update")

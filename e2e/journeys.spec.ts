@@ -232,7 +232,6 @@ test("register an application", async ({ page, context }) => {
   await page.getByRole("link", { name: "Open client", exact: true }).click()
   await expect(page.getByText("https://fieldops.example", { exact: true })).toBeVisible()
   expect((await page.content()).includes(secret)).toBe(false)
-  await page.getByRole("link", { name: "Redirect URIs", exact: true }).click()
   await expect(page.getByText("https://fieldops.example/callback", { exact: true })).toBeVisible()
 })
 
