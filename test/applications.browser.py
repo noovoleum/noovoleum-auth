@@ -849,7 +849,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("redirects")
             edit.click()
             # Adding only: a plain click saves.
-            page.get_by_label("Redirect URIs", exact=True).fill("https://partner.example/auth/callback\nhttps://partner.example/integrations/identity/oidc/callback/long-path\nhttps://partner.example/extra")
+            page.get_by_label("Allowed callback URLs (one per line)", exact=True).fill("https://partner.example/auth/callback\nhttps://partner.example/integrations/identity/oidc/callback/long-path\nhttps://partner.example/extra")
             page.get_by_role("button", name="Save redirects", exact=True).click()
             redir_step_up = page.get_by_role("dialog", name="Update redirect URIs for Partner Portal")
             expect(redir_step_up).to_be_visible()
@@ -861,7 +861,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             edit.click()
             # Replacing drops saved URIs: a click does nothing (the form refuses a plain submit too); only a full hold saves.
             n = len(writes)
-            page.get_by_label("Redirect URIs", exact=True).fill("https://partner.example/new/callback")
+            page.get_by_label("Allowed callback URLs (one per line)", exact=True).fill("https://partner.example/new/callback")
             page.get_by_role("button", name="Save redirects", exact=True).click()
             page.wait_for_timeout(1400)
             assert len(writes) == n, writes[n:]

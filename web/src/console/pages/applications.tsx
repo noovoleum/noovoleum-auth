@@ -1433,7 +1433,7 @@ function Redirects({ client, canEdit, patchApp }: { client: Client; canEdit: boo
     </div>
     <div className="p-4">
       {canEdit && draft !== null ? <form onSubmit={save} className="space-y-3">
-        <Label htmlFor={id}>Redirect URIs</Label>
+        <Label htmlFor={id}>Allowed callback URLs (one per line)</Label>
         <Textarea id={id} className="min-h-24 font-mono text-xs" value={draft} disabled={saving} onChange={(event) => { setDraft(event.target.value); setError("") }} aria-invalid={!!error} aria-describedby={`${id}-help${error ? ` ${id}-error` : ""}`} />
         <p id={`${id}-help`} className="text-xs text-muted-foreground">One exact HTTPS URL per line. Removing an address stops sign-ins that use it immediately. An empty list turns off redirect-based sign-in for this client.</p>
         {error && <p id={`${id}-error`} role="alert" className="text-sm text-destructive">{error}</p>}
