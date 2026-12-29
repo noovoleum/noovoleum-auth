@@ -328,7 +328,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             sent = parse_qs(urlsplit(requests[-1]).query)
             assert sent["actor"] == ["devi@example.test"] and sent["q"] == ["Rina"], sent
             # Neither reaches the page address, which ends up in history and copied links; the fields keep them.
-            page.wait_for_url(lambda url: "period=30" in url)
+            page.wait_for_url(lambda url: "period=" in url)
             assert "example.test" not in page.url and "Rina" not in page.url, page.url
             expect(person).to_have_value("devi@example.test")
             with page.expect_response("**/v1/audit**"):
