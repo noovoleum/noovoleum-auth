@@ -88,7 +88,13 @@ export const RegisterApp = Schema.Struct({
 })
 export const Ceiling = Schema.Struct({ everything: Schema.Boolean, permissions: Schema.Array(Schema.String) })
 export const SetCeiling = Schema.Struct({ permissions: PermissionMap })
-export const AuditEntry = Schema.Struct({ at: Schema.String, actor: Schema.String, what: Schema.String, type: Schema.String, class: Schema.String, subject: Schema.String, detail: Schema.Unknown })
+export const AuditEntry = Schema.Struct({
+  at: Schema.String, actor: Schema.String, what: Schema.String, type: Schema.String, class: Schema.String, subject: Schema.String, detail: Schema.Unknown,
+  /** Organization view: the actor's name and email from `user`, only for a current member of that organization who joined before the event. */
+  actorName: Schema.optional(Schema.String), actorEmail: Schema.optional(Schema.String),
+  /** Organization view: the person the event concerns, same rule; an invitation carries only its stored address on its own row. */
+  personName: Schema.optional(Schema.String), personEmail: Schema.optional(Schema.String),
+})
 export const AuditPage = Schema.Struct({ items: Schema.Array(AuditEntry), next: Schema.NullOr(Schema.String) })
 export const AuditQuery = Schema.Struct({
   before: Schema.optional(Schema.String),

@@ -310,7 +310,8 @@ export async function eraseAuditPii(c: Reader, userId: string) {
   if ((await c.query(`select 1 from acl_audit_pii where ${subjectSlots} and legal_hold and pii is not null limit 1`, [userId])).rowCount)
     throw new Error("Audit PII is under legal hold")
   const updated = await c.query(`update acl_audit_pii set pii=null where ${subjectSlots} and pii is not null`, [userId])
-  if (updated.rowCount) await writeAudit(c, "system:cli", "audit.pii_erased", { userId })
+  // The receipt dates the erasure even when nothing was stored: reads stop naming this person for events at or before it.
+  await writeAudit(c, "system:cli", "audit.pii_erased", { userId })
   return updated.rowCount ?? 0
 }
 

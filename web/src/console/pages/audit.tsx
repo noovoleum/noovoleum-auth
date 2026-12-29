@@ -13,7 +13,7 @@ import { DataTable, ResultCount } from "@noovoleum/ui/table"
 import { ConfirmIdentity, type Proof } from "./access"
 import { PageHeader, useMe } from "../shell"
 import { ApiError, answered, json } from "../directory-data"
-type AuditRow = { at: string; actor: string; what: string; type?: string; class?: string; subject?: string; detail: unknown }
+type AuditRow = { at: string; actor: string; actorName?: string; what: string; type?: string; class?: string; subject?: string; detail: unknown }
 type AuditPageData = { items: AuditRow[]; next: string | null }
 type Filters = { from: string; to: string; actor: string; action: string; type: string; class: string; subject: string; q: string }
 const EMPTY: Filters = { from: "", to: "", actor: "", action: "", type: "", class: "", subject: "", q: "" }
@@ -130,7 +130,7 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
       id: "actor",
       header: "Actor",
       meta: { className: "w-48" },
-      cell: ({ row }) => <span className="block max-w-full truncate" title={row.original.actor}>{row.original.actor}</span>,
+      cell: ({ row }) => <span className="block max-w-full truncate" title={row.original.actorName ?? row.original.actor}>{row.original.actorName ?? row.original.actor}</span>,
     }),
     auditHelper.display({
       id: "action",
@@ -227,7 +227,7 @@ function AuditLog({ orgId, title, description }: { orgId?: string; title: string
             const open = expanded.has(key)
             const detailId = `audit-detail-card-${i}`
             return <article key={key} data-audit-row={row.what} className="rounded-lg border bg-card p-3">
-              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-sm"><time className="tabular-nums text-muted-foreground">{formatTime(row.at)}</time><span aria-hidden="true">·</span><span className="min-w-0 flex-1 truncate font-medium" title={row.actor}>{row.actor}</span></div>
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-sm"><time className="tabular-nums text-muted-foreground">{formatTime(row.at)}</time><span aria-hidden="true">·</span><span className="min-w-0 flex-1 truncate font-medium" title={row.actorName ?? row.actor}>{row.actorName ?? row.actor}</span></div>
               <div className="mt-2"><Badge variant={tone(row.what)}>{toWords(row.what)}</Badge><div className="mt-1 break-all font-mono text-xs text-muted-foreground">{row.type ?? row.what}</div>{row.subject && <div className="break-all font-mono text-xs text-muted-foreground/80">{row.subject}</div>}</div>
               <button type="button" data-detail-toggle aria-expanded={open} aria-controls={detailId} aria-label={`Details for ${toWords(row.what)}`} onClick={() => toggle(key)} className="mt-2 inline-flex min-h-11 w-full items-center gap-1 py-2 text-sm text-muted-foreground hover:text-foreground">
                 <ChevronDown className={cn("size-4 shrink-0 transition-transform", open && "rotate-180")} /><span className="min-w-0 flex-1 truncate font-mono text-xs">{detail.replace(/\s+/g, " ")}</span>

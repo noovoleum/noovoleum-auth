@@ -24,7 +24,7 @@ import { confirmationRoute } from "./confirmation.ts"
 import { ENROLMENT_ROUTES } from "./enrollment.ts"
 import { chains, pathCeiling } from "./acl.ts"
 import { appDirectory, confirmPasskeyEnrolment, confirmPasskeyRemoval, engine, stepUp, stepUpEmailCode, stepUpPasskey, stepUpPin } from "./engine.ts"
-import { auditActorError, auditCsv, auditFilters, auditReceipt, presentAudits, selectAuditExport, selectAuditPage } from "./audit-log.ts"
+import { auditActorError, auditCsv, auditFilters, auditReceipt, presentAudits, selectAuditExport, selectAuditPage, type AuditView } from "./audit-log.ts"
 import { writeAudit } from "./audit-write.ts"
 import { appOverview } from "./my-apps.ts"
 import { developer } from "./developer.ts"
@@ -188,11 +188,11 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
         const me = yield* requireCapability("auth:audit:read")
         const filters = yield* filterInput(query)
         const result = yield* db(() => readSnapshot(async (c) => {
-          const pii = await platformCapability(me.id, "auth:audit.pii:read", c)
-          const selected = await selectAuditPage(c, filters, undefined, pii)
+          const view: AuditView = await platformCapability(me.id, "auth:audit.pii:read", c) ? "full" : "none"
+          const selected = await selectAuditPage(c, filters, undefined, view)
           if (selected.kind === "invalid") return selected
           if (selected.kind !== "page") throw new Error("unexpected audit selection")
-          return { kind: "ok" as const, items: presentAudits(selected.items, pii), next: selected.next }
+          return { kind: "ok" as const, items: presentAudits(selected.items, view), next: selected.next }
         }))
         if (result.kind === "invalid") return yield* new InvalidRequest({ message: result.error.message, code: result.error.code })
         return result
@@ -203,12 +203,14 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
         const filters = yield* filterInput(query)
         const page = yield* db(() => readSnapshot(async (c) => {
           // Same authority as the org's member/role management (tenant owner/admin), or platform audit readers.
-          if (!await tenantAdmin(me.id, params.orgId, c) && !await platformCapability(me.id, "auth:audit:read", c)) return null
-          const pii = await platformCapability(me.id, "auth:audit.pii:read", c)
-          const selected = await selectAuditPage(c, filters, params.orgId, pii)
+          const admin = await tenantAdmin(me.id, params.orgId, c)
+          if (!admin && !await platformCapability(me.id, "auth:audit:read", c)) return null
+          // Instance staff with pii read keep the stored view; a tenant owner or admin gets the organization view.
+          const view: AuditView = await platformCapability(me.id, "auth:audit.pii:read", c) ? "full" : admin ? "organization" : "none"
+          const selected = await selectAuditPage(c, filters, params.orgId, view)
           if (selected.kind === "invalid") return selected
           if (selected.kind !== "page") throw new Error("unexpected audit selection")
-          return { kind: "ok" as const, items: presentAudits(selected.items, pii), next: selected.next }
+          return { kind: "ok" as const, items: presentAudits(selected.items, view), next: selected.next }
         }))
         if (!page) return yield* new Forbidden({ message: "Organization owner, admin or platform audit reader only" })
         if (page.kind === "invalid") return yield* new InvalidRequest({ message: page.error.message, code: page.error.code })
@@ -667,7 +669,7 @@ const auditExport = async (web: Request, orgId?: string) => {
     if (Object.keys(body).some((k) => !["method", "code"].includes(k))) throw new ManifestError(400, "invalid_request")
     const filters = auditFilters(new URL(web.url).searchParams)
     const piiPreview = await readSnapshot((c) => platformCapability(active.user.id, "auth:audit.pii:read", c))
-    const actorError = auditActorError(filters, piiPreview)
+    const actorError = auditActorError(filters, piiPreview ? "full" : "none")
     if (actorError) throw actorError
     return await asActor({ actor: `user:${active.user.id}`, userId: active.user.id, op: `audit.export${orgId ? ".org" : ""}` }, async () => {
       const cookies: string[] = []
@@ -679,13 +681,13 @@ const auditExport = async (web: Request, orgId?: string) => {
         if (orgId && !await tenantAdmin(active.user.id, orgId, c) && !await platformCapability(active.user.id, "auth:audit:read", c))
           throw new ManifestError(403, "forbidden", "Organization owner, admin or platform audit reader only")
         await verify(c)
-        const pii = await platformCapability(active.user.id, "auth:audit.pii:read", c)
-        const selected = await selectAuditExport(c, filters, orgId, pii)
+        const view: AuditView = await platformCapability(active.user.id, "auth:audit.pii:read", c) ? "full" : "none"
+        const selected = await selectAuditExport(c, filters, orgId, view)
         if (selected.kind === "invalid") throw selected.error
         if (selected.kind !== "rows") throw new Error("unexpected audit selection")
         const rows = selected.rows
         await writeAudit(c, `user:${active.user.id}`, "audit.exported", auditReceipt(filters, orgId, rows.length))
-        const csv = auditCsv(rows, pii)
+        const csv = auditCsv(rows, view)
         await c.query("commit")
         return new Response(csv, { headers: {
           ...(cookies[0] && { "set-cookie": cookies[0] }),

@@ -3069,7 +3069,7 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
     const email = `r5-member-${randomBytes(4).toString("hex")}@cendana.test`
     await cli("user", email, "R5 Member")
     await cli("member", "cendana", email, "member") // native addMember (afterAddMember hook)
-    const [target] = await q(`select m.id from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and u.email=$2`, [agr, email])
+    const [target] = await q(`select m.id, m."userId" from member m join "user" u on u.id=m."userId" where m."organizationId"=$1 and u.email=$2`, [agr, email])
     expect((await post(owner, "update-member-role", { organizationId: agr, memberId: target.id, role: "site_manager" })).status).toBe(200)
     expect((await post(owner, "update-member-role", { organizationId: agr, memberId: target.id, role: "member" })).status).toBe(200)
     const invited = await post(owner, "invite-member", { organizationId: agr, email: "r5-invitee@cendana.test", role: "member" })
@@ -3102,14 +3102,28 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
     const kinds = rows.map((r) => r.what)
     for (const what of ["member.add", "member.remove", "member.role", "invitation.create", "invitation.cancel"]) expect(kinds).toContain(what)
     const ownerActor = `user:${ids["owner@cendana.test"]}`
-    expect(rows.find((r) => r.what === "member.add" && r.detail.email === `r***@cendana.test`)?.detail).toMatchObject({ orgId: agr, email: `r***@cendana.test`, role: "member" })
-    expect(rows.find((r) => r.what === "member.remove" && r.detail.via !== "leave")).toMatchObject({ actor: ownerActor, detail: { orgId: agr, email: `r***@cendana.test` } })
-    expect(rows.find((r) => r.what === "member.remove" && r.detail.via === "leave")).toMatchObject({ detail: { orgId: agr, email: `r***@cendana.test`, role: "member" } })
+    const outside = "Someone outside this organization"
+    // Organization view: no sidecar address in detail; the CLI actor is a system actor (no label) and the member was removed by read time.
+    const memberAdd = rows.find((r) => r.what === "member.add" && r.detail.userId === target.userId)!
+    expect(memberAdd).toMatchObject({ actor: "system:cli", personName: outside, detail: { orgId: agr, role: "member" } })
+    expect(memberAdd).not.toHaveProperty("actorName")
+    expect(memberAdd).not.toHaveProperty("personEmail")
+    expect(memberAdd.detail).not.toHaveProperty("email")
+    const removed = rows.find((r) => r.what === "member.remove" && r.detail.via !== "leave")!
+    expect(removed).toMatchObject({ actor: ownerActor, personName: outside, detail: { orgId: agr } })
+    expect(removed.detail).not.toHaveProperty("email")
+    expect(removed).not.toHaveProperty("personEmail")
+    const left = rows.find((r) => r.what === "member.remove" && r.detail.via === "leave")!
+    expect(left).toMatchObject({ detail: { orgId: agr, role: "member" }, personName: outside })
+    expect(left.detail).not.toHaveProperty("email")
+    expect(left).not.toHaveProperty("personEmail")
     expect(rows.filter((r) => r.what === "member.role" && r.actor === ownerActor).map((r) => [r.detail.previousRole, r.detail.role]))
       .toEqual([["site_manager", "member"], ["member", "site_manager"]])
     expect(rows.filter((r) => r.what === "member.role" && r.actor === `user:${ids["admin@noov.test"]}`).map((r) => [r.detail.previousRole, r.detail.role]))
       .toEqual([["admin", "member"], ["member", "admin"]])
-    expect(rows.find((r) => r.what === "invitation.create")).toMatchObject({ actor: ownerActor, detail: { orgId: agr, email: "r***@cendana.test", role: "member" } })
+    const inviteRow = rows.find((r) => r.what === "invitation.create")!
+    expect(inviteRow).toMatchObject({ actor: ownerActor, personEmail: "r5-invitee@cendana.test", detail: { orgId: agr, role: "member" } })
+    expect(inviteRow.detail).not.toHaveProperty("email")
     expect(JSON.stringify(rows)).not.toContain(invitationId)
   })
 
@@ -9717,6 +9731,40 @@ describe("F4 audit", () => {
     expect(r.status).toBe(200)
     return await r.json() as Page
   }
+  type OrgAuditRow = AuditRow & Record<string, any>
+  /** An outsider row must carry no part of the address, not even its domain. */
+  const noAddress = (row: unknown, email: string) => {
+    const [local, domain] = email.split("@") as [string, string]
+    const text = JSON.stringify(row)
+    expect(text).not.toContain(email)
+    expect(text).not.toContain(domain)
+    expect(text).not.toContain(local)
+    expect(text).not.toContain(`${local[0]}***@`)
+  }
+  const orgAuditFixture = async (label: string) => {
+    const tag = randomBytes(4).toString("hex"), marker = `f4n-${tag}`
+    const ownerEmail = `${marker}-owner@nusantara.test`, ownerName = "Nadia Owner"
+    const ownerId = await cli("user", ownerEmail, ownerName)
+    const orgId = await cli("org", `${marker}-org`, `F4 ${label}`, ownerEmail)
+    await qa(`update member set "createdAt"=now()-interval '3 hours' where "organizationId"=$1 and "userId"=$2`, [orgId, ownerId])
+    const owner = await signIn(host(), ownerEmail)
+    const path = `/v1/orgs/${orgId}/audit`
+    const addUser = async (suffix: string, name: string, domain = "nusantara.test") => {
+      const email = `${marker}-${suffix}@${domain}`, id = await cli("user", email, name)
+      return { id, email, name }
+    }
+    const addMember = async (suffix: string, name: string, joined = `now()-interval '2 hours'`, domain = "nusantara.test") => {
+      const u = await addUser(suffix, name, domain)
+      await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'member',${joined})`, [randomUUID(), orgId, u.id])
+      return u
+    }
+    const row = async (at: string, actor: string, what: string, detail: unknown, orgPath: string[] | null = null) =>
+      (await qa<{ id: string }>(`insert into acl_audit(at,actor,what,detail,org_path) values($1,$2,$3,$4,$5) returning id::text`,
+        [at, actor, what, JSON.stringify(detail), orgPath]))[0]!.id
+    const sidecar = (id: string, slot: "actor" | "detail", userId: string | null, pii: unknown) =>
+      qa(`insert into acl_audit_pii(audit_id,slot,user_id,pii) values($1,$2,$3,$4)`, [id, slot, userId, pii === null ? null : JSON.stringify(pii)])
+    return { tag, marker, outside: "Someone outside this organization", ownerEmail, ownerName, ownerId, orgId, owner, path, addUser, addMember, row, sidecar }
+  }
   const postExport = (jar: Jar, path: string, body: unknown = {}) =>
     req(host(), path, { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
   const key = (encoded: string) => Buffer.from(encoded.replace(/=+$/, "").split("").map((c) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("").match(/.{8}/g)!.map((bits) => parseInt(bits, 2)))
@@ -9925,6 +9973,300 @@ describe("F4 audit", () => {
       const r = await list(nusantaraJar, `/v1/orgs/${nusantara}/audit`, { actor })
       expect([r.status, (await r.json()).code]).toEqual([400, "invalid_filter"])
     }
+  })
+
+  test("org audit names a member who joined before the event, same-instant join is joined, and system actors get no label", async () => {
+    const f = await orgAuditFixture("Joined")
+    const joined = await f.addMember("member", "Bima Member", `now()-interval '1 hour'`)
+    // Same instant as the join: member."createdAt" <= at, so it is named.
+    const [m] = await q<{ at: string }>(`select to_char(("createdAt" at time zone 'UTC'),'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as at from member where "organizationId"=$1 and "userId"=$2`, [f.orgId, joined.id])
+    const sameAt = m!.at
+    await f.row(sameAt, `user:${joined.id}`, `${f.marker}.same`, { orgId: f.orgId, userId: joined.id })
+    // One second before the join: outside, with no address anywhere in the row and a masked IP only.
+    const earlyAt = new Date(Date.parse(sameAt) - 1000).toISOString()
+    const earlyId = await f.row(earlyAt, `user:${joined.id}`, `${f.marker}.early`, { orgId: f.orgId, userId: joined.id })
+    await f.sidecar(earlyId, "detail", joined.id, { email: joined.email, ip: "203.0.113.45" })
+    await f.row(earlyAt, "system:cli", `${f.marker}.system`, { orgId: f.orgId })
+    await f.row(earlyAt, "client:app-1", `${f.marker}.client`, { orgId: f.orgId })
+    const items = (await page(await list(f.owner, f.path, { action: f.marker }))).items as OrgAuditRow[]
+    const same = items.find((r) => r.what === `${f.marker}.same`)!, early = items.find((r) => r.what === `${f.marker}.early`)!
+    expect(same).toMatchObject({ actor: `user:${joined.id}`, actorName: joined.name, actorEmail: joined.email, personName: joined.name, personEmail: joined.email })
+    expect(same.detail).not.toHaveProperty("email")
+    expect(early).toMatchObject({ actor: `user:${joined.id}`, actorName: f.outside, personName: f.outside })
+    expect(early).not.toHaveProperty("actorEmail")
+    expect(early).not.toHaveProperty("personEmail")
+    expect(early.detail.ip).toBe("203.0.113.x")
+    expect(early.detail).not.toHaveProperty("email")
+    expect(early.detail).not.toHaveProperty("name")
+    expect(early.detail).not.toHaveProperty("piiErased")
+    noAddress(early, joined.email)
+    for (const what of [`${f.marker}.system`, `${f.marker}.client`]) {
+      const r = items.find((x) => x.what === what)!
+      expect(r).not.toHaveProperty("actorName")
+      expect(r).not.toHaveProperty("personName")
+    }
+    // The person filter takes the user's id, an address is refused, and stored personal data is not searchable.
+    expect((await list(f.owner, f.path, { action: f.marker, actor: joined.email })).status).toBe(400)
+    expect((await list(f.owner, f.path, { action: f.marker, actor: `user:${joined.id}` })).status).toBe(200)
+    expect((await page(await list(f.owner, f.path, { action: f.marker, q: joined.email }))).items).toEqual([])
+    expect((await page(await list(f.owner, f.path, { action: f.marker, q: "203.0.113.45" }))).items).toEqual([])
+    expect((await page(await list(f.owner, f.path, { action: f.marker, q: `${f.marker}.same` }))).items.map((r) => r.what)).toEqual([`${f.marker}.same`])
+  })
+
+  test("org audit hides another organization's member who joined before the event and an instance admin, with no address in the row", async () => {
+    const f = await orgAuditFixture("Other")
+    // Another organization's member, joined long before the event: only the organization guard keeps them out.
+    const otherOwner = await f.addUser("other-owner", "Oki Owner", "luar.test")
+    const otherOrg = await cli("org", `${f.marker}-other`, "F4 Other", otherOwner.email)
+    const other = await f.addUser("other", "Oki Other", "luar.test")
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'member',now()-interval '2 hours')`, [randomUUID(), otherOrg, other.id])
+    // An instance admin is a platform member who joined before the event, still not a member of this organization.
+    const inst = await f.addUser("inst", "Indra Instance", "noovoleum.test")
+    await cli("member", "noovoleum", inst.email, "platform_security")
+    await qa(`update member set "createdAt"=now()-interval '2 hours' where "organizationId"=$1 and "userId"=$2`, [await ORG("noovoleum"), inst.id])
+    const at = new Date(Date.now() - 60 * 60_000).toISOString()
+    for (const [u, part] of [[other, "other"], [inst, "inst"]] as const) {
+      const id = await f.row(at, `user:${u.id}`, `${f.marker}.${part}`, { orgId: f.orgId, userId: u.id })
+      await f.sidecar(id, "detail", u.id, { email: u.email, ip: "203.0.113.45" })
+    }
+    const items = (await page(await list(f.owner, f.path, { action: f.marker }))).items as OrgAuditRow[]
+    for (const [u, part] of [[other, "other"], [inst, "inst"]] as const) {
+      const r = items.find((x) => x.what === `${f.marker}.${part}`)!
+      expect(r).toMatchObject({ actor: `user:${u.id}`, actorName: f.outside, personName: f.outside })
+      expect(r).not.toHaveProperty("actorEmail")
+      expect(r).not.toHaveProperty("personEmail")
+      expect(r.detail).not.toHaveProperty("email")
+      expect(r.detail.ip).toBe("203.0.113.x")
+      noAddress(r, u.email)
+    }
+  })
+
+  test("org audit parent admin reading a child's member and invitation gets no address, while the parent's own invitation shows its stored address", async () => {
+    const f = await orgAuditFixture("Parent")
+    const childOwner = await f.addUser("child-owner", "Candra Owner")
+    const childId = await cli("org", `${f.marker}-child`, "F4 Child", childOwner.email, "--parent", `${f.marker}-org`)
+    await qa(`update member set "createdAt"=now()-interval '3 hours' where "organizationId"=$1 and "userId"=$2`, [childId, childOwner.id])
+    const childMember = await f.addUser("child-member", "Candra Member")
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'member',now()-interval '2 hours')`, [randomUUID(), childId, childMember.id])
+    const at = new Date(Date.now() - 60 * 60_000).toISOString()
+    const path = [f.orgId, childId]
+    const memberRow = await f.row(at, `user:${childMember.id}`, `${f.marker}.childmember`, { orgId: childId, userId: childMember.id, role: "member" }, path)
+    await f.sidecar(memberRow, "detail", childMember.id, { email: childMember.email, ip: "203.0.113.45" })
+    const childInviteEmail = `${f.marker}-child-invite@nusantara.test`
+    const inviteRow = await f.row(at, `user:${childOwner.id}`, "invitation.create", { orgId: childId, role: "child" }, path)
+    await f.sidecar(inviteRow, "detail", null, { email: childInviteEmail })
+    const parentInviteEmail = `${f.marker}-parent-invite@nusantara.test`
+    const parentInvite = await f.row(at, `user:${f.ownerId}`, "invitation.create", { orgId: f.orgId, role: "parent" }, [f.orgId])
+    await f.sidecar(parentInvite, "detail", null, { email: parentInviteEmail })
+    const items = (await page(await list(f.owner, f.path, { action: f.marker }))).items as OrgAuditRow[]
+    const childMemberRow = items.find((r) => r.what === `${f.marker}.childmember`)!
+    expect(childMemberRow).toMatchObject({ actorName: f.outside, personName: f.outside })
+    expect(childMemberRow).not.toHaveProperty("actorEmail")
+    expect(childMemberRow).not.toHaveProperty("personEmail")
+    noAddress(childMemberRow, childMember.email)
+    const invites = (await page(await list(f.owner, f.path, { action: "invitation.create", limit: "200" }))).items as OrgAuditRow[]
+    const childInviteRow = invites.find((r) => r.detail.orgId === childId && r.detail.role === "child")!
+    expect(childInviteRow).toMatchObject({ actorName: f.outside })
+    expect(childInviteRow).not.toHaveProperty("personEmail")
+    expect(childInviteRow).not.toHaveProperty("personName")
+    noAddress(childInviteRow, childInviteEmail)
+    // The parent's own invitation still shows its stored address on its own row.
+    expect(invites.find((r) => r.detail.orgId === f.orgId && r.detail.role === "parent")).toMatchObject({ personEmail: parentInviteEmail, actorName: f.ownerName })
+    // The parent's admin cannot read the child's own audit log.
+    expect((await list(f.owner, `/v1/orgs/${childId}/audit`)).status).toBe(403)
+  })
+
+  test("org audit hides a deleted user and a member who left, and a rejoined member is named only for events after the rejoin", async () => {
+    const f = await orgAuditFixture("Left")
+    const at = new Date(Date.now() - 60 * 60_000).toISOString()
+    const leaver = await f.addMember("leaver", "Lina Left")
+    await f.row(at, `user:${leaver.id}`, `${f.marker}.left`, { orgId: f.orgId, userId: leaver.id })
+    const before = (await page(await list(f.owner, f.path, { action: `${f.marker}.left` }))).items[0]!
+    expect(before).toMatchObject({ actorName: leaver.name, personName: leaver.name })
+    await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [f.orgId, leaver.id])
+    // Left: the old event is outside.
+    const leftRow = (await page(await list(f.owner, f.path, { action: `${f.marker}.left` }))).items[0]!
+    expect(leftRow).toMatchObject({ actorName: f.outside, personName: f.outside })
+    expect(leftRow).not.toHaveProperty("actorEmail")
+    expect(leftRow).not.toHaveProperty("personEmail")
+    noAddress(leftRow, leaver.email)
+    // Rejoined now: the old event stays outside, a new event is named.
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'member',now()-interval '10 minutes')`, [randomUUID(), f.orgId, leaver.id])
+    const afterRejoin = (await page(await list(f.owner, f.path, { action: `${f.marker}.left` }))).items[0]!
+    expect(afterRejoin).toMatchObject({ actorName: f.outside, personName: f.outside })
+    expect(afterRejoin).not.toHaveProperty("actorEmail")
+    expect(afterRejoin).not.toHaveProperty("personEmail")
+    noAddress(afterRejoin, leaver.email)
+    const newAt = new Date(Date.now() - 5 * 60_000).toISOString()
+    await f.row(newAt, `user:${leaver.id}`, `${f.marker}.rejoined`, { orgId: f.orgId, userId: leaver.id })
+    const rejoined = (await page(await list(f.owner, f.path, { action: `${f.marker}.rejoined` }))).items[0]!
+    expect(rejoined).toMatchObject({ actorName: leaver.name, actorEmail: leaver.email, personName: leaver.name, personEmail: leaver.email })
+    // Deleted user: never named.
+    const deleted = await f.addMember("deleted", "Dodi Deleted")
+    await qa(`update "user" set deleted_at=now() where id=$1`, [deleted.id])
+    await f.row(at, `user:${deleted.id}`, `${f.marker}.deleted`, { orgId: f.orgId, userId: deleted.id })
+    const deletedRow = (await page(await list(f.owner, f.path, { action: `${f.marker}.deleted` }))).items[0]!
+    expect(deletedRow).toMatchObject({ actorName: f.outside, personName: f.outside })
+    expect(deletedRow).not.toHaveProperty("actorEmail")
+    expect(deletedRow).not.toHaveProperty("personEmail")
+    noAddress(deletedRow, deleted.email)
+  })
+
+  test("org audit shows an invitation's stored address on create and cancel only, and an erased invitation shows nothing", async () => {
+    const f = await orgAuditFixture("Invite")
+    const at = new Date(Date.now() - 60 * 60_000).toISOString()
+    const member = await f.addMember("member", "Mira Member", `now()-interval '2 hours'`, "brantika.test")
+    const staleEmail = `${f.marker}-stale@luar.test`, unlinkedEmail = `${f.marker}-unlinked@luar.test`
+    const create = await f.row(at, `user:${f.ownerId}`, "invitation.create", { orgId: f.orgId, role: "unlinked" })
+    await f.sidecar(create, "detail", null, { email: unlinkedEmail })
+    const stale = await f.row(at, `user:${f.ownerId}`, "invitation.create", { orgId: f.orgId, role: "stale" })
+    await f.sidecar(stale, "detail", member.id, { email: staleEmail })
+    const cancel = await f.row(at, `user:${f.ownerId}`, "invitation.cancel", { orgId: f.orgId, role: "stale" })
+    await f.sidecar(cancel, "detail", member.id, { email: staleEmail })
+    const erased = await f.row(at, `user:${f.ownerId}`, "invitation.create", { orgId: f.orgId, role: "erased" })
+    await f.sidecar(erased, "detail", member.id, null)
+    const items = (await page(await list(f.owner, f.path, { action: "invitation.", limit: "200" }))).items as OrgAuditRow[]
+    const byRole = (what: string, role: string) => items.find((r) => r.what === what && r.detail.role === role && r.actor === `user:${f.ownerId}`)!
+    const created = byRole("invitation.create", "unlinked")
+    expect(created).toMatchObject({ actorName: f.ownerName, actorEmail: f.ownerEmail, personEmail: unlinkedEmail })
+    expect(created).not.toHaveProperty("personName")
+    const staleShown = byRole("invitation.create", "stale")
+    expect(staleShown).toMatchObject({ actorName: f.ownerName, actorEmail: f.ownerEmail, personEmail: staleEmail })
+    expect(staleShown).not.toHaveProperty("personName")
+    noAddress(staleShown, member.email)
+    const canceled = byRole("invitation.cancel", "stale")
+    expect(canceled).toMatchObject({ actorName: f.ownerName, actorEmail: f.ownerEmail, personEmail: staleEmail })
+    expect(canceled).not.toHaveProperty("personName")
+    noAddress(canceled, member.email)
+    const erasedShown = byRole("invitation.create", "erased")
+    expect(erasedShown).toMatchObject({ actorName: f.ownerName, actorEmail: f.ownerEmail })
+    expect(erasedShown).not.toHaveProperty("personEmail")
+    expect(erasedShown).not.toHaveProperty("personName")
+    expect(erasedShown.detail).not.toHaveProperty("piiErased")
+    noAddress(erasedShown, member.email)
+  })
+
+  test("org audit erasure wins: same-instant event hidden, later event named again, erased copy gets the outside label, --user receipt always written", async () => {
+    const f = await orgAuditFixture("Erasure")
+    const at = new Date(Date.now() - 30 * 60_000).toISOString()
+    const er = await f.addMember("erased", "Eka Erased")
+    await f.row(at, `user:${er.id}`, `${f.marker}.before`, { orgId: f.orgId, userId: er.id })
+    const before = (await page(await list(f.owner, f.path, { action: `${f.marker}.before` }))).items[0]!
+    expect(before).toMatchObject({ actorName: er.name, personName: er.name })
+    const receipts = async () => q<{ at: string; detail: Record<string, unknown> }>(
+      `select to_char((at at time zone 'UTC'),'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as at, detail from acl_audit where what='audit.pii_erased' and detail->>'userId'=$1`, [er.id])
+    expect(await receipts()).toHaveLength(0)
+    await cli("audit", "erase", "--user", er.id)
+    const [receipt] = await receipts()
+    expect(receipt!.detail).toEqual({ userId: er.id })
+    const hidden = (await page(await list(f.owner, f.path, { action: `${f.marker}.before` }))).items[0]!
+    expect(hidden).toMatchObject({ actorName: f.outside, personName: f.outside })
+    expect(hidden).not.toHaveProperty("actorEmail")
+    expect(hidden).not.toHaveProperty("personEmail")
+    expect(hidden.detail).not.toHaveProperty("piiErased")
+    noAddress(hidden, er.email)
+    // Event at the same instant as the erasure receipt: hidden (erasure wins on equality).
+    await f.row(receipt!.at, `user:${er.id}`, `${f.marker}.same`, { orgId: f.orgId, userId: er.id })
+    const same = (await page(await list(f.owner, f.path, { action: `${f.marker}.same` }))).items[0]!
+    expect(same).toMatchObject({ actorName: f.outside, personName: f.outside })
+    expect(same).not.toHaveProperty("actorEmail")
+    expect(same).not.toHaveProperty("personEmail")
+    noAddress(same, er.email)
+    // Event after the erasure receipt: named again.
+    const later = new Date(Date.parse(receipt!.at) + 2000).toISOString()
+    await f.row(later, `user:${er.id}`, `${f.marker}.later`, { orgId: f.orgId, userId: er.id })
+    const named = (await page(await list(f.owner, f.path, { action: `${f.marker}.later` }))).items[0]!
+    expect(named).toMatchObject({ actorName: er.name, actorEmail: er.email, personName: er.name, personEmail: er.email })
+    // A row whose stored copy was erased hides the name too.
+    const copyMember = await f.addMember("copy", "Mira Copy")
+    const copyAt = new Date(Date.now() - 10 * 60_000).toISOString()
+    const copyRow = await f.row(copyAt, `user:${copyMember.id}`, `${f.marker}.copy`, { orgId: f.orgId, userId: copyMember.id })
+    await f.sidecar(copyRow, "actor", copyMember.id, null)
+    await f.sidecar(copyRow, "detail", copyMember.id, null)
+    const copyShown = (await page(await list(f.owner, f.path, { action: `${f.marker}.copy` }))).items[0]!
+    expect(copyShown).toMatchObject({ actorName: f.outside, personName: f.outside })
+    expect(copyShown).not.toHaveProperty("actorEmail")
+    expect(copyShown).not.toHaveProperty("personEmail")
+    expect(copyShown.detail).not.toHaveProperty("piiErased")
+    noAddress(copyShown, copyMember.email)
+  })
+
+  test("org audit views by reader: masked none, organization names, full values, and both roles gets full", async () => {
+    const f = await orgAuditFixture("Views")
+    const member = await f.addMember("member", "Bima Member")
+    const at = new Date(Date.now() - 60 * 60_000).toISOString()
+    const actorSidecar = `${f.marker}-actor-side@luar.test`
+    const id = await f.row(at, `user:${member.id}`, `${f.marker}.row`, { orgId: f.orgId, userId: member.id, note: "hello" })
+    await f.sidecar(id, "actor", member.id, { email: actorSidecar })
+    await f.sidecar(id, "detail", member.id, { email: member.email, ip: "203.0.113.45" })
+    const rowOf = async (jar: Jar) => (await page(await list(jar, f.path, { action: `${f.marker}.row` }))).items[0]! as OrgAuditRow
+    // Instance staff without auth:audit.pii:read: none view.
+    const none = await rowOf(readerJar)
+    expect(none).toMatchObject({ actor: "f***@luar.test", detail: { orgId: f.orgId, userId: member.id, note: "hello", email: "f***@nusantara.test", ip: "203.0.113.x" } })
+    expect(none).not.toHaveProperty("actorName")
+    expect(none).not.toHaveProperty("personName")
+    // Instance staff with auth:audit.pii:read: full view.
+    const full = await rowOf(securityJar)
+    expect(full).toMatchObject({ actor: actorSidecar, detail: { orgId: f.orgId, userId: member.id, note: "hello", email: member.email, ip: "203.0.113.45" } })
+    expect(full).not.toHaveProperty("actorName")
+    expect(full).not.toHaveProperty("personName")
+    // Org owner only: organization view; stored pseudonym, no sidecar address, names from user.
+    const org = await rowOf(f.owner)
+    expect(org).toMatchObject({ actor: `user:${member.id}`, actorName: member.name, actorEmail: member.email, personName: member.name, personEmail: member.email })
+    expect(org.detail).toEqual({ orgId: f.orgId, userId: member.id, note: "hello", ip: "203.0.113.x" })
+    expect(JSON.stringify(org)).not.toContain("luar.test")
+    expect(JSON.stringify(org)).not.toContain(actorSidecar.split("@")[0]!)
+    // Both roles (org admin + instance staff with pii:read): full view.
+    const both = await f.addUser("both", "Bima Both", "noovoleum.test")
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'admin',now()-interval '2 hours')`, [randomUUID(), f.orgId, both.id])
+    await cli("member", "noovoleum", both.email, "platform_security")
+    const bothJar = await signIn(host(), both.email)
+    const bothRow = await rowOf(bothJar)
+    expect(bothRow).toMatchObject({ actor: actorSidecar, detail: { email: member.email, ip: "203.0.113.45" } })
+    expect(bothRow).not.toHaveProperty("actorName")
+    expect(bothRow).not.toHaveProperty("personName")
+  })
+
+  test("org audit resolves an actor through author.user_id and never carries a sidecar address in the answer", async () => {
+    const f = await orgAuditFixture("Author")
+    const member = await f.addMember("member", "Bima Member")
+    const at = new Date(Date.now() - 60 * 60_000).toISOString()
+    const legacyEmail = `${f.marker}-legacy@luar.test`, detailEmail = `${f.marker}-detail@luar.test`
+    const id = await f.row(at, "unknown", `${f.marker}.row`, { orgId: f.orgId, userId: member.id })
+    await f.sidecar(id, "actor", member.id, { email: legacyEmail })
+    await f.sidecar(id, "detail", member.id, { email: detailEmail, ip: "203.0.113.45" })
+    const row = (await page(await list(f.owner, f.path, { action: `${f.marker}.row` }))).items[0]! as OrgAuditRow
+    expect(row).toMatchObject({ actor: "unknown", actorName: member.name, actorEmail: member.email, personName: member.name, personEmail: member.email })
+    expect(row.detail).toEqual({ orgId: f.orgId, userId: member.id, ip: "203.0.113.x" })
+    const text = JSON.stringify(row)
+    for (const e of [legacyEmail, detailEmail]) {
+      const [local, domain] = e.split("@") as [string, string]
+      expect(text).not.toContain(e)
+      expect(text).not.toContain(domain)
+      expect(text).not.toContain(local)
+      expect(text).not.toContain(`${local[0]}***@`)
+    }
+  })
+
+  test("org audit through the real accept-invitation path names the new member's own event", async () => {
+    const f = await orgAuditFixture("Accept")
+    const email = `${f.marker}-accept@nusantara.test`, name = "Ines Accept"
+    const userId = await cli("user", email, name)
+    const inviteeJar = await signIn(host(), email)
+    const post = (jar: Jar, path: string, body: unknown) => req(host(), `/api/auth/organization/${path}`, {
+      method: "POST", jar, headers: { ...json(0), origin: `http://${host()}` }, body: JSON.stringify(body),
+    })
+    const invited = await post(f.owner, "invite-member", { organizationId: f.orgId, email, role: "member" })
+    expect(invited.status).toBe(200)
+    const invitationId = (await invited.json()).id as string
+    expect((await post(inviteeJar, "accept-invitation", { invitationId })).status).toBe(200)
+    const items = (await page(await list(f.owner, f.path, { action: "member.add", limit: "200" }))).items as OrgAuditRow[]
+    const row = items.find((r) => r.detail.userId === userId)!
+    expect(row).toBeTruthy()
+    expect(row).toMatchObject({ actor: `user:${userId}`, actorName: name, actorEmail: email, personName: name, personEmail: email })
+    expect(row.detail).not.toHaveProperty("email")
+    expect(row.detail).not.toHaveProperty("name")
+    expect(JSON.stringify(row.detail)).not.toContain(email)
   })
 
   test("export is POST + step-up, audited, filter-scoped, CSV-safe and org-scoped", async () => {
@@ -11570,9 +11912,10 @@ describe("f4b-2 audit PII erasure follow-ups", () => {
       expect(JSON.stringify(inviteReceipt.detail).toLowerCase()).not.toContain(invitee.toLowerCase())
       expect(await q(`select 1 from acl_audit_pii where audit_id=$1`, [inviteReceipt.id])).toEqual([])
 
-      // Idempotent repeat erases nothing and writes no duplicate receipt.
+      // Idempotent repeat erases nothing and writes no receipt for --email (only --user dates an empty erasure).
       expect(await cli("audit", "erase", "--email", invitee.toLowerCase())).toBe("Erased 0 audit PII slots.")
-      expect((await eraseReceipts()).length).toBe(afterInvitee.length)
+      const afterRepeat = await eraseReceipts()
+      expect(afterRepeat.length).toBe(afterInvitee.length)
 
       // For a user who changed addresses, --email erases only the unlinked slot and leaves linked slots to --user.
       expect(await cli("audit", "erase", "--email", oldEmail)).toBe("Erased 1 audit PII slots.")
