@@ -18500,6 +18500,47 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     expect(await q(`select display_name_override from acl_app where app=any($1) order by app`, [[app, other]])).toEqual([{ display_name_override: null }, { display_name_override: "Plain" }])
   }), 120_000)
 
+  test("every change of Auth's own only proposes, and a refusal after a write leaves nothing", () => at(async () => {
+    await fresh(); await steps.reset()
+    const { TOOLS } = await import("../server/admin-tools.ts")
+    const t = (await connect()).access_token, existing = `loopapp${hex}`, registered = `loopreg${hex}`, role = `loop-${hex}`
+    await newApp(existing)
+    await cli("user", `loop-${hex}@noov.test`, "Loop")
+    const anyRole = (await q<{ id: string }>(`select id from acl_template where org_id=$1 order by id limit 1`, [pin]))[0]!.id
+    const anyMember = (await q<{ id: string }>(`select id from member where "organizationId"=$1 and "userId"=$2`, [pin, me]))[0]!.id
+    const args: Record<string, object> = {
+      app_register: { app: registered, audience: `https://${registered}.test`, secret_key: newKey() },
+      app_change: { app: existing, display_name: "Loop" },
+      app_disable: { app: existing, disabled: true },
+      allowed_permissions_change: { add: ["sampledesk:item:edit"] },
+      app_role_save: { role, name: "Loop", permissions: ["sampledesk:item:read"], version: 1 },
+      member_add: { email: `loop-${hex}@noov.test` },
+      member_app_roles_change: { member: anyMember, add: [anyRole] },
+    }
+    expect(Object.keys(TOOLS).filter((n) => !TOOLS[n]!.reads).sort()).toEqual(Object.keys(args).sort()) // a new change needs its place here
+    const writes = () => q(`select operation from audit_event where operation like 'mcp:%' and operation not in ('mcp:list','mcp:connect','mcp:unknown_tool') order by id`)
+    for (const [name, input] of Object.entries(args)) {
+      const before = await writes()
+      const p = await pendingFor(t, name, input)
+      expect(await writes()).toEqual(before) // nothing of the tool ran
+      expect([name, await decideAdmin(p, name === "app_register" ? await steps.next() : {})]).toEqual([name, [200, "done"]])
+    }
+    // A refusal after a write: a fixture trigger empties the client column on the way, so the icon write misses and the tool
+    // refuses after its first write. Nothing of either stays.
+    const app = `half${hex}`
+    await newApp(app)
+    const pending = await pendingFor(t, "app_change", { app, display_name: "Half", icon: PNG.sync.write(new PNG({ width: 8, height: 8 })).toString("base64") })
+    await qa(`create function loop_blank_${hex}() returns trigger language plpgsql as $$ begin new.client_id := null; return new; end $$`)
+    await qa(`create trigger loop_blank_${hex} before update of display_name_override on acl_app for each row when (new.app='${app}') execute function loop_blank_${hex}()`)
+    try {
+      expect(await decideAdmin(pending)).toEqual([200, "failed"])
+      expect((await outcome(t, pending.id)).result).toEqual({ error: "not_found" })
+      expect(await q(`select display_name_override,icon_png is not null icon,client_id is not null client from acl_app where app=$1`, [app])).toEqual([{ display_name_override: null, icon: false, client: true }])
+      expect(await q(`select 1 from acl_audit where what='app.name_changed' and detail->>'app'=$1`, [app])).toEqual([])
+      expect(await q(`select 1 from event_outbox where data->>'app'=$1 and (type like 'app.%' or type like 'audit.acl_app%')`, [app])).toEqual([])
+    } finally { await qa(`drop trigger loop_blank_${hex} on acl_app`); await qa(`drop function loop_blank_${hex}()`) }
+  }), 120_000)
+
   test("a row from an older server shows its locked flag as critical", () => at(async () => {
     await fresh()
     const t = (await connect()).access_token, app = `older${hex}`
