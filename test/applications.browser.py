@@ -895,7 +895,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             tabs_nav = page.get_by_role("navigation", name="Application sections")
             dismiss_toasts()
             tabs_nav.get_by_role("link", name="General", exact=True).click()
-            expect(page).to_have_url(origin + "/applications/clients/partner-portal/general")
+            expect(page).to_have_url(origin + "/applications/clients/partner-portal/general?q=54f636a2")
             tabs_nav.get_by_role("link", name="OAuth", exact=True).click()
             expect(redirect_box).to_have_value("https://partner.example/new/callback\nhttps://partner.example/draft-extra")
             expect(email_tick).to_be_checked()
