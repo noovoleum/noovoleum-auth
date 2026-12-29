@@ -18191,6 +18191,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
 
   test("the tools do what the console does, under the person's name, and never return a secret", () => at(async () => {
     await fresh()
+    await steps.reset()
     const t = await connect(), claims = decodeJwt(t.access_token)
     const windows = () => q(`select id from verification where starts_with(identifier,'noov:step-up-window:') order by id`)
     const beforeTools = await windows()
@@ -18273,8 +18274,69 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     expect((await q(`select 1 from acl_audit where what='member.add' and detail->>'userId'=$1`, [newbie])).length).toBe(1)
   }), 120_000)
 
+  test("admin approvals roll back unfinished work, bind results to the grant and forget them on disconnect", () => at(async () => {
+    await fresh(); await steps.reset()
+    const t = (await connect()).access_token, app = `atomic${hex}`
+    const { publicKey } = generateKeyPairSync("rsa", { modulusLength: 3072, publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" } })
+    const args = { app, audience: `https://${app}.test`, secret_key: publicKey }
+    const id = (await tool(t, "app_register", args)).value.proposal
+    const p = (await requests()).find((p) => p.id === id)
+    expect(p).toMatchObject({ strong: true, proof: "window", critical: true, irreversible: false })
+    const before = () => q(`select 1 from acl_app where app=$1 union all select 1 from "oauthResource" where identifier=$2`, [app, args.audience])
+    expect(await before()).toEqual([])
+    expect((await tool(t, "app_register", args)).value.proposal).toBe(id)
+    delete jar["__Host-noov.confirm.strong"]
+    expect(await decideAdmin(p)).toEqual([403, "step_up_required"])
+    expect(await decideAdmin(p, { method: "pin", code: "824617" })).toEqual([403, "step_up_strong_required"])
+    expect(await decideAdmin(p, { method: "email", code: "123456" })).toEqual([403, "step_up_required"])
+    const proof = await steps.next()
+    await qa(`create function reject_app_${hex}() returns trigger language plpgsql as $$begin raise exception 'fixture'; end$$`)
+    await qa(`create trigger reject_app_${hex} after insert on acl_app for each row when (new.app='${app}') execute function reject_app_${hex}()`)
+    try {
+      expect(await decideAdmin(p, proof)).toEqual([503, "unavailable"])
+      expect(await before()).toEqual([])
+      expect((await outcome(t, id)).status).toBe("open")
+    } finally { await qa(`drop function reject_app_${hex}() cascade`) }
+    expect(await decideAdmin(p, proof)).toEqual([200, "done"])
+    const limit = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    await setCeilingRows(limit.filter((row: any) => row.resource !== "auth:app" || row.action !== "manage"))
+    try {
+      expect(await outcome(t, id)).toEqual({ proposal: id, status: "done" })
+      expect((await tool(t, "apps_list")).error).toBe(false)
+    } finally { await setCeilingRows(limit) }
+    expect((await outcome(t, id)).result.app).toBe(app)
+    const conflict = (await tool(t, "app_role_save", { role: `new-${hex}`, name: "Example", permissions: [], version: 2 })).value.proposal
+    expect(await decideAdmin((await requests()).find((r) => r.id === conflict))).toEqual([200, "failed"])
+    expect((await outcome(t, conflict)).result).toEqual({ error: "template_version" })
+    await steps.reset()
+    const again = await connect()
+    expect(await outcome(again.access_token, id)).toEqual({ error: "not_found" })
+    expect(await q(`select result from mcp_proposal where id=$1`, [id])).toEqual([{ result: null }])
+  }), 120_000)
+
+  test("admin settings use the action permission even with a PIN window", () => at(async () => {
+    await fresh(); await steps.reset()
+    const pin = { method: "pin", code: "824617" }
+    expect((await req(host, "/v1/step-up/pin", { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ pin: pin.code, ...await steps.next() }) })).status).toBe(200)
+    const save = async (tool: string, from: string | null, to: string, proof = {}) => {
+      const r = await req(host, "/v1/mcp/asks/auth", { method: "PUT", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ changes: [{ reads: false, tool, from, to }], ...proof }) })
+      return [r.status, (await r.json()).code ?? "ok"]
+    }
+    delete jar["__Host-noov.confirm.strong"]
+    try {
+      expect(await save("member_add", null, "block")).toEqual([200, "ok"])
+      expect(await save("member_add", "block", "ask", pin)).toEqual([200, "ok"])
+      expect(jar["__Host-noov.confirm.pin"]).toBeTruthy()
+      expect(await save("app_register", null, "block")).toEqual([200, "ok"])
+      expect(await save("app_register", "block", "ask")).toEqual([403, "step_up_required"])
+      expect(await save("app_register", "block", "ask", pin)).toEqual([403, "step_up_strong_required"])
+      expect(await save("app_register", "block", "allow", await steps.peek())).toEqual([400, "invalid_request"])
+    } finally { await qa(`delete from mcp_setting where user_id=$1`, [me]); await steps.reset() }
+  }))
+
   test("approval binds the existing app and normalized icon; switching on requires strong confirmation", () => at(async () => {
     await fresh()
+    await steps.reset()
     const app = `icon${hex}`, t = (await connect()).access_token
     await cli("app", "create", app, "--audience", `https://${app}.test/api`, "--redirect", `https://${app}.test/cb`)
     const png = PNG.sync.write(new PNG({ width: 8, height: 8 })), interlaced = Buffer.from(png)
@@ -18303,6 +18365,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
 
   test("admin requests bind the exact people and roles, and reads use the same gate", () => at(async () => {
     await fresh()
+    await steps.reset()
     const t = (await connect()).access_token, role = `pending-${hex}`
     const email = `candidate-${hex}@noov.test`, id = await cli("user", email, "Candidate")
     const propose = async (name: string, args: object) => {
@@ -18441,6 +18504,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
 
   test("every way of ending it stops a token that has not expired", () => at(async () => {
     await fresh()
+    await steps.reset()
     let t = await connect()
     const cut = async (what: string, down: () => Promise<unknown>, up: () => Promise<unknown>) => {
       expect([what, await alive(t.access_token)]).toEqual([what, 200])
@@ -19446,7 +19510,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     // The digest is keyed, because short arguments could be guessed from a plain hash of what is in the row.
     const [row] = await q<Record<string, any>>(`select * from mcp_proposal where id=$1`, [once])
     const secret = createHmac("sha256", env.KEY_ENCRYPTION_SECRET ?? env.BETTER_AUTH_SECRET!).update("noov:mcp-proposals").digest("hex")
-    expect(row!.digest).toBe(createHmac("sha256", secret).update(JSON.stringify([row!.id, row!.user_id, row!.connection_id, row!.code_identifier, row!.client_id, row!.app, row!.tool, row!.definition, '{"n":1}', row!.expires_at.toISOString()])).digest("hex"))
+    expect(row!.digest).toBe(createHmac("sha256", secret).update(JSON.stringify([row!.id, row!.user_id, row!.connection_id, row!.code_identifier, row!.client_id, row!.app, row!.tool, row!.definition, 'app', false, true, true, 'window', row!.title, row!.app_name, row!.client_name, null, '{"n":1}', row!.expires_at.toISOString()])).digest("hex"))
     // Without access to the app, the agent still learns how it ended, but not what the app said.
     await holds([bView])
     try { expect(await outcomeOf(t, once)).toEqual([JSON.stringify({ proposal: once, status: "done" })]) } finally { await holds([aView, aEdit, bView]) }
@@ -19498,6 +19562,10 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     // An unknown outcome stays on the page, however many proposals came after it.
     await qa(`insert into mcp_proposal select (jsonb_populate_record(p,jsonb_build_object('id',p.id||n,'created_at',clock_timestamp()+interval '1 minute'))).* from mcp_proposal p,generate_series(1,200) n where p.id=$1`, [mine[8]])
     await qa(`delete from mcp_connection where id=(select connection_id from mcp_proposal where id=$1)`, [waits])
+    // Older, day-long admin requests cannot crowd out a short deadline. Admin tools are off on this server.
+    await qa(`insert into mcp_proposal select (jsonb_populate_record(p,jsonb_build_object('id','long-'||n,'kind','admin',
+      'call_hash','long-'||n,'created_at',now()-interval '1 hour','expires_at',now()+interval '22 hours'))).*
+      from mcp_proposal p cross join generate_series(1,200) n where p.id=$1`, [mine[5]])
     // One whose permission is there stays open, and is read only while the connection is alive.
     const [open] = await q(`select user_id "userId",client_id "clientId",session_id "sessionId",code_identifier code from mcp_proposal where id=$1`, [mine[5]])
     const inServer = (code: string, more = {}) => sh([process.execPath, "-e", `await import("./server/mcp.ts"); const { sweepProposals, proposalOutcome } = await import("./server/proposals.ts"); ${code}; process.exit(0)`],
@@ -19505,6 +19573,8 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     const read = (exp: string) => `await proposalOutcome({ ...${JSON.stringify(open)}, exp: ${exp} }, "${mine[5]}").then((o) => o.status, (e) => e.code)`
     expect(await inServer(`await sweepProposals(); console.log(${read("Date.now() / 1000 + 60")}, ${read("1")})`)).toBe("open not_connected")
     expect([(await newest(stuck))!.status, (await newest(finished))!.result, await newest(ancient), (await newest(waits))!.status]).toEqual(["unknown", null, undefined, "cancelled"])
+    expect((await q(`select id from mcp_proposal where user_id=$1 and id like 'long-%' and status='open'`, [me]))).toHaveLength(200)
+    await qa(`delete from mcp_proposal where user_id=$1 and id like 'long-%'`, [me])
     expect(await status(stuck)).toBe("unknown")
     // Nor while the agent renews its token: the old one is spent just before the new one is there. A minute ahead, so that a slow run still sees it.
     const renewed = await qa(`update "oauthRefreshToken" set revoked=now(),"rotatedAt"=now()+interval '1 minute' where "authorizationCodeId"=$1 and revoked is null returning id`, [open.code])
@@ -19541,7 +19611,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
   // Approval Settings (P11 to P16).
   type Setting = { tool: string; from: boolean | null; to: boolean }
   const change = (one: object, more?: { jar?: Jar; headers?: Record<string, string> }) => { const { tool, from, to, ...proof } = one as Setting; return save([{ tool, from, to }], proof, more) }
-  const save = async (changes: Setting[], proof: object = {}, more: { jar?: Jar; headers?: Record<string, string> } = { jar }) => {
+  const save = async (changes: (Setting | { tool: string; reads: boolean; from: string | null; to: string; shown?: string[] })[], proof: object = {}, more: { jar?: Jar; headers?: Record<string, string> } = { jar }) => {
     const r = await req(host, `/v1/mcp/asks/${A}`, { method: "PUT", ...more, headers: { ...json(0), origin: ORIGIN, ...more.headers }, body: JSON.stringify({ changes, ...proof }) })
     return [r.status, (await r.json() as { code?: string }).code ?? "ok"] as [number, string]
   }
@@ -19565,8 +19635,39 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     return { method: "pin", code: "824617" }
   }
 
+  test("queued reads check current access and settings before asking or sending", () => at(async () => {
+    await fresh(); await none(); await steps.reset()
+    const t = (await connect([aView, aEdit, bView])).access_token
+    const held = Promise.withResolvers<void>()
+    let sent = 0
+    onCall = async () => { sent++; await held.promise }
+    const two = [tried(t, "ticket_show", { n: 1 }), tried(t, "ticket_show", { n: 2 })]
+    const gone = new AbortController()
+    const line: Promise<unknown>[] = []
+    try {
+      for (let n = 0; sent < 2; n++) { expect(n).toBeLessThan(1000); await Bun.sleep(5) }
+      const queued = await queueBarrier(srv, "gateway")
+      line.push(tried(t, "ticket_show", { n: 3 }), tried(t, "ticket_close", { n: 4 }),
+        use(t, "call", { app: B, tool: "report_show" }).then((x) => x.error),
+        rpc(t, "tools/call", { name: "call", arguments: { app: A, tool: "ticket_show", arguments: { n: 6 } } }, gone.signal).catch(() => null))
+      await queued("wait", 4)
+      gone.abort(); await queued("cancel", 1)
+      await holds([aView, aEdit])
+      await qa(`insert into mcp_setting(user_id,app,reads,tool,setting) values($1,$2,true,'','ask'),($1,$2,false,'','block')`, [me,A])
+      held.resolve()
+      expect(await Promise.all(two)).toEqual(["ran", "ran"])
+      expect(await Promise.all(line)).toEqual([expect.stringMatching(WAITS), "blocked", "no_permission", null])
+      expect(sent).toBe(2)
+      expect((await proposals()).map((p) => p.arguments)).toEqual(['{"n":3}'])
+    } finally {
+      gone.abort(); held.resolve(); await Promise.allSettled([...two, ...line]); onCall = async () => {}
+      await holds([aView, aEdit, bView]); await qa(`delete from mcp_setting where user_id=$1`, [me])
+    }
+  }))
+
   test("blocked actions disappear even from cached lists and cannot be approved or sent", () => at(async () => {
     await fresh(); await none()
+    await steps.reset()
     const t = (await connect([aView, aEdit])).access_token
     const set = async (reads: boolean, tool: string, setting: string) => qa(`insert into mcp_setting(user_id,app,reads,tool,setting) values($1,$2,$3,$4,$5)
       on conflict(user_id,app,reads,tool) do update set setting=excluded.setting`, [me,A,reads,tool,setting])
@@ -19591,7 +19692,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       }
       expect(await approve(first, {})).toEqual([409, "proposal_cancelled"])
       await sh([process.execPath, "-e", `await import("./server/mcp.ts"); const { sweepProposals } = await import("./server/proposals.ts"); await sweepProposals(); process.exit(0)`], { ...extra, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0" })
-      expect(await status(second)).toBe("cancelled")
+      expect(await status(second)).toBe("cancelled") // checked by the sweep too
       await clear()
       const third = await tried(t, "ticket_rename", { n: 3 })
       onList = async () => { await set(false, "ticket_rename", "block") }
@@ -19602,8 +19703,8 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
   test("group settings replace only their own exceptions; weakening a block needs proof", () => at(async () => {
     await fresh(); await none()
     await qa(`delete from mcp_setting where user_id=$1`, [me])
-    await connect([aView, aEdit])
-    const put = (tool: string, reads: boolean, from: string | null, to: string, proof = {}) => save([{ tool, reads, from, to }] as any, proof)
+    await steps.reset(); await connect([aView, aEdit])
+    const put = (tool: string, reads: boolean, from: string | null, to: string, proof = {}) => save([{ tool, reads, from, to }], proof)
     const rows = () => q(`select tool,reads,setting from mcp_setting where user_id=$1 and app=$2 order by tool`, [me, A])
     expect(await put("ticket_show", true, null, "ask")).toEqual([200, "ok"])
     expect(await put("ticket_close", false, null, "ask")).toEqual([200, "ok"])
@@ -19612,13 +19713,16 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await fresh(); delete jar["__Host-noov.confirm.strong"]; delete jar["__Host-noov.confirm.pin"]
     expect(await put("ticket_close", false, null, "ask")).toEqual([403, "step_up_required"])
     expect(await put("", false, "block", "ask")).toEqual([403, "step_up_required"])
-    expect(await put("ticket_delete", false, null, "allow", await steps.next())).toEqual([400, "invalid_request"])
+    expect(await put("ticket_delete", false, null, "allow", await steps.peek())).toEqual([400, "invalid_request"])
+    expect(await save([{ tool: "", reads: false, from: "block", to: "allow", shown: ["ticket_delete", "ticket_close"] }], await steps.next())).toEqual([200, "ok"])
+    expect(await rows()).toEqual([{ tool: "ticket_close", reads: false, setting: "allow" }, { tool: "ticket_show", reads: true, setting: "ask" }])
     await qa(`delete from mcp_setting where user_id=$1`, [me])
   }))
 
   test("a person chooses what asks them: only with their own yes to be asked less, never for what cannot be undone, and only for themselves", () => at(async () => {
     await fresh(); await none()
     const t = (await connect([aView, aEdit])).access_token, key = await softPasskey(me)
+    const start = (await q(`select max(id) id from acl_audit`))[0].id
     const rename = (n: number) => tried(t, "ticket_rename", { n }), less: Setting = { tool: "ticket_rename", from: null, to: false }
     const waiting = await rename(1)
     expect([waiting, await tried(t, "ticket_close", { n: 1 })]).toEqual([expect.stringMatching(WAITS), "ran"])
@@ -19678,7 +19782,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     try { expect(await approve(again, await withPasskey(key))).toEqual([200, "unknown"]) } finally { garbled = false }
     const second = await rename(4)
     expect([second, second === again]).toEqual([expect.stringMatching(WAITS), false])
-    const events = await q<{ detail: Record<string, unknown> }>(`select detail from acl_audit where what='mcp.ask_changed' and detail->>'app'=$1 order by id`, [A])
+    const events = await q<{ detail: Record<string, unknown> }>(`select detail from acl_audit where what='mcp.ask_changed' and detail->>'app'=$1 and id>$2 order by id`, [A, start])
     expect(events.map((e) => [e.detail.operation, e.detail.ask])).toEqual([["ticket_rename", false], [undefined, true], [undefined, false], ["ticket_rename", true], ["ticket_close", false], ["ticket_rename", false]])
 
     // A PIN is a yes to be asked less as well. A wrong one saves nothing.
