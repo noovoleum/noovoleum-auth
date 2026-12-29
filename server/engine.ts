@@ -885,30 +885,32 @@ async function allowedOrgs(c: Reader, app: string | null, root: string | null, p
         having bool_and(status is not distinct from 'active' and deleted_at is null)
           and bool_or(parent is null)
           and count(distinct id) = count(*)
+      ),
+      tree as (
+        select e.id, e.path from elig e where $2::text is null or $2 = any(e.path)
       )
     select
-      e.id as org_id,
+      t.id as org_id,
       o.slug,
       o.name,
       array_agg(c.perm order by c.perm) as perms,
       (select array_agg(perm order by perm) from cat) as catalog
-    from elig e
-    join organization o on o.id = e.id
+    from tree t
+    join organization o on o.id = t.id
     cross join cat c
-    where ($2::text is null or $2 = any(e.path))
-      and not exists (
+    where not exists (
+      select 1
+      from unnest(t.path) as anc(anc_id)
+      where not exists (
         select 1
-        from unnest(e.path) as anc(anc_id)
-        where not exists (
-          select 1
-          from acl_org_ceiling ceil
-          where ceil.org_id = anc.anc_id
-            and (ceil.resource = '*' or ceil.resource = c.resource)
-            and (ceil.action = '*' or ceil.action = c.action)
-        )
+        from acl_org_ceiling ceil
+        where ceil.org_id = anc.anc_id
+          and (ceil.resource = '*' or ceil.resource = c.resource)
+          and (ceil.action = '*' or ceil.action = c.action)
       )
-    group by e.id, o.slug, o.name
-    order by o.name, e.id
+    )
+    group by t.id, o.slug, o.name
+    order by o.name, t.id
   `, [app, root])
   const out: UsageOrg[] = []
   for (const row of rows) {
