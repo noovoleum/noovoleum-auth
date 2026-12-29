@@ -137,7 +137,10 @@ export async function changeAsk(s: Session, r: Request, app: string) {
     const verify = await stepUp(userId, s.session.id, before.held, { request: r, body: { method, code }, cookies, locked: before.locked }, async () => true)
     // Never trust a browser's classification of a tool. No app request while holding the access lock.
     if (changes.some((x) => x.to === "allow" && (x.tool || x.shown?.length))) {
-      const { tools } = await (await askTools(s, app, r.signal)).json() as { tools: { tool: string; kind: Asks }[] }
+      const { connected, error, tools } = await (await askTools(s, app, r.signal)).json() as { connected: boolean; error: string | null; tools: { tool: string; kind: Asks }[] }
+      if (!connected) return refuse(409, "app_not_connected")
+      if (error) return refuse(503, error)
+      // Never trust a browser's classification of a tool.
       for (const x of changes) if (x.to === "allow") {
         const allowed = (name: string) => tools.some((t) => t.tool === name && t.kind !== "always" && (t.kind === "reads") === x.reads)
         if (x.tool && !allowed(x.tool)) return refuse(400, "invalid_request")

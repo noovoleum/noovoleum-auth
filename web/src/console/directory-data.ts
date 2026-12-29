@@ -35,6 +35,7 @@ export async function answered(url: string, options?: RequestInit): Promise<Resp
     if (code === "setting_changed") throw fail("This was changed somewhere else. Check it and save again.")
     if (code === "too_many_settings") throw fail("You can keep up to 1,000 of these choices.")
     if (code === "always_asks") throw fail("This action asks every time, so that choice can’t be saved.")
+    if (code === "app_not_connected") throw fail("Connect an agent to this app first.")
     if (code === "rate_limited") throw fail("Too many requests. Try again in a minute.")
     if (code === "step_up_failed") throw fail("Wrong code. Try again.")
     // A locked mailed code cannot be retried: only a new one works.

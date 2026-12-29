@@ -19867,6 +19867,34 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await qa(`delete from mcp_setting where user_id=$1`, [me])
   }))
 
+  test("allowing an action asks the app first: nothing is saved or spent without a connection, and a failed list answers with its code", () => at(async () => {
+    await fresh(); await none(); await steps.reset()
+    await qa(`delete from mcp_setting where user_id=$1`, [me])
+    connect([aView, aEdit])
+    expect(await change({ tool: "", reads: false, from: null, to: "block" })).toEqual([200, "ok"])
+    const pinned = await setPin()
+    const attempts = () => q(`select value from verification where identifier=$1`, [`noov:step-up-attempt:${me}`])
+    const rows = () => q(`select tool,setting from mcp_setting where user_id=$1 and app=$2 order by tool`, [me, A])
+    expect(await attempts()).toEqual([])
+    expect(await change({ tool: "ticket_close", from: null, to: "allow" })).toEqual([403, "step_up_required"]) // connected: the list was read, then the proof asked for
+    expect(await attempts()).toEqual([]) // a missing proof is no attempt
+    for (const m of await (await req(host, "/v1/mcp/connections", { jar })).json() as { id: string }[]) expect((await req(host, `/v1/mcp/connections/${m.id}`, { method: "DELETE", jar, headers: { origin: ORIGIN } })).status).toBe(200)
+    expect(await change({ tool: "ticket_close", from: null, to: "allow", ...pinned })).toEqual([409, "app_not_connected"])
+    expect(await save([{ tool: "", reads: false, from: "block", to: "allow", shown: ["ticket_close"] }], pinned)).toEqual([409, "app_not_connected"])
+    expect([await rows(), await attempts()]).toEqual([[{ tool: "", setting: "block" }], []]) // the group stays, nothing was spent
+    connect([aView, aEdit])
+    garbled = true
+    try { expect(await change({ tool: "ticket_close", from: null, to: "allow", ...pinned })).toEqual([503, "app_response_invalid"]) } finally { garbled = false }
+    expect(await rows()).toEqual([{ tool: "", setting: "block" }])
+    // The page that connects an agent names an app only for a change that runs by choice, not for a read allowed the same way.
+    await qa(`delete from mcp_setting where user_id=$1`, [me])
+    await qa(`insert into mcp_setting(user_id,app,reads,tool,setting) values($1,$2,true,'ticket_show','allow')`, [me, A])
+    expect((await pageOf((await offer()).query)).page.unasked).toEqual([])
+    await qa(`insert into mcp_setting(user_id,app,reads,tool,setting) values($1,$2,false,'ticket_close','allow')`, [me, A])
+    expect((await pageOf((await offer()).query)).page.unasked).toEqual([A])
+    await qa(`delete from mcp_setting where user_id=$1`, [me])
+  }))
+
   test("a person chooses what asks them: only with their own yes to be asked less, never for what cannot be undone, and only for themselves", () => at(async () => {
     await fresh(); await none()
     const t = (await connect([aView, aEdit])).access_token, key = await softPasskey(me)
@@ -19940,10 +19968,10 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect(await change(closes)).toEqual([200, "ok"])
     expect(await change({ ...runs, method: "pin", code: "555123" })).toEqual([403, "step_up_pin_wrong"])
     expect([(await settings()).ticket_close, await tries()]).toEqual([true, { tries: 1, wrong: 1 }])
-    // Without access, a saved action cannot be classified as safe to allow.
+    // Without a connection that reaches the app, a saved action cannot be classified as safe to allow.
     await holds([bView])
     try {
-      expect(await change({ ...runs, ...pinned })).toEqual([400, "invalid_request"])
+      expect(await change({ ...runs, ...pinned })).toEqual([409, "app_not_connected"])
     } finally { await holds([aView, aEdit, bView]) }
     expect(await change({ ...runs, ...pinned })).toEqual([200, "ok"])
     expect([(await settings()).ticket_close, await tries()]).toEqual([false, { tries: 0, wrong: 1 }])
