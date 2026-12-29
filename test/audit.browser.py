@@ -321,9 +321,30 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             me.update(auditPiiRead=True)
             page.goto(origin + "/audit")
-            page.get_by_placeholder("User ID or email").fill("devi@example.test")
+            person = page.get_by_placeholder("User ID or email")
+            person.fill("devi@example.test")
+            page.get_by_label("Search event names and details", exact=True).fill("Rina")
             apply()
-            assert parse_qs(urlsplit(requests[-1]).query)["actor"] == ["devi@example.test"]
+            sent = parse_qs(urlsplit(requests[-1]).query)
+            assert sent["actor"] == ["devi@example.test"] and sent["q"] == ["Rina"], sent
+            # Neither reaches the page address, which ends up in history and copied links; the fields keep them.
+            page.wait_for_url(lambda url: "period=30" in url)
+            assert "example.test" not in page.url and "Rina" not in page.url, page.url
+            expect(person).to_have_value("devi@example.test")
+            with page.expect_response("**/v1/audit**"):
+                button("Clear filters").click()
+            expect(event_row("member.role")).to_be_visible()
+            expect(person).to_have_value("")
+            assert "actor=" not in requests[-1] and "q=" not in requests[-1], requests[-1]
+            # Without the full view an address is stopped in the field: the server would only refuse it.
+            me.update(auditPiiRead=False)
+            page.goto(origin + "/audit")
+            expect(event_row("member.role")).to_be_visible()
+            person = page.get_by_label("Person", exact=True)
+            count = len(requests)
+            person.fill("devi@example.test")
+            button("Apply").click()
+            assert person.evaluate("e => e.validity.patternMismatch") and len(requests) == count and "example.test" not in page.url, page.url
             me.update(auditPiiRead=False, auditExport=False, auditRead=False, platformOwner=False)
             state["hold"] = True
             org_url = origin + "/orgs/nusantara/audit"

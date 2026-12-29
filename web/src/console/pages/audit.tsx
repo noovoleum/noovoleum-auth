@@ -118,7 +118,8 @@ function Toolbar({ orgId, filters, rows, apply }: { orgId?: string; filters: Fil
         <SelectContent>{Object.entries(periods).map(([key, name]) => <SelectItem key={key} value={key}>{name}</SelectItem>)}</SelectContent>
       </Select>
       {orgId ? <MemberFilter orgId={orgId} actor={draft.actor} choose={(actor) => choose({ actor })} />
-        : <Input aria-label="Person" maxLength={200} value={draft.actor} onChange={set("actor")} className="w-40" autoComplete="off" placeholder={me.auditPiiRead ? "User ID or email" : "User ID"} />}
+        : <Input aria-label="Person" maxLength={200} value={draft.actor} onChange={set("actor")} className="w-40" autoComplete="off" placeholder={me.auditPiiRead ? "User ID or email" : "User ID"}
+            {...(!me.auditPiiRead && { pattern: "[\\w.\\-]+(:[\\w.\\-]+)?", title: "Enter a user ID. You can’t search by address." })} />}
       <ToggleGroup type="single" value={draft.group || "all"} aria-label="Event group" className="flex-wrap gap-1" onValueChange={(v) => choose({ group: v === "all" ? "" : v })}>
         {["all", ...groups].filter((v) => !orgId || v !== "agents").map((v) => <ToggleGroupItem key={v} value={v} className="flex-none rounded-md px-2 text-[13px] text-muted-foreground data-pressed:bg-tone-info/10 data-pressed:text-tone-info">{cap(v)}</ToggleGroupItem>)}
       </ToggleGroup>
@@ -233,7 +234,9 @@ function EventRow({ row, current, choose }: { row: Event; current: boolean; choo
 function AuditLog({ orgId }: { orgId?: string }) {
   const me = useMe(), navigate = useNavigate(), location = useLocation()
   const org = me.orgs.find((o) => o.id === orgId)
-  const filters = readFilters(location.search, !!orgId)
+  // What may be a name or an address stays in this tab: the page address ends up in history and in copied links.
+  const [unlisted, setUnlisted] = useState<Partial<Filters>>({})
+  const filters = { ...readFilters(location.search, !!orgId), ...unlisted }
   const [selection, setSelection] = useState<Event>()
   const [exportPath, setExportPath] = useState("")
   const previous = useRef<HTMLButtonElement>(null), back = useRef<HTMLButtonElement>(null)
@@ -251,7 +254,11 @@ function AuditLog({ orgId }: { orgId?: string }) {
   const apply = (f: Filters) => {
     setSelection(undefined)
     const actor = !orgId && /^[\w.-]+$/.test(f.actor.trim()) && !["user", "client", "system"].includes(f.actor.trim()) ? `user:${f.actor.trim()}` : f.actor.trim()
-    const search = Object.fromEntries(Object.entries({ ...f, actor }).filter(([, v]) => v))
+    const kept: Partial<Filters> = {}
+    if (!orgId && actor && !/^(user|client|system)(:[\w.-]+)?$/.test(actor)) kept.actor = actor
+    if (!orgId && me.auditPiiRead && f.q) kept.q = f.q
+    setUnlisted(kept)
+    const search = Object.fromEntries(Object.entries({ ...f, actor }).filter(([k, v]) => v && !Object.hasOwn(kept, k)))
     void navigate({ from: orgId ? "/orgs/$orgId/audit" : "/audit", search, replace: true, resetScroll: false })
   }
   const filtered = filters.period !== "all" || !!(filters.actor || filters.q || filters.action || filters.type || filters.class || filters.subject || filters.group)
@@ -262,7 +269,7 @@ function AuditLog({ orgId }: { orgId?: string }) {
         {me.auditExport && <Button variant="secondary" onClick={() => setExportPath(`${base}/export${params}`)}><Download />Export CSV</Button>}
       </div>} />
     {denied ? <EmptyState icon={Lock} title="No permission" description="You don’t have permission to view this audit log." /> : <>
-      <Toolbar key={location.searchStr} orgId={orgId} filters={filters} rows={rows} apply={apply} />
+      <Toolbar key={location.searchStr + JSON.stringify(unlisted)} orgId={orgId} filters={filters} rows={rows} apply={apply} />
       <QueryState pending={query.isPending} pendingLabel="Loading audit activity" rows={8}
         error={query.isFetchNextPageError ? null : query.error} errorTitle="Couldn’t load audit activity" onRetry={() => void query.refetch()}
         isEmpty={query.isSuccess && !rows.length}

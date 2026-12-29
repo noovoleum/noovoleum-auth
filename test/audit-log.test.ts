@@ -12,6 +12,7 @@ test("each audit writer event has words; unknown names keep the readable fallbac
   }
   expect(describeEvent(event("member.add", { via: "invitation" })).action).toBe("accepted an invitation")
   expect(describeEvent(event("member.remove", { via: "leave" })).action).toBe("left the organization")
+  expect(describeEvent({ ...event("member.remove", { via: "leave" }), actorName: OUTSIDE_ORGANIZATION }).actor).toBe("A former member")
   expect(describeEvent(event("other.new_event")).action).toBe("Other New Event")
   expect(describeEvent(event("member.role", { userId: "id", name: "Private", orgName: "Example" }))).toMatchObject({ actor: "user:example", target: "id", suffix: " · Example" })
 })
@@ -40,6 +41,15 @@ test("audit groups reject unknown keys and select exact evidence names", async (
     await selectAuditPage(db, auditFilters({ group }))
     expect(names).toContain(name)
   }
+})
+
+test("every audit writer event is in one group, or named here as only under All", async () => {
+  const grouped: string[] = []
+  const db: Reader = { query: async (_, args) => { grouped.push(...args![0] as string[]); return { rows: [], rowCount: 0 } } }
+  for (const group of ["people", "roles", "agents", "settings"]) await selectAuditPage(db, auditFilters({ group }))
+  expect(new Set(grouped).size).toBe(grouped.length)
+  expect(auditEvents.filter((what) => !grouped.includes(what)).sort())
+    .toEqual(["audit.exported", "audit.pii_erased", "audit.split", "boot", "security.alert", "sink.reconciled"])
 })
 
 test("audit export keeps the group but not the page cursor or member joins", async () => {

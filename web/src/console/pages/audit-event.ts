@@ -62,7 +62,7 @@ const actions: Record<string, string> = {
 
 export function describeEvent(row: Event) {
   const { what } = row, d = fieldsOf(row)
-  if (what === "member.remove" && d.via === "leave") return { actor: row.actorName || row.actor, action: "left the organization", target: "", suffix: "" }
+  if (what === "member.remove" && d.via === "leave") return { actor: row.actorName === "Someone outside this organization" ? "A former member" : row.actorName || row.actor, action: "left the organization", target: "", suffix: "" }
   if (what === "member.add" && d.via === "invitation") return { actor: row.actorName || row.actor, action: "accepted an invitation", target: "", suffix: "" }
   const action = Object.hasOwn(actions, what) ? actions[what]! : what.split(/[.:_-]+/).filter(Boolean).map((w) => w[0]!.toUpperCase() + w.slice(1)).join(" ")
   const person = row.personName || text(d.userId) || row.personEmail || (what === "invitation.create" ? text(d.email) : "")
