@@ -18670,6 +18670,9 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     const o = await offer(), context = await (await req(host, `/v1/consent-context?${o.query}`, { jar })).json() as any
     const offered = context.grants.flatMap((g: any) => g.resources.flatMap((r: any) => r.actions.map((a: any) => a.permission)))
     expect([context.kind, offered.sort()]).toEqual(["admin", [...ALL].sort()])
+    // It outlives the sign-in, and the page says until when: the server's own limit, counted from the sign-in.
+    const { session } = await (await req(host, "/api/auth/get-session", { jar })).json()
+    expect(Date.parse(context.until) - Date.parse(session.createdAt)).toBe(90 * 86_400_000)
     // Asked for by name, an app's permission is no more shown here than one of Auth's that its tools do not use (mcp-gateway.md rule 17).
     const asking = await offer({ scope: "mcp offline_access auth:org:manage auth:user:read sampledesk:item:read" }), named = await (await req(host, `/v1/consent-context?${asking.query}`, { jar })).json() as any
     expect([named.asked, named.lacking, JSON.stringify(named).includes("sampledesk")]).toEqual([["auth:org:manage"], [], false])
