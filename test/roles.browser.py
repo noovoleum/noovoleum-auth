@@ -813,6 +813,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             app_roles.extend(extra_roles)
             page.goto(origin + "/orgs/noovoleum/roles")
             role_search = page.get_by_role("searchbox", name="Search roles", exact=True)
+            if phone:
+                page.get_by_role("button", name="Search roles", exact=True).click()  # behind a button on a phone
             expect(role_search).to_be_visible()
             role_search.fill("ticket")
             expect(page.get_by_role("link", name="Ticket viewer", exact=True)).to_be_visible()
