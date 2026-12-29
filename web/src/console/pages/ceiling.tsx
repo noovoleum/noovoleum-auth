@@ -222,10 +222,7 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
         : "No existing role loses access. Reaches members within 5 minutes."
   if (!me.orgRead) return <p role="alert">You don’t have access to this directory.</p>
   return <>
-    <PageHeader title={APPS_AND_FEATURES} description="What this organization can use. No role there can allow more than this."
-      // Saving replaces the whole of it, so only over a ceiling that has been read. With changes unsaved, the Save stands in
-      // the bar at the end, beside what taking features away does.
-      actions={canEdit && loaded && !changed && (appList.length > 0 || vanishedStored.length > 0) && <Button disabled={busy || ceiling.waiting} onClick={() => void submit()}>{busy ? "Saving…" : "Save"}</Button>} />
+    <PageHeader title={APPS_AND_FEATURES} description="What this organization can use. No role there can allow more than this." />
     {everything && <Alert><AlertDescription>This organization has everything, including apps added later.</AlertDescription></Alert>}
     {!me.ceilingManage && <p className="text-sm text-muted-foreground">You can view this. Changing it needs the Instance manager or Instance owner role.</p>}
     {usage.isError && <div role="alert" className="flex flex-wrap items-center gap-3 text-sm">

@@ -1082,7 +1082,7 @@ export async function readOrgUsage(c: Reader, actor: string, org: string): Promi
   for (const o of orgs) {
     for (const [id, name] of [["owner", "Owners"], ["admin", "Administrators"]] as const) {
       const users = holding(o.id, "word", id)
-      if (users.length) out.roles.items.push({ id, name, kind: "builtin", org_id: o.id, org_slug: o.slug, org_name: o.name, permissions: [...o.perms].sort(), holders: users })
+      if (users.length && o.perms.length) out.roles.items.push({ id, name, kind: "builtin", org_id: o.id, org_slug: o.slug, org_name: o.name, permissions: [...o.perms].sort(), holders: users })
     }
   }
   for (const { kind, org, id, name, permissions } of granted) {

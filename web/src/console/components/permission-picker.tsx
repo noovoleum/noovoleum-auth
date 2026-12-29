@@ -578,9 +578,7 @@ export function PermissionPicker({
                       )}
                     </span>
                   </button>
-                  {appUsage && (appUsage.roles.length
-                    ? <UsageBadge usage={appUsage} label={`${appUsage.roles.length} ${appUsage.roles.length === 1 ? "role" : "roles"}`} />
-                    : <span className="shrink-0 rounded-md border px-2 py-1 text-xs font-medium text-muted-foreground">0 roles</span>)}
+                  {appUsage && <UsageBadge usage={appUsage} label={`${appUsage.roles.length} ${appUsage.roles.length === 1 ? "role" : "roles"}`} />}
 
                   {total > 0 && (!readOnly && grantable.length > 0 ? (
                     <DropdownMenu>

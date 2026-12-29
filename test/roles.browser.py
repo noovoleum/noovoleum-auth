@@ -462,9 +462,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 items = []
                 for word, label in (("owner", "Owners"), ("admin", "Administrators")):
                     holders = sorted(m["id"] for m in members if word in m["role"].split(","))
-                    if holders:
+                    perms = sorted(p for a in APPS for p in a["permissions"] if inside(p) and not p.startswith(("auth:", "sso:")))
+                    if holders and perms:  # like the read: a role that uses nothing there is not listed
                         items.append({"id": word, "name": label, "kind": "builtin", "org_id": org, "org_slug": org, "org_name": name,
-                                      "permissions": sorted(p for a in APPS for p in a["permissions"] if inside(p) and not p.startswith(("auth:", "sso:"))), "holders": holders})
+                                      "permissions": perms, "holders": holders})
                 for t in (app_roles if org == "noovoleum" else []):
                     granted = sorted(p for p in t["permissions"] if inside(p))
                     if granted:
@@ -1086,7 +1087,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             ceiling_puts.clear()
             save_ceiling = page.get_by_role("button", name="Save", exact=True)
             save_ceiling.click()
-            expect(save_ceiling).to_be_disabled()
+            expect(save_ceiling).to_have_count(0)  # nothing left to save: the Save stands in the bar only while something changed
             assert len(ceiling_puts) == 1
             assert ceiling_puts[0][1]["permissions"]["nexus:box"] == ["*"], ceiling_puts
             assert ceiling_puts[0][1]["permissions"]["auth:org"] == ["read"], ceiling_puts
@@ -1096,7 +1097,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("checkbox", name="nexus:box:command", exact=True).click()
             ceiling_puts.clear()
             save_ceiling.click()
-            expect(save_ceiling).to_be_disabled()
+            expect(save_ceiling).to_have_count(0)  # nothing left to save: the Save stands in the bar only while something changed
             assert len(ceiling_puts) == 1
             assert sorted(ceiling_puts[0][1]["permissions"]["nexus:box"]) == ["edit", "read"], ceiling_puts
 
@@ -1107,7 +1108,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("menuitem", name="Clear selection", exact=True).click()
             ceiling_puts.clear()
             save_ceiling.click()
-            expect(save_ceiling).to_be_disabled()
+            expect(save_ceiling).to_have_count(0)  # nothing left to save: the Save stands in the bar only while something changed
             assert len(ceiling_puts) == 1
             assert not any(k.startswith("nexus:") for k in ceiling_puts[0][1]["permissions"]), ceiling_puts
             assert ceiling_puts[0][1]["permissions"]["auth:org"] == ["read"], ceiling_puts

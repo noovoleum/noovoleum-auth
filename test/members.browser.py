@@ -323,7 +323,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(option("dispatcher")).to_contain_text("nexus:box:read")
             expect(option("dispatcher")).to_have_attribute("aria-checked", "false")
             save = page.get_by_role("button", name="Save roles", exact=True)
-            expect(save).to_be_disabled()
+            expect(save).to_have_count(0)  # saved: nothing left to save
             if phone:
                 assert option("dispatcher").bounding_box()["height"] >= 44
             shot("roles")
@@ -842,9 +842,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     here = ceilings.get(o, {"everything": False, "permissions": []})
                     for word, name in (("owner", "Owners"), ("admin", "Administrators")):
                         holders = sorted(m["user"]["id"] for m in rosters[o] if word in m["role"].split(","))
-                        if holders:
+                        perms = sorted(p for p in catalog if not p.startswith(("auth:", "sso:")) and inside(p, here))
+                        if holders and perms:  # like the read: a role that uses nothing there is not listed
                             items.append({"id": word, "name": name, "kind": "builtin", "org_id": o, "org_slug": o, "org_name": NAMES[o],
-                                          "permissions": sorted(p for p in catalog if not p.startswith(("auth:", "sso:")) and inside(p, here)), "holders": holders})
+                                          "permissions": perms, "holders": holders})
                     for role_ in (custom_roles if o == "nusantara" else brantika_roles if o == "brantika" else []):
                         granted = sorted(f"{res}:{a}" for res, acts in role_["permission"].items() for a in acts if inside(f"{res}:{a}", here))
                         if granted:
@@ -874,10 +875,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("button", name="Save", exact=True)).to_have_count(0)
             # Who uses what is read with the page, for a viewer too: per app the roles and the people (each counted once), per
             # feature the roles; the roles stand behind the badge and open their page.
-            expect(page.get_by_text("0 roles", exact=True)).to_be_visible()  # Nexus is not included
-            warden_use = page.get_by_role("button", name="2 roles · 2 people", exact=True)
-            expect(warden_use).to_be_visible()
-            expect(page.get_by_role("button", name="2 roles", exact=True)).to_be_visible()  # the Device feature
+            nexus = page.get_by_role("region", name="Nexus", exact=True)
+            expect(nexus.get_by_role("button", name=re.compile(r"^\d+ roles? ·"))).to_have_count(0)  # Nexus is not included: no number is claimed
+            expect(page.get_by_role("button", name="2 roles · 2 people", exact=True)).to_have_count(2)  # Warden and its Device feature
+            warden_use = page.get_by_role("button", name="2 roles · 2 people", exact=True).first
             if not phone:
                 warden_use.hover()
                 card = page.locator('[data-slot="hover-card-content"]')
@@ -899,14 +900,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             if phone:
                 assert change.bounding_box()["height"] >= 44
             change.click()
-            save = page.get_by_role("button", name="Save", exact=True)
+            save = page.get_by_role("button", name="Save", exact=True)  # the bar's: the page has no other while nothing changed
             expect(page.get_by_role("checkbox", name="warden:device:decommission", exact=True)).to_be_checked()  # by the stored wildcard
             expect(page.get_by_role("checkbox", name=re.compile("^auth:"))).to_have_count(0)
-            expect(save).to_be_disabled()  # nothing changed yet
+            expect(save).to_have_count(0)  # nothing changed yet, so nothing to save
             page.get_by_role("checkbox", name="nexus:box:read", exact=True).click()
             shot("org-apps")
             save.click()
-            expect(save).to_be_disabled()
+            expect(save).to_have_count(0)  # saved: nothing left to save
             # A wildcard nobody touched stays one: it also covers what the app adds later.
             assert saved == [{"permissions": {"auth:org": ["read"], "nexus:box": ["read"], "warden:device": ["*"]}}], saved
             saved.clear()
@@ -915,8 +916,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             commissioning = page.get_by_role("checkbox", name="warden:device:commissioning", exact=True)
             decommission = page.get_by_role("checkbox", name="warden:device:decommission", exact=True)
             nexus_read = page.get_by_role("checkbox", name="nexus:box:read", exact=True)
-            expect(page.get_by_role("button", name="4 roles · 4 people", exact=True)).to_be_visible()
-            expect(page.get_by_role("button", name="2 roles · 2 people", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="4 roles · 4 people", exact=True)).to_have_count(2)  # Nexus and its Box: read
+            expect(page.get_by_role("button", name="2 roles · 2 people", exact=True)).to_have_count(2)  # Warden and its Device feature
             shot("org-apps-usage")
             # Taking away a feature only the owners have: one role, one person, named as owners and without a link.
             commissioning.click()
@@ -930,7 +931,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             bar.get_by_role("button", name="Discard", exact=True).click()
             expect(bar).to_have_count(0)
             expect(commissioning).to_be_checked()
-            expect(save).to_be_disabled()
+            expect(save).to_have_count(0)  # saved: nothing left to save
             # Two roles lose the other feature: the owners and one custom role, whose name opens the role.
             page.get_by_role("checkbox", name="warden:device:decommission", exact=True).click()
             expect(bar).to_contain_text("Taking away 1 feature affects 2 roles (2 people)")
@@ -940,7 +941,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(bar.get_by_text("Taking away 1 feature affects 2 roles (2 people)", exact=True)).to_be_visible()
             shot("org-apps-warning")
             save.click()
-            expect(save).to_be_disabled()
+            expect(save).to_have_count(0)  # saved: nothing left to save
             # Saving replaces the whole ceiling, so what this page does not show has to go back with it.
             assert saved == [{"permissions": {"auth:org": ["read"], "nexus:box": ["read"], "warden:device": ["commissioning"]}}], saved
             # A limit counts for the organizations below too: the role in Brantika is named with its organization.
@@ -962,14 +963,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             commissioning.click()
             expect(bar).to_contain_text("Could not read who uses these features, so the effect of taking features away is unknown.")
             expect(bar.get_by_text("Taking away", exact=False)).to_have_count(0)
-            expect(bar.get_by_text("0 roles", exact=True)).to_have_count(0)
+            expect(page.get_by_role("button", name=re.compile(r"^\d+ roles? ·"))).to_have_count(0)  # no number while unknown
             shot("org-apps-unknown")
             bar.get_by_role("button", name="Discard", exact=True).click()
             expect(bar).to_have_count(0)
             page.unroute("**/v1/engine/orgs/*/usage")
             page.route("**/v1/engine/orgs/*/usage", usage)
             page.get_by_role("button", name="Retry", exact=True).click()
-            expect(page.get_by_role("button", name="4 roles · 4 people", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="4 roles · 4 people", exact=True)).to_have_count(2)
             expect(page.get_by_text("Could not load who uses these features.", exact=True)).to_have_count(0)
             # A refusal says why, and keeps the choice.
             refusal.append("This would remove access from the people who run Auth")
@@ -979,7 +980,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(nexus_read).not_to_be_checked()
             expect(bar).to_contain_text("Taking away 1 feature affects 4 roles (4 people)")
             nexus_read.click()
-            expect(save).to_be_disabled()
+            expect(save).to_have_count(0)  # saved: nothing left to save
             if not phone:
                 page.get_by_role("navigation", name="Breadcrumb").get_by_role("link", name="Nusantara Energi", exact=True).click()
                 expect(apps.get_by_role("listitem").first).to_have_text("NexusAll features")
