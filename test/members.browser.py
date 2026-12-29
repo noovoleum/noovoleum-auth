@@ -968,9 +968,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(bar).to_have_count(0)
             page.unroute("**/v1/engine/orgs/*/usage")
             page.route("**/v1/engine/orgs/*/usage", usage)
-            context.set_offline(True)
-            context.set_offline(False)
+            page.get_by_role("button", name="Retry", exact=True).click()
             expect(page.get_by_role("button", name="4 roles · 4 people", exact=True)).to_be_visible()
+            expect(page.get_by_text("Could not load who uses these features.", exact=True)).to_have_count(0)
             # A refusal says why, and keeps the choice.
             refusal.append("This would remove access from the people who run Auth")
             nexus_read.click()
