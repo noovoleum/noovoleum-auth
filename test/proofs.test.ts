@@ -9941,7 +9941,7 @@ describe("F4 audit", () => {
       [early, `user:${memberId}`, `${marker}.early`, JSON.stringify({ orgId, userId: memberId, role: "member" })]))[0]!.id
     await qa(`insert into acl_audit(at,actor,what,detail) values($1,$2,$3,$4)`,
       [late, `user:${memberId}`, `${marker}.late`, JSON.stringify({ orgId, userId: memberId })])
-    await qa(`insert into acl_audit_pii(audit_id,slot,user_id,pii) values($1,'detail',$2,$3)`, [earlyRow, memberId, JSON.stringify({ ip: "203.0.113.45" })])
+    await qa(`insert into acl_audit_pii(audit_id,slot,user_id,pii) values($1,'detail',$2,$3)`, [earlyRow, memberId, JSON.stringify({ email: memberEmail, ip: "203.0.113.45" })])
     const owner = await signIn(host(), ownerEmail)
     const path = `/v1/orgs/${orgId}/audit`
     const rows = (await page(await list(owner, path, { action: marker }))).items as (AuditRow & Record<string, any>)[]

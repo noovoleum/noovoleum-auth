@@ -385,13 +385,12 @@ export const presentAudit = (row: AuditRow, view: AuditView): PresentedAudit => 
       shown.actorEmail = row.org_actor_email
     } else shown.actorName = OUTSIDE_ORGANIZATION
   }
-  if (row.org_invite_email != null) shown.personEmail = row.org_invite_email
-  else if (!row.org_person_erased && row.org_person_uid) {
+  if (!row.org_person_erased && row.org_person_uid) {
     if (row.org_person_email != null) {
       shown.personName = row.org_person_name ?? row.org_person_email
       shown.personEmail = row.org_person_email
     } else shown.personName = OUTSIDE_ORGANIZATION
-  }
+  } else if (row.org_invite_email != null) shown.personEmail = row.org_invite_email
   return shown
 }
 
