@@ -149,6 +149,8 @@ roles, owners, sessions, SSO, settings and signing keys. `tools/list` shows only
 
 Reads run unless the person chose to block them or ask first. A change never runs in the tool request.
 The agent receives a link and a proposal ID, not a confirmation method. Requests last one day; denial suppresses the same call on the connection for a day.
+For a registration the key is not part of the call: the same app, address, callbacks and registry asked again with another key gets the open request back
+unchanged, and a no counts for the day whatever key comes next.
 `proposal_get` stays available even if all reads are blocked. Reading a result requires the original permission and is audited.
 The encrypted result expires 15 minutes after first retrieval or 24 hours after completion, whichever comes first. Disconnect removes it.
 

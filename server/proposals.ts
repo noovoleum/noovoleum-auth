@@ -103,7 +103,9 @@ async function store(c: Reader, token: McpToken, client: string | null, call: Ca
   async function findOrMake() {
     const { rows: [m] } = await c.query<{ id: string; code_identifier: string }>(`select id,code_identifier from mcp_connection where user_id=$1 and code_identifier=$2 and client_id=$3`, [token.userId, token.code, token.clientId])
     if (!m) return refuse(401, "not_connected")
-    const hash = callHash(m.code_identifier, call.app, call.tool, call.args)
+    // A registration's key is not part of what is asked: the same app, address, callbacks and registry is the same call, so a
+    // second key gets the open request back unchanged, and a no still counts for the day whatever key comes next.
+    const hash = callHash(m.code_identifier, call.app, call.tool, call.tool === "app_register" ? JSON.stringify((({ secret_key: _, ...rest }) => rest)(JSON.parse(call.args))) : call.args)
     const { rows: [open] } = await c.query<Row>(`select * from mcp_proposal where connection_id=$1 and call_hash=$2 and status in ('open','running')`, [m.id, hash])
     const late = open !== undefined && open.expires_at.getTime() <= Date.now()
     if (open && (open.status === "running" || (!late && open.definition === call.definition))) return open

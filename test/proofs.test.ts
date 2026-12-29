@@ -18411,6 +18411,26 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     } finally { await qa(`delete from mcp_setting where user_id=$1`, [me]) }
   }), 120_000)
 
+  const denyAdmin = (p: any, who = jar) => req(host, `/v1/mcp/proposals/${p.id}`, { method: "POST", jar: who, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ decision: "deny", digest: p.digest }) })
+  const newApp = (name: string) => cli("app", "create", name, "--audience", `https://${name}.test/api`, "--redirect", `https://${name}.test/cb`)
+  const newKey = () => generateKeyPairSync("rsa", { modulusLength: 3072, publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" } }).publicKey
+  const pendingFor = async (token: string, name: string, args: object) => {
+    const { value } = await tool(token, name, args)
+    expect([name, value.status]).toEqual([name, "waiting_for_approval"])
+    return (await requests()).find((p) => p.id === value.proposal)!
+  }
+
+  test("a denied registration stays refused for the day, whatever key the agent brings", () => at(async () => {
+    await fresh(); await steps.reset()
+    const t = (await connect()).access_token, app = `again${hex}`
+    const ask = async () => (await tool(t, "app_register", { app, audience: `https://${app}.test`, secret_key: newKey() })).value
+    const first = await ask()
+    expect(await ask()).toEqual(first) // open: the same request with another key is the same request, unchanged
+    expect(await denyAdmin((await requests()).find((p) => p.id === first.proposal)).then(async (r) => [r.status, (await r.json()).status])).toEqual([200, "denied"])
+    expect(await ask()).toEqual({ error: "denied_recently" })
+    expect(await q(`select 1 from acl_app where app=$1`, [app])).toEqual([])
+  }), 60_000)
+
   test("a connection can do only what it was granted, and its person can end it", () => at(async () => {
     await fresh()
     // Refused before the code is spent: nothing, twice the same, more than the page offers, and what the person does not hold.
