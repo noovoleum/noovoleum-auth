@@ -10,7 +10,7 @@ export { transaction }
 import { checkPin, hasFactor, hashPin, pinStands, storePin, validPin } from "./pin.ts"
 import { easyPin, needsStrong } from "../shared/step-up.ts"
 import { assertPlatformOwners, chains, ELEVATION_DECIDE, ELEVATION_REQUEST, ManifestError, orgAccess, pathCeiling, platformOrgId, platformRoleGrants, ceiling, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
-import { approvalOwnedWrite, platformOrgGrantable, TEMPLATE_MAX } from "../shared/grants.ts"
+import { approvalOwnedWrite, platformOrgGrantable, TEMPLATE_MAX, tenantGrantable } from "../shared/grants.ts"
 import { cleanRedirect, endAgents, hashSecret, hasPassword, mailedCode, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { changelog } from "./changelog.ts"
 import { instanceAdmin, storedInstanceAdminDomains } from "./instance-admin.ts"
@@ -843,6 +843,203 @@ export const listApps = async (c: Reader) => {
 }
 export const readApp = async (c: Reader, app: string) =>
   ({ ...(await withRegistryDiff(c,(await c.query(`select ${appFields} from ${appJoin} where a.app=$1`,[app])).rows[0])), agent_clients: await agentClients(c,app) })
+
+const USAGE_LIMIT = 10
+type AppUsageOrg = { id: string; slug: string; name: string; allowed: number; total: number }
+type AppUsageRole = { id: string; name: string; kind: "custom" | "template"; org_id: string; org_slug: string; org_name: string; permissions: number }
+type AppUsagePerson = { id: string; name: string; email: string; org_name: string; org_count: number }
+type AppUsage = {
+  organizations?: { total: number; items: AppUsageOrg[] }
+  roles?: { total: number; items: AppUsageRole[] }
+  people?: { total: number; items: AppUsagePerson[] }
+}
+
+function parseRolePermissionList(raw: string | null): string[] {
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return []
+    const out: string[] = []
+    for (const [resource, actions] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!Array.isArray(actions)) continue
+      for (const action of actions) if (typeof action === "string") out.push(`${resource}:${action}`)
+    }
+    return out
+  } catch { return [] }
+}
+
+/** Where one application is used: organizations with it in their effective ceiling, roles granting at least one of its
+ *  allowed permissions, and active people who hold access (matching orgAccess: tenant owner/admin + custom roles +
+ *  linked templates; platform org linked templates only). Each part is included only when the caller holds that kind's
+ *  existing staff read capability; app roles (templates) are listed only with auth:org:manage, as in listAppRoles, but the
+ *  people who hold one always count. One query per kind, no per-row requests. */
+export async function readAppUsage(c: Reader, actor: string, app: string): Promise<AppUsage> {
+  const held = new Set(await platformPermissions(actor, c))
+  const canOrgs = held.has("auth:org:read")
+  const canAppRoles = held.has("auth:org:manage")
+  const canPeople = held.has("auth:user:read")
+  if (!canOrgs && !canPeople) return {}
+  const pid = await platformOrgId(c)
+  // Query 1 (organizations): eligible active orgs whose root-first path ceilings allow >= 1 catalog permission of `app`.
+  const { rows: orgRows } = await c.query<{ org_id: string; slug: string; name: string; perms: string[]; catalog: string[] | null }>(`
+    with recursive
+      cat as (
+        select resource, action, resource || ':' || action as perm
+        from acl_permission
+        where app = $1
+      ),
+      up as (
+        select o.id as leaf, o.id, o."parentId" as parent, o.status, o.deleted_at, 0 as d
+        from organization o
+        where o.deleted_at is null and o.status is not distinct from 'active'
+        union all
+        select up.leaf, p.id, p."parentId", p.status, p.deleted_at, up.d + 1
+        from up
+        join organization p on p.id = up.parent
+        where up.d < 8
+      ),
+      elig as (
+        select leaf as id, array_agg(id order by d desc) as path
+        from up
+        group by leaf
+        having bool_and(status is not distinct from 'active' and deleted_at is null)
+          and bool_or(parent is null)
+          and count(distinct id) = count(*)
+      )
+    select
+      e.id as org_id,
+      o.slug,
+      o.name,
+      array_agg(c.perm order by c.perm) as perms,
+      (select array_agg(perm order by perm) from cat) as catalog
+    from elig e
+    join organization o on o.id = e.id
+    cross join cat c
+    where not exists (
+      select 1
+      from unnest(e.path) as anc(anc_id)
+      where not exists (
+        select 1
+        from acl_org_ceiling ceil
+        where ceil.org_id = anc.anc_id
+          and (ceil.resource = '*' or ceil.resource = c.resource)
+          and (ceil.action = '*' or ceil.action = c.action)
+      )
+    )
+    group by e.id, o.slug, o.name
+    order by o.name, e.id
+  `, [app])
+  const orgMap = new Map<string, { id: string; slug: string; name: string; perms: Set<string>; total: number }>()
+  const orgList: AppUsageOrg[] = []
+  for (const row of orgRows) {
+    const grantable = row.org_id === pid ? platformOrgGrantable : tenantGrantable
+    const allowed = row.perms.filter(grantable)
+    if (!allowed.length) continue
+    const total = (row.catalog ?? []).filter(grantable).length
+    orgMap.set(row.org_id, { id: row.org_id, slug: row.slug, name: row.name, perms: new Set(allowed), total })
+    orgList.push({ id: row.org_id, slug: row.slug, name: row.name, allowed: allowed.length, total })
+  }
+  const out: AppUsage = {}
+  if (canOrgs) out.organizations = { total: orgList.length, items: orgList.slice(0, USAGE_LIMIT) }
+  if (!orgList.length) {
+    if (canOrgs) out.roles = { total: 0, items: [] }
+    if (canPeople) out.people = { total: 0, items: [] }
+    return out
+  }
+  // Query 2 (roles): custom tenant roles and linked app-role templates in the eligible orgs above.
+  const orgIds = [...orgMap.keys()]
+  const { rows: roleRows } = await c.query<{ kind: "custom" | "template"; org_id: string; id: string; name: string; raw_perm: string | null; arr_perm: string[] | null }>(`
+    select 'custom'::text as kind, r."organizationId" as org_id, r.role as id, r.role as name, r.permission as raw_perm, null::jsonb as arr_perm
+    from "organizationRole" r
+    where r."organizationId" = any($1::text[]) and ($2::text is null or r."organizationId" <> $2)
+    union all
+    select 'template'::text as kind, t.org_id, t.id, t.name, null::text as raw_perm, t.permissions as arr_perm
+    from acl_template t
+    where t.org_id = any($1::text[])
+    order by name, org_id, id
+  `, [orgIds, pid])
+  const matchedRoles: AppUsageRole[] = []
+  const customOrgIds: string[] = [], customRoleNames: string[] = []
+  const tplOrgIds: string[] = [], tplRoleIds: string[] = []
+  for (const row of roleRows) {
+    const org = orgMap.get(row.org_id)
+    if (!org) continue
+    const rawPerms = row.kind === "custom" ? parseRolePermissionList(row.raw_perm) : Array.isArray(row.arr_perm) ? row.arr_perm : []
+    const matched = new Set(rawPerms.filter((p) => org.perms.has(p)))
+    if (!matched.size) continue
+    if (row.kind === "custom" || canAppRoles) matchedRoles.push({ id: row.id, name: row.name, kind: row.kind, org_id: org.id, org_slug: org.slug, org_name: org.name, permissions: matched.size })
+    if (row.kind === "custom") { customOrgIds.push(org.id); customRoleNames.push(row.id) }
+    else { tplOrgIds.push(org.id); tplRoleIds.push(row.id) }
+  }
+  if (canOrgs) out.roles = { total: matchedRoles.length, items: matchedRoles.slice(0, USAGE_LIMIT) }
+  if (canPeople) {
+    const tenantOrgIds = orgIds.filter((id) => id !== pid)
+    if (!tenantOrgIds.length && !customOrgIds.length && !tplOrgIds.length) {
+      out.people = { total: 0, items: [] }
+    } else {
+      // Query 3 (people): distinct active users holding access via tenant owner/admin, matching custom role, or matching template.
+      const { rows: peopleRows } = await c.query<{ id: string; name: string; email: string; org_name: string; org_count: number; total: number }>(`
+        with
+          custom_roles(org_id, role_name) as (
+            select * from unnest($2::text[], $3::text[])
+          ),
+          tpl_roles(org_id, template_id) as (
+            select * from unnest($4::text[], $5::text[])
+          ),
+          matched as (
+            select m."userId" as user_id, m."organizationId" as org_id
+            from member m
+            where m."organizationId" = any($1::text[])
+              and string_to_array(coalesce(m.role, ''), ',') && array['owner', 'admin']
+            union
+            select m."userId" as user_id, m."organizationId" as org_id
+            from member m
+            join custom_roles cr
+              on cr.org_id = m."organizationId"
+             and cr.role_name = any(string_to_array(coalesce(m.role, ''), ','))
+            union
+            select m."userId" as user_id, m."organizationId" as org_id
+            from member m
+            join acl_attachment a
+              on a.org_id = m."organizationId"
+             and a.member_id = m.id
+            join tpl_roles tr
+              on tr.org_id = a.org_id
+             and tr.template_id = a.template_id
+          ),
+          active_people as (
+            select
+              u.id,
+              u.name,
+              u.email,
+              count(distinct m.org_id)::int as org_count,
+              (array_agg(o.name order by o.name, o.id))[1] as org_name
+            from matched m
+            join "user" u on u.id = m.user_id
+            join organization o on o.id = m.org_id
+            where u.deleted_at is null
+              and (not coalesce(u.banned, false) or u."banExpires" <= now())
+            group by u.id, u.name, u.email
+          )
+        select
+          id,
+          name,
+          email,
+          org_name,
+          org_count,
+          count(*) over()::int as total
+        from active_people
+        order by coalesce(nullif(name, ''), email), id
+        limit $6
+      `, [tenantOrgIds, customOrgIds, customRoleNames, tplOrgIds, tplRoleIds, USAGE_LIMIT])
+      out.people = {
+        total: peopleRows[0]?.total ?? 0,
+        items: peopleRows.map(({ id, name, email, org_name, org_count }) => ({ id, name, email, org_name, org_count })),
+      }
+    }
+  }
+  return out
+}
 const ORG_FIELDS = `id,name,slug,kind,status,deleted_at,"parentId" parent_id`
 export const readOrg = async (c: Reader, id: string) => {
   const item = (await c.query(`select ${ORG_FIELDS} from organization where id=$1`,[id])).rows[0]
@@ -1596,6 +1793,14 @@ export async function engine(r: Request) {
         const app = p[1]
         if (!app && r.method === "GET") return readSnapshot(async (c) => reply(await listApps(c)))
         if (!app || !APP.test(app) || ["auth","system","platform"].includes(app)) return err(400, "invalid_app")
+        if (p[2] === "usage" && p.length === 3 && r.method === "GET") {
+          return readSnapshot(async (c) => {
+            if (!await platform(s.userId, c, true)) return err(403, "forbidden")
+            const a = (await c.query<{ client_id: string | null }>(`select client_id from acl_app where app=$1`, [app])).rows[0]
+            if (!a?.client_id) return err(404, "not_found")
+            return reply(await readAppUsage(c, s.userId, app))
+          })
+        }
         if (p[2] === "pull" && p.length === 3 && r.method === "POST") {
           if (Object.keys(b).length) return err(400,"invalid_request")
           if (!await platform(s.userId,pool)) return err(403,"forbidden")

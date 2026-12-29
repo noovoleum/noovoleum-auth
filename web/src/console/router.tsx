@@ -77,11 +77,14 @@ const applications = createRoute({ getParentRoute: () => shell, path: "/applicat
 const register = createRoute({ getParentRoute: () => shell, path: "/applications/register", validateSearch: appSearch,
   component: () => <RegisterApplication q={register.useSearch().q} /> })
 const client = createRoute({ getParentRoute: () => shell, path: "/applications/clients/$app", validateSearch: appSearch,
-  component: () => <ClientPage app={client.useParams().app} q={client.useSearch().q} tab="overview" /> })
+  component: () => <ClientPage app={client.useParams().app} q={client.useSearch().q} tab="oauth" /> })
+const general = createRoute({ getParentRoute: () => shell, path: "/applications/clients/$app/general", validateSearch: appSearch,
+  component: () => <ClientPage app={general.useParams().app} q={general.useSearch().q} tab="general" /> })
+// Old tab addresses keep working as redirects to the merged OAuth tab.
 const oauth = createRoute({ getParentRoute: () => shell, path: "/applications/clients/$app/oauth", validateSearch: appSearch,
-  component: () => <ClientPage app={oauth.useParams().app} q={oauth.useSearch().q} tab="oauth" /> })
+  component: () => <Navigate to="/applications/clients/$app" params={{ app: oauth.useParams().app }} search={{ q: oauth.useSearch().q }} replace /> })
 const redirects = createRoute({ getParentRoute: () => shell, path: "/applications/clients/$app/redirects", validateSearch: appSearch,
-  component: () => <ClientPage app={redirects.useParams().app} q={redirects.useSearch().q} tab="redirects" /> })
+  component: () => <Navigate to="/applications/clients/$app" params={{ app: redirects.useParams().app }} search={{ q: redirects.useSearch().q }} hash="redirects" replace /> })
 const permissions = createRoute({ getParentRoute: () => shell, path: "/applications/clients/$app/permissions", validateSearch: appSearch,
   component: () => <ClientPage app={permissions.useParams().app} q={permissions.useSearch().q} tab="permissions" /> })
 const agents = createRoute({ getParentRoute: () => shell, path: "/applications/clients/$app/agents", validateSearch: appSearch,
@@ -134,7 +137,7 @@ const publicDocs = createRoute({ getParentRoute: () => devLayout, path: "/integr
 const devApi = createRoute({ getParentRoute: () => devLayout, path: "/api", component: () => <ApiReferencePage className="h-full" heading={false} /> })
 
 export const router = createRouter({
-  routeTree: root.addChildren([signIn, consent, setup, devLayout.addChildren([devIndex, devDesign, devDocs, publicDocs, devApi]), shell.addChildren([index, account, accountSecurity, accountDevices, accountConnections, org.addChildren([orgIndex, overview, members, memberRoles, roles, roleNew, roleDetail, ceiling, sso, orgSettings, orgAudit]), applications, register, client, oauth, redirects, permissions, agents, users, user, organizations, organization, organizationApps, staff, approvals, asks, sessions, systemOverview, systemSettings, system, apps, audit])]),
+  routeTree: root.addChildren([signIn, consent, setup, devLayout.addChildren([devIndex, devDesign, devDocs, publicDocs, devApi]), shell.addChildren([index, account, accountSecurity, accountDevices, accountConnections, org.addChildren([orgIndex, overview, members, memberRoles, roles, roleNew, roleDetail, ceiling, sso, orgSettings, orgAudit]), applications, register, client, general, oauth, redirects, permissions, agents, users, user, organizations, organization, organizationApps, staff, approvals, asks, sessions, systemOverview, systemSettings, system, apps, audit])]),
   defaultPreload: "intent",
 })
 
