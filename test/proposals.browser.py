@@ -352,10 +352,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                      {"org": ORG, "audience": look_alike, "redirects": callbacks, "registry": "https://example.test/permissions.json"}, {"proof": "window", "strong": True}),
                     ("change", "Change an app", "app_change", {"app": "example", "display_name": "New \"Example\""}, {"org": ORG, "app": {**example, "icon_hash": "ab12"}}, {}),
                     ("switch-on", "Switch an app on", "app_disable", {"app": "example", "disabled": False}, {"org": ORG, "app": {**example, "disabled": True}}, {"proof": "window", "strong": True}),
-                    ("member", "Add a member", "member_add", {"email": EMAIL}, {"org": ORG, "people": [{**sari, "member": None, "roles": []}], "roles": [], "apps": [], "catalog": [], "allowed": [], "everything": False}, {}),
+                    ("member", "Add a member", "member_add", {"email": "s\u0430ri@example.test"}, {"org": ORG, "people": [{**sari, "email": "s\u0430ri@example.test", "member": None, "roles": []}], "roles": [], "apps": [], "catalog": [], "allowed": [], "everything": False}, {}),
                     ("member-roles", "Change a member's app roles", "member_app_roles_change", {"member": "m-sari", "add": ["reviewer"], "remove": ["ops"]},
                      {"org": ORG, "people": [sari], "roles": [ops, review], "apps": [warden], "catalog": ["warden:report:read", "warden:ticket:edit", "warden:ticket:view"], "allowed": ["warden:ticket:view"], "everything": False}, {}),
-                    ("role-replaced", "Replace an app role", "app_role_save", {"role": "reviewer", "name": "Reviewer", "permissions": ["warden:ticket:view", "warden:ticket:close", "warden:report:read"], "version": 2},
+                    ("role-replaced", "Replace an app role", "app_role_save", {"role": "reviewer", "name": "Read only", "permissions": ["warden:ticket:view", "warden:ticket:close", "warden:report:read", "warden:ticket:shred", "warden:ticket:view", "warden:ticket:close"], "version": 2},
                      {"org": ORG, "people": [devi, sari], "roles": [{"uid": "r-review", "id": "reviewer", "version": 1, "name": "Reviewer", "permissions": ["warden:ticket:view", "warden:ticket:merge"], "members": 2}], "apps": [warden],
                       "catalog": ["warden:report:read", "warden:ticket:close", "warden:ticket:merge", "warden:ticket:view"], "allowed": ["warden:ticket:view", "warden:ticket:merge"], "everything": False}, {}),
                     ("allowed", "Change allowed permissions", "allowed_permissions_change", {"add": ["warden:report:read"], "remove": ["warden:ticket:merge"]},
@@ -385,7 +385,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         expect(card).to_contain_text("Current app: \"Example\" · example · Off")
                         expect(card.get_by_text("Confirm with a passkey or authenticator, not a PIN.")).to_be_visible()
                     elif kind == "member":
-                        expect(card).to_contain_text("Person: \"Sari Wijaya\" · " + EMAIL + " · Active")
+                        expect(card).to_contain_text("Person: \"Sari Wijaya\" · s\\u{430}ri@example.test · Active")
+                        expect(card.locator(":scope > dl dd")).to_have_text(["\"s\\u{430}ri@example.test\""])  # and in the exact request
                     elif kind == "member-roles":
                         expect(card).to_contain_text("Change the app roles for member \"Sari Wijaya\" · " + EMAIL + ":")
                         expect(card).to_contain_text("Give role \"Reviewer\" · reviewer, which allows warden:ticket:view, warden:report:read (not allowed now)")
@@ -393,7 +394,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         expect(card.get_by_text("Current role:")).to_have_count(0)
                     elif kind == "role-replaced":
                         expect(card).to_contain_text("Replace role \"Reviewer\" · reviewer · version 2 · 2 members")
-                        expect(card).to_contain_text("Added: warden:ticket:close (not allowed now), warden:report:read (not allowed now)")
+                        expect(card).to_contain_text("Change the name to \"Read only\".")  # the role is named as it is now, its new name apart
+                        expect(card.get_by_text("Added:")).to_have_text("Added: warden:ticket:close (not allowed now), warden:report:read (not allowed now), warden:ticket:shred (not a permission of any app)")  # each once
                         expect(card).to_contain_text("Removed: warden:ticket:merge")
                         expect(card.get_by_text("warden:ticket:view", exact=True)).not_to_be_visible()  # folded with its number
                         card.get_by_text("Unchanged: 1 permission").click()

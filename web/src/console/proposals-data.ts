@@ -8,7 +8,7 @@ export type Proposal = { id: string; app: string; app_name: string; tool: string
   facts?: { org: string; audience?: string; redirects?: string[]; registry?: string | null; app?: { app: string; name: string; original_name: string; disabled: boolean; icon: string | null; icon_hash: string | null }
     roles?: { uid: string; id: string; version: number; name: string; permissions: string[]; members?: number }[]
     people?: { id: string; member: string | null; name: string; email: string; active: boolean; roles: string[] }[]
-    apps?: { app: string; name: string; icon_hash: string | null; disabled: boolean }[]; allowed?: string[]; everything?: boolean }
+    apps?: { app: string; name: string; icon_hash: string | null; disabled: boolean }[]; catalog?: string[]; allowed?: string[]; everything?: boolean }
   created_at: string; expires_at: string; finished_at: string | null; locked: boolean; can_remember?: boolean; digest?: string; arguments?: string }
 
 export const proposalsQuery = (user: string) => queryOptions({ queryKey: ["mcp-proposals", user], retry: false, refetchInterval: 15_000,

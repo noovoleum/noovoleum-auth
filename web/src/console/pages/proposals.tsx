@@ -66,7 +66,7 @@ function Items({ title, items, selected }: { title: string; items: Proposal[]; s
 const written = (v: unknown) => JSON.stringify(v)
 const nameOf = (k: string) => /^[\w.-]+$/.test(k) ? k : JSON.stringify(k)
 /** What an address is called in a request and in its facts: shown the way a browser would go there, never as look-alikes. */
-const ADDRESS = new Set(["audience", "redirects", "registry", "registry_url"])
+const ADDRESS = new Set(["audience", "redirects", "registry", "registry_url", "email"])
 function Arguments({ value }: { value: string }) {
   const rows = Object.entries(JSON.parse(value) as Record<string, unknown>)
   if (!rows.length) return <p className="text-sm text-muted-foreground">Sent without any details.</p>
@@ -89,12 +89,15 @@ type Role = NonNullable<Proposal["facts"]>["roles"] extends (infer R)[] | undefi
 function Change({ proposal: p }: { proposal: Proposal }) {
   const facts = p.facts!, app = facts.app
   const a = JSON.parse(p.arguments!) as Args
+  // Named twice is still once: the server stores a set, and a repeated name must not pad a list or its number.
+  for (const k of ["permissions", "add", "remove"] as const) if (a[k]) a[k] = [...new Set(a[k])]
   const picture = (label: string, png?: string | null) => <figure className="space-y-1"><figcaption>{label}</figcaption>{png
     ? <img alt={label} src={`data:image/png;base64,${png}`} className="size-14 rounded-lg object-contain" /> : <span>Default icon</span>}</figure>
   // Permissions the organization does not allow now are marked where they are named; with everything allowed there is nothing to mark.
-  const short = (permission: string) => !facts.everything && !!facts.allowed && !facts.allowed.includes(permission)
+  const short = (permission: string) => !facts.everything && !facts.allowed?.includes(permission)
+  const unknown = (permission: string) => !!facts.catalog && !facts.catalog.includes(permission)
   const permissions = (items: string[]) => items.length
-    ? <span className="[overflow-wrap:anywhere]">{items.map((x, i) => <Fragment key={x}>{i > 0 && ", "}<code>{plain(x)}</code>{short(x) && <span className="text-tone-warning"> (not allowed now)</span>}</Fragment>)}</span>
+    ? <span className="[overflow-wrap:anywhere]">{items.map((x, i) => <Fragment key={x}>{i > 0 && ", "}<code>{plain(x)}</code>{(unknown(x) || short(x)) && <span className="text-tone-warning"> ({unknown(x) ? "not a permission of any app" : "not allowed now"})</span>}</Fragment>)}</span>
     : <span className="text-muted-foreground">none</span>
   const role = (id: string) => facts.roles?.find((r) => r.id === id)
   const current = (r: Role) => <p key={r.uid}>Current role: {quoted(r.name)} · <code>{r.id}</code> · version {r.version}{r.members !== undefined && <> · {r.members} {r.members === 1 ? "member" : "members"}</>}<br />{permissions(r.permissions)}</p>
@@ -125,7 +128,8 @@ function Change({ proposal: p }: { proposal: Proposal }) {
     </>}
     {p.tool === "app_role_save" && (facts.roles?.length
       ? <>
-        <p>Replace role {quoted(a.name!)} · <code>{a.role}</code> · version {a.version}{facts.roles[0]!.members !== undefined && <> · {facts.roles[0]!.members} {facts.roles[0]!.members === 1 ? "member" : "members"}</>}</p>
+        <p>Replace role {quoted(facts.roles[0]!.name)} · <code>{a.role}</code> · version {a.version}{facts.roles[0]!.members !== undefined && <> · {facts.roles[0]!.members} {facts.roles[0]!.members === 1 ? "member" : "members"}</>}</p>
+        {a.name !== facts.roles[0]!.name && <p>Change the name to {quoted(a.name!)}.</p>}
         <p>Added: {permissions(added)}</p>
         <p>Removed: {permissions(removed)}</p>
         {kept.length > 0 && <details><summary className="cursor-pointer text-muted-foreground touch:min-h-11">Unchanged: {kept.length} {kept.length === 1 ? "permission" : "permissions"}</summary>{permissions(kept)}</details>}
