@@ -136,8 +136,8 @@ function Change({ proposal: p }: { proposal: Proposal }) {
       {!!a.add?.length && <p>Allow: {permissions(a.add)}</p>}
       {!!a.remove?.length && <p>Stop allowing: {permissions(a.remove)}</p>}
     </>}
-    {p.tool !== "app_role_save" && facts.roles?.map((r) => <div key={r.uid} className="space-y-1">{current(r)}
-      {p.tool === "allowed_permissions_change" && <p className="text-muted-foreground">Named here: {permissions(named.filter((x) => r.permissions.includes(x)))}</p>}</div>)}
+    {p.tool === "allowed_permissions_change" && facts.roles?.map((r) => <div key={r.uid} className="space-y-1">{current(r)}
+      <p className="text-muted-foreground">Named here: {permissions(named.filter((x) => r.permissions.includes(x)))}</p></div>)}
     {facts.people?.map((person) => <p key={person.id}>{person.member === a.member ? "Member" : "Person"}: {quoted(person.name)} · <bdi>{ascii(person.email)}</bdi> · {person.active ? "Active" : "Inactive"}<br /><code>{person.id}</code>{!!person.roles.length && <> · {person.roles.join(", ")}</>}</p>)}
     {facts.apps?.map((item) => <p key={item.app}>App: {quoted(item.name)} · <code>{item.app}</code> · {item.disabled ? "Off" : "On"}</p>)}
     <details><summary className="cursor-pointer text-muted-foreground touch:min-h-11">Current details</summary><Arguments value={JSON.stringify({ ...facts, ...(app && { app: { ...app, icon: undefined } }) })} /></details>

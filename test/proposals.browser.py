@@ -123,7 +123,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.route("**/v1/mcp/proposals/*", decide)
 
                 # Approval Settings: the saved choices, and what the app answers about its actions.
-                asks, saves = {"apps": [{"app": "warden", "name": "Warden", "every": False, "settings": []}], "tools": {"connected": True, "error": None, "tools": TOOLS}, "refuse": None, "down": False}, []
+                asks: dict = {"apps": [{"app": "warden", "name": "Warden", "every": False, "settings": []}], "tools": {"connected": True, "error": None, "tools": TOOLS}, "refuse": None, "down": False}
+                saves = []
 
                 def choose(r):
                     app = next(a for a in asks["apps"] if a["app"] == urlsplit(r.request.url).path.split("/")[-1])
@@ -365,23 +366,26 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     state["items"] = [admin(kind, title, tool, args, facts, **more)]
                     page.goto(origin + "/approvals?id=a-" + kind)
                     card = page.get_by_role("article", name=title)
+                    expect(card).to_be_visible()
                     expect(card.get_by_text("can’t be undone")).to_have_count(0)  # critical, not irreversible
                     expect(card.get_by_role("checkbox")).to_have_count(0)  # never "don't ask again"
                     if kind == "register":
                         expect(card).to_contain_text("Address: https://xn--")  # the host as a browser goes there
                         expect(card).not_to_contain_text("\u0430pp")
-                        expect(card).to_contain_text("Sign-in callbacks: https://example.test/sign-in https://example.test/\\u{e2}n")
+                        expect(card).to_contain_text("Sign-in callbacks:")
+                        expect(card.get_by_text("https://example.test/sign-in", exact=True)).to_be_visible()
+                        expect(card.get_by_text("https://example.test/%C3%A2n", exact=True)).to_be_visible()
                         expect(card).to_contain_text("Registry: https://example.test/permissions.json")
-                        expect(card.locator("dd").filter(has_text="xn--")).to_have_count(1)  # the request's own address, the same way
+                        expect(card.locator(":scope > dl dd").filter(has_text="\\u{430}")).to_have_count(1)  # the request's own address, outside ASCII by its number
                     elif kind == "change":
-                        expect(card).to_contain_text("Change the name to \"New \"Example\"\".")
+                        expect(card).to_contain_text("Change the name to \"New \\\"Example\\\"\".")
                         expect(card).to_contain_text("Current app: \"Example\" · example · On")
                     elif kind == "switch-on":
                         expect(card).to_contain_text("Switch this app on.")
                         expect(card).to_contain_text("Current app: \"Example\" · example · Off")
                         expect(card.get_by_text("Confirm with a passkey or authenticator, not a PIN.")).to_be_visible()
                     elif kind == "member":
-                        expect(card).to_contain_text("Member: \"Sari Wijaya\" · " + EMAIL + " · Active")
+                        expect(card).to_contain_text("Person: \"Sari Wijaya\" · " + EMAIL + " · Active")
                     elif kind == "member-roles":
                         expect(card).to_contain_text("Change the app roles for member \"Sari Wijaya\" · " + EMAIL + ":")
                         expect(card).to_contain_text("Give role \"Reviewer\" · reviewer, which allows warden:ticket:view, warden:report:read (not allowed now)")
@@ -391,7 +395,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         expect(card).to_contain_text("Replace role \"Reviewer\" · reviewer · version 2 · 2 members")
                         expect(card).to_contain_text("Added: warden:ticket:close (not allowed now), warden:report:read (not allowed now)")
                         expect(card).to_contain_text("Removed: warden:ticket:merge")
-                        expect(card.get_by_text("warden:ticket:view", exact=True)).to_have_count(0)  # folded with its number
+                        expect(card.get_by_text("warden:ticket:view", exact=True)).not_to_be_visible()  # folded with its number
                         card.get_by_text("Unchanged: 1 permission").click()
                         expect(card.get_by_text("warden:ticket:view", exact=True)).to_be_visible()
                         card.get_by_text("Unchanged: 1 permission").click()
@@ -480,6 +484,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 asks["refuse"] = "setting_changed"
                 app.get_by_role("button", name="Confirm with passkey", exact=True).click()
                 expect(app.get_by_role("alert")).to_have_text("This was changed somewhere else. Check it and save again.")
+                asks["refuse"] = "app_not_connected"
+                app.get_by_role("button", name="Confirm with passkey", exact=True).click()
+                expect(app.get_by_role("alert")).to_have_text("Connect an agent to this app first.")
                 asks["refuse"] = None
 
                 # Saved, but the read after it fails: the page shows what was saved, and says that it could not check.
@@ -531,7 +538,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 apps.nth(1).click()
                 expect(app.get_by_text("Connect an agent to Warden to see its actions here.")).to_be_visible()
                 expect(app.get_by_role("radio", name="Ask only when it matters")).to_be_checked()
-                asks["apps"] = []
+                asks["apps"] = [{"app": "auth", "name": "Auth", "every": False, "settings": []}]
                 page.goto(origin + "/approvals/settings")
                 expect(page.get_by_text("No apps yet")).to_be_visible()
 
