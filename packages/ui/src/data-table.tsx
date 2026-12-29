@@ -49,8 +49,7 @@ function ResultCount({ shown, total, hasMore, filtered, noun }: Count) {
 const PHONE = {
   primary: "max-lg:col-start-1 max-lg:row-start-1",
   time: "max-lg:col-start-2 max-lg:row-start-1 max-lg:text-right",
-  // The second line starts under the name, past the arrow (16px) and its gap (10px).
-  secondary: "max-lg:col-start-1 max-lg:row-start-2 max-lg:pl-[26px] max-lg:text-muted-foreground",
+  secondary: "max-lg:col-start-1 max-lg:row-start-2 max-lg:text-muted-foreground",
   status: "max-lg:col-start-2 max-lg:row-start-2 max-lg:text-right",
   menu: "max-lg:col-start-3 max-lg:row-span-2 max-lg:row-start-1 max-lg:w-10",
 } as const
@@ -87,6 +86,7 @@ function DataTable<TFeatures extends TableFeatures, TData extends RowData>({
   const rows = limit != null ? all.slice(0, limit) : all
   const metaOf = (column: { columnDef: { meta?: unknown } }) => column.columnDef.meta as ColumnMeta | undefined
   const phone = table.getAllColumns().some((column) => metaOf(column)?.phone)
+  const hasStatus = table.getAllColumns().some((column) => metaOf(column)?.phone === "status")
   const colSpan = table.getHeaderGroups()[0]?.headers.reduce((n, header) => n + header.colSpan, 0) ?? table.getAllColumns().length
   const opensFirst = detail != null && metaOf(table.getAllColumns()[0]!)?.phone === "primary"
   // A popup takes its own Escape; the row closes on the next one.
@@ -162,7 +162,14 @@ function DataTable<TFeatures extends TableFeatures, TData extends RowData>({
                       return (
                         <TableCell
                           key={cell.id}
-                          className={cn(meta?.className, phone && PHONE_CELL, phone && (meta?.phone ? PHONE[meta.phone] : "max-lg:hidden"))}
+                          className={cn(
+                            meta?.className,
+                            phone && PHONE_CELL,
+                            phone && (meta?.phone ? PHONE[meta.phone] : "max-lg:hidden"),
+                            // The second line starts under the name, past the expand arrow (16px) and its gap (10px), only when rows open.
+                            phone && meta?.phone === "secondary" && opensFirst && "max-lg:pl-[26px]",
+                            phone && meta?.phone === "secondary" && !hasStatus && "max-lg:col-span-2",
+                          )}
                         >
                           {opens ? (
                             <button
