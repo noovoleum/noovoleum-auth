@@ -18460,6 +18460,77 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     expect(await q(`select name from acl_template where org_id=$1 and id=$2`, [pin, role])).toEqual([{ name: "Sealed" }])
   }), 120_000)
 
+  test("a changed state costs no proof and leaves the window as it was", () => at(async () => {
+    await fresh(); await steps.reset()
+    const t = (await connect()).access_token, app = `window${hex}`, other = `plain${hex}`
+    await newApp(app); await newApp(other)
+    const windows = () => q(`select id,identifier,"expiresAt" from verification where starts_with(identifier,'noov:step-up-window:') order by id`)
+    const used = () => q(`select count(*)::int n from acl_audit where what='confirmation.used' and actor=$1`, [`user:${me}`]).then((r) => r[0].n)
+    const on = await pendingFor(t, "app_disable", { app, disabled: false }) // switching on writes a new window with a fresh proof
+    const plain = await pendingFor(t, "app_change", { app: other, display_name: "Plain" })
+    const [before, spent] = [await windows(), await used()]
+    const proof = await steps.next()
+    await qa(`update acl_app set display_name_override='Moved' where app=$1`, [app])
+    const res = await req(host, `/v1/mcp/proposals/${on.id}`, { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ decision: "approve", digest: on.digest, ...proof }) })
+    expect([res.status, (await res.json()).code, res.headers.getSetCookie()]).toEqual([409, "state_changed", []])
+    expect([await windows(), await used()]).toEqual([before, spent])
+    expect(await decideAdmin(plain, proof)).toEqual([200, "done"]) // the same code was never spent
+    // The same for a plain approval, when the organization loses the permission, the address moves to another person, or the app is switched off.
+    const ceiling = await pendingFor(t, "app_role_save", { role: `ceiling-${hex}`, name: "Ceiling", permissions: ["sampledesk:item:read"], version: 1 })
+    const rows = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+    await setCeilingRows(rows.filter((r: any) => r.resource !== "sampledesk:item" || r.action !== "read"))
+    try { expect(await decideAdmin(ceiling)).toEqual([409, "state_changed"]) } finally { await setCeilingRows(rows) }
+    const moved = `moved-${hex}@noov.test`, movedId = await cli("user", moved, "Moved"), taker = await cli("user", `taker-${hex}@noov.test`, "Taker")
+    const add = await pendingFor(t, "member_add", { email: moved })
+    await qa(`update "user" set email=email||'.old' where id=$1`, [movedId])
+    await qa(`update "user" set email=$1 where id=$2`, [moved, taker])
+    expect(await decideAdmin(add)).toEqual([409, "state_changed"])
+    expect(await q(`select 1 from member where "userId"=any($1)`, [[movedId, taker]])).toEqual([])
+    await qa(`update "user" set email=$1 where id=$2`, [`taker-${hex}@noov.test`, taker])
+    const renamed = await pendingFor(t, "app_change", { app: other, display_name: "Later" })
+    await qa(`update "oauthClient" set disabled=true where "clientId"=(select client_id from acl_app where app=$1)`, [other])
+    try { expect(await decideAdmin(renamed)).toEqual([409, "state_changed"]) } finally { await qa(`update "oauthClient" set disabled=false where "clientId"=(select client_id from acl_app where app=$1)`, [other]) }
+    expect(await used()).toBe(spent + 1) // only the one approval that ran
+    expect(await q(`select display_name_override from acl_app where app=any($1) order by app`, [[app, other]])).toEqual([{ display_name_override: null }, { display_name_override: "Plain" }])
+  }), 120_000)
+
+  test("a hand-written allow is ignored, a remembered read needs a confirmation, a deleted membership ends the connection, and another person's connection learns nothing", () => at(async () => {
+    await fresh(); await steps.reset()
+    const tokens = await connect(), t = tokens.access_token, app = `hand${hex}`
+    await newApp(app)
+    await qa(`insert into mcp_setting(user_id,app,reads,tool,setting) values($1,'auth',false,'app_disable','allow')`, [me])
+    try {
+      const p = await pendingFor(t, "app_disable", { app, disabled: true })
+      expect(p).toMatchObject({ critical: true, can_remember: false })
+      expect(await decideAdmin(p, { remember: true })).toEqual([409, "always_asks"])
+    } finally { await qa(`delete from mcp_setting where user_id=$1 and app='auth' and tool='app_disable'`, [me]) }
+    // Remembering a read of Auth asks for a confirmation like any loosening, and saves a read choice.
+    await qa(`insert into mcp_setting(user_id,app,reads,tool,setting) values($1,'auth',true,'apps_list','ask')`, [me])
+    const read = await pendingFor(t, "apps_list", {})
+    expect(read).toMatchObject({ reads: true, critical: false, can_remember: true })
+    expect(await decideAdmin(read, { remember: true })).toEqual([403, "step_up_required"])
+    const remembered = await req(host, `/v1/mcp/proposals/${read.id}`, { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ decision: "approve", digest: read.digest, remember: true, ...await steps.next() }) })
+    expect([remembered.status, await remembered.json()]).toEqual([200, { status: "done", remembered: true }])
+    expect(await q(`select reads,setting from mcp_setting where user_id=$1 and app='auth' and tool='apps_list'`, [me])).toEqual([{ reads: true, setting: "allow" }])
+    expect((await tool(t, "apps_list")).value.items.length).toBeGreaterThan(0) // it runs by itself now
+    // Another person's admin connection learns nothing of it.
+    const otherMail = `other-${hex}@noov.test`, otherId = await cli("user", otherMail, "Other Admin")
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), pin, otherId])
+    const otherJar = await signIn(host, otherMail), otherSteps = await enrollStepUp(host, otherJar, otherId)
+    try { expect(await outcome((await connect(ALL, otherJar, otherId, otherSteps)).access_token, read.id)).toEqual({ error: "not_found" }) } finally { await otherSteps.cleanup() }
+    // Deleting the membership ends the connection in the same transaction, with its tokens and its result.
+    const [row] = await q<{ code: string; result: string | null }>(`select m.code_identifier code,p.result from mcp_proposal p join mcp_connection m on m.id=p.connection_id where p.id=$1`, [read.id])
+    expect(row!.result).not.toBeNull()
+    const membership = (await q(`select id,role,"createdAt" from member where "userId"=$1 and "organizationId"=$2`, [me, pin]))[0]!
+    await qa(`delete from member where id=$1`, [membership.id])
+    try {
+      expect([await alive(t), (await post({ grant_type: "refresh_token", refresh_token: tokens.refresh_token })).status]).toEqual([401, 400])
+      expect(await q(`select 1 from mcp_connection where user_id=$1`, [me])).toEqual([])
+      expect(await q(`select 1 from "oauthRefreshToken" where "authorizationCodeId"=$1`, [row!.code])).toEqual([])
+      expect(await q(`select result from mcp_proposal where id=$1`, [read.id])).toEqual([{ result: null }])
+    } finally { await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,$5)`, [membership.id, pin, me, membership.role, membership.createdAt]) }
+  }), 180_000)
+
   test("a connection can do only what it was granted, and its person can end it", () => at(async () => {
     await fresh()
     // Refused before the code is spent: nothing, twice the same, more than the page offers, and what the person does not hold.

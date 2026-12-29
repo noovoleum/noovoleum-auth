@@ -175,6 +175,42 @@ export const listProposals = async (s: Session) => {
 /** Sends one approved call. Answers "tool_changed" without sending anything when the app's tool is no longer the one shown. */
 export type Runner = (token: McpToken, p: { app: string; tool: string; definition: string; args: string; reads?: boolean }) => Promise<{ status: "done" | "failed" | "not_sent" | "tool_changed"; result: string | null }>
 
+/** What a yes spends: the proof the browser gave, checked under the lock. */
+type Verify = (c: Reader, decision: { held?: string[]; locked?: boolean }) => Promise<void>
+
+/** An admin request runs here, in the deciding transaction. Everything that can end it without a run comes before the proof,
+ *  so that a spent code, and the confirmation window a fresh one writes, always belong to a run (auth-mcp.md, Requests). */
+async function decideAdmin(c: Reader, p: Row, args: string, facts: string | null, who: { userId: string; actor: Actor; held: string[]; remember: boolean; verify?: Verify }) {
+  const tool = adminTool(p.tool) ?? refuse(409, "unknown_tool")
+  const input = tool.input.safeParse(JSON.parse(args)).data ?? refuse(409, "proposal_changed")
+  if (tool.permission !== p.definition || proofFor(tool, input) !== p.proof || tool.description !== p.title) return refuse(409, "proposal_changed")
+  // What was shown is what runs (4.3), worked out again under the lock.
+  const current = await describeChange(c, p.tool, input).catch((e) => {
+    if (e instanceof ManifestError) return null
+    throw e
+  })
+  if (!current || JSON.stringify(current) !== facts) {
+    await end(c, p, "open", "cancelled")
+    return "state_changed" as const
+  }
+  if (p.expires_at.getTime() <= Date.now()) return refuse(409, "proposal_closed")
+  await (who.verify ?? refuse(503, "agent_renewing"))(c, { held: who.held, locked: p.proof === "window" }) // its access came back just now
+  await record(c, p, "approved")
+  let result: unknown, status: "done" | "failed" = "done"
+  await c.query("savepoint agent_action")
+  try {
+    result = await asActor({ ...who.actor, ...as(p), op: `mcp:${p.tool}` }, () => tool.run(c, who.userId, current.org, input))
+  } catch (e) {
+    if (!(e instanceof ManifestError)) throw e
+    await c.query("rollback to savepoint agent_action")
+    status = "failed"; result = { error: e.code }
+  }
+  await c.query("release savepoint agent_action")
+  await end(c, p, "open", status, await seal(JSON.stringify(result)))
+  if (who.remember && status === "done") await saveSettings(c, who.userId, p.app, [{ tool: p.tool, reads: p.reads, to: "allow" }])
+  return { status, ...(who.remember && { remembered: status === "done" }) }
+}
+
 /** POST /v1/mcp/proposals/:id, {decision, digest} and for a yes {method, code}, with `remember: true` to not be asked again. */
 export async function decideProposal(s: Session, r: Request, id: string, run: Runner) {
   let b: Record<string, unknown> | null = null
@@ -208,38 +244,11 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
       return null // returned, so the end is kept
     }
     if (remember && !await canRemember(c, p)) return refuse(409, "always_asks")
-    await (verify ?? refuse(503, "agent_renewing"))(c, { held, locked: p.proof === "window" }) // its access came back just now
-    if (p.kind === "admin") {
-      const tool = adminTool(p.tool) ?? refuse(409, "unknown_tool")
-      const input = tool.input.safeParse(JSON.parse(args)).data ?? refuse(409, "proposal_changed")
-      if (tool.permission !== p.definition || proofFor(tool, input) !== p.proof || tool.description !== p.title) return refuse(409, "proposal_changed")
-      const current = await describeChange(c, p.tool, input).catch((e) => {
-        if (e instanceof ManifestError) return null
-        throw e
-      })
-      if (!current || JSON.stringify(current) !== facts) {
-        await end(c, p, "open", "cancelled")
-        return "state_changed" as const
-      }
-      if (p.expires_at.getTime() <= Date.now()) return refuse(409, "proposal_closed")
-      await record(c, p, "approved")
-      let result: unknown, status: "done" | "failed" = "done"
-      await c.query("savepoint agent_action")
-      try {
-        result = await asActor({ ...actor, ...as(p), op: `mcp:${p.tool}` }, () => tool.run(c, userId, current.org, input))
-      } catch (e) {
-        if (!(e instanceof ManifestError)) throw e
-        await c.query("rollback to savepoint agent_action")
-        status = "failed"; result = { error: e.code }
-      }
-      await c.query("release savepoint agent_action")
-      await end(c, p, "open", status, await seal(JSON.stringify(result)))
-      if (remember && status === "done") await saveSettings(c, userId, p.app, [{ tool: p.tool, reads: true, to: "allow" }])
-      return status
-    }
+    if (p.kind === "admin") return decideAdmin(c, p, args, facts, { userId, actor, held, remember: !!remember, verify })
+    await (verify ?? refuse(503, "agent_renewing"))(c, { held, locked: p.proof === "window" })
     await c.query(`update mcp_proposal set status='running',decided_at=clock_timestamp() where id=$1`, [id])
     await record(c, p, "approved")
-    return { p, args, before: (await settings(c, userId, p.app)).find((r) => r.tool === p.tool) }
+    return { p, args, before: (await settings(c, userId, p.app)).find((r) => r.tool === p.tool && r.reads === p.reads) }
   }))
   if (!approved) return refuse(409, "proposal_cancelled")
   if (approved === "state_changed") return refuse(409, "state_changed")
@@ -258,7 +267,7 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
   // On its own, so that it can never undo the record above. Only when it was sent, so for the version of the tool the person saw, and not over what they
   // chose on another page meanwhile, also when that is what it was before, or when every change asks since.
   const remembered = status !== "tool_changed" && status !== "not_sent" && await asActor(actor, () => transaction(async (c) => {
-    const now = (await settings(c, userId, p.app)).find((r) => r.tool === p.tool)
+    const now = (await settings(c, userId, p.app)).find((r) => r.tool === p.tool && r.reads === p.reads)
     if (now?.setting === "allow" && now.reads === p.reads) return true // already so, nothing to record
     if (now?.at !== before?.at || !await canRemember(c, p)) return false
     await saveSettings(c, userId, p.app, [{ tool: p.tool, reads: p.reads, to: "allow" }])
