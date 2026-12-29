@@ -33,6 +33,21 @@ const builtin = new Set(Object.keys(defaultStatements))
 /** Canonical stored member roles: comma-separated exact tokens. Input validation rejects whitespace before storage. */
 // Stored roles use exact comma splitting: admission never repairs whitespace or case, and readers never trim tokens.
 export const roleTokens = (role: string) => role.split(",").filter(Boolean)
+/** The permissions a custom role's stored JSON grants, as `resource:action`. An unreadable or wrong-shaped entry grants
+ *  nothing. One rule for `orgAccess` and for the usage reads, so they cannot disagree about who holds what. */
+export const rolePermissions = (raw: string | null | undefined): string[] => {
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return []
+    const out: string[] = []
+    for (const [resource, actions] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!Array.isArray(actions)) continue
+      for (const action of actions) if (typeof action === "string") out.push(`${resource}:${action}`)
+    }
+    return out
+  } catch { return [] }
+}
 
 // ---- platform org + platform roles (CONSOLE §0, M7/B1) -------------------------------------------------------------
 /** Platform roles are code constants: their exact permission strings, never organizationRole rows. */
@@ -1174,7 +1189,7 @@ export async function orgAccess(userId: string, audiences: string[] | null, c?: 
           if (n === "owner" || n === "admin") add("org", n, known)
         }
       }
-      for (const d of dyn) add(d.sub ? "subtree" : "org", d.role, Object.entries(JSON.parse(d.permission) as Perms).flatMap(([r, acts]) => acts.map((a) => `${r}:${a}`)))
+      for (const d of dyn) add(d.sub ? "subtree" : "org", d.role, rolePermissions(d.permission))
       for (const t of linked) add("org", `template_${t.id}`, t.permissions.filter((p) => !/^(auth|platform|system):/.test(p)))
     }
     for (const scope of ["org", "subtree"] as const) {

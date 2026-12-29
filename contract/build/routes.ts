@@ -151,6 +151,7 @@ const OURS: Record<string, Class> = {
   "POST /v1/engine/orgs/:id/delete": "public-v1", "POST /v1/engine/orgs/:id/restore": "public-v1", "POST /v1/engine/orgs/:id/reparent": "public-v1",
   "POST /v1/engine/orgs/:org/members": "public-v1", "PATCH /v1/engine/orgs/:org/members/:member": "public-v1", "DELETE /v1/engine/orgs/:org/members/:member": "public-v1", "PATCH /v1/engine/orgs/:org/members/:member/roles": "public-v1",
   "GET /v1/engine/orgs/:org/templates": "public-v1",
+  "GET /v1/engine/orgs/:org/usage": "public-v1", // who uses an organization's apps and features (auth:org:read)
   "GET /v1/engine/orgs/:org/templates/:id": "public-v1", "PUT /v1/engine/orgs/:org/templates/:id": "public-v1", "DELETE /v1/engine/orgs/:org/templates/:id": "public-v1",
   "PUT /v1/engine/orgs/:org/templates/:id/members/:member": "public-v1", "DELETE /v1/engine/orgs/:org/templates/:id/members/:member": "public-v1",
 }
