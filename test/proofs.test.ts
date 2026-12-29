@@ -18029,6 +18029,24 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     const b = await answer(r)
     return { status: r.status, error: !!b.result?.isError, value: b.result ? JSON.parse(b.result.content[0].text) : b }
   }
+  const requests = async () => await (await req(host, "/v1/mcp/proposals", { jar })).json() as any[]
+  const decideAdmin = async (p: any, proof = {}, who = jar) => {
+    const res = await req(host, `/v1/mcp/proposals/${p.id}`, { method: "POST", jar: who, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ decision: "approve", digest: p.digest, ...proof }) })
+    const answer = await res.json()
+    return [res.status, answer.code ?? answer.status]
+  }
+  const outcome = async (token: string, proposal: string) => (await tool(token, "proposal_get", { proposal })).value
+  const approved = async (token: string, name: string, args: object) => {
+    const pending = await tool(token, name, args)
+    expect([name, pending.value.status]).toEqual([name, "waiting_for_approval"])
+    const match = (await requests()).filter((p) => p.id === pending.value.proposal)
+    expect(match).toHaveLength(1)
+    const p = match[0]
+    expect(p).toMatchObject({ kind: "admin", tool: name, critical: true, reads: false, irreversible: false, can_remember: false, status: "open" })
+    expect(await decideAdmin(p, { remember: true })).toEqual([409, "always_asks"])
+    expect(await decideAdmin(p)).toEqual([200, "done"])
+    return { value: (await outcome(token, p.id)).result, proposal: p.id }
+  }
   const alive = async (token: string) => (await raw(token, { jsonrpc: "2.0", id: 1, method: "server/discover" })).status
   const noCode = async () => Number((await q(`select count(*)::int n from verification where value like '%"authorization_code"%' and value like $1`, [`%${client}%`]))[0].n)
   const fresh = () => q(`delete from verification where identifier like 'noov:mcp:%' or identifier like 'noov:step-up-attempt:%'`)
@@ -18190,7 +18208,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     expect((await raw(t.access_token, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "app_register", arguments: {} } }, { "mcp-name": "apps_list" })).status).toBe(400) // the label cannot lie
     expect((await raw(t.access_token, { jsonrpc: "2.0", id: 2, method: "server/discover", params: { pad: "x".repeat(65 * 1024) } })).status).toBe(413)
     const names = (await answer(await raw(t.access_token, { jsonrpc: "2.0", id: 3, method: "tools/list" }))).result.tools.map((x: any) => x.name)
-    expect(names).toEqual(["apps_list", "app_get", "app_register", "org_get", "allowed_permissions_get", "allowed_permissions_change", "app_roles_list", "app_role_save", "member_add", "member_app_roles_change"])
+    expect(names).toEqual(["apps_list", "app_get", "app_register", "org_get", "allowed_permissions_get", "allowed_permissions_change", "app_roles_list", "app_role_save", "member_add", "member_app_roles_change", "proposal_get"])
 
     // The token opens nothing else.
     const elsewhere = (p: string) => req(host, p, { headers: { authorization: `Bearer ${t.access_token}` } })
@@ -18205,7 +18223,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     for (const secret_key of [privateKey, small, "x"]) expect(await tool(t.access_token, "app_register", { ...body, secret_key })).toEqual({ status: 200, error: true, value: { error: "invalid_secret_key" } })
     expect((await tool(t.access_token, "app_register", { ...body, audience: "https://MCP.localhost/x", secret_key: publicKey })).value).toEqual({ error: "invalid_audience" })
     expect(await q(`select 1 from acl_app where app=$1`, [app])).toEqual([])
-    const made = await tool(t.access_token, "app_register", { ...body, secret_key: publicKey })
+    const made = await approved(t.access_token, "app_register", { ...body, secret_key: publicKey })
     expect(Object.keys(made.value).sort()).toEqual(["app", "audience", "client_id", "client_secret_encrypted"])
     const secret = privateDecrypt({ key: privateKey, oaepHash: "sha256" }, Buffer.from(made.value.client_secret_encrypted, "base64")).toString()
     const { tail } = serverTail.get(srv)!
@@ -18222,25 +18240,30 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     for (const add of [["auth:app:manage"], ["platform:x:y"], ["sso:connection:manage"], ["*:*"], ["nexus:*"]]) expect((await tool(t.access_token, "allowed_permissions_change", { add })).value).toEqual({ error: "invalid_permission" })
     expect((await tool(t.access_token, "allowed_permissions_change", { remove: ["auth:app:manage"] })).value).toEqual({ error: "invalid_permission" })
     const before = (await tool(t.access_token, "allowed_permissions_get")).value.permissions as string[]
-    expect((await tool(t.access_token, "allowed_permissions_change", { add: ["nexus:box:command"] })).value.changed).toBe(true)
+    expect((await approved(t.access_token, "allowed_permissions_change", { add: ["nexus:box:command"] })).value.changed).toBe(true)
     expect((await tool(t.access_token, "allowed_permissions_get")).value.permissions).toEqual([...before, "nexus:box:command"].sort())
 
     // An app role, given to a new member; the console refuses the same things for the same reasons.
     const role = `mcp-${hex}`
-    expect((await tool(t.access_token, "app_role_save", { role, name: "Box", permissions: ["nexus:box:read"], version: 1 })).value).toEqual({ id: role, version: 1 })
+    expect((await approved(t.access_token, "app_role_save", { role, name: "Box", permissions: ["nexus:box:read"], version: 1 })).value).toEqual({ id: role, version: 1 })
     expect((await tool(t.access_token, "app_role_save", { role: "bad", name: "Bad", permissions: ["auth:app:manage"], version: 1 })).value).toEqual({ error: "invalid_template" })
     const console_ = await req(host, `/v1/engine/orgs/${pin}/templates/bad`, { method: "PUT", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ name: "Bad", permissions: ["auth:app:manage"], version: 1 }) })
     expect([console_.status, (await console_.json() as any).code]).toEqual([400, "invalid_template"])
     const email = `mcp-new-${hex}@noov.test`, newbie = await cli("user", email, "New Person")
-    const member = (await tool(t.access_token, "member_add", { email })).value.id as string
+    const member = (await approved(t.access_token, "member_add", { email })).value.id as string
     expect(await q(`select role from member where id=$1`, [member])).toEqual([{ role: "member" }])
     expect((await tool(t.access_token, "member_add", { email, role: "platform_owner" })).value.error).toBe("invalid_arguments")
     expect((await tool(t.access_token, "member_app_roles_change", { member, add: ["platform_owner"] })).value).toEqual({ error: "invalid_role" })
-    expect((await tool(t.access_token, "member_app_roles_change", { member, add: [role] })).value).toEqual({ ok: true })
+    expect((await approved(t.access_token, "member_app_roles_change", { member, add: [role] })).value).toEqual({ ok: true })
     expect(await q(`select role from member where id=$1`, [member])).toEqual([{ role: "member" }])
     expect((await tool(t.access_token, "app_delete")).value.error.code).toBe(-32602)
 
     expect(await windows()).toEqual(beforeTools)
+    const evidence = await q(`select o.type, e.operation from event_outbox o join audit_event e on e.id=(o.data->>'audit_event_id')::bigint
+      where o.data->>'mcp_client'=$1 and o.type='app.created'`, [client])
+    expect(evidence).toEqual([{ type: "app.created", operation: "mcp:app_register" }])
+    await qa(`update mcp_proposal set first_read_at=now()-interval '16 minutes' where id=$1`, [made.proposal])
+    expect((await outcome(t.access_token, made.proposal)).result).toBeUndefined()
     // Every change and refusal names the person, the client and the tool.
     const rows = await q<{ what: string; actor: string; tool: string; client: string; name: string }>(`select what,actor,detail->>'mcpTool' tool,detail->>'mcpClient' client,detail->>'mcpClientName' name from acl_audit where detail ? 'mcpTool' and actor=$1 order by id`, [`user:${me}`])
     const by = (what: string) => rows.filter((r) => r.what === what).map((r) => r.tool)
@@ -18248,6 +18271,41 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     expect(by("mcp.refused")).toContain("unknown_tool")
     expect(rows.filter((r) => r.what !== "mcp.refused" || r.name !== null).every((r) => r.client === client && r.name === "Hermes")).toBe(true)
     expect((await q(`select 1 from acl_audit where what='member.add' and detail->>'userId'=$1`, [newbie])).length).toBe(1)
+  }), 120_000)
+
+  test("admin requests bind the exact people and roles, and reads use the same gate", () => at(async () => {
+    await fresh()
+    const t = (await connect()).access_token, role = `pending-${hex}`
+    const email = `candidate-${hex}@noov.test`, id = await cli("user", email, "Candidate")
+    const propose = async (name: string, args: object) => {
+      const { value } = await tool(t, name, args)
+      expect(value.status).toBe("waiting_for_approval")
+      return (await requests()).find((p) => p.id === value.proposal)
+    }
+    const member = await propose("member_add", { email })
+    expect(await q(`select id from member where "userId"=$1`, [id])).toEqual([])
+    await qa(`update "user" set banned=true where id=$1`, [id])
+    expect(await decideAdmin(member)).toEqual([409, "state_changed"])
+    await qa(`update "user" set banned=false where id=$1`, [id])
+    const who = (await approved(t, "member_add", { email })).value.id
+    await approved(t, "app_role_save", { role, name: "Review", permissions: [], version: 1 })
+    for (const update of ["uid=gen_random_uuid()", "permissions='[\"example:item:read\"]'"]) {
+      const p = await propose("member_app_roles_change", { member: who, add: [role] })
+      await qa(`update acl_template set ${update} where org_id=$1 and id=$2`, [pin, role])
+      expect(await decideAdmin(p)).toEqual([409, "state_changed"])
+      expect(await q(`select * from acl_attachment where member_id=$1`, [who])).toEqual([])
+    }
+    await qa(`insert into mcp_setting(user_id,app,reads,tool,setting) values($1,'auth',true,'','block'),($1,'auth',true,'apps_list','ask')`, [me])
+    try {
+      const names = (await answer(await raw(t, { jsonrpc: "2.0", id: 1, method: "tools/list" }))).result.tools.map((x: any) => x.name)
+      expect(names).not.toContain("org_get")
+      expect((await tool(t, "org_get")).value.error).toBe("blocked")
+      const p = await propose("apps_list", {})
+      expect(await decideAdmin(p, { digest: "old" })).toEqual([409, "proposal_changed"])
+      const both = await Promise.all([decideAdmin(p), decideAdmin(p)])
+      expect(both.map(([n]) => n).sort()).toEqual([200, 409])
+      expect((await outcome(t, p.id)).result.items.length).toBeGreaterThan(0)
+    } finally { await qa(`delete from mcp_setting where user_id=$1`, [me]) }
   }), 120_000)
 
   test("a connection can do only what it was granted, and its person can end it", () => at(async () => {
@@ -18264,7 +18322,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
       expect([permissions, r.status, (await r.json() as any).code]).toEqual([permissions, 400, "invalid_permissions"])
     }
     const t = await connect(["auth:app:read"])
-    expect((await answer(await raw(t.access_token, { jsonrpc: "2.0", id: 1, method: "tools/list" }))).result.tools.map((x: any) => x.name)).toEqual(["apps_list", "app_get"])
+    expect((await answer(await raw(t.access_token, { jsonrpc: "2.0", id: 1, method: "tools/list" }))).result.tools.map((x: any) => x.name)).toEqual(["apps_list", "app_get", "proposal_get"])
     expect((await tool(t.access_token, "apps_list")).error).toBe(false)
     expect((await tool(t.access_token, "app_role_save", { role: `no-${hex}`, name: "No", permissions: [], version: 1 })).value).toEqual({ error: "no_permission" })
     expect((await tool(t.access_token, "org_get")).value).toEqual({ error: "no_permission" })
@@ -18278,7 +18336,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     await setCeilingRows(limit.filter((r: any) => r.resource !== "auth:org.ceiling"))
     try {
       const left = await answer(await raw(both.access_token, { jsonrpc: "2.0", id: 1, method: "tools/list" }))
-      expect(left.result.tools.map((x: any) => x.name)).toEqual(["apps_list", "app_get"])
+      expect(left.result.tools.map((x: any) => x.name)).toEqual(["apps_list", "app_get", "proposal_get"])
       expect((await tool(both.access_token, "allowed_permissions_change", { add: ["nexus:box:read"] })).value).toEqual({ error: "no_permission" })
     } finally { await setCeilingRows(limit) }
     const mine = async (who = jar) => { const r = await req(host, "/v1/mcp/connections", { jar: who }); return [r.status, r.status === 200 ? await r.json() : null] as [number, any] }
@@ -18301,7 +18359,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     const t = await connect(), rows = await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
     await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
     try {
-      expect((await tool(t.access_token, "allowed_permissions_change", { add: ["nexus:box:command"] })).value).toEqual(expect.objectContaining({ changed: false, everything: true }))
+      expect((await approved(t.access_token, "allowed_permissions_change", { add: ["nexus:box:command"] })).value).toEqual(expect.objectContaining({ changed: false, everything: true }))
       expect(await q(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])).toEqual([{ resource: "*", action: "*" }])
     } finally { await setCeilingRows(rows) }
   }), 90_000)
@@ -19493,7 +19551,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
         expect(await tried(t, tool, {})).toBe("blocked")
       }
       expect(await approve(first, {})).toEqual([409, "proposal_cancelled"])
-      expect(await inServer(`await sweepProposals(); console.log("swept")`)).toBe("swept")
+      await sh([process.execPath, "-e", `await import("./server/mcp.ts"); const { sweepProposals } = await import("./server/proposals.ts"); await sweepProposals(); process.exit(0)`], { ...extra, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0" })
       expect(await status(second)).toBe("cancelled")
       await clear()
       const third = await tried(t, "ticket_rename", { n: 3 })

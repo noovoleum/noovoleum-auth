@@ -155,6 +155,22 @@ export async function migrate(backfillAudit = false) {
     create index if not exists mcp_proposal_person on mcp_proposal (user_id, created_at desc);
     alter table mcp_proposal add column if not exists locked boolean not null default true; -- its tool always asks
     alter table mcp_proposal add column if not exists reads boolean not null default false;
+    alter table mcp_proposal add column if not exists kind text not null default 'app' check (kind in ('app','admin')),
+      add column if not exists critical boolean, add column if not exists irreversible boolean,
+      add column if not exists proof text check (proof in ('plain','window')), add column if not exists facts text,
+      add column if not exists first_read_at timestamptz, add column if not exists public_key_hash text;
+    -- The previous digest did not cover the classification. Never accept it as a new approval.
+    update mcp_proposal set critical=locked, irreversible=locked, proof=case when locked then 'window' else 'plain' end,
+      arguments=case when status='open' then null else arguments end, finished_at=case when status='open' then now() else finished_at end,
+      status=case when status='open' then 'cancelled' else status end where critical is null;
+    create unique index if not exists mcp_registration_key on mcp_proposal(public_key_hash) where public_key_hash is not null;
+    create or replace function noov_forget_results() returns trigger language plpgsql as $$
+    begin
+      update mcp_proposal set result=null where connection_id=old.id and kind='admin' and result is not null;
+      return old;
+    end $$;
+    drop trigger if exists noov_forget_results on mcp_connection;
+    create trigger noov_forget_results after delete on mcp_connection for each row execute function noov_forget_results();
     alter table mcp_proposal alter column session_id drop not null; -- not written any more
     -- What a person chose to be asked about, for all their agents (mcp-gateway.md P12). An empty tool is "every change".
     create table if not exists mcp_ask (user_id text not null references "user"(id) on delete cascade, app text not null references acl_app(app) on delete cascade,
@@ -596,7 +612,7 @@ const AUDIT_TRIGGERS = `
   end $$;
   create or replace function noov_outbox_flush() returns trigger language plpgsql
     set search_path = pg_catalog, public, pg_temp as $$
-  declare st jsonb; entry jsonb; first_audit bigint; ver bigint; claimed boolean;
+  declare st jsonb; entry jsonb; ver bigint; claimed boolean;
   begin
     -- Fires once per audit_event / acl_audit row inserted: the first call at commit flushes, the rest find an empty stage.
     st := coalesce(nullif(current_setting('noov.outbox_stage', true), ''), '[]')::jsonb;
@@ -615,10 +631,7 @@ const AUDIT_TRIGGERS = `
         values ('contract', entry->>'t', 1, entry->>'s', ver,
           array(select o.org from jsonb_array_elements_text(coalesce(nullif(entry->'p', 'null'::jsonb), '[]'::jsonb)) with ordinality as o(org, i) order by o.i), entry->'d');
     end loop;
-    -- Today's writers stage at most one semantic row per transaction, so the transaction-wide minimum identifies that row's write.
-    -- If a multi-semantic writer appears, attach the per-entry audit id instead of this shared first_audit.
-    -- A passkey's use counter moves before the action it confirms, and no semantic event describes a passkey row.
-    select min((x.v->>'a')::bigint) into first_audit from jsonb_array_elements(st) as x(v) where x.v->>'k' = 'audit' and x.v->>'tbl' is distinct from 'passkey';
+    -- Each semantic entry claims the writes since the previous one, excluding proof counters.
     claimed := exists (select 1 from jsonb_array_elements(st) as x(v) where x.v->>'k' = 'semantic');
     -- A semantic event claims the write. Otherwise a typed row noov_audit derived claims only the raw row it was derived
     -- from (same table and row id); raw rows of other rows and other audited tables in the same transaction still stand.
@@ -629,11 +642,15 @@ const AUDIT_TRIGGERS = `
     insert into public.event_outbox(class,type,schema,subject,subject_version,org_path,data)
       select 'audit', w.v->>'t', 1, w.v->>'s', 1,
         array(select o.org from jsonb_array_elements_text(coalesce(nullif(w.v->'p', 'null'::jsonb), '[]'::jsonb)) with ordinality as o(org, i) order by o.i),
-        case when w.v->>'k' = 'semantic' and first_audit is not null then (w.v->'d') || jsonb_build_object('audit_event_id', first_audit) else w.v->'d' end
+        case when w.audit_id is not null then (w.v->'d') || jsonb_build_object('audit_event_id', w.audit_id) else w.v->'d' end
       from (
-        select s1.v, s1.n from jsonb_array_elements(st) with ordinality as s1(v, n) where s1.v->>'k' = 'semantic'
+        select v,n,audit_id from (
+          select v,n,min((v->>'a')::bigint) filter (where v->>'k'='audit' and v->>'tbl' is distinct from 'passkey') over (partition by batch) audit_id
+          from (select v,n,count(*) filter (where v->>'k'='semantic') over (order by n rows between unbounded preceding and 1 preceding) batch
+            from jsonb_array_elements(st) with ordinality as x(v,n)) staged
+        ) linked where v->>'k'='semantic'
         union all
-        select u.v, u.n from (
+        select u.v, u.n, null::bigint from (
           select distinct on (s2.v->>'t', s2.v->>'s', s2.v->>'rid', (s2.v->'d') - 'audit_event_id') s2.v, s2.n
           from jsonb_array_elements(st) with ordinality as s2(v, n)
           where s2.v->>'k' = 'audit' and not claimed and (s2.v ? 'x' or not exists (

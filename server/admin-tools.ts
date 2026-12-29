@@ -1,13 +1,14 @@
-import { constants, createPublicKey, publicEncrypt } from "node:crypto"
+import { createHash, constants, createPublicKey, publicEncrypt } from "node:crypto"
 import { z } from "zod"
 import { platformOrgGrantable } from "../shared/grants.ts"
-import { ceiling, ManifestError, replaceCeiling } from "./acl.ts"
+import { platformOrgId, ceiling, ManifestError, replaceCeiling } from "./acl.ts"
+import { confirmationRoute } from "./confirmation.ts"
 import type { Reader } from "./db.ts"
 import { addMember, changeMemberRoles, listApps, listAppRoles, PERM, provisionApp, provisionCheck, readApp, readOrg, saveAppRole } from "./engine.ts"
 import { byResource } from "./guards.ts"
 
 const refuse = (status: number, code: string): never => { throw new ManifestError(status, code) }
-type Tool = { description: string; permission: string; reads?: true; input: z.ZodType<Record<string, unknown>>
+type Tool = { route?: string; description: string; permission: string; reads?: true; input: z.ZodType<Record<string, unknown>>
   run: (c: Reader, actor: string, org: string, a: any) => Promise<unknown> }
 const none = z.strictObject({})
 export const id = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/)
@@ -28,20 +29,19 @@ export const TOOLS: Record<string, Tool> = {
   apps_list: { description: "List the applications registered in Noovoleum Auth.", permission: "auth:app:read", reads: true, input: none, run: (c) => listApps(c) },
   app_get: { description: "Show one registered application.", permission: "auth:app:read", reads: true, input: z.strictObject({ app }),
     run: async (c, _actor, _org, a) => (await c.query(`select 1 from acl_app where app=$1 and client_id is not null`, [a.app])).rowCount ? readApp(c, a.app) : refuse(404, "not_found") },
-  app_register: { description: "Register an application. The client secret comes back only encrypted: client_secret_encrypted is base64 RSA-OAEP with SHA-256 under secret_key. Decrypt it on the machine that needs it and never print it.",
+  app_register: { route: "POST /v1/engine/apps/:app", description: "Register an application. The client secret comes back only encrypted: client_secret_encrypted is base64 RSA-OAEP with SHA-256 under secret_key. Decrypt it on the machine that needs it and never print it.",
     permission: "auth:app:manage",
     input: z.strictObject({ app, audience: z.string().max(2048).describe("The app's own https URL; tokens are issued for it"), redirects: z.array(z.string().max(2048)).max(32).optional().describe("Exact https sign-in callback URLs"),
-      registry_url: z.string().max(2048).optional().describe("Where the app publishes its permissions"), secret_key: z.string().max(4096).describe("RSA public key in PEM form, 3072 bits or more. Never send a private key.") }),
+      registry_url: z.string().max(2048).optional().describe("Where the app publishes its permissions"), secret_key: z.string().max(4096).describe("RSA public key in PEM form, 3072 bits or more. Use a new pair for each request. Never send the private key; delete it after decryption.") }),
     run: async (c, actor, _org, { app: name, secret_key, ...b }) => {
       const key = secretKey(secret_key)
-      await provisionCheck(c, name, b)
       const { client_secret, ...out } = await provisionApp(c, actor, name, b)
       return { ...out, client_secret_encrypted: publicEncrypt({ key, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" }, Buffer.from(client_secret)).toString("base64") }
     } },
   org_get: { description: "Show the Noovoleum organization and its members (the first 100).", permission: "auth:org:read", reads: true, input: none, run: (c, _actor, org) => readOrg(c, org) },
   allowed_permissions_get: { description: "List the permissions the Noovoleum organization may give out.", permission: "auth:org:read", reads: true, input: none,
     run: async (c, _actor, org) => { const { rows, everything } = await ceiling(org, c); return { everything, permissions: rows.map((r) => `${r.resource}:${r.action}`).sort() } } },
-  allowed_permissions_change: { description: "Add or remove app permissions the Noovoleum organization may give out. Everything not named stays. Removing one takes it away from every app role that holds it.",
+  allowed_permissions_change: { route: "PUT /v1/orgs/:orgId/ceiling", description: "Add or remove app permissions the Noovoleum organization may give out. Everything not named stays. Removing one takes it away from every app role that holds it.",
     permission: "auth:org.ceiling:manage",
     input: z.strictObject({ add: z.array(z.string().max(128)).max(200).optional(), remove: z.array(z.string().max(128)).max(200).optional() }),
     run: async (c, actor, org, { add = [], remove = [] }: { add?: string[]; remove?: string[] }) => {
@@ -57,13 +57,59 @@ export const TOOLS: Record<string, Tool> = {
     } },
   app_roles_list: { description: "List the app roles of the Noovoleum organization, with their permissions, version and members.", permission: "auth:org:manage", reads: true, input: none,
     run: (c, actor, org) => listAppRoles(c, actor, org) },
-  app_role_save: { description: "Create an app role (version 1), or replace one: send its current version plus 1.", permission: "auth:org:manage",
-    input: z.strictObject({ role: roleId, name: z.string().min(1).max(128), permissions: z.array(z.string().max(128)).max(1000).describe("Full names, for example warden:tickets:view"), version: z.int().min(1) }),
+  app_role_save: { route: "PUT /v1/engine/orgs/:org/templates/:id", description: "Create an app role (version 1), or replace one: send its current version plus 1.", permission: "auth:org:manage",
+    input: z.strictObject({ role: roleId, name: z.string().min(1).max(128).regex(/^[^\p{Cc}\p{Cf}]+$/u), permissions: z.array(z.string().max(128)).max(1000).describe("Full permission names"), version: z.int().min(1) }),
     run: (c, actor, org, { role, ...b }) => saveAppRole(c, actor, org, role, b) },
-  member_add: { description: "Add an existing user to the Noovoleum organization as a plain member.", permission: "auth:org:manage", input: z.strictObject({ email: z.string().max(254) }),
+  member_add: { route: "POST /v1/engine/orgs/:org/members", description: "Add an existing user to the Noovoleum organization as a plain member.", permission: "auth:org:manage", input: z.strictObject({ email: z.string().max(254) }),
     run: (c, actor, org, a) => addMember(c, actor, org, { email: a.email, role: "member" }) },
-  member_app_roles_change: { description: "Give or take app roles for one member. Only the roles named are changed.", permission: "auth:org:manage",
+  member_app_roles_change: { route: "PATCH /v1/engine/orgs/:org/members/:member/roles", description: "Give or take app roles for one member. Only the roles named are changed.", permission: "auth:org:manage",
     input: z.strictObject({ member: id.describe("member_id from org_get"), add: z.array(roleId).max(64).optional(), remove: z.array(roleId).max(64).optional() }),
     run: (c, actor, org, { member, ...b }) => changeMemberRoles(c, actor, org, member, b) },
 }
 export const adminTool = (name: string) => Object.hasOwn(TOOLS, name) ? TOOLS[name] : undefined
+export const keyHash = (pem: string) => createHash("sha256").update(secretKey(pem).export({ type: "spki", format: "der" })).digest("hex")
+
+/** Look up the console rule, including its body-dependent branches. No implicit write route. */
+export function proofFor(t: Tool, args: Record<string, unknown>) {
+  if (t.reads) return "plain"
+  const [method, path] = t.route?.split(" ") ?? []
+  const rule = method && path && confirmationRoute(method, path, args)?.rule
+  if (rule === "session" || rule === "plain") return "plain"
+  return rule === "window" ? rule : refuse(409, "unknown_tool")
+}
+
+/** Only facts relevant to the requested change. Deterministic order matters: these bytes are checked again before execution. */
+export async function describeChange(c: Reader, tool: string, a: any) {
+  const org = await platformOrgId(c) ?? refuse(503, "unavailable")
+  if (adminTool(tool)?.reads) return { org }
+  if (tool === "app_register") {
+    if (a.app === "sso") return refuse(400, "invalid_app")
+    const { aud, rs, source } = await provisionCheck(c, a.app, a)
+    return { org, audience: aud, redirects: rs, registry: source }
+  }
+  const { add = [], remove = [] } = a as { add?: string[]; remove?: string[] }
+  const named = [...add, ...remove]
+  if (tool === "allowed_permissions_change" && (!named.length || add.some((p) => remove.includes(p)) || !named.every((p) => PERM.test(p) && platformOrgGrantable(p)))) return refuse(400, "invalid_permission")
+  if (tool === "member_app_roles_change" && (!named.length || add.some((p) => remove.includes(p)))) return refuse(400, "invalid_request")
+  if (tool === "app_role_save" && !a.permissions.every((p: string) => PERM.test(p) && platformOrgGrantable(p))) return refuse(400, "invalid_template")
+  const roles = (await c.query<{ id: string; permissions: string[] }>(`select t.id,t.uid,t.name,t.version,t.permissions,
+      (select count(*)::int from acl_attachment where org_id=t.org_id and template_id=t.id) members
+    from acl_template t where t.org_id=$1 and (t.id=any($2) or t.permissions ?| $3) order by t.id`,
+  [org, tool === "app_role_save" ? [a.role] : tool === "member_app_roles_change" ? named : [], tool === "allowed_permissions_change" ? named : []])).rows
+  if (tool === "member_app_roles_change" && add.some((id) => !roles.some((r) => r.id === id))) return refuse(400, "invalid_role")
+  const people = (await c.query(`select u.id,u.name,u.email,m.id member,u.deleted_at is null and (not coalesce(u.banned,false) or coalesce(u."banExpires"<=now(),false)) active,
+      array(select template_id from acl_attachment where member_id=m.id and template_id=any($4) order by template_id) roles
+    from "user" u left join member m on m."userId"=u.id and m."organizationId"=$1
+    where lower(u.email)=$2 or m.id=$3 or exists(select 1 from acl_attachment where member_id=m.id and template_id=any($4)) order by u.id,m.id`,
+  [org, a.email?.trim().toLowerCase(), a.member, roles.map((r) => r.id)])).rows
+  if (tool === "member_add" && people.length > 1) return refuse(409, "ambiguous_user")
+  if (tool === "member_add" && !people.length) return refuse(404, "user_not_found")
+  if (tool === "member_app_roles_change" && !people.some((p) => p.member === a.member)) return refuse(404, "not_found")
+  const permissions = [...new Set<string>([...roles.flatMap((r) => r.permissions), ...(a.permissions ?? []), ...(tool === "allowed_permissions_change" ? named : [])])].sort()
+  const limit = await ceiling(org, c)
+  const catalog = (await c.query<{ permission: string }>(`select resource||':'||action permission from acl_permission where resource||':'||action=any($1) order by 1`, [permissions])).rows.map((r) => r.permission)
+  const apps = (await c.query(`select a.app,coalesce(a.display_name_override,a.manifest->>'display_name',a.app) name,
+      encode(sha256(a.icon_png),'hex') icon_hash,cl.disabled from acl_app a left join "oauthClient" cl on cl."clientId"=a.client_id
+      where a.app=any($1) order by a.app`, [permissions.map((p) => p.split(":")[0])])).rows
+  return { org, people, roles, apps, catalog, allowed: permissions.filter(limit.allowsPermission), everything: limit.everything }
+}
