@@ -46,7 +46,7 @@ const Pulled = Schema.Struct({ ok: Schema.Literal(true), hash: Schema.optional(S
 const Applied = Schema.Struct({ etag: Schema.String })
 const CustomSaved = Schema.Struct({ permissions: Schema.Array(Schema.String) })
 const AppUsageOrg = Schema.Struct({ id: Schema.String, slug: Schema.String, name: Schema.String, allowed: Schema.Number, total: Schema.Number })
-const AppUsageRole = Schema.Struct({ id: Schema.String, name: Schema.String, kind: Schema.Literal("custom", "template"), org_id: Schema.String, org_slug: Schema.String, org_name: Schema.String, permissions: Schema.Number })
+const AppUsageRole = Schema.Struct({ id: Schema.String, name: Schema.String, kind: Schema.String, org_id: Schema.String, org_slug: Schema.String, org_name: Schema.String, permissions: Schema.Number })
 const AppUsagePerson = Schema.Struct({ id: Schema.String, name: Schema.String, email: Schema.String, org_name: Schema.String, org_count: Schema.Number })
 const AppUsage = Schema.Struct({
   organizations: Schema.optional(Schema.Struct({ total: Schema.Number, items: Schema.Array(AppUsageOrg) })),
@@ -458,6 +458,7 @@ function WhereUsedCard({ appName, usage, pending, error, onRetry, expectAny, cla
                 <HoverCardTrigger asChild>
                   <button
                     type="button"
+                    aria-label={`${row.label} ${row.count}`}
                     onClick={() => setOpenKind(row.kind)}
                     className="flex min-h-11 w-full items-center justify-between gap-2 px-4 py-2.5 text-left text-sm transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                   >
