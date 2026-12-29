@@ -18441,6 +18441,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     await qa(`update mcp_proposal set finished_at=now()-interval '23 hours' where id=$1`, [first.proposal])
     expect(await ask()).toEqual({ error: "denied_recently" })
     expect(await ask(newKey(), { redirects: [] })).toEqual({ error: "denied_recently" }) // no callbacks, said another way
+    expect((await ask(newKey(), { redirects: [`https://${app}.test/cb`] })).status).toBe("waiting_for_approval") // another request
     await qa(`update mcp_proposal set finished_at=now()-interval '25 hours' where id=$1`, [first.proposal])
     expect((await ask()).status).toBe("waiting_for_approval")
     expect(await q(`select 1 from acl_app where app=$1`, [app])).toEqual([])
@@ -19995,6 +19996,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect(await put("", false, null, "block")).toEqual([200, "ok"])
     // The exception takes the group's choice: were its action to become a read, only its own row would still hold it.
     expect(await rows()).toEqual([{ tool: "", reads: false, setting: "block" }, { tool: "ticket_close", reads: false, setting: "block" }, { tool: "ticket_show", reads: true, setting: "ask" }])
+    expect(await chosen()).toMatchObject({ every: true, settings: [] }) // the older console restores the defaults with "every change" off, so it shows none
     await fresh(); delete jar["__Host-noov.confirm.strong"]; delete jar["__Host-noov.confirm.pin"]
     expect(await put("ticket_close", false, "block", "ask")).toEqual([403, "step_up_required"])
     expect(await put("", false, "block", "ask")).toEqual([403, "step_up_required"])
@@ -20005,6 +20007,8 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await qa(`delete from mcp_setting where user_id=$1`, [me])
     await qa(`insert into mcp_setting(user_id,app,reads,tool,setting) values($1,$2,true,'ticket_close','block')`, [me, A])
     expect(await tried(t, "ticket_close", { n: 71 })).toBe("blocked")
+    delete jar["__Host-noov.confirm.strong"]; delete jar["__Host-noov.confirm.pin"]
+    expect(await put("", true, null, "ask")).toEqual([403, "step_up_required"])
     expect(await put("", true, null, "block")).toEqual([200, "ok"])
     expect(await tried(t, "ticket_close", { n: 71 })).toBe("blocked")
     await qa(`delete from mcp_setting where user_id=$1`, [me])

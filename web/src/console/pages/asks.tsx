@@ -34,10 +34,10 @@ function AppChoices({ choices }: { choices: Choices }) {
   const mine: Action[] = [...tools.filter((t) => t.kind === "runs" || t.kind === "asks"), ...actions.isPending ? [] : choices.settings.filter((s) => !known.has(s.tool)).map((s) => ({ tool: s.tool, title: s.tool, kind: "asks" as const }))]
   const always = tools.filter((t) => t.kind === "always"), reads = tools.filter((t) => t.kind === "reads").length
   const now = (t: Action) => saved.get(t.tool) ?? t.kind === "asks"
-  const every = draft.get("") ?? choices.every
+  const every = draft.get("") ?? choices.every, single = !every && !choices.every
   const changes: AskChange[] = [...every !== choices.every ? [{ tool: "", from: choices.every, to: every }] : [],
-    // While every change asks, the single choices are locked, so none of them is saved with it.
-    ...(every ? [] : mine).flatMap((t) => { const to = draft.get(t.tool); return to === undefined || to === now(t) ? [] : [{ tool: t.tool, from: saved.get(t.tool) ?? null, to }] })]
+    // While every change asks, or did until this is saved, the single choices are locked: the server takes one or the other.
+    ...(single ? mine : []).flatMap((t) => { const to = draft.get(t.tool); return to === undefined || to === now(t) ? [] : [{ tool: t.tool, from: saved.get(t.tool) ?? null, to }] })]
   // A confirmation is for exactly the list it was opened for, also when that list changes because the page read the settings again.
   const list = JSON.stringify(changes), asking = changes.length > 0 && confirming === list
   // The save goes out first with no proof (CONSOLE §3): a confirmation from the last ten minutes is enough, and the confirmation
@@ -58,7 +58,7 @@ function AppChoices({ choices }: { choices: Choices }) {
       await json(`/v1/mcp/asks/${encodeURIComponent(choices.app)}`, { method: "PUT", body: JSON.stringify({ changes, ...proof }) })
       // What was saved shows at once, also when the read after it fails.
       cache.setQueryData(choicesQuery(me.user.id).queryKey, (old) => old?.map((a) => a.app !== choices.app ? a : changes.reduce((b, x) =>
-        x.tool ? { ...b, settings: [...b.settings.filter((s) => s.tool !== x.tool), { tool: x.tool, ask: x.to }] } : { ...b, every: x.to }, a)))
+        x.tool ? { ...b, settings: [...b.settings.filter((s) => s.tool !== x.tool), { tool: x.tool, ask: x.to }] } : { ...b, every: x.to, settings: [] }, a)))
       setDraft(new Map()); setConfirming("")
       await cache.invalidateQueries({ queryKey: choicesQuery(me.user.id).queryKey, exact: true })
     } catch (e) {
@@ -83,9 +83,9 @@ function AppChoices({ choices }: { choices: Choices }) {
           : !actions.data.connected && <p className="text-sm text-muted-foreground">Connect an agent to {name} to see its actions here.</p>}
         {mine.length > 0 && <Group title="You decide">{mine.map((t) => {
           const asks = every || (draft.get(t.tool) ?? now(t)), changed = changes.some((x) => x.tool === t.tool)
-          return <li key={t.tool}><label className={cn(ROW, !every && "cursor-pointer", changed && "bg-tone-warning/9")}>{label(t)}
+          return <li key={t.tool}><label className={cn(ROW, single && "cursor-pointer", changed && "bg-tone-warning/9")}>{label(t)}
             <span className="flex shrink-0 items-center gap-2.5"><span id={`${ids}${t.tool}`} className={cn("text-[13px]", !asks && "text-muted-foreground")}>{asks ? "Asks first" : "Runs"}{changed && <span className="sr-only">, not saved yet</span>}</span>
-              <Switch aria-label={`Ask before: ${plain(t.title)}${twin(t) ? ` (${plain(t.tool)})` : ""}`} aria-describedby={`${ids}${t.tool}`} checked={asks} disabled={busy || every} onCheckedChange={(on) => set(t.tool, on, now(t))} className="data-unchecked:bg-muted-foreground/40 dark:data-unchecked:bg-muted-foreground/40" /></span></label></li>
+              <Switch aria-label={`Ask before: ${plain(t.title)}${twin(t) ? ` (${plain(t.tool)})` : ""}`} aria-describedby={`${ids}${t.tool}`} checked={asks} disabled={busy || !single} onCheckedChange={(on) => set(t.tool, on, now(t))} className="data-unchecked:bg-muted-foreground/40 dark:data-unchecked:bg-muted-foreground/40" /></span></label></li>
         })}</Group>}
         {always.length > 0 && <Group title="Always asks">{always.map((t) => <li key={t.tool} className={ROW}>{label(t)}<span className="flex shrink-0 items-center gap-2.5 text-[13px] text-muted-foreground">Can’t be undone<Lock aria-hidden className="size-4" /></span></li>)}</Group>}
         {reads > 0 && <Group title="Never asks"><li className={ROW}>{reads === 1 ? "1 action that only reads" : `${reads} actions that only read`}</li></Group>}

@@ -104,8 +104,10 @@ export const listAsks = (s: Session) => readSnapshot(async (c) => {
   const { rows } = await c.query<Saved & { app: string }>(`select app,tool,reads,setting from mcp_setting where user_id=$1 order by app,tool`, [s.user.id])
   return Response.json((await appsOf(c, await appsFor(c, s.user.id))).map((a) => {
     const choices = rows.filter((r) => r.app === a.app).map(({ tool, reads, setting }) => ({ tool, reads, setting }))
-    return { ...a, choices, every: choices.some((r) => !r.reads && !r.tool),
-      settings: choices.filter((r) => !r.reads && r.tool).map(({ tool, setting }) => ({ tool, ask: setting !== "allow" })) }
+    const every = choices.some((r) => !r.reads && !r.tool)
+    // For the older console, where turning "every change" off restores the defaults: what is kept below it is not a choice there.
+    return { ...a, choices, every,
+      settings: every ? [] : choices.filter((r) => !r.reads && r.tool).map(({ tool, setting }) => ({ tool, ask: setting !== "allow" })) }
   }), { headers: noStore })
 })
 

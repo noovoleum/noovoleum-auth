@@ -141,7 +141,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         if c["tool"]:
                             app["settings"] = [s for s in app["settings"] if s["tool"] != c["tool"]] + [{"tool": c["tool"], "ask": c["to"]}]
                         else:
-                            app["every"] = c["to"]
+                            app["every"], app["settings"] = c["to"], []  # a group replaces its single choices, and off restores the defaults
                     r.fulfill(json={"ok": True})
 
                 page.route("**/v1/mcp/asks", lambda r: r.fulfill(status=503, json={"code": "unavailable"}) if asks["down"] else r.fulfill(json=asks["apps"]))
@@ -481,8 +481,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert saves[-1] == {"changes": [{"tool": "", "from": False, "to": True}]}, saves[-1]
                 shot("settings-every")
                 app.get_by_text("Ask only when it matters").click()
-                expect(switch("Rename ticket")).not_to_be_checked()
+                expect(switch("Rename ticket")).to_be_checked()  # its default, not what was chosen before
                 expect(switch("Change tag")).not_to_be_checked()
+                expect(switch("Change tag")).to_be_disabled()  # one save is for every change or for single ones, never both
                 save.click()
                 asks["refuse"] = "setting_changed"
                 app.get_by_role("button", name="Confirm with passkey", exact=True).click()
@@ -505,13 +506,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 switch("Change status").click()
                 save.click()
                 expect(app.get_by_role("button", name="Confirm with passkey", exact=True)).to_be_visible()
-                kept, asks["apps"][0]["settings"] = asks["apps"][0]["settings"], [{"tool": "change_status", "ask": True}, {"tool": "rename_ticket", "ask": True}]
+                expect(switch("Change status")).to_be_checked()
+                asks["apps"][0]["settings"] = [{"tool": "change_status", "ask": True}, {"tool": "rename_ticket", "ask": True}]
                 asks["down"] = False
                 page.get_by_role("button", name="Try again").click()
                 expect(page.get_by_text("Could not check for newer settings.")).to_have_count(0)
                 expect(app.get_by_role("button", name="Confirm with passkey", exact=True)).to_have_count(0)
                 expect(save).to_be_visible()
-                asks["apps"][0]["settings"] = kept
+                asks["apps"][0]["settings"] = [{"tool": "change_status", "ask": True}, {"tool": "rename_ticket", "ask": False}]
 
                 # Two actions with one title: both show their own name, and so do their switches.
                 asks["tools"] = {"connected": True, "error": None, "tools": [{"tool": f"close_{x}", "title": "Close", "kind": "runs"} for x in ("ticket", "task")]}
