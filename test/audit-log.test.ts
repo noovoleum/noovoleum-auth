@@ -1,7 +1,36 @@
 import { expect, test } from "bun:test"
 import { auditActorError, auditCsv, auditFilters, auditReceipt, maskPii, OUTSIDE_ORGANIZATION, presentAudit, selectAuditExport, selectAuditPage } from "../server/audit-log.ts"
-import { eraseAuditPii, eraseAuditPiiByEmail, writeAudit, type AuditEvent } from "../server/audit-write.ts"
+import { describeEvent, tagFor } from "../web/src/console/pages/audit-event.ts"
+import { auditEvents, eraseAuditPii, eraseAuditPiiByEmail, writeAudit, type AuditEvent } from "../server/audit-write.ts"
 import type { Reader } from "../server/db.ts"
+
+const event = (what: string, detail: unknown = {}) => ({ at: "", what, detail, actor: "user:example", type: what, subject: "", class: "audit" })
+
+test("each audit writer event has words; unknown names keep the readable fallback", () => {
+  for (const what of [...auditEvents, "app.name_changed", "app.icon_changed", "app.enabled", "app.disabled"]) {
+    expect(describeEvent(event(what)).action).toMatch(/^[a-z]/)
+  }
+  expect(describeEvent(event("member.add", { via: "invitation" })).action).toBe("accepted an invitation")
+  expect(describeEvent(event("member.remove", { via: "leave" })).action).toBe("left the organization")
+  expect(describeEvent(event("other.new_event")).action).toBe("Other New Event")
+  expect(describeEvent(event("member.role", { userId: "id", name: "Private", orgName: "Example" }))).toMatchObject({ actor: "user:example", target: "id", suffix: " · Example" })
+})
+
+test("only a recorded grant gets the access tag; refused calls take precedence over agent attribution", () => {
+  for (const row of [event("member.add"), event("permission.added"), event("member.app_roles", { added: ["editor"] }),
+    event("role.create", { permission: { records: ["read"] } }), event("role.update", { added: ["view"] }),
+    event("member.role", { previousRole: "member", role: "admin" }), event("staff.roles", { previousRoles: [], roles: ["auditor"] })]) {
+    expect(tagFor(row)).toBe("Gives access")
+  }
+  for (const row of [event("member.remove"), event("invitation.create"), event("role.create", { permission: {} }),
+    event("role.update", { permission: { records: ["read"] } }), event("member.app_roles", { added: [], removed: ["editor"] }),
+    event("member.role", { role: "owner" }), event("member.role", { previousRole: "custom", role: "admin" }),
+    event("member.role", { previousRole: "owner", role: "admin" }), event("staff.roles", { previousRoles: ["auditor"], roles: ["auditor"] })]) {
+    expect(tagFor(row)).toBeUndefined()
+  }
+  expect(tagFor(event("mcp.refused", { mcpTool: "example" }))).toBe("Blocked")
+  expect(tagFor(event("mcp.call", { status: "started" }))).toBe("Agent")
+})
 
 test("audit groups reject unknown keys and select exact evidence names", async () => {
   for (const group of ["", "constructor", "other"]) expect(() => auditFilters({ group })).toThrow()
@@ -28,7 +57,7 @@ test("audit export keeps the group but not the page cursor or member joins", asy
 })
 
 test("audit page keeps a filterable ID beside a masked address", () => {
-  const row = { at: "", what: "member.add", detail: {}, type: "org.member.added", class: "audit", subject: "", id: "1", actor: "devi@example.test", actor_id: "user:devi" }
+  const row = { ...event("member.add"), id: "1", actor: "devi@example.test", actor_id: "user:devi" }
   expect(presentAudit(row, "none")).toMatchObject({ actor: "d***@example.test", actorId: "user:devi" })
   expect(presentAudit({ ...row, actor_id: "user:devi@example.test" }, "none")).not.toHaveProperty("actorId")
 })
