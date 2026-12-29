@@ -18431,6 +18431,35 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     expect(await q(`select 1 from acl_app where app=$1`, [app])).toEqual([])
   }), 60_000)
 
+  test("a member's role change seals that member and the named roles only; a role's own change seals its holders", () => at(async () => {
+    await fresh(); await steps.reset()
+    const t = (await connect()).access_token, role = `sealed-${hex}`
+    await approved(t, "app_role_save", { role, name: "Sealed", permissions: ["sampledesk:item:read"], version: 1 })
+    const join = async (label: string) => (await approved(t, "member_add", { email: `${label}-${hex}@noov.test` })).value.id as string
+    const [holder, seeker, x, y] = [await join("holder"), await join("seeker"), await join("first"), await join("second")]
+    await approved(t, "member_app_roles_change", { member: holder, add: [role] })
+    const give = (member: string) => pendingFor(t, "member_app_roles_change", { member, add: [role] })
+    const one = await give(seeker)
+    expect([one.facts.people.map((p: any) => p.member), one.facts.roles.map((r: any) => [r.id, "members" in r])]).toEqual([[seeker], [[role, false]]])
+    // Another holder's name is no part of it: the request still runs, and so does a second one about the same role.
+    await qa(`update "user" set name='Renamed' where id=(select "userId" from member where id=$1)`, [holder])
+    expect(await decideAdmin(one)).toEqual([200, "done"])
+    const [px, py] = [await give(x), await give(y)]
+    expect(await decideAdmin(px)).toEqual([200, "done"])
+    expect(await decideAdmin(py)).toEqual([200, "done"])
+    expect((await q(`select 1 from acl_attachment where member_id=any($1) and template_id=$2`, [[x, y], role])).length).toBe(2)
+    // A role replaced, or a permission the roles hold taken from the organization: its holders and their number are part of it.
+    const replaced = await pendingFor(t, "app_role_save", { role, name: "Sealed again", permissions: ["sampledesk:item:read"], version: 2 })
+    expect([replaced.facts.roles[0].members, replaced.facts.people.length]).toEqual([4, 4])
+    await qa(`update "user" set name='Renamed too' where id=(select "userId" from member where id=$1)`, [y])
+    expect(await decideAdmin(replaced)).toEqual([409, "state_changed"])
+    const ceiling = await pendingFor(t, "allowed_permissions_change", { remove: ["sampledesk:item:read"] })
+    expect(ceiling.facts.people.map((p: any) => p.member)).toContain(x)
+    await qa(`update "user" set name='Renamed as well' where id=(select "userId" from member where id=$1)`, [x])
+    expect(await decideAdmin(ceiling)).toEqual([409, "state_changed"])
+    expect(await q(`select name from acl_template where org_id=$1 and id=$2`, [pin, role])).toEqual([{ name: "Sealed" }])
+  }), 120_000)
+
   test("a connection can do only what it was granted, and its person can end it", () => at(async () => {
     await fresh()
     // Refused before the code is spent: nothing, twice the same, more than the page offers, and what the person does not hold.

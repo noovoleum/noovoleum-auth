@@ -120,15 +120,17 @@ export async function describeChange(c: Reader, tool: string, a: any) {
   if (tool === "allowed_permissions_change" && (!named.length || add.some((p) => remove.includes(p)) || !named.every((p) => PERM.test(p) && platformOrgGrantable(p)))) return refuse(400, "invalid_permission")
   if (tool === "member_app_roles_change" && (!named.length || add.some((p) => remove.includes(p)))) return refuse(400, "invalid_request")
   if (tool === "app_role_save" && !a.permissions.every((p: string) => PERM.test(p) && platformOrgGrantable(p))) return refuse(400, "invalid_template")
-  const roles = (await c.query<{ id: string; permissions: string[] }>(`select t.id,t.uid,t.name,t.version,t.permissions,
-      (select count(*)::int from acl_attachment where org_id=t.org_id and template_id=t.id) members
+  // Only a change to a role itself moves its other holders, so only then are they, and their number, part of what is sealed;
+  // giving a role to one member seals that member and the role as it stands.
+  const holders = tool !== "member_app_roles_change"
+  const roles = (await c.query<{ id: string; permissions: string[] }>(`select t.id,t.uid,t.name,t.version,t.permissions${holders ? ",(select count(*)::int from acl_attachment where org_id=t.org_id and template_id=t.id) members" : ""}
     from acl_template t where t.org_id=$1 and (t.id=any($2) or t.permissions ?| $3) order by t.id`,
   [org, tool === "app_role_save" ? [a.role] : tool === "member_app_roles_change" ? named : [], tool === "allowed_permissions_change" ? named : []])).rows
   if (tool === "member_app_roles_change" && add.some((id) => !roles.some((r) => r.id === id))) return refuse(400, "invalid_role")
   const people = (await c.query(`select u.id,u.name,u.email,m.id member,u.deleted_at is null and (not coalesce(u.banned,false) or coalesce(u."banExpires"<=now(),false)) active,
       array(select template_id from acl_attachment where member_id=m.id and template_id=any($4) order by template_id) roles
     from "user" u left join member m on m."userId"=u.id and m."organizationId"=$1
-    where lower(u.email)=$2 or m.id=$3 or exists(select 1 from acl_attachment where member_id=m.id and template_id=any($4)) order by u.id,m.id`,
+    where lower(u.email)=$2 or m.id=$3${holders ? " or exists(select 1 from acl_attachment where member_id=m.id and template_id=any($4))" : ""} order by u.id,m.id`,
   [org, a.email?.trim().toLowerCase(), a.member, roles.map((r) => r.id)])).rows
   if (tool === "member_add" && people.length > 1) return refuse(409, "ambiguous_user")
   if (tool === "member_add" && !people.length) return refuse(404, "user_not_found")
