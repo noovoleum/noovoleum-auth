@@ -8,7 +8,7 @@ Covers:
 - Wildcard (*) preservation in ceiling (Apps and features), including bulk select, single untick expansion, and Clear selection ending empty
 - Bulk select ("Select all <action>", "Select everything", "Clear selection") and per-app count menus + search + folded app stays folded
 - Unsaved sticky bottom bar (Permissions tab only; People tab carries indicator on Permissions tab; leave guard on link and browser back from both tabs)
-- Name trimming (surrounding spaces alone are no change; saved name trims) and reserved name "New" refused
+- Name trimming (surrounding spaces alone are no change; saved name trims) and a role called "New" that opens on its own page
 - Tabs in URL (?tab=permissions, ?tab=people) with AssignPicker
 - Changed-meanwhile version conflict (platform 409 template_version + tenant concurrent change detection) with Reload role, and deleted-elsewhere without Reload
 - Tenant page waits for slow/failed ceiling (read-only + error alert) and translates server refusals to plain sentences
@@ -178,6 +178,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             phone = width < 800
             ctx = browser.new_context(viewport={"width": width, "height": 900}, color_scheme=theme, has_touch=phone, is_mobile=phone)
             page = ctx.new_page()
+            # A toast ("New deleted") lies over the bottom bar for a few seconds: close it when it is in the way of a click.
+            page.add_locator_handler(page.locator("[data-slot=toast]").first, lambda: page.evaluate(
+                "document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())"))
             page.set_default_timeout(5000)
             page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
             errors = []
