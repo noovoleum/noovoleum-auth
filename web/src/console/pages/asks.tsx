@@ -103,7 +103,7 @@ function AppChoices({ choices }: { choices: Choices }) {
 }
 
 export function AsksPage({ app }: { app?: string }) {
-  const me = useMe(), query = useQuery(choicesQuery(me.user.id)), all = query.data ?? []
+  const me = useMe(), query = useQuery(choicesQuery(me.user.id)), all = (query.data ?? []).filter((a) => a.app !== "auth") // until the page with read and block controls comes: this one would call Auth's own actions "Can't be undone"
   // The first app is open already; on a phone the list comes first when there is more than one.
   const chosen = all.find((a) => a.app === app), shown = chosen ?? all[0], several = all.length > 1
   return <>
