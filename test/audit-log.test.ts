@@ -1,7 +1,37 @@
 import { expect, test } from "bun:test"
-import { auditActorError, auditCsv, auditFilters, maskPii, OUTSIDE_ORGANIZATION, presentAudit, selectAuditPage } from "../server/audit-log.ts"
+import { auditActorError, auditCsv, auditFilters, auditReceipt, maskPii, OUTSIDE_ORGANIZATION, presentAudit, selectAuditExport, selectAuditPage } from "../server/audit-log.ts"
 import { eraseAuditPii, eraseAuditPiiByEmail, writeAudit, type AuditEvent } from "../server/audit-write.ts"
 import type { Reader } from "../server/db.ts"
+
+test("audit groups reject unknown keys and select exact evidence names", async () => {
+  for (const group of ["", "constructor", "other"]) expect(() => auditFilters({ group })).toThrow()
+  for (const [group, name] of Object.entries({ people: "member.add", roles: "role.update", agents: "mcp.call", settings: "ceiling" })) {
+    let names: unknown
+    const db: Reader = { query: async (_, args) => { names = args?.[0]; return { rows: [], rowCount: 0 } } }
+    await selectAuditPage(db, auditFilters({ group }))
+    expect(names).toContain(name)
+  }
+})
+
+test("audit export keeps the group but not the page cursor or member joins", async () => {
+  const filters = { ...auditFilters({ group: "roles" }), before: { at: "2026-10-15T00:00:00Z", id: "2" } }
+  const calls: { sql: string; args: unknown[] }[] = []
+  const db: Reader = { query: async (sql, args = []) => { calls.push({ sql, args }); return { rows: [], rowCount: 0 } } }
+  await selectAuditPage(db, filters, "one", "organization")
+  await selectAuditExport(db, filters, "one", "none")
+  expect(calls[0]!.args).toContain(filters.before.at)
+  expect(calls[1]!.args).not.toContain(filters.before.at)
+  expect(calls[1]!.args[1]).toContain("role.create")
+  expect(calls[1]!.sql).not.toContain("join member")
+  expect(auditReceipt(filters, "one", 2)).toMatchObject({ groupSet: true })
+  expect(auditReceipt(filters, "one", 2)).not.toHaveProperty("group")
+})
+
+test("audit page keeps a filterable ID beside a masked address", () => {
+  const row = { at: "", what: "member.add", detail: {}, type: "org.member.added", class: "audit", subject: "", id: "1", actor: "devi@example.test", actor_id: "user:devi" }
+  expect(presentAudit(row, "none")).toMatchObject({ actor: "d***@example.test", actorId: "user:devi" })
+  expect(presentAudit({ ...row, actor_id: "user:devi@example.test" }, "none")).not.toHaveProperty("actorId")
+})
 
 test("audit writer drops unknown fields and keeps no detail or name of an unknown event", async () => {
   const calls: unknown[][] = []
@@ -229,14 +259,15 @@ test("organization view refuses address filters, accepts a user id, and never se
   expect(sqls[0]).toContain("page as (")
   expect(sqls[0]).toContain("from page a")
   expect(sqls[0]).toContain("a.actor as actor")
-  expect(sqls[0]).toContain("coalesce(subject.pii,'{}'::jsonb) - 'email' - 'name'")
+  expect(sqls[0]).toContain("jsonb_build_object('ip', subject.pii->>'ip')")
   expect(sqls[0]).not.toContain("piiErased")
   expect(sqls[0]).toContain(`m."organizationId" = $1`)
   expect(sqls[0]).toContain(`m."createdAt" <= a.at`)
   expect(sqls[0]).toContain("a.detail->>'orgId' = $1")
   expect(sqls[0]).toContain("left join erased ea on ea.uid = ids.actor_uid")
-  expect(sqls[0]).toContain("ea.last_at >= a.at")
   expect(sqls[0]).toContain("ea.last_at < a.at")
+  expect(sqls[0]).toContain("and (author.audit_id is null or author.pii is not null)")
+  expect(sqls[0]).toContain("and (subject.audit_id is null or subject.pii is not null)")
   expect(sqls[0]).toContain("audit.pii_erased")
   // The full view keeps searching the stored detail and sidecar.
   sqls.length = 0
@@ -253,27 +284,31 @@ test("organization view refuses address filters, accepts a user id, and never se
 test("organization view presents a name and email only when the row names a member, and an erased person gets the outside label", () => {
   const base = { id: "1", at: "2026-10-15T10:00:00.000000Z", actor: "user:one", what: "member.role", type: "org.member.role_changed",
     class: "audit", subject: "org:org-one", detail: { orgId: "org-one", userId: "one", email: "d***@nusantara.test", ip: "203.0.113.45" } }
-  const member = presentAudit({ ...base, org_actor_uid: "one", org_actor_erased: false, org_actor_name: "Devi", org_actor_email: "devi@nusantara.test",
-    org_person_uid: "one", org_person_erased: false, org_person_name: "Devi", org_person_email: "devi@nusantara.test" }, "organization")
+  const member = presentAudit({ ...base, org_actor_uid: "one", org_actor_name: "Devi", org_actor_email: "devi@nusantara.test",
+    org_person_uid: "one", org_person_name: "Devi", org_person_email: "devi@nusantara.test" }, "organization")
   expect(member).toMatchObject({ actor: "user:one", actorName: "Devi", actorEmail: "devi@nusantara.test", personName: "Devi", personEmail: "devi@nusantara.test" })
   expect((member.detail as Record<string, unknown>).ip).toBe("203.0.113.x")
-  const outside = presentAudit({ ...base, org_actor_uid: "admin", org_actor_erased: false, org_person_uid: "admin", org_person_erased: false }, "organization")
+  const unnamed = presentAudit({ ...base, org_actor_uid: "one", org_actor_name: "   ", org_actor_email: "one@example.test",
+    org_person_uid: "two", org_person_name: "", org_person_email: "two@example.test" }, "organization")
+  expect(unnamed.actorName).toBe("one@example.test")
+  expect(unnamed.personName).toBe("two@example.test")
+  const outside = presentAudit({ ...base, org_actor_uid: "admin", org_person_uid: "admin" }, "organization")
   expect(outside).toMatchObject({ actorName: OUTSIDE_ORGANIZATION, personName: OUTSIDE_ORGANIZATION })
   expect(outside).not.toHaveProperty("actorEmail")
   expect(outside).not.toHaveProperty("personEmail")
-  const erased = presentAudit({ ...base, org_actor_uid: "one", org_actor_erased: true, org_person_uid: "one", org_person_erased: true }, "organization")
+  const erased = presentAudit({ ...base, org_actor_uid: "one", org_person_uid: "one" }, "organization")
   expect(erased).toMatchObject({ actorName: OUTSIDE_ORGANIZATION, personName: OUTSIDE_ORGANIZATION })
   expect(erased).not.toHaveProperty("actorEmail")
   expect(erased).not.toHaveProperty("personEmail")
   const system = presentAudit({ ...base, actor: "system:cli", org_actor_uid: null, org_person_uid: null, org_invite_email: null }, "organization")
   expect(system).not.toHaveProperty("actorName")
   expect(system).not.toHaveProperty("personName")
-  const invited = presentAudit({ ...base, what: "invitation.create", org_actor_uid: "one", org_actor_erased: false, org_actor_name: "Devi",
-    org_actor_email: "devi@nusantara.test", org_person_uid: null, org_person_erased: false, org_invite_email: "invitee@nusantara.test" }, "organization")
+  const invited = presentAudit({ ...base, what: "invitation.create", org_actor_uid: "one", org_actor_name: "Devi",
+    org_actor_email: "devi@nusantara.test", org_person_uid: null, org_invite_email: "invitee@nusantara.test" }, "organization")
   expect(invited).toMatchObject({ actorName: "Devi", personEmail: "invitee@nusantara.test" })
   expect(invited).not.toHaveProperty("personName")
-  const erasedInvite = presentAudit({ ...base, what: "invitation.create", org_actor_uid: "one", org_actor_erased: false, org_actor_name: "Devi",
-    org_actor_email: "devi@nusantara.test", org_person_uid: null, org_person_erased: true, org_invite_email: null }, "organization")
+  const erasedInvite = presentAudit({ ...base, what: "invitation.create", org_actor_uid: "one", org_actor_name: "Devi",
+    org_actor_email: "devi@nusantara.test", org_person_uid: null, org_invite_email: null }, "organization")
   expect(erasedInvite).not.toHaveProperty("personEmail")
   expect(erasedInvite).not.toHaveProperty("personName")
   // None and full do not carry the organization fields.
