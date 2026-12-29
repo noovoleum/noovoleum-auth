@@ -428,18 +428,20 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(held_by("Sari Wulandari")).to_have_text(["Warden user"])
             expect(held_by("Ratna Wibowo")).to_have_text(["Warden user"])
             visit("/orgs/noovoleum/roles")
-            page.get_by_role("button", name="People with Warden user", exact=True).click()
-            people = page.get_by_role("dialog", name="People with Warden user")
-            expect(people.get_by_role("option", name=re.compile("^Sari"))).to_have_attribute("aria-checked", "true")
-            shot("role-people")
-            people.get_by_role("option", name=re.compile("^Sari")).click()
-            people.get_by_role("option", name=re.compile("^Dewi")).click()
-            people.get_by_role("button", name="Save people", exact=True).click()
-            expect(people.get_by_text("No changes", exact=True)).to_be_visible()
-            assert [w[1:] for w in writes] == [("noovoleum/members/m-dewi/roles", {"add": ["warden_user"], "remove": []}), ("noovoleum/members/m-sari/roles", {"add": [], "remove": ["warden_user"]})], writes
-            page.keyboard.press("Escape")
-            expect(people).to_have_count(0)
+            expect(page.get_by_role("link", name="Warden user", exact=True)).to_be_visible()
             shot("platform-roles")
+            page.get_by_role("button", name="Actions for Warden user", exact=True).click()
+            page.get_by_role("menuitem", name="People", exact=True).click()
+            expect(page).to_have_url(re.compile(r"/orgs/noovoleum/roles/warden_user\?tab=people$"))
+            expect(page.get_by_role("option", name=re.compile("^Sari"))).to_have_attribute("aria-checked", "true")
+            shot("role-people")
+            page.get_by_role("option", name=re.compile("^Sari")).click()
+            page.get_by_role("option", name=re.compile("^Dewi")).click()
+            page.get_by_role("button", name="Save people", exact=True).click()
+            expect(page.get_by_text("No changes", exact=True)).to_be_visible()
+            assert [w[1:] for w in writes] == [("noovoleum/members/m-dewi/roles", {"add": ["warden_user"], "remove": []}), ("noovoleum/members/m-sari/roles", {"add": [], "remove": ["warden_user"]})], writes
+            page.get_by_role("link", name="Roles", exact=True).last.click()
+            expect(page).to_have_url(origin + "/orgs/noovoleum/roles")
             visit("/orgs/noovoleum/members")
             hold(page.get_by_role("button", name="Remove Sari Wulandari", exact=True))
             expect(page.get_by_text("Sari Wulandari", exact=True)).to_have_count(0)
@@ -494,71 +496,87 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             visit("/orgs/brantika/roles")
             expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
             visit("/orgs/nusantara/roles")
-            page.get_by_role("button", name="Edit", exact=True).click()
-            expect(page.get_by_role("dialog", name="Edit dispatcher")).to_be_visible()
-            # Long action names wrap inside their own column.
-            heads = page.evaluate("""() => [...document.querySelectorAll('[role=dialog] span')].filter(e => ['commissioning', 'decommission'].includes(e.textContent)).map(e => {
-                const text = document.createRange(); text.selectNodeContents(e); const box = text.getBoundingClientRect(); return [box.left, box.right] }).sort((a, b) => a[0] - b[0])""")
-            assert len(heads) == 2 and heads[0][1] <= heads[1][0], f"permission columns overlap: {heads}"
+            page.get_by_role("link", name="dispatcher", exact=True).click()
+            expect(page.get_by_role("heading", name="dispatcher", exact=True)).to_be_visible()
+            # Long action labels never overlap or overflow the viewport.
+            expect(page.get_by_role("checkbox", name="warden:device:commissioning", exact=True)).to_be_visible()
+            expect(page.get_by_role("checkbox", name="warden:device:decommission", exact=True)).to_be_visible()
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "role page overflows horizontally"
+            page.go_back()
+            expect(page.get_by_role("link", name="dispatcher", exact=True)).to_be_visible()
             page.go_back()
             expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
-            expect(page.get_by_role("dialog")).to_have_count(0)
             assert writes == [], writes
             rosters["brantika"].pop()
 
             # A role is edited from a fresh copy only: saving from an old one would bring back a permission just removed.
             page.goto(origin + "/orgs/nusantara/roles")
-            edit = page.locator("button").filter(has_text=re.compile("^Edit$"))  # by text: an open dialog hides it from roles
-            expect(edit).to_have_count(1)
+            dispatcher_link = page.get_by_role("link", name="dispatcher", exact=True)
+            expect(dispatcher_link).to_be_visible()
 
             def create_role(name):
-                page.get_by_role("button", name="New role", exact=True).click()
-                page.get_by_role("dialog", name="New role").get_by_label("Name", exact=True).fill(name)
+                page.get_by_role("link", name="New role", exact=True).click()
+                page.get_by_label("Name", exact=True).fill(name)
                 page.get_by_role("button", name="Save role", exact=True).click()
 
             hold_next[0] = "roles"
             create_role("loader")
             wait_parked("the roles")
             page.wait_for_timeout(200)
-            expect(page.get_by_role("button", name="Saving…", exact=True)).to_be_visible()
-            page.keyboard.press("Escape")
-            expect(page.get_by_role("dialog", name="New role").get_by_label("Name", exact=True)).to_be_disabled()
+            expect(page.get_by_role("status", name="Loading roles", exact=True)).to_be_visible()
+            expect(dispatcher_link).to_have_count(0)
             release()
-            expect(page.get_by_role("dialog")).to_have_count(0)
+            expect(page).to_have_url(origin + "/orgs/nusantara/roles")
+            expect(dispatcher_link).to_be_visible()
             # After a failed read the next save does not bring the old copy back either.
             failed = page.get_by_text("Could not load custom roles.")
             down[0] = True
-            create_role("sorter")
+            visit("/orgs/nusantara/roles/new")
+            page.get_by_label("Name", exact=True).fill("sorter")
+            page.get_by_role("button", name="Save role", exact=True).click()
+            expect(page).to_have_url(origin + "/orgs/nusantara/roles")
             expect(failed).to_be_visible()
-            expect(page.get_by_role("dialog")).to_have_count(0)
-            expect(edit).to_have_count(0)
+            expect(dispatcher_link).to_have_count(0)
             down[0], hold_next[0] = False, "roles"
-            create_role("packer")
+            visit("/orgs/nusantara/roles/new")
+            page.get_by_label("Name", exact=True).fill("packer")
+            page.get_by_role("button", name="Save role", exact=True).click()
             wait_parked("the roles")
             page.wait_for_timeout(200)
-            expect(failed).to_be_visible()
-            expect(edit).to_have_count(0)
+            expect(page.get_by_role("status", name="Loading roles", exact=True)).to_be_visible()
+            expect(dispatcher_link).to_have_count(0)
             release()
-            expect(page.get_by_role("dialog")).to_have_count(0)
-            expect(edit).to_have_count(1)
+            expect(page).to_have_url(origin + "/orgs/nusantara/roles")
+            expect(dispatcher_link).to_be_visible()
             # Nor does leaving the page before the new copy is in, and coming back.
             rosters["brantika"].append(member("ratna", "owner"))
             page.goto(origin + "/orgs/brantika/roles")
             expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
             visit("/orgs/nusantara/roles")
-            edit.click()
-            hold_next[0] = "roles"
+            dispatcher_link.click()
+            expect(page.get_by_role("heading", name="dispatcher", exact=True)).to_be_visible()
+            page.get_by_role("checkbox", name="nexus:box:read", exact=True).click()
+            park_after_update = [True]
+
+            def handle_update_role(r):
+                if park_after_update[0]:
+                    park_after_update[0] = False
+                    hold_next[0] = "roles"
+                r.fulfill(json=None)
+
+            page.route("**/api/auth/organization/update-role", handle_update_role)
             page.get_by_role("button", name="Save role", exact=True).click()
             wait_parked("the roles")
-            page.go_back()
+            visit("/orgs/brantika/roles")
             expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
             release()
             hold_next[0] = "roles"
-            page.go_forward()
+            visit("/orgs/nusantara/roles")
             wait_parked("the roles")
-            expect(edit).to_be_disabled()
+            expect(page.get_by_role("button", name="dispatcher", exact=True)).to_be_disabled()
             release()
-            expect(edit).to_be_enabled()
+            expect(dispatcher_link).to_be_visible()
+            page.unroute("**/api/auth/organization/update-role", handle_update_role)
             rosters["brantika"].pop()
 
             # A platform operator who is not a member works through the engine: names only, and never on owners.
@@ -747,14 +765,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             sign_in_as("ratna")
             page.goto(origin + "/orgs/nusantara/roles")
             expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
-            new_role = page.get_by_role("button", name="New role", exact=True)
+            new_role = page.get_by_role("link", name="New role", exact=True)
             expect(new_role).to_be_visible()
             if phone:
                 assert new_role.bounding_box()["height"] >= 44
             new_role.click()
-            expect(page.get_by_role("dialog", name="New role")).to_be_visible()
-            page.get_by_role("dialog", name="New role").get_by_role("button", name="Cancel", exact=True).click()
-            expect(page.get_by_role("dialog", name="New role")).to_have_count(0)
+            expect(page.get_by_role("heading", name="New role", exact=True)).to_be_visible()
+            page.get_by_role("link", name="Roles", exact=True).last.click()
+            expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
 
             # Apps and features, in Instance settings. Nothing to choose until an app publishes something.
             ceilings, saved = {"nusantara": {"everything": False, "permissions": ["auth:org:read", "warden:device:*"]}}, []
