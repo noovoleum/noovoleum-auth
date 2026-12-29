@@ -156,8 +156,11 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
             : <Button asChild variant="outline"><Link to="/system/organizations/$id" params={{ id: orgId }}>View organization</Link></Button>} />
       : <PermissionPicker
           apps={appList}
+          registered={knownSet}
+          allApps={all}
           selected={effectiveSelected}
           stored={vanishedStored}
+          hideWildcards
           readOnly={!canEdit || busy}
           onToggle={toggle}
           onToggleMany={toggleMany}

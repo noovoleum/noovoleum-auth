@@ -1,11 +1,12 @@
 // Shared permission picker for role editors and organization Apps and features (ceiling).
-// Apps fold open; each resource row shows title, two-line description (full on hover/focus), and its actions as labelled checkboxes.
+// Apps fold open; each resource row shows title, two-line description (full on hover/focus, unclamped on touch), and its actions as labelled checkboxes.
 import { useEffect, useMemo, useRef, useState } from "react"
 import { Link } from "@tanstack/react-router"
 import { ChevronDown, ChevronRight, Lock, Search } from "lucide-react"
 import {
   Badge, Button, Checkbox, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator,
-  DropdownMenuTrigger, HoverCard, HoverCardContent, HoverCardTrigger, Popover, PopoverContent, PopoverTrigger, cn,
+  DropdownMenuTrigger, HoverCard, HoverCardContent, HoverCardTrigger, Popover, PopoverContent, PopoverTrigger,
+  Skeleton, cn,
 } from "@noovoleum/ui"
 import { appDisplayNames, splitPermission } from "../data"
 
@@ -15,8 +16,9 @@ export const sortActions = (actions: readonly string[]) =>
   [...actions].sort((a, b) => actionRank(a) - actionRank(b) || a.localeCompare(b))
 
 const cap = (s: string) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s)
-export const niceLabel = (s: string) => cap(s.replace(/[_-]/g, " "))
+export const niceLabel = (s: string) => (s === "*" ? "Every action" : cap(s.replace(/[_-]/g, " ")))
 export const resourceTitle = (id: string) => {
+  if (id === "*") return "Every resource"
   const [first, ...rest] = id.split(".")
   return rest.length ? `${niceLabel(first!)}: ${niceLabel(rest.join(" ")).toLowerCase()}` : niceLabel(first!)
 }
@@ -28,12 +30,43 @@ export type PickerApp = {
   descriptions?: Readonly<Record<string, string>>
 }
 
+export type ExtraPermKind = "unregistered" | "not-grantable" | "wildcard"
+
+/** One shared classification for stored permissions outside the grantable catalog.
+ *  Used identically by the page alert, app header badges, and extra removable rows. */
+export function classifyExtraPermission(
+  permission: string,
+  grantable: ReadonlySet<string>,
+  registered: ReadonlySet<string>,
+): ExtraPermKind | null {
+  if (grantable.has(permission)) return null
+  if (permission.includes("*")) return "wildcard"
+  if (registered.has(permission)) return "not-grantable"
+  return "unregistered"
+}
+
+export function countExtraPermissions(
+  permissions: Iterable<string>,
+  grantable: ReadonlySet<string>,
+  registered: ReadonlySet<string>,
+) {
+  let unregistered = 0
+  let disallowed = 0
+  for (const p of permissions) {
+    const kind = classifyExtraPermission(p, grantable, registered)
+    if (kind === "unregistered") unregistered++
+    else if (kind === "not-grantable" || kind === "wildcard") disallowed++
+  }
+  return { unregistered, disallowed, total: unregistered + disallowed }
+}
+
 type ResourceRow = {
+  key: string
   id: string
   fullResource: string
   description: string
-  actions: { action: string; permission: string; vanished: boolean }[]
-  vanishedOnly: boolean
+  kind: "normal" | ExtraPermKind
+  actions: { action: string; permission: string; kind: "normal" | ExtraPermKind }[]
 }
 
 type AppSection = {
@@ -41,7 +74,7 @@ type AppSection = {
   displayName?: string
   resources: ResourceRow[]
   registeredPermissions: string[]
-  vanishedPermissions: string[]
+  extraPermissions: { permission: string; kind: ExtraPermKind }[]
 }
 
 /** Counts actions that appear more than once in `permissions`, sorted in canonical action order. */
@@ -82,60 +115,39 @@ function LockedAction({ permission, action, selected, readOnly, orgId, canOpenAp
   onUntick: () => void
 }) {
   const [open, setOpen] = useState(false)
-  const pinnedRef = useRef(false)
-  const justClosedRef = useRef(false)
-  const closeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
-  const suppressTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
-
-  const clearClose = () => {
-    if (closeTimer.current) {
-      clearTimeout(closeTimer.current)
-      closeTimer.current = undefined
-    }
-  }
-  const scheduleClose = () => {
-    clearClose()
-    if (pinnedRef.current) return
-    closeTimer.current = setTimeout(() => setOpen(false), 150)
-  }
-  const markClosed = () => {
-    pinnedRef.current = false
-    justClosedRef.current = true
-    if (suppressTimer.current) clearTimeout(suppressTimer.current)
-    suppressTimer.current = setTimeout(() => { justClosedRef.current = false }, 250)
-  }
-  useEffect(() => () => {
-    clearClose()
-    if (suppressTimer.current) clearTimeout(suppressTimer.current)
-  }, [])
+  const dismissedByEscape = useRef(false)
 
   return (
-    <span
-      className="inline-flex min-h-6 touch:min-h-10 items-center gap-1.5 whitespace-nowrap text-sm text-muted-foreground/75"
-      onMouseEnter={() => { if (!justClosedRef.current) { clearClose(); setOpen(true) } }}
-      onMouseLeave={scheduleClose}
-    >
+    <span className="inline-flex min-h-6 touch:min-h-10 items-center gap-1.5 whitespace-nowrap text-sm text-muted-foreground/75">
       <Checkbox
         checked={selected}
         disabled={readOnly || !selected}
         aria-label={permission}
         onCheckedChange={(v) => { if (v !== true && selected) onUntick() }}
       />
-      <Popover open={open} onOpenChange={(next) => { setOpen(next); if (!next) markClosed() }}>
+      <Popover
+        open={open}
+        openOnHover
+        delay={0}
+        closeDelay={150}
+        onOpenChange={(next, details) => {
+          if (!next && details?.reason === "escape-key") dismissedByEscape.current = true
+          setOpen(next)
+        }}
+      >
         <PopoverTrigger asChild>
           <button
             type="button"
             aria-label={`Why ${permission} is unavailable`}
-            onFocus={() => { if (!justClosedRef.current) { clearClose(); setOpen(true) } }}
-            onBlur={scheduleClose}
-            onKeyDown={(e) => { if (e.key === "Escape" && open) { e.stopPropagation(); markClosed(); setOpen(false) } }}
-            onClick={(e) => {
-              e.preventDefault()
-              clearClose()
-              const next = !pinnedRef.current
-              pinnedRef.current = next
-              if (!next) markClosed()
-              setOpen(next)
+            onFocus={(e) => {
+              if (dismissedByEscape.current) { dismissedByEscape.current = false; return }
+              if (e.currentTarget.matches(":focus-visible")) setOpen(true)
+            }}
+            onBlur={(e) => {
+              dismissedByEscape.current = false
+              if (!e.relatedTarget || !(e.relatedTarget as Element).closest('[data-slot="popover-content"]')) {
+                setOpen(false)
+              }
             }}
             className="inline-flex items-center gap-1 rounded-sm text-muted-foreground/75 hover:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring"
           >
@@ -143,14 +155,7 @@ function LockedAction({ permission, action, selected, readOnly, orgId, canOpenAp
             <Lock className="size-3 shrink-0" aria-hidden />
           </button>
         </PopoverTrigger>
-        <PopoverContent
-          align="end"
-          className="w-64 p-3 text-xs leading-relaxed"
-          onMouseEnter={clearClose}
-          onMouseLeave={scheduleClose}
-          onFocus={clearClose}
-          onBlur={scheduleClose}
-        >
+        <PopoverContent align="end" className="w-64 p-3 text-xs leading-relaxed">
           <p className="text-foreground">This organization does not have this feature.</p>
           {canOpenAppsAndFeatures && orgId ? (
             <Link
@@ -169,9 +174,12 @@ function LockedAction({ permission, action, selected, readOnly, orgId, canOpenAp
   )
 }
 
-function ResourceDescription({ description, vanished }: { description: string; vanished: boolean }) {
-  if (vanished && !description) {
+function ResourceDescription({ description, kind }: { description: string; kind: "normal" | ExtraPermKind }) {
+  if (kind === "unregistered") {
     return <p className="text-[13px] leading-snug text-muted-foreground">No longer registered by the app.</p>
+  }
+  if (kind === "not-grantable" || kind === "wildcard") {
+    return <p className="text-[13px] leading-snug text-muted-foreground">Can’t be part of a role.</p>
   }
   if (!description) return <span />
   const parts = description.split("; ")
@@ -180,8 +188,7 @@ function ResourceDescription({ description, vanished }: { description: string; v
       <HoverCardTrigger asChild>
         <button
           type="button"
-          title={description}
-          className="line-clamp-2 max-w-full text-left text-[13px] leading-snug text-muted-foreground hover:text-foreground focus-visible:rounded-sm focus-visible:ring-2 focus-visible:ring-ring"
+          className="line-clamp-2 touch:line-clamp-none max-w-full text-left text-[13px] leading-snug text-muted-foreground hover:text-foreground focus-visible:rounded-sm focus-visible:ring-2 focus-visible:ring-ring"
         >
           {description}
         </button>
@@ -201,8 +208,12 @@ function ResourceDescription({ description, vanished }: { description: string; v
 
 export function PermissionPicker({
   apps,
+  registered,
+  allApps,
   selected,
   stored,
+  hideWildcards,
+  loading,
   onToggle,
   onToggleMany,
   allowed,
@@ -210,10 +221,19 @@ export function PermissionPicker({
   canOpenAppsAndFeatures,
   readOnly,
 }: {
+  /** Grantable apps and their grantable permissions (decides what may be ticked). */
   apps: readonly PickerApp[]
+  /** Unfiltered set of every registered permission across all apps; defaults to permissions in `apps`. */
+  registered?: ReadonlySet<string>
+  /** Optional unfiltered app list for resolving display names of apps whose permissions are all non-grantable. */
+  allApps?: ReadonlyArray<{ app: string; displayName?: string }>
   selected: ReadonlySet<string>
-  /** Stored permissions from the server so unregistered ones stay visible and removable during editing. */
+  /** Stored permissions from the server so non-grantable, wildcard, and unregistered ones stay visible and removable during editing. */
   stored?: readonly string[]
+  /** Ceiling editor keeps `*` represented via covered permissions rather than as extra rows. */
+  hideWildcards?: boolean
+  /** True while the apps catalog is still loading. */
+  loading?: boolean
   onToggle?: (permission: string, on: boolean) => void
   onToggleMany?: (changes: ReadonlyArray<{ permission: string; on: boolean }>) => void
   allowed?: (permission: string) => boolean
@@ -223,104 +243,151 @@ export function PermissionPicker({
 }) {
   const [query, setQuery] = useState("")
 
-  // Build unified app sections: registered catalog + any stored/selected vanished permissions.
-  const sections = useMemo<AppSection[]>(() => {
-    const known = new Set(apps.flatMap((a) => a.permissions))
-    const vanishedAll = new Set<string>()
-    for (const p of selected) if (!p.includes("*") && !known.has(p)) vanishedAll.add(p)
-    for (const p of stored ?? []) if (!p.includes("*") && !known.has(p)) vanishedAll.add(p)
+  const grantableSet = useMemo(() => new Set(apps.flatMap((a) => a.permissions)), [apps])
+  const registeredSet = useMemo(() => registered ?? grantableSet, [registered, grantableSet])
+  const displayNameByApp = useMemo(() => {
+    const map = new Map<string, string | undefined>()
+    for (const a of allApps ?? []) map.set(a.app, a.displayName)
+    for (const a of apps) if (a.displayName !== undefined) map.set(a.app, a.displayName)
+    return map
+  }, [apps, allApps])
 
-    const vanishedByApp = new Map<string, string[]>()
-    for (const p of [...vanishedAll].sort()) {
+  // Build unified app sections: grantable catalog + any stored/selected extra permissions (unregistered, not-grantable, or `*`).
+  const sections = useMemo<AppSection[]>(() => {
+    const extraAll = new Set<string>()
+    for (const p of selected) if (!grantableSet.has(p) && (!hideWildcards || !p.includes("*"))) extraAll.add(p)
+    for (const p of stored ?? []) if (!grantableSet.has(p) && (!hideWildcards || !p.includes("*"))) extraAll.add(p)
+
+    const extraByApp = new Map<string, { permission: string; kind: ExtraPermKind }[]>()
+    for (const p of [...extraAll].sort()) {
+      const kind = classifyExtraPermission(p, grantableSet, registeredSet)
+      if (!kind) continue
       const app = p.split(":")[0]!
-      vanishedByApp.set(app, [...(vanishedByApp.get(app) ?? []), p])
+      extraByApp.set(app, [...(extraByApp.get(app) ?? []), { permission: p, kind }])
     }
 
-    const buildSection = (app: string, displayName: string | undefined, registered: readonly string[], descriptions: Readonly<Record<string, string>> | undefined, vanished: readonly string[]): AppSection => {
-      const byResource = new Map<string, Map<string, { action: string; permission: string; vanished: boolean }>>()
-      const addPerm = (p: string, isVanished: boolean) => {
+    const buildSection = (
+      app: string,
+      displayName: string | undefined,
+      grantablePerms: readonly string[],
+      descriptions: Readonly<Record<string, string>> | undefined,
+      extras: readonly { permission: string; kind: ExtraPermKind }[],
+    ): AppSection => {
+      const normalByResource = new Map<string, string[]>()
+      for (const p of grantablePerms) {
         const [fullRes, act] = splitPermission(p)
         const resId = fullRes.startsWith(`${app}:`) ? fullRes.slice(app.length + 1) : fullRes
-        let acts = byResource.get(resId)
-        if (!acts) { acts = new Map(); byResource.set(resId, acts) }
-        if (!acts.has(act)) acts.set(act, { action: act, permission: p, vanished: isVanished })
+        normalByResource.set(resId, [...(normalByResource.get(resId) ?? []), act])
       }
-      for (const p of registered) addPerm(p, false)
-      for (const p of vanished) addPerm(p, true)
 
-      const resources: ResourceRow[] = [...byResource.entries()]
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([id, actsMap]) => {
-          const sortedNames = sortActions([...actsMap.keys()])
-          const actions = sortedNames.map((a) => actsMap.get(a)!)
-          const fullResource = `${app}:${id}`
-          const description = descriptions?.[id] ?? descriptions?.[fullResource] ?? ""
-          return {
-            id,
+      const extraByResourceAndKind = new Map<string, { resId: string; kind: ExtraPermKind; acts: { action: string; permission: string }[] }>()
+      for (const { permission: p, kind } of extras) {
+        const [fullRes, act] = splitPermission(p)
+        const resId = fullRes.startsWith(`${app}:`) ? fullRes.slice(app.length + 1) : fullRes
+        const bucketKey = `${resId}\0${kind}`
+        let bucket = extraByResourceAndKind.get(bucketKey)
+        if (!bucket) { bucket = { resId, kind, acts: [] }; extraByResourceAndKind.set(bucketKey, bucket) }
+        if (!bucket.acts.some((a) => a.permission === p)) bucket.acts.push({ action: act, permission: p })
+      }
+
+      const rows: ResourceRow[] = []
+      const allResIds = new Set([...normalByResource.keys(), ...[...extraByResourceAndKind.values()].map((b) => b.resId)])
+      for (const resId of [...allResIds].sort((a, b) => a.localeCompare(b))) {
+        const fullResource = resId === "*" && app === "*" ? "*" : `${app}:${resId}`
+        const normalActs = normalByResource.get(resId)
+        if (normalActs?.length) {
+          rows.push({
+            key: `${resId}:normal`,
+            id: resId,
             fullResource,
-            description,
-            actions,
-            vanishedOnly: actions.every((a) => a.vanished),
-          }
-        })
+            description: descriptions?.[resId] ?? descriptions?.[fullResource] ?? "",
+            kind: "normal",
+            actions: sortActions(normalActs).map((act) => ({ action: act, permission: `${app}:${resId}:${act}`, kind: "normal" })),
+          })
+        }
+        for (const kind of ["not-grantable", "wildcard", "unregistered"] as const) {
+          const bucket = extraByResourceAndKind.get(`${resId}\0${kind}`)
+          if (!bucket) continue
+          rows.push({
+            key: `${resId}:${kind}`,
+            id: resId,
+            fullResource,
+            description: "",
+            kind,
+            actions: [...bucket.acts]
+              .sort((a, b) => actionRank(a.action) - actionRank(b.action) || a.action.localeCompare(b.action))
+              .map((a) => ({ action: a.action, permission: a.permission, kind })),
+          })
+        }
+      }
 
       return {
         app,
         displayName,
-        resources,
-        registeredPermissions: [...registered],
-        vanishedPermissions: [...vanished],
+        resources: rows,
+        registeredPermissions: [...grantablePerms],
+        extraPermissions: [...extras],
       }
     }
 
     const out: AppSection[] = apps.map((a) =>
-      buildSection(a.app, a.displayName, a.permissions, a.descriptions, vanishedByApp.get(a.app) ?? []),
+      buildSection(a.app, a.displayName ?? displayNameByApp.get(a.app), a.permissions, a.descriptions, extraByApp.get(a.app) ?? []),
     )
     const knownApps = new Set(apps.map((a) => a.app))
-    for (const [app, perms] of [...vanishedByApp.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-      if (!knownApps.has(app)) out.push(buildSection(app, undefined, [], undefined, perms))
+    for (const [app, extras] of [...extraByApp.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+      if (!knownApps.has(app)) out.push(buildSection(app, displayNameByApp.get(app), [], undefined, extras))
     }
     return out
-  }, [apps, selected, stored])
+  }, [apps, grantableSet, registeredSet, selected, stored, hideWildcards, displayNameByApp])
 
   const names = useMemo(() => appDisplayNames(sections), [sections])
 
+  const autoOpenedRef = useRef<Set<string>>(new Set())
+  const initializedRef = useRef(false)
   const [openApps, setOpenApps] = useState<Set<string>>(() => {
-    if (sections.length <= 3) return new Set(sections.map((s) => s.app))
+    if (!sections.length) return new Set()
+    initializedRef.current = true
     const initial = new Set<string>()
-    for (const s of sections) {
-      if (s.vanishedPermissions.length > 0 || s.registeredPermissions.some((p) => selected.has(p))) {
-        initial.add(s.app)
+    if (sections.length <= 3) {
+      for (const s of sections) initial.add(s.app)
+    } else {
+      for (const s of sections) {
+        if (s.extraPermissions.length > 0 || s.registeredPermissions.some((p) => selected.has(p))) {
+          initial.add(s.app)
+        }
       }
+      if (initial.size === 0 && sections[0]) initial.add(sections[0].app)
     }
-    if (initial.size === 0 && sections[0]) initial.add(sections[0].app)
+    for (const s of sections) if (s.extraPermissions.length > 0) autoOpenedRef.current.add(s.app)
     return initial
   })
 
-  // When sections load asynchronously (e.g. apps catalog arrives after mount), ensure sensible initial open state once.
-  const initializedRef = useRef(sections.length > 0)
+  // Handle async catalog arrival once, and auto-open newly appearing extra-permission apps at most once (so folded apps stay folded).
   useEffect(() => {
     if (!sections.length) return
     if (!initializedRef.current) {
       initializedRef.current = true
+      const next = new Set<string>()
       if (sections.length <= 3) {
-        setOpenApps(new Set(sections.map((s) => s.app)))
+        for (const s of sections) next.add(s.app)
       } else {
-        const next = new Set<string>()
         for (const s of sections) {
-          if (s.vanishedPermissions.length > 0 || s.registeredPermissions.some((p) => selected.has(p))) next.add(s.app)
+          if (s.extraPermissions.length > 0 || s.registeredPermissions.some((p) => selected.has(p))) next.add(s.app)
         }
         if (next.size === 0 && sections[0]) next.add(sections[0].app)
-        setOpenApps(next)
       }
+      for (const s of sections) if (s.extraPermissions.length > 0) autoOpenedRef.current.add(s.app)
+      setOpenApps(next)
       return
     }
-    // Always surface any app that gains vanished permissions so they are never hidden.
-    const withVanished = sections.filter((s) => s.vanishedPermissions.length > 0).map((s) => s.app)
-    if (withVanished.some((app) => !openApps.has(app))) {
-      setOpenApps((prev) => new Set([...prev, ...withVanished]))
+    const newlyExtra = sections
+      .filter((s) => s.extraPermissions.length > 0 && !autoOpenedRef.current.has(s.app))
+      .map((s) => s.app)
+    if (newlyExtra.length > 0) {
+      for (const app of newlyExtra) autoOpenedRef.current.add(app)
+      setOpenApps((prev) => new Set([...prev, ...newlyExtra]))
     }
-  }, [sections])
+  }, [sections, selected])
 
   const needle = query.trim().toLowerCase()
   const words = needle ? needle.split(/\s+/).filter(Boolean) : []
@@ -364,45 +431,57 @@ export function PermissionPicker({
   }
 
   const shownGrantable = useMemo(
-    () => filteredSections.flatMap((s) => s.resources.flatMap((r) => r.actions.filter((a) => !a.vanished && isAllowed(a.permission)).map((a) => a.permission))),
+    () => filteredSections.flatMap((s) =>
+      s.resources.flatMap((r) =>
+        r.kind === "normal"
+          ? r.actions.filter((a) => isAllowed(a.permission)).map((a) => a.permission)
+          : [],
+      ),
+    ),
     [filteredSections, allowed],
   )
+
+  if (loading && sections.length === 0) {
+    return <Skeleton className="h-32 w-full" aria-label="Loading permissions" />
+  }
 
   return (
     <div className="@container space-y-2">
       {/* Search + global Bulk select bar */}
-      <div className="flex items-stretch overflow-hidden rounded-lg border border-input bg-transparent focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50">
-        <label className="relative flex min-w-0 flex-1 items-center">
-          <Search className="pointer-events-none ml-3 size-4 shrink-0 text-muted-foreground" aria-hidden />
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search permissions…"
-            aria-label="Search permissions"
-            className="h-9.5 touch:h-11 w-full min-w-0 bg-transparent px-2.5 text-sm outline-none placeholder:text-muted-foreground"
-          />
-        </label>
-        {!readOnly && shownGrantable.length > 0 && (
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <button
-                type="button"
-                className="inline-flex shrink-0 items-center gap-1.5 border-l px-3.5 text-sm font-medium hover:bg-muted focus-visible:bg-muted focus-visible:outline-none touch:min-h-11"
-              >
-                <span>Bulk select</span>
-                <ChevronDown className="size-3.5 text-muted-foreground" aria-hidden />
-              </button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="min-w-48">
-              <BulkMenuItems permissions={shownGrantable} onSelect={(m) => applyBulk(shownGrantable, m)} />
-            </DropdownMenuContent>
-          </DropdownMenu>
-        )}
-      </div>
+      {sections.length > 0 && (
+        <div className="flex items-stretch overflow-hidden rounded-lg border border-input bg-transparent focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50">
+          <label className="relative flex min-w-0 flex-1 items-center">
+            <Search className="pointer-events-none ml-3 size-4 shrink-0 text-muted-foreground" aria-hidden />
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Search permissions…"
+              aria-label="Search permissions"
+              className="h-9.5 touch:h-11 w-full min-w-0 bg-transparent px-2.5 text-sm outline-none placeholder:text-muted-foreground"
+            />
+          </label>
+          {!readOnly && shownGrantable.length > 0 && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button
+                  type="button"
+                  className="inline-flex shrink-0 items-center gap-1.5 border-l px-3.5 text-sm font-medium hover:bg-muted focus-visible:bg-muted focus-visible:outline-none touch:min-h-11"
+                >
+                  <span>Bulk select</span>
+                  <ChevronDown className="size-3.5 text-muted-foreground" aria-hidden />
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="min-w-48">
+                <BulkMenuItems permissions={shownGrantable} onSelect={(m) => applyBulk(shownGrantable, m)} />
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
+        </div>
+      )}
 
       {/* Collapsible app sections */}
-      {filteredSections.length === 0 ? (
+      {sections.length === 0 ? null : filteredSections.length === 0 ? (
         <div className="flex flex-wrap items-center justify-between gap-2 py-6 text-sm text-muted-foreground">
           <p role="status">No permission matches this search.</p>
           {query && (
@@ -420,7 +499,8 @@ export function PermissionPicker({
             const grantable = fullSection.registeredPermissions.filter(isAllowed)
             const total = fullSection.registeredPermissions.length
             const on = fullSection.registeredPermissions.filter((p) => selected.has(p)).length
-            const vanishedSelected = fullSection.vanishedPermissions.filter((p) => selected.has(p)).length
+            const extraUnregistered = fullSection.extraPermissions.filter((x) => x.kind === "unregistered" && selected.has(x.permission)).length
+            const extraDisallowed = fullSection.extraPermissions.filter((x) => (x.kind === "not-grantable" || x.kind === "wildcard") && selected.has(x.permission)).length
 
             return (
               <section key={section.app} aria-label={info.text}>
@@ -437,13 +517,18 @@ export function PermissionPicker({
                     className="flex min-w-0 flex-1 items-center gap-2.5 rounded-md px-1.5 py-3 text-left text-sm font-medium hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     <ChevronRight className={cn("size-4 shrink-0 text-muted-foreground transition-transform", isOpen && "rotate-90")} aria-hidden />
-                    <span className="truncate">{info.name}</span>
-                    {info.disambiguate && (
-                      <span className="shrink-0 font-mono text-xs font-normal text-muted-foreground">{info.disambiguate}</span>
-                    )}
-                    {vanishedSelected > 0 && (
-                      <Badge tone="warning" className="shrink-0">{vanishedSelected} unregistered</Badge>
-                    )}
+                    <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
+                      <span className="max-w-full truncate">{info.name}</span>
+                      {info.disambiguate && (
+                        <span className="shrink-0 font-mono text-xs font-normal text-muted-foreground">{info.disambiguate}</span>
+                      )}
+                      {extraUnregistered > 0 && (
+                        <Badge tone="warning" className="shrink-0">{extraUnregistered} unregistered</Badge>
+                      )}
+                      {extraDisallowed > 0 && (
+                        <Badge tone="warning" className="shrink-0">{extraDisallowed} not allowed in roles</Badge>
+                      )}
+                    </span>
                   </button>
 
                   {total > 0 && (!readOnly && grantable.length > 0 ? (
@@ -485,33 +570,36 @@ export function PermissionPicker({
                   <div>
                     {section.resources.map((res) => (
                       <div
-                        key={res.id}
+                        key={res.key}
                         className="grid grid-cols-1 items-center gap-x-4 gap-y-1.5 border-t border-dashed py-2.5 pr-1.5 pl-3 @[560px]:grid-cols-[minmax(0,10.5rem)_minmax(0,1fr)_auto] @[560px]:pl-8"
                       >
                         <div className="min-w-0">
                           <div
                             title={res.fullResource}
-                            className={cn("truncate text-sm font-medium", res.vanishedOnly && "text-muted-foreground line-through decoration-destructive/60")}
+                            className={cn(
+                              "truncate text-sm font-medium",
+                              res.kind === "unregistered" && "text-muted-foreground line-through decoration-destructive/60",
+                              (res.kind === "not-grantable" || res.kind === "wildcard") && "text-muted-foreground",
+                            )}
                           >
                             {resourceTitle(res.id)}
                           </div>
-                          {res.vanishedOnly && (
+                          {res.kind === "unregistered" && (
                             <span className="text-xs text-tone-warning">No longer registered</span>
                           )}
                         </div>
 
                         <div className="min-w-0">
-                          <ResourceDescription description={res.description} vanished={res.vanishedOnly} />
+                          <ResourceDescription description={res.description} kind={res.kind} />
                         </div>
 
                         <div className="flex max-w-full flex-wrap justify-start gap-x-3.5 gap-y-1 rounded-lg border px-2.5 py-1.5 @[560px]:max-w-[19.5rem] @[560px]:justify-end @[560px]:justify-self-end">
-                          {res.actions.map(({ action, permission, vanished }) => {
+                          {res.actions.map(({ action, permission, kind }) => {
                             const checked = selected.has(permission)
-                            if (vanished) {
+                            if (kind === "unregistered") {
                               return (
                                 <label
                                   key={permission}
-                                  title="No longer registered by the app"
                                   className={cn(
                                     "inline-flex min-h-6 touch:min-h-10 items-center gap-2 whitespace-nowrap text-sm text-muted-foreground select-none",
                                     !readOnly && "cursor-pointer",
@@ -524,6 +612,25 @@ export function PermissionPicker({
                                     onCheckedChange={(v) => applyOne(permission, v === true)}
                                   />
                                   <span className="line-through decoration-destructive/60">{niceLabel(action)}</span>
+                                </label>
+                              )
+                            }
+                            if (kind === "not-grantable" || kind === "wildcard") {
+                              return (
+                                <label
+                                  key={permission}
+                                  className={cn(
+                                    "inline-flex min-h-6 touch:min-h-10 items-center gap-2 whitespace-nowrap text-sm text-muted-foreground select-none",
+                                    !readOnly && checked && "cursor-pointer",
+                                  )}
+                                >
+                                  <Checkbox
+                                    checked={checked}
+                                    disabled={readOnly || !checked}
+                                    aria-label={permission}
+                                    onCheckedChange={(v) => { if (v !== true && checked) applyOne(permission, false) }}
+                                  />
+                                  <span>{niceLabel(action)}</span>
                                 </label>
                               )
                             }

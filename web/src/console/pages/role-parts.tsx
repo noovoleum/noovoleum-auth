@@ -175,14 +175,15 @@ export function RoleAccessCell({
           .map(([resId, acts]) => ({
             id: resId,
             text: `${resourceTitle(resId)}: ${sortActions(acts).map(niceLabel).join(", ").toLowerCase()}`,
-            vanished: acts.every((a) => !known.has(`${appId}:${resId}:${a}`)),
+            vanished: acts.every((a) => !a.includes("*") && !known.has(`${appId}:${resId}:${a}`)),
           }))
+        const grantableSet = appEntry ? new Set(appEntry.permissions) : undefined
         return (
           <AppAccessLine
             key={appId}
             info={info}
             words={words}
-            onCount={appEntry ? on.filter((p) => known.has(p)).length : on.length}
+            onCount={grantableSet ? on.filter((p) => grantableSet.has(p)).length : on.length}
             total={appEntry?.permissions.length ?? 0}
           />
         )

@@ -52,7 +52,7 @@ export const setCeiling = AuthApi.mutation("console", "setCeiling")
 const APP_TITLE: Record<string, string> = { auth: "Auth", sso: "Single sign-on", ucoapp: "UcoApp" }
 /** An app's display name: published/overridden name first, then built-in titles, then simple lowercase IDs.
  *  Hyphenated or underscored IDs are kept verbatim rather than mangled by capitalizing the first letter. */
-export const appTitle = (app: string, displayName?: string) => {
+const appTitle = (app: string, displayName?: string) => {
   const named = displayName?.trim()
   if (named) return named
   if (Object.hasOwn(APP_TITLE, app)) return APP_TITLE[app]!

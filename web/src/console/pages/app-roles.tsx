@@ -10,7 +10,7 @@ import {
 } from "@noovoleum/ui"
 import { platformOrgGrantable, TEMPLATE_MAX } from "../../../../shared/grants.ts"
 import { AssignPicker } from "../components/assign-picker"
-import { PermissionPicker, type PickerApp } from "../components/permission-picker"
+import { countExtraPermissions, PermissionPicker, type PickerApp } from "../components/permission-picker"
 import { ConfirmButton } from "../confirm"
 import { allows, appsAtom, ceilingAtom } from "../data"
 import {
@@ -27,6 +27,18 @@ const nameOf = (m: OrgMember) => m.user.name || m.user.email || "Unnamed user"
 const message = (e: unknown) => e instanceof Error ? e.message : "Could not save the change."
 const sortedKey = (xs: Iterable<string>) => [...new Set(xs)].sort().join("\n")
 
+function extraNoticeText(unregistered: number, disallowed: number) {
+  const uWord = unregistered === 1 ? "permission" : "permissions"
+  const dWord = disallowed === 1 ? "permission" : "permissions"
+  if (unregistered > 0 && disallowed > 0) {
+    return `This role includes ${unregistered} ${uWord} no longer registered and ${disallowed} that can’t be part of a role. Uncheck to remove before saving.`
+  }
+  if (unregistered > 0) {
+    return `This role includes ${unregistered} ${uWord} no longer registered by ${unregistered === 1 ? "its app" : "their apps"}. Uncheck to remove before saving.`
+  }
+  return `This role includes ${disallowed} ${dWord} that can’t be part of a role. Uncheck to remove before saving.`
+}
+
 /** Roles in the platform organization. Who administers Auth is set on Instance admins (CONSOLE §0.2) and never shown here; these roles
  *  open apps and can never carry anything that administers Auth. */
 export function PlatformRoles({ orgId }: { orgId: string }) {
@@ -39,7 +51,7 @@ export function PlatformRoles({ orgId }: { orgId: string }) {
   const ceiling = useAtomValue(ceilingAtom(orgId))
 
   const appList = AsyncResult.isSuccess(apps) ? apps.value : []
-  const known = useMemo(() => new Set(appList.flatMap((a) => a.permissions)), [appList])
+  const registered = useMemo(() => new Set(appList.flatMap((a) => a.permissions)), [appList])
   // Only what the server accepts here: never a permission that administers Auth.
   const grantable: PickerApp[] = useMemo(
     () => appList
@@ -88,7 +100,7 @@ export function PlatformRoles({ orgId }: { orgId: string }) {
         <QueryState pending={roles.isPending} pendingLabel="Loading roles" error={roles.error} errorTitle="Could not load roles" onRetry={() => void roles.refetch()} retrying={roles.isFetching}>
           {roles.data?.length === 0
             ? <EmptyState icon={KeyRound} title="No roles yet" description="For example “Warden user”, which opens Warden. Create one, then give it to people." action={newButton} />
-            : <RolesTable orgId={orgId} rows={tableRows} apps={grantable} known={known} stale={stale} />}
+            : <RolesTable orgId={orgId} rows={tableRows} apps={grantable} known={registered} stale={stale} />}
         </QueryState>
       </>}
     </section>
@@ -110,15 +122,17 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
   const ceiling = useAtomValue(ceilingAtom(orgId))
 
   const appList = AsyncResult.isSuccess(apps) ? apps.value : []
-  const known = useMemo(() => new Set(appList.flatMap((a) => a.permissions)), [appList])
+  const registered = useMemo(() => new Set(appList.flatMap((a) => a.permissions)), [appList])
   const grantable: PickerApp[] = useMemo(
     () => appList
       .map((a) => ({ app: a.app, displayName: a.displayName, descriptions: a.descriptions, permissions: a.permissions.filter(platformOrgGrantable) }))
       .filter((a) => a.permissions.length),
     [appList],
   )
+  const grantableSet = useMemo(() => new Set(grantable.flatMap((a) => a.permissions)), [grantable])
   const within = (p: string) => AsyncResult.isSuccess(ceiling) && allows(ceiling.value, p)
   const ready = AsyncResult.isSuccess(apps) && AsyncResult.isSuccess(ceiling)
+  const appsLoading = !AsyncResult.isSuccess(apps) && !AsyncResult.isFailure(apps)
   const role: AppRole | undefined = !isNew ? roles.data?.find((r) => r.id === roleId) : undefined
 
   const nameId = useId()
@@ -129,8 +143,10 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [conflict, setConflict] = useState<string | null>(null)
+  const [deletedElsewhere, setDeletedElsewhere] = useState(false)
 
   const stale = !isNew && roles.fetchStatus !== "idle"
+  const trimmed = name.trim()
 
   // Initialize from a fresh copy only; detect concurrent version changes without overwriting unsaved edits.
   useEffect(() => {
@@ -142,22 +158,24 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
       return
     }
     if (role.version !== snapshot.version) {
-      const sameDraft = name === snapshot.name && sortedKey(selected) === sortedKey(snapshot.permissions)
+      const sameDraft = trimmed === snapshot.name && sortedKey(selected) === sortedKey(snapshot.permissions)
       if (sameDraft) {
         setSnapshot({ name: role.name, permissions: [...role.permissions], version: role.version })
         setName(role.name)
         setSelected(new Set(role.permissions))
         setConflict(null)
+        setDeletedElsewhere(false)
       } else {
         setConflict("Someone else changed this role while you were editing. Reload it to see the latest version before saving.")
       }
     }
-  }, [isNew, role, roles.fetchStatus, snapshot, name, selected])
+  }, [isNew, role, roles.fetchStatus, snapshot, trimmed, selected])
 
   // Detect deletion elsewhere while editing.
   useEffect(() => {
     if (isNew || !snapshot || roles.fetchStatus !== "idle" || roles.isError) return
     if (roles.isSuccess && !role) {
+      setDeletedElsewhere(true)
       setConflict("This role was deleted elsewhere.")
     }
   }, [isNew, snapshot, roles.fetchStatus, roles.isSuccess, roles.isError, role])
@@ -165,14 +183,19 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
   const baseSet = useMemo(() => new Set(snapshot?.permissions ?? []), [snapshot])
   const added = useMemo(() => [...selected].filter((p) => !baseSet.has(p)).length, [selected, baseSet])
   const removed = useMemo(() => [...baseSet].filter((p) => !selected.has(p)).length, [selected, baseSet])
-  const nameChanged = !isNew && snapshot !== null && name !== snapshot.name
-  const dirty = isNew ? name.trim().length > 0 || selected.size > 0 : snapshot !== null && (added > 0 || removed > 0 || nameChanged)
+  const nameChanged = !isNew && snapshot !== null && trimmed !== snapshot.name
+  const dirty = isNew ? trimmed.length > 0 || selected.size > 0 : snapshot !== null && (added > 0 || removed > 0 || nameChanged)
 
   const { allowLeave, dialog: leaveDialog } = useUnsavedLeaveGuard(dirty)
 
-  const vanishedSelected = useMemo(() => [...selected].filter((p) => !known.has(p)), [selected, known])
+  const reservedNew = isNew && trimmed.length > 0 && idFor(trimmed) === "new"
+  const extraCounts = useMemo(
+    () => ready ? countExtraPermissions(selected, grantableSet, registered) : { unregistered: 0, disallowed: 0, total: 0 },
+    [ready, selected, grantableSet, registered],
+  )
+  const unregisteredSelected = useMemo(() => [...selected].filter((p) => !registered.has(p) && !p.includes("*")), [selected, registered])
   const tooMany = selected.size > TEMPLATE_MAX
-  const canSave = ready && !stale && !conflict && name.trim().length > 0 && selected.size > 0 && !tooMany && (isNew || dirty)
+  const canSave = ready && !stale && !conflict && trimmed.length > 0 && !reservedNew && selected.size > 0 && !tooMany && (isNew || dirty)
 
   const discard = () => {
     setError(null)
@@ -188,6 +211,7 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
   const reloadRole = async () => {
     setError(null)
     setConflict(null)
+    setDeletedElsewhere(false)
     const res = await roles.refetch()
     const fresh = res.data?.find((r) => r.id === roleId)
     if (fresh) {
@@ -195,6 +219,7 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
       setName(fresh.name)
       setSelected(new Set(fresh.permissions))
     } else if (res.isSuccess) {
+      setDeletedElsewhere(true)
       setConflict("This role was deleted elsewhere.")
     }
   }
@@ -203,22 +228,24 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
     if (busy || !canSave) return
     setBusy(true)
     setError(null)
-    const targetId = isNew ? idFor(name.trim()) : roleId!
+    const targetId = isNew ? idFor(trimmed) : roleId!
     const nextVersion = (snapshot?.version ?? 0) + 1
-    // Send the full selection without silently dropping unregistered permissions.
+    // Send the full selection without silently dropping unregistered or disallowed permissions.
     const permissions = [...selected].sort()
     try {
       await json(appRolePath(orgId, targetId), {
         method: "PUT",
-        body: JSON.stringify({ name: name.trim(), permissions, version: nextVersion }),
+        body: JSON.stringify({ name: trimmed, permissions, version: nextVersion }),
       })
-      toast.success(`${name.trim()} saved`)
+      toast.success(`${trimmed} saved`)
       if (isNew) {
         allowLeave()
       } else {
-        setSnapshot({ name: name.trim(), permissions, version: nextVersion })
+        setName(trimmed)
+        setSnapshot({ name: trimmed, permissions, version: nextVersion })
         setSelected(new Set(permissions))
         setConflict(null)
+        setDeletedElsewhere(false)
       }
       await refresh()
       if (isNew) {
@@ -235,8 +262,8 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
         }
       } else if (e instanceof ApiError && e.code === "outside_ceiling") {
         setError(
-          vanishedSelected.length > 0
-            ? `Remove permissions that are no longer registered before saving: ${vanishedSelected.join(", ")}.`
+          unregisteredSelected.length > 0
+            ? `Remove permissions that are no longer registered before saving: ${unregisteredSelected.join(", ")}.`
             : "One or more selected permissions are outside this organization’s apps and features.",
         )
       } else {
@@ -323,7 +350,7 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
     </>
   }
 
-  const heading = isNew ? (name.trim() || "New role") : (name.trim() || "Unnamed role")
+  const heading = isNew ? (trimmed || "New role") : (trimmed || "Unnamed role")
   const peopleCount = role?.members.length ?? 0
 
   const permissionsBody = (
@@ -335,7 +362,7 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
         <Alert variant="destructive">
           <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
             <span>{conflict}</span>
-            {role && (
+            {role && !deletedElsewhere && (
               <Button type="button" variant="outline" size="sm" onClick={() => void reloadRole()}>
                 Reload role
               </Button>
@@ -354,12 +381,11 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
           maxLength={100}
           autoComplete="off"
         />
+        {reservedNew && <p className="text-xs text-destructive">Choose a different name.</p>}
       </Field>
-      {vanishedSelected.length > 0 && (
+      {extraCounts.total > 0 && (
         <Alert>
-          <AlertDescription>
-            This role includes {vanishedSelected.length} {vanishedSelected.length === 1 ? "permission" : "permissions"} no longer registered by {vanishedSelected.length === 1 ? "its app" : "their apps"}. Uncheck to remove before saving.
-          </AlertDescription>
+          <AlertDescription>{extraNoticeText(extraCounts.unregistered, extraCounts.disallowed)}</AlertDescription>
         </Alert>
       )}
       {tooMany && (
@@ -370,8 +396,11 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       <PermissionPicker
         apps={grantable}
+        registered={registered}
+        allApps={appList}
         selected={selected}
         stored={snapshot?.permissions}
+        loading={appsLoading}
         allowed={within}
         orgId={orgId}
         canOpenAppsAndFeatures={!!me.orgRead}
@@ -389,7 +418,7 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
         <PageHeader
           title={heading}
           description={isNew ? "Pick what it allows in each app. You choose the people afterwards." : undefined}
-          actions={!isNew && role && (
+          actions={!isNew && role && !deletedElsewhere && (
             <ConfirmButton
               mode="hold"
               label="Delete"
@@ -421,7 +450,15 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
           }}
         >
           <TabsList variant="line" className="w-full justify-start border-b">
-            <TabsTrigger value="permissions" className="flex-none px-3">Permissions</TabsTrigger>
+            <TabsTrigger value="permissions" className="flex-none px-3">
+              Permissions
+              {dirty && tab !== "permissions" && (
+                <>
+                  <span aria-hidden className="ml-1.5 inline-block size-1.5 rounded-full bg-primary" />
+                  <span className="sr-only"> (unsaved changes)</span>
+                </>
+              )}
+            </TabsTrigger>
             <TabsTrigger value="people" className="flex-none px-3">
               People <span className="ml-1 text-xs text-muted-foreground tabular-nums">{peopleCount}</span>
             </TabsTrigger>
@@ -467,7 +504,7 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
         </Tabs>
       )}
 
-      {dirty && (
+      {dirty && (isNew || tab === "permissions") && (
         <UnsavedBar
           added={added}
           removed={removed}

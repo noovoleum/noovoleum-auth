@@ -10,7 +10,7 @@ import {
   FieldLabel, Input, QueryState, Tabs, TabsContent, TabsList, TabsTrigger, toast,
 } from "@noovoleum/ui"
 import { AssignPicker } from "../components/assign-picker"
-import { PermissionPicker, type PickerApp } from "../components/permission-picker"
+import { countExtraPermissions, PermissionPicker, type PickerApp } from "../components/permission-picker"
 import { ConfirmButton } from "../confirm"
 import { allows, BUILTIN, appsAtom, ba, ceilingAtom, fromMap, toMap } from "../data"
 import {
@@ -30,6 +30,18 @@ const isStaff = (role: string) => tokens(role).some((r) => r.toLowerCase().start
 const nameOf = (m: OrgMember) => m.user.name || m.user.email || "Unnamed user"
 const rolePerms = (r: OrgRole) => r.permission ? fromMap(r.permission).filter((p) => !BUILTIN.has(p.split(":")[0]!)).sort() : undefined
 const sortedKey = (xs: Iterable<string>) => [...new Set(xs)].sort().join("\n")
+
+function extraNoticeText(unregistered: number, disallowed: number) {
+  const uWord = unregistered === 1 ? "permission" : "permissions"
+  const dWord = disallowed === 1 ? "permission" : "permissions"
+  if (unregistered > 0 && disallowed > 0) {
+    return `This role includes ${unregistered} ${uWord} no longer registered and ${disallowed} that can’t be part of a role. Uncheck to remove before saving.`
+  }
+  if (unregistered > 0) {
+    return `This role includes ${unregistered} ${uWord} no longer registered by ${unregistered === 1 ? "its app" : "their apps"}. Uncheck to remove before saving.`
+  }
+  return `This role includes ${disallowed} ${dWord} that can’t be part of a role. Uncheck to remove before saving.`
+}
 
 export function Roles({ orgId }: { orgId: string }) {
   return useMe().orgs.find((o) => o.id === orgId)?.pinned ? <PlatformRoles orgId={orgId} /> : <TenantRoles orgId={orgId} />
@@ -51,13 +63,14 @@ function TenantRoles({ orgId }: { orgId: string }) {
   const org = me.orgs.find((o) => o.id === orgId)
   const canEdit = !!org && !org.pinned && isOrgAdmin(org.role) && org.eligible !== false
 
+  const allApps = AsyncResult.isSuccess(apps) ? apps.value : []
+  const registered = useMemo(() => new Set(allApps.flatMap((a) => a.permissions)), [allApps])
   const appList: PickerApp[] = useMemo(
-    () => (AsyncResult.isSuccess(apps) ? apps.value : [])
+    () => allApps
       .map((a) => ({ app: a.app, displayName: a.displayName, descriptions: a.descriptions, permissions: a.permissions.filter((p) => !administersAuth(p)) }))
       .filter((a) => a.permissions.length),
-    [apps],
+    [allApps],
   )
-  const known = useMemo(() => new Set(appList.flatMap((a) => a.permissions)), [appList])
   const stale = roles.fetchStatus !== "idle"
   const isEmpty = roles.data?.length === 0
 
@@ -110,7 +123,7 @@ function TenantRoles({ orgId }: { orgId: string }) {
               action={canEdit && newButton}
             />
           ) : (
-            <RolesTable orgId={orgId} rows={tableRows} apps={appList} known={known} stale={stale} />
+            <RolesTable orgId={orgId} rows={tableRows} apps={appList} known={registered} stale={stale} />
           )}
         </QueryState>
       )}
@@ -146,39 +159,46 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
   const apps = useAtomValue(appsAtom)
   const ceiling = useAtomValue(ceilingAtom(orgId))
 
+  const allApps = AsyncResult.isSuccess(apps) ? apps.value : []
+  const registered = useMemo(() => new Set(allApps.flatMap((a) => a.permissions)), [allApps])
   const appList: PickerApp[] = useMemo(
-    () => (AsyncResult.isSuccess(apps) ? apps.value : [])
+    () => allApps
       .map((a) => ({ app: a.app, displayName: a.displayName, descriptions: a.descriptions, permissions: a.permissions.filter((p) => !administersAuth(p)) }))
       .filter((a) => a.permissions.length),
-    [apps],
+    [allApps],
   )
-  const known = useMemo(() => new Set(appList.flatMap((a) => a.permissions)), [appList])
-  const allowed = (p: string) => !AsyncResult.isSuccess(ceiling) || allows(ceiling.value, p)
+  const grantableSet = useMemo(() => new Set(appList.flatMap((a) => a.permissions)), [appList])
+  const ready = AsyncResult.isSuccess(apps) && AsyncResult.isSuccess(ceiling)
+  const appsLoading = !AsyncResult.isSuccess(apps) && !AsyncResult.isFailure(apps)
+  const allowed = (p: string) => ready && allows(ceiling.value, p)
   const role: OrgRole | undefined = !isNew ? roles.data?.find((r) => r.role === roleId || r.id === roleId) : undefined
   const stale = !isNew && roles.fetchStatus !== "idle"
 
   const nameId = useId()
-  const [snapshot, setSnapshot] = useState<{ role: string; permissions: string[] } | null>(null)
+  const [snapshot, setSnapshot] = useState<{ role: string; permissions: string[]; hasPermissions: boolean } | null>(null)
   const [name, setName] = useState("")
   const [selected, setSelected] = useState<Set<string>>(() => new Set())
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [conflict, setConflict] = useState<string | null>(null)
+  const [deletedElsewhere, setDeletedElsewhere] = useState(false)
 
   // Initialize from a fresh copy only; detect concurrent edits without overwriting unsaved work.
   useEffect(() => {
     if (isNew || !role || roles.fetchStatus !== "idle") return
     const perms = rolePerms(role) ?? []
+    const hasPermissions = role.permission !== undefined
     if (!snapshot) {
-      setSnapshot({ role: role.role, permissions: perms })
+      setSnapshot({ role: role.role, permissions: perms, hasPermissions })
       setSelected(new Set(perms))
       return
     }
     if (sortedKey(perms) !== sortedKey(snapshot.permissions)) {
       if (sortedKey(selected) === sortedKey(snapshot.permissions)) {
-        setSnapshot({ role: role.role, permissions: perms })
+        setSnapshot({ role: role.role, permissions: perms, hasPermissions })
         setSelected(new Set(perms))
         setConflict(null)
+        setDeletedElsewhere(false)
       } else {
         setConflict("Someone else changed this role while you were editing. Reload it to see the latest version before saving.")
       }
@@ -188,6 +208,7 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
   useEffect(() => {
     if (isNew || !snapshot || roles.fetchStatus !== "idle" || roles.isError) return
     if (roles.isSuccess && !role) {
+      setDeletedElsewhere(true)
       setConflict("This role was deleted elsewhere.")
     }
   }, [isNew, snapshot, roles.fetchStatus, roles.isSuccess, roles.isError, role])
@@ -201,8 +222,11 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
 
   const trimmed = name.trim()
   const nameValid = !isNew || (ROLE_NAME_RE.test(trimmed) && trimmed !== "new" && !trimmed.startsWith("platform_"))
-  const vanishedSelected = useMemo(() => [...selected].filter((p) => !known.has(p)), [selected, known])
-  const canSave = canEdit && !stale && !conflict && nameValid && (isNew || dirty)
+  const extraCounts = useMemo(
+    () => ready ? countExtraPermissions(selected, grantableSet, registered) : { unregistered: 0, disallowed: 0, total: 0 },
+    [ready, selected, grantableSet, registered],
+  )
+  const canSave = canEdit && ready && !stale && !conflict && nameValid && (isNew || dirty)
 
   const memberItems = members.data?.items ?? []
   const holders = useMemo(
@@ -231,13 +255,15 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
   const reloadRole = async () => {
     setError(null)
     setConflict(null)
+    setDeletedElsewhere(false)
     const res = await roles.refetch()
     const fresh = res.data?.find((r) => r.role === roleId || r.id === roleId)
     if (fresh) {
       const perms = rolePerms(fresh) ?? []
-      setSnapshot({ role: fresh.role, permissions: perms })
+      setSnapshot({ role: fresh.role, permissions: perms, hasPermissions: fresh.permission !== undefined })
       setSelected(new Set(perms))
     } else if (res.isSuccess) {
+      setDeletedElsewhere(true)
       setConflict("This role was deleted elsewhere.")
     }
   }
@@ -252,6 +278,7 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
         const latest = await json<OrgRole[]>(`/api/auth/organization/list-roles?${new URLSearchParams({ organizationId: orgId })}`)
         const current = latest.find((r) => r.role === role.role || r.id === role.id)
         if (!current) {
+          setDeletedElsewhere(true)
           setConflict("This role was deleted elsewhere.")
           setBusy(false)
           return
@@ -268,7 +295,7 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
         return
       }
     }
-    // Never drop vanished permissions silently: send the full selection as-is.
+    // Never drop vanished or disallowed permissions silently: send the full selection as-is.
     const nextList = [...selected].filter((p) => !BUILTIN.has(p.split(":")[0]!)).sort()
     const permission = toMap(nextList)
     const call = role
@@ -280,9 +307,10 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
       if (isNew) {
         allowLeave()
       } else if (role) {
-        setSnapshot({ role: role.role, permissions: nextList })
+        setSnapshot({ role: role.role, permissions: nextList, hasPermissions: true })
         setSelected(new Set(nextList))
         setConflict(null)
+        setDeletedElsewhere(false)
       }
       await refresh()
       if (isNew) {
@@ -291,7 +319,19 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
         setBusy(false)
       }
     } catch (e) {
-      setError((e as { message?: string })?.message ?? "Could not save the role.")
+      const raw = (e as { message?: string })?.message ?? ""
+      if (/unregistered permission/i.test(raw)) {
+        const bad = [...selected].filter((p) => !registered.has(p))
+        setError(
+          bad.length > 0
+            ? `Remove permissions that are no longer registered before saving: ${bad.join(", ")}.`
+            : "Remove permissions that are no longer registered before saving.",
+        )
+      } else if (/outside org ceiling/i.test(raw)) {
+        setError("One or more selected permissions are outside this organization’s apps and features.")
+      } else {
+        setError(raw || "Could not save the role.")
+      }
       setBusy(false)
     }
   }
@@ -381,17 +421,18 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
 
   const editableMembers = memberItems.filter(canSetMemberRole)
   const lockedHolders = holders.filter((m) => !canSetMemberRole(m))
-  const canSeePermissions = isNew || role?.permission !== undefined
+  const canSeePermissions = isNew || !!snapshot?.hasPermissions || role?.permission !== undefined
 
-  const permissionsBody = !canSeePermissions ? (
-    <p className="text-sm text-muted-foreground">Only members of this organization can see its permissions.</p>
-  ) : (
+  const permissionsBody = (
     <div className="space-y-4">
+      {(AsyncResult.isFailure(apps) || AsyncResult.isFailure(ceiling)) && (
+        <p role="alert" className="text-sm text-destructive">Could not load the apps, so permissions can’t be edited. Reload the page to try again.</p>
+      )}
       {conflict && (
         <Alert variant="destructive">
           <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
             <span>{conflict}</span>
-            {role && (
+            {role && !deletedElsewhere && (
               <Button type="button" variant="outline" size="sm" onClick={() => void reloadRole()}>
                 Reload role
               </Button>
@@ -399,44 +440,51 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
           </AlertDescription>
         </Alert>
       )}
-      {isNew && (
-        <Field>
-          <FieldLabel htmlFor={nameId}>Name</FieldLabel>
-          <Input
-            id={nameId}
-            disabled={busy}
-            value={name}
-            onChange={(e) => { setError(null); setName(e.target.value) }}
-            placeholder="site_manager"
-            className="font-mono"
-            autoComplete="off"
-          />
-          {trimmed.length > 0 && !nameValid && (
-            <p className="text-xs text-destructive">
-              {trimmed === "new" ? "Choose a different name." : "Use 2 to 32 lowercase letters, numbers, underscores or hyphens, starting with a letter."}
-            </p>
+      {!canSeePermissions ? (
+        <p className="text-sm text-muted-foreground">Only members of this organization can see its permissions.</p>
+      ) : (
+        <>
+          {isNew && (
+            <Field>
+              <FieldLabel htmlFor={nameId}>Name</FieldLabel>
+              <Input
+                id={nameId}
+                disabled={busy}
+                value={name}
+                onChange={(e) => { setError(null); setName(e.target.value) }}
+                placeholder="site_manager"
+                className="font-mono"
+                autoComplete="off"
+              />
+              {trimmed.length > 0 && !nameValid && (
+                <p className="text-xs text-destructive">
+                  {trimmed === "new" ? "Choose a different name." : "Use 2 to 32 lowercase letters, numbers, underscores or hyphens, starting with a letter."}
+                </p>
+              )}
+            </Field>
           )}
-        </Field>
+          {extraCounts.total > 0 && (
+            <Alert>
+              <AlertDescription>{extraNoticeText(extraCounts.unregistered, extraCounts.disallowed)}</AlertDescription>
+            </Alert>
+          )}
+          {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+          <PermissionPicker
+            apps={appList}
+            registered={registered}
+            allApps={allApps}
+            selected={selected}
+            stored={snapshot?.permissions}
+            loading={appsLoading}
+            allowed={allowed}
+            orgId={orgId}
+            canOpenAppsAndFeatures={!!me.orgRead}
+            readOnly={!canEdit || !ready || busy || !!conflict}
+            onToggle={toggle}
+            onToggleMany={toggleMany}
+          />
+        </>
       )}
-      {vanishedSelected.length > 0 && (
-        <Alert>
-          <AlertDescription>
-            This role includes {vanishedSelected.length} {vanishedSelected.length === 1 ? "permission" : "permissions"} no longer registered by {vanishedSelected.length === 1 ? "its app" : "their apps"}. Uncheck to remove before saving.
-          </AlertDescription>
-        </Alert>
-      )}
-      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-      <PermissionPicker
-        apps={appList}
-        selected={selected}
-        stored={snapshot?.permissions}
-        allowed={allowed}
-        orgId={orgId}
-        canOpenAppsAndFeatures={!!me.orgRead}
-        readOnly={!canEdit || busy || !!conflict}
-        onToggle={toggle}
-        onToggleMany={toggleMany}
-      />
     </div>
   )
 
@@ -447,7 +495,7 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
         <PageHeader
           title={isNew ? "New role" : role?.role ?? snapshot?.role ?? "Role"}
           description={isNew ? "Pick what this role can do in each app. Changes reach members within 5 minutes." : undefined}
-          actions={!isNew && canEdit && role && (
+          actions={!isNew && canEdit && role && !deletedElsewhere && (
             <ConfirmButton
               mode="hold"
               label="Delete"
@@ -471,7 +519,7 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
             if (next === "permissions" || next === "people") {
               void navigate({
                 to: "/orgs/$orgId/roles/$roleId",
-                params: { orgId: slug, roleId: role?.role ?? roleId! },
+                params: { orgId: slug, roleId: role?.role ?? snapshot?.role ?? roleId! },
                 search: { tab: next },
                 replace: true,
               })
@@ -479,7 +527,15 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
           }}
         >
           <TabsList variant="line" className="w-full justify-start border-b">
-            <TabsTrigger value="permissions" className="flex-none px-3">Permissions</TabsTrigger>
+            <TabsTrigger value="permissions" className="flex-none px-3">
+              Permissions
+              {dirty && canEdit && tab !== "permissions" && (
+                <>
+                  <span aria-hidden className="ml-1.5 inline-block size-1.5 rounded-full bg-primary" />
+                  <span className="sr-only"> (unsaved changes)</span>
+                </>
+              )}
+            </TabsTrigger>
             <TabsTrigger value="people" className="flex-none px-3">
               People{peopleCount !== undefined && <span className="ml-1 text-xs text-muted-foreground tabular-nums">{peopleCount}</span>}
             </TabsTrigger>
@@ -500,7 +556,7 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
                 onRetry={() => void members.refetch()}
                 retrying={members.isFetching}
               >
-                {role && canManagePeople && editableMembers.length > 0 ? (
+                {role && !deletedElsewhere && canManagePeople && editableMembers.length > 0 ? (
                   <>
                     <AssignPicker
                       noun={{ one: "person", many: "people" }}
@@ -547,7 +603,7 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
         </Tabs>
       )}
 
-      {dirty && canEdit && (
+      {dirty && canEdit && (isNew || tab === "permissions") && (
         <UnsavedBar
           added={added}
           removed={removed}
