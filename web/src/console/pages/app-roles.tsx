@@ -131,7 +131,9 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
   const [error, setError] = useState<string | null>(null)
   const [conflict, setConflict] = useState<string | null>(null)
   const [deletedElsewhere, setDeletedElsewhere] = useState(false)
-  const [peopleDirty, setPeopleDirty] = useState(false)
+  // Kept here and not in the picker: a failed refresh takes the picker off the page, not what was picked.
+  const picks = useState<ReadonlyMap<string, boolean>>(new Map())
+  const peopleDirty = !!role && !!people.data?.items.some((m) => picks[0].has(m.id) && picks[0].get(m.id) !== role.members.includes(m.id))
 
   const stale = !isNew && roles.fetchStatus !== "idle"
   const trimmed = name.trim()
@@ -466,7 +468,7 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
                     noun={{ one: "person", many: "people" }}
                     held={new Set(role.members)}
                     disabled={stale}
-                    onDirty={setPeopleDirty}
+                    picks={picks}
                     items={(people.data?.items ?? []).map((m) => ({
                       id: m.id,
                       name: nameOf(m),

@@ -1,5 +1,5 @@
 // Choosing from a long list: search it, tick what applies, save once. The same control gives a person roles and a role people.
-import { useEffect, useState } from "react"
+import { useState, type Dispatch, type SetStateAction } from "react"
 import { Check } from "lucide-react"
 import {
   Badge, Button, Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList, ToggleGroup,
@@ -17,13 +17,14 @@ const Mark = ({ state }: { state: "direct" | "inherited" | "none" }) => (
 
 /** `held` is what the server says now; only the differences are kept here and sent, so a refreshed list never undoes them and
  *  they never undo somebody else's change. `inherited` names where an item also comes from: it shows a muted check, and
- *  ticking it gives it directly as well. */
-export function AssignPicker({ noun, items, held, inherited, disabled, onDirty, save }: {
+ *  ticking it gives it directly as well. `picks` is for a page that keeps the unsaved differences itself, so they outlive the picker. */
+export function AssignPicker({ noun, items, held, inherited, disabled, picks, save }: {
   noun: { one: string; many: string }; items: PickItem[]; held: ReadonlySet<string>; inherited?: ReadonlyMap<string, string[]>; disabled?: boolean
-  onDirty?: (dirty: boolean) => void
+  picks?: [ReadonlyMap<string, boolean>, Dispatch<SetStateAction<ReadonlyMap<string, boolean>>>]
   save: (add: string[], remove: string[]) => Promise<unknown>
 }) {
-  const [draft, setDraft] = useState<ReadonlyMap<string, boolean>>(new Map())
+  const own = useState<ReadonlyMap<string, boolean>>(new Map())
+  const [draft, setDraft] = picks ?? own
   const [view, setView] = useState("all")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -31,9 +32,6 @@ export function AssignPicker({ noun, items, held, inherited, disabled, onDirty, 
   const from = (id: string) => inherited?.get(id) ?? []
   const has = (id: string) => direct(id) || from(id).length > 0
   const changed = items.filter((i) => direct(i.id) !== held.has(i.id)).map((i) => i.id)
-  const dirty = changed.length > 0
-  useEffect(() => { onDirty?.(dirty) }, [dirty, onDirty])
-  useEffect(() => () => { onDirty?.(false) }, [onDirty])
   const add = changed.filter(direct), remove = changed.filter((id) => !direct(id))
   const shown = view === "all" ? items : items.filter((i) => has(i.id) || held.has(i.id))
   const off = disabled || busy

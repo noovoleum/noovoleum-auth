@@ -169,7 +169,9 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
   const [error, setError] = useState<string | null>(null)
   const [conflict, setConflict] = useState<string | null>(null)
   const [deletedElsewhere, setDeletedElsewhere] = useState(false)
-  const [peopleDirty, setPeopleDirty] = useState(false)
+  // Kept here and not in the picker: a failed refresh takes the picker off the page, not what was picked.
+  const picks = useState<ReadonlyMap<string, boolean>>(new Map())
+  const peopleDirty = !!role && canManagePeople && !!members.data?.items.some((m) => picks[0].has(m.id) && picks[0].get(m.id) !== tokens(m.role).includes(role.role))
 
   // Initialize from a fresh copy only; detect concurrent edits without overwriting unsaved work.
   useEffect(() => {
@@ -551,7 +553,7 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
                         noun={{ one: "person", many: "people" }}
                         held={new Set(holders.map((m) => m.id))}
                         disabled={stale}
-                        onDirty={setPeopleDirty}
+                        picks={picks}
                         items={editableMembers.map((m) => ({
                           id: m.id,
                           name: nameOf(m),

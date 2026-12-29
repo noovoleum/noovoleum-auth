@@ -310,6 +310,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if screenshots:
                     page.screenshot(path=f"{screenshots}/{name}-{width}-{theme}.png", animations="disabled")
 
+            def reconnect():
+                page.evaluate("() => { const now = Date.now; Date.now = () => now() + 60000 }")  # past the 30 s staleTime; reconnecting refetches stale reads
+                ctx.set_offline(True)
+                ctx.set_offline(False)
+
             def hold(button, ms=None):
                 button.evaluate("e => e.scrollIntoView({ block: 'center' })")
                 button.hover()
@@ -646,6 +651,17 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(leave).to_be_visible()
             leave.get_by_role("button", name="Stay", exact=True).click()
             expect(leave).to_have_count(0)
+            # A failed refresh of the role takes the picker off the page, not the picks: it still asks, and they are back after Retry.
+            fail_templates_get[0] = True
+            reconnect()
+            expect(page.get_by_text("Could not load role", exact=True)).to_be_visible()
+            page.get_by_role("main").get_by_role("link", name="Roles", exact=True).click()
+            expect(leave).to_be_visible()
+            leave.get_by_role("button", name="Stay", exact=True).click()
+            expect(leave).to_have_count(0)
+            fail_templates_get[0] = False
+            page.get_by_role("button", name="Retry", exact=True).click()
+            expect(budi_opt).to_have_attribute("aria-checked", "true")
             page.get_by_role("button", name="Undo", exact=True).click()
             expect(budi_opt).to_have_attribute("aria-checked", "false")
             page.get_by_role("tab", name=re.compile(r"^Permissions")).click()
@@ -821,9 +837,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # Drop server role count to 5 (<= 5) and trigger reconnect refetch while search text is active.
             app_roles[:] = [x for x in app_roles if x["id"] != "extra_2"]
             before_gets = templates_get_count[0]
-            page.evaluate("() => { const now = Date.now; Date.now = () => now() + 60000 }")  # past the 30 s staleTime; reconnecting refetches stale reads
-            ctx.set_offline(True)
-            ctx.set_offline(False)
+            reconnect()
             for _ in range(100):
                 if templates_get_count[0] > before_gets:
                     break
@@ -959,6 +973,17 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(leave).to_be_visible()
             leave.get_by_role("button", name="Stay", exact=True).click()
             expect(leave).to_have_count(0)
+            # A failed refresh of the role takes the picker off the page, not the picks: it still asks, and they are back after Retry.
+            fail_tenant_roles_get[0] = True
+            reconnect()
+            expect(page.get_by_text("Could not load custom roles.", exact=True)).to_be_visible()
+            page.get_by_role("main").get_by_role("link", name="Roles", exact=True).click()
+            expect(leave).to_be_visible()
+            leave.get_by_role("button", name="Stay", exact=True).click()
+            expect(leave).to_have_count(0)
+            fail_tenant_roles_get[0] = False
+            page.get_by_role("button", name="Retry", exact=True).click()
+            expect(sari_opt).to_have_attribute("aria-checked", "true")
             page.get_by_role("button", name="Undo", exact=True).click()
             page.get_by_role("tab", name=re.compile(r"^Permissions")).click()
 
