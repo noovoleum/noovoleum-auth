@@ -3135,10 +3135,11 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
       req(host(), `/v1/engine/apps/engineapp${path}`, { jar: admin, method, headers: { ...json(0), origin: ORIGIN, ...extra }, ...(body !== undefined && { body: JSON.stringify(body) }) })
     const detail = async () => (await call("")).json()
     const manifest = (v: number, actions: string[]) => ({ manifest_version: v, display_name: "Engine", permissions: { box: { actions } } })
+    const raw = () => q(`select event_id from event_outbox where subject='app:engineapp' and type='audit.acl_registry.update' order by event_id`)
     try {
       if (adminMember) await qa(`update member set role='platform_owner' where id=$1`, [adminMember.id])
       await cli("ceiling", "noovoleum", JSON.stringify({ "auth:app": ["read", "manage"] }))
-      const before = await detail()
+      const before = await detail(), earlier = await raw() // an address set before this test has its own raw row
       expect(before).toMatchObject({ has_manifest: true, registry_url: REG_SOURCE })
       await registryMode("ok", manifest(20, ["read"]))
       let r = await call("/pull", "POST", {})
@@ -3165,7 +3166,7 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
       expect(await r.json()).toMatchObject({ code: "restore_unconfirmed", permissions: ["engineapp:box:write"] })
       expect((await call("/pull/apply", "POST", { candidate_hash: staged.registry_hash, base_etag: staged.registry_diff.base_etag, confirm_restores: ["engineapp:box:write"] })).status).toBe(200)
       // Each apply is one event; the staged candidate it clears leaves no raw row after it.
-      expect(await q(`select type from event_outbox where subject='app:engineapp' and type='audit.acl_registry.update'`)).toEqual([])
+      expect(await raw()).toEqual(earlier)
       r = await call("", "PATCH", { registry_url: "https://unpinned.test/.well-known/permissions.json" })
       expect(r.status).toBe(400)
       expect((await r.json()).code).toBe("unsafe_registry")
