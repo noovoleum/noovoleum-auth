@@ -17570,6 +17570,25 @@ test("MCP app addresses never overlap with an audience, a resource or each other
   expect((await q(`select 1 from acl_app_uri where app=any($1)`, [[a, b]])).length).toBe(0)
 })
 
+// Observe the real queues in the child without logging request data or exposing a test endpoint.
+const queueTrace = "data:text/javascript," + encodeURIComponent(`
+  import { subscribe } from "node:diagnostics_channel"
+  import { appendFileSync } from "node:fs"
+  subscribe("noov.mcp.queue", event => appendFileSync(${JSON.stringify(REG_DIR)} + "/queue-" + process.pid, event + "\\n"))
+`)
+const queueBarrier = async (srv: Child, queue: "door" | "gateway") => {
+  const events = async () => (await Bun.file(`${REG_DIR}/queue-${srv.pid}`).text().catch((e) => {
+    if (e.code !== "ENOENT") throw e
+    return ""
+  })).split("\n")
+  const start = (await events()).length - 1
+  return async (event: "wait" | "cancel", count: number) => {
+    const seen = async () => (await events()).slice(start).filter((s) => s === `${queue}:${event}`).length
+    for (let i = 0; i < 1000 && await seen() < count; i++) await Bun.sleep(5)
+    expect([queue, event, await seen()]).toEqual([queue, event, count])
+  }
+}
+
 describe("MCP admin tools act as the person who confirmed the client, and stop with them", () => {
   const host = new URL(ORIGIN).host, MCP_HOST = "mcp.localhost", RES = `https://${MCP_HOST}/mcp`, REDIRECT = "http://127.0.0.1:43110/callback", REDIRECT_2 = "http://127.0.0.1:43110/other"
   const ALL = ["auth:app:read", "auth:app:manage", "auth:org:read", "auth:org:manage", "auth:org.ceiling:manage"]
@@ -17579,7 +17598,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
   const at = <T,>(f: () => Promise<T>) => { reqBase = base; return f().finally(() => { reqBase = BASE }) }
   const bootServer = async (more: Record<string, string>) => {
     const port = await freePort()
-    return { url: `http://127.0.0.1:${port}`, child: spawnServer([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { ...env, ...extra, ...more, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port) }) }
+    return { url: `http://127.0.0.1:${port}`, child: spawnServer([NODE, "--import", queueTrace, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { ...env, ...extra, ...more, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port) }) }
   }
   type Offer = { verifier: string; query: string; url: URL }
   /** The direct request, up to the approval page (or wherever it went instead). */
@@ -17601,10 +17620,10 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     return { status: r.status, body: await r.json() as Record<string, any> }
   }
   const exchange = (o: Offer, code: string) => post({ grant_type: "authorization_code", code, redirect_uri: REDIRECT, code_verifier: o.verifier })
-  const connect = async (permissions = ALL, who: Jar = jar) => {
+  const connect = async (permissions = ALL, who: Jar = jar, user = me, proofs = steps) => {
     const o = await offer({}, who)
     expect(o.url.pathname).toBe("/consent")
-    const c = await confirm(o, { permissions, ...await steps.next() }, who)
+    const c = await confirm(o, { permissions, ...await proofs.next() }, who, user)
     expect([c.status, await c.text()]).toEqual([200, JSON.stringify({ ok: true })])
     const back = await allow(o, who), t = await exchange(o, back.searchParams.get("code")!)
     expect([back.origin, t.status]).toEqual(["http://127.0.0.1:43110", 200])
@@ -17635,6 +17654,16 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     const s = connectTcp(Number(new URL(base).port), "127.0.0.1", () => s.write(`POST ${path} HTTP/1.1\r\nHost: ${h}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`))
     s.once("data", (d) => { done(Number(String(d).split(" ")[1])); s.destroy() }); s.once("error", fail)
   })
+  /** A socket of its own, closed only after the server admits this request to the queue. */
+  const cut = async (token: string, queued: () => Promise<void>) => {
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "server/discover", params: { _meta: META } })
+    const s = connectTcp(Number(new URL(base).port), "127.0.0.1")
+    s.on("error", () => {})
+    try {
+      s.write("POST /mcp HTTP/1.1\r\nHost: " + MCP_HOST + "\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream" + "\r\nMCP-Protocol-Version: 2026-07-28\r\nMCP-Method: server/discover\r\nAuthorization: Bearer " + token + "\r\nContent-Length: " + Buffer.byteLength(body) + "\r\n\r\n" + body)
+      await queued()
+    } finally { s.destroy() }
+  }
   const forged = () => `${Buffer.from(JSON.stringify({ alg: "ES256", typ: "at+jwt", kid: randomBytes(6).toString("hex") })).toString("base64url")}.e30.AA`
   const setCeilingRows = (rows: { resource: string; action: string }[]) => cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(rows, (r) => r.resource)).map(([k, v]) => [k, v!.map((r) => r.action)]))))
 
@@ -17890,20 +17919,48 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
 
   test("one person's burst waits in a queue with an end, and gets 60 calls a minute", () => at(async () => {
     await fresh()
-    const t = await connect(), call = () => raw(t.access_token, { jsonrpc: "2.0", id: 1, method: "server/discover" }).then((r) => [r.status, r.headers.get("retry-after")] as const)
+    const them = await cli("user", `mcp-${hex}-other@noov.test`, "Mcp Other")
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), pin, them])
+    const their = await signIn(host, `mcp-${hex}-other@noov.test`), proofs = await enrollStepUp(host, their, them)
+    const t = await connect(), beside = await connect(ALL, their, them, proofs), call = (who: typeof t = t) => raw(who.access_token, { jsonrpc: "2.0", id: 1, method: "server/discover" }).then((r) => [r.status, r.headers.get("retry-after")] as const)
     const c = await db.connect()
-    let done = 0, burst: ReturnType<typeof call>[] = []
+    let done = 0, burst: ReturnType<typeof call>[] = [], other: Promise<Awaited<ReturnType<typeof call>>> | undefined
     try {
       await c.query("begin"); await c.query(`select revision from acl_revision where one for update`)
       burst = Array.from({ length: 40 }, () => call().then((r) => { done++; return r }))
       for (let i = 0; i < 600 && done < 6; i++) await Bun.sleep(50)
-      expect(done).toBe(6) // two at work and 32 waiting; the rest hear so at once
+      expect(done).toBe(6) // two at work and 32 waiting, all of one person; the rest hear so at once
+      other = call(beside)
+      for (let i = 0; i < 10; i++) await Bun.sleep(20)
+      expect(done).toBe(6) // another person's call is not refused while this person's line is full: it waits too
       await c.query("commit")
       const all = await Promise.all(burst)
-      expect([all.filter(([s]) => s === 200).length, all.filter(([s, after]) => s === 503 && after === "1").length]).toEqual([34, 6])
-    } finally { await c.query("rollback").catch(() => {}); c.release(); await Promise.allSettled(burst) } // none may count against the next test
+      expect([all.filter(([s]) => s === 200).length, all.filter(([s, after]) => s === 503 && after === "1").length, await other]).toEqual([34, 6, [200, null]])
+    } finally { await c.query("rollback").catch(() => {}); c.release(); await Promise.allSettled([...burst, ...(other ? [other] : [])]) } // none may count against the next test
     for (let i = 0; i < 26; i++) expect((await call())[0]).toBe(200)
     expect(await call()).toEqual([429, "60"])
+    await fresh()
+  }), 120_000)
+
+  test("a request whose client left goes out of the line at the door", () => at(async () => {
+    await fresh()
+    const t = await connect(), call = () => raw(t.access_token, { jsonrpc: "2.0", id: 1, method: "server/discover" }).then((r) => [r.status, r.headers.get("retry-after")] as const)
+    const c = await db.connect()
+    let burst: ReturnType<typeof call>[] = [], later: Promise<Awaited<ReturnType<typeof call>>> | undefined
+    try {
+      await c.query("begin"); await c.query(`select revision from acl_revision where one for update`)
+      const queued = await queueBarrier(srv, "door")
+      burst = Array.from({ length: 33 }, () => call())
+      await waitingFor("acl_revision", 2) // two at work
+      await queued("wait", 31)
+      await cut(t.access_token, () => queued("wait", 32))
+      await queued("cancel", 1)
+      later = call()
+      await queued("wait", 33) // the replacement is waiting before either active request finishes
+      await c.query("commit")
+      const all = await Promise.all(burst)
+      expect([all.filter(([s]) => s === 200).length, await later]).toEqual([33, [200, null]])
+    } finally { await c.query("rollback").catch(() => {}); c.release(); await Promise.allSettled([...burst, ...(later ? [later] : [])]) }
     await fresh()
   }), 120_000)
 
@@ -18405,8 +18462,8 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     return t.body as { access_token: string; refresh_token: string; scope: string }
   }
   const META = { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}, "io.modelcontextprotocol/clientInfo": { name: "proof", version: "1" } }
-  const rpc = async (token: string, method: string, params: { name?: string; arguments?: unknown } = {}) => {
-    const r = await req(MCP_HOST, "/mcp", { method: "POST", headers: { ...json(0), accept: "application/json, text/event-stream", "mcp-protocol-version": "2026-07-28", "mcp-method": method, ...(params.name && { "mcp-name": params.name }), authorization: `Bearer ${token}` },
+  const rpc = async (token: string, method: string, params: { name?: string; arguments?: unknown } = {}, signal?: AbortSignal) => {
+    const r = await req(MCP_HOST, "/mcp", { method: "POST", signal, headers: { ...json(0), accept: "application/json, text/event-stream", "mcp-protocol-version": "2026-07-28", "mcp-method": method, ...(params.name && { "mcp-name": params.name }), authorization: `Bearer ${token}` },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: { ...params, _meta: META } }) })
     const t = await r.text()
     return { status: r.status, body: JSON.parse(r.headers.get("content-type")?.includes("event-stream") ? t.trim().split("\n").findLast((l) => l.startsWith("data:"))!.slice(5) : t) as Record<string, any> }
@@ -18447,7 +18504,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await qa(`insert into acl_attachment(org_id,template_id,member_id) values($1,$2,$3)`, [pin, TEMPLATE, member])
     client = JSON.parse(await sh([NODE, "dist/server/server/cli.js", "mcp-client", "create", "Hermes", "--redirect", REDIRECT], { ...extra, RUN_MIGRATIONS: "0" })).client_id
     const port = await freePort()
-    srv = spawnServer([NODE, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { ...env, ...extra, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port) })
+    srv = spawnServer([NODE, "--import", queueTrace, "--import", `${REG_DIR}/jwks-transport.mjs`, "dist/server/server/main.js"], { ...env, ...extra, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port) })
     base = `http://127.0.0.1:${port}`
     await waitHealthy(base, "gateway server", srv)
     await at(async () => {
@@ -18728,7 +18785,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await fresh()
     const t = await connect([aEdit, bView]) // a set of its own, so no list is kept yet
     expect((await rpc(t.access_token, "tools/list")).status).toBe(200)
-    await q(`update verification set value='59' where identifier=$1`, [`noov:mcp:${me}:${client}`])
+    await q(`update verification set value='119' where identifier=$1`, [`noov:mcp:${me}:${client}`])
     const found = JSON.parse((await use(t.access_token, "search", { query: "ticket" })).text!) // one call left, two apps to ask
     expect(found.did_not_answer.map((x: any) => x.error)).toEqual(["rate_limited"])
     await fresh()
@@ -18740,6 +18797,36 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     const [last, before] = await q<{ detail: Record<string, any> }>(`select detail from acl_audit where what='mcp.call' and detail->>'app'=$1 order by id desc limit 2`, [A])
     expect(before!.detail).toMatchObject({ app: A, operation: "ticket_close", status: "started" }) // written before the request leaves
     expect(last!.detail).toMatchObject({ app: A, operation: "ticket_close", status: "ok", mcpClient: client, mcpClientName: "Hermes", mcpTool: "call" })
+
+    // Hold both places for this person. Cancel the calls behind them together, with their audit writes blocked so we can count them.
+    await fresh()
+    const blocker = await db.connect(), gone = new AbortController()
+    const cancelled = async () => (await q(`select 1 from acl_audit where what='mcp.call' and detail->>'app'=$1 and detail->>'status'='cancelled'`, [A])).length
+    const writers = async () => (await q(`select 1 from pg_stat_activity where datname=current_database() and wait_event_type='Lock' and query like '%insert into acl_audit(%'`)).length
+    const start = await cancelled()
+    let running = 0, release = () => {}
+    const held = new Promise<void>((r) => { release = r })
+    onCall = async () => { running++; await held }
+    const two = [call(t.access_token, A, "ticket_show"), call(t.access_token, A, "ticket_show")]
+    try {
+      for (let n = 0; running < 2; n++) { expect(n).toBeLessThan(1000); await Bun.sleep(5) }
+      const line = Array.from({ length: 8 }, () => rpc(t.access_token, "tools/call", { name: "call", arguments: { app: A, tool: "ticket_show" } }, gone.signal).catch(() => null))
+      for (let n = 0; (await q(`select value from verification where identifier=$1`, [`noov:mcp:${me}:${client}`]))[0]?.value !== "10"; n++) {
+        expect(n).toBeLessThan(1000); await Bun.sleep(5)
+      }
+      await blocker.query("begin"); await blocker.query("lock table acl_audit in share mode")
+      gone.abort(); await Promise.all(line)
+      for (let n = 0; await writers() < 2; n++) { expect(n).toBeLessThan(1000); await Bun.sleep(5) }
+      await Bun.sleep(100)
+      expect(await writers()).toBe(2) // half of this server's pool of four
+      await blocker.query("commit")
+      for (let n = 0; await cancelled() < start + line.length; n++) { expect(n).toBeLessThan(1000); await Bun.sleep(5) }
+      expect(await cancelled()).toBe(start + line.length)
+    } finally {
+      gone.abort(); await blocker.query("rollback").catch(() => {}); blocker.release()
+      release(); await Promise.allSettled(two); onCall = async () => {}
+    }
+
     for (const table of ["acl_audit", "acl_audit_pii", "audit_event", "event_outbox"]) expect([table, (await q(`select 1 from ${table} x where to_jsonb(x)::text like $1 limit 1`, [`%${SECRET}%`])).length]).toEqual([table, 0])
   }), 120_000)
 
@@ -19287,28 +19374,51 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     destroys = false
     try { expect([await renameThere(8), await renameThere(9)]).toEqual([expect.stringMatching(WAITS), "ran"]) } finally { destroys = true }
 
-    // With both of the person's places taken no app is asked, so nothing is recorded. The same above the rate. A name the audit log would
-    // take for an address is refused.
+    // The page waits for a place like any other request. Only the browser that stays gets a list and leaves a record.
     const reads = async () => Number((await q(`select count(*)::int n from acl_audit where what='mcp.actions_read' and detail->>'app'=$1`, [A]))[0].n), before = await reads()
-    const readActions = async () => (await req(host, `/v1/mcp/asks/${A}`, { method: "POST", jar, headers: { origin: ORIGIN } })).status
+    const readActions = async (signal?: AbortSignal) => (await req(host, `/v1/mcp/asks/${A}`, { method: "POST", jar, signal, headers: { origin: ORIGIN } })).status
+    // If signing fails, no app was asked and there is no read to record.
+    await qa(`update signing_key set not_before=not_before+interval '1 day'`)
+    try { expect([await readActions(), await reads()]).toEqual([503, before]) }
+    finally { await qa(`update signing_key set not_before=not_before-interval '1 day' where not_before>now()`) }
     let on = 0, end = () => {}
     const over = new Promise<void>((r) => { end = r })
     onCall = async () => { on++; await over }
+    const two = [tried(u, "ticket_show", { n: 11 }), tried(u, "ticket_show", { n: 12 })]
+    const browser = new AbortController()
+    let page: Promise<number> | undefined
     try {
-      const two = [tried(u, "ticket_show", { n: 11 }), tried(u, "ticket_show", { n: 12 })]
       for (let n = 0; on < 2; n++) { expect(n).toBeLessThan(1000); await Bun.sleep(5) }
-      expect([await readActions(), await reads()]).toEqual([503, before])
-      end()
-      expect(await Promise.all(two)).toEqual(["ran", "ran"])
-    } finally { end(); onCall = async () => {} }
+      const queued = await queueBarrier(srv, "gateway")
+      const left = readActions(browser.signal).catch(() => null)
+      await queued("wait", 1)
+      page = readActions()
+      await queued("wait", 2)
+      browser.abort()
+      expect(await left).toBeNull()
+      await queued("cancel", 1)
+      expect(await reads()).toBe(before)
+    } finally { browser.abort(); end(); await Promise.allSettled([...two, page]); onCall = async () => {} }
+    expect([await page, await Promise.all(two)]).toEqual([200, ["ran", "ran"]])
+    expect(await reads()).toBe(before + 1)
+    // The browser leaves while the app is on its first page: the app was asked, so that is recorded.
+    const leaves = new AbortController()
+    const reply = Promise.withResolvers<void>()
+    onList = async () => { leaves.abort(); await reply.promise }
+    try {
+      expect(await readActions(leaves.signal).catch(() => null)).toBeNull()
+      for (let n = 0; n < 200 && await reads() < before + 2; n++) await Bun.sleep(10)
+      expect(await reads()).toBe(before + 2)
+      expect((await q(`select detail->>'status' status from acl_audit where what='mcp.actions_read' and detail->>'app'=$1 order by id desc limit 1`, [A]))[0].status).toBe("cancelled")
+    } finally { onList = async () => {}; reply.resolve() }
     // The rate ends between two pages of the list: the app was asked, so that is recorded.
     await q(`delete from verification where identifier=$1`, [`noov:mcp:${me}:${client}`])
-    await q(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'59',now()+interval '1 minute',now(),now())`, [randomUUID(), `noov:mcp:${me}:${client}`])
+    await q(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'119',now()+interval '1 minute',now(),now())`, [randomUUID(), `noov:mcp:${me}:${client}`])
     paged = true
-    try { expect([await readActions(), await reads()]).toEqual([200, before + 1]) } finally { paged = false }
+    try { expect([await readActions(), await reads()]).toEqual([200, before + 3]) } finally { paged = false }
     await q(`delete from verification where identifier=$1`, [`noov:mcp:${me}:${client}`])
-    await q(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'60',now()+interval '1 minute',now(),now())`, [randomUUID(), `noov:mcp:${me}:${client}`])
-    expect([await readActions(), await reads()]).toEqual([429, before + 1])
+    await q(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'120',now()+interval '1 minute',now(),now())`, [randomUUID(), `noov:mcp:${me}:${client}`])
+    expect([await readActions(), await reads()]).toEqual([429, before + 3])
     expect((await change({ tool: "10.0.0.1", from: null, to: true }))[0]).toBe(400)
   }), 180_000)
 

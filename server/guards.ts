@@ -159,8 +159,9 @@ export const mayUseMcp = async (userId: string, kind: McpKind | null, c: Reader)
   const held = await mcpHeld(userId, kind, c)
   return kind === "admin" ? held.some((p) => p === "auth:app:manage" || p === "auth:org:manage") : held.length > 0
 }
-/** Rule 11: 60 calls a minute for one person and client. Under the ACL lock. */
-export const mcpTick = (c: Reader, t: { userId: string; clientId: string }) => tick(c, `noov:mcp:${t.userId}:${t.clientId}`, 60, "1 minute")
+/** One minute per person and client. Read the client kind under the same ACL lock as the count. */
+export const mcpTick = async (c: Reader, t: { userId: string; clientId: string }) =>
+  tick(c, `noov:mcp:${t.userId}:${t.clientId}`, await mcpKind(t.clientId, c) === "app" ? 120 : 60, "1 minute")
 /** Permissions as the audit log and the ceiling store them: {"auth:app": ["read"]}. */
 export const byResource = (permissions: Iterable<string>) => {
   const out: Record<string, string[]> = {}

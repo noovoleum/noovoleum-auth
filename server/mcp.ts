@@ -19,6 +19,7 @@ import { appGrants, appsOf, openApp } from "./mcp-apps.ts"
 import { asks, askTools, changeAsk, listAsks, settled } from "./mcp-ask.ts"
 import { MCP_RESOURCE, mcpMetadataUrl, MCP_SCOPES, onMcpHost } from "./mcp-resource.ts"
 import { decideProposal, listProposals, proposalOutcome, propose } from "./proposals.ts"
+import { queueOf, type Turn } from "./turn.ts"
 
 const refuse = (status: number, code: string): never => { throw new ManifestError(status, code) }
 const noStore = { "cache-control": "no-store" }
@@ -99,7 +100,7 @@ export const decideMcpProposal = (r: Request, proposal: string) => consoleReques
 
 /** GET /v1/mcp/asks, and POST and PUT /v1/mcp/asks/:app: what this person is asked about, an app's actions, and one change. */
 export const listMcpAsks = (r: Request) => consoleRequest(r, listAsks)
-export const mcpAskTools = (r: Request, app: string) => consoleRequest(r, (s) => askTools(s, app))
+export const mcpAskTools = (r: Request, app: string) => consoleRequest(r, (s) => askTools(s, app, r.signal))
 export const changeMcpAsk = (r: Request, app: string) => consoleRequest(r, (s) => changeAsk(s, r, app))
 
 // ---- the one confirmation (rule 6) --------------------------------------------------------------------------------------
@@ -247,8 +248,9 @@ async function callApps(caller: Caller["Service"], name: string, input: unknown)
   const asked = new Set<string>()
   const inPlace = <T>(f: () => Promise<T>) => asActor(as, () => caller.turn(f, (): never => { throw new ManifestError(503, "busy") }))
     .catch((e) => { if (e instanceof ManifestError && e.status === 401) caller.end = 401; throw e })
+  const record = (f: () => Promise<void>) => caller.turn(f)
   try {
-    if (!known) { await auditRefused(as, "unknown_tool"); return undefined }
+    if (!known) { await record(() => auditRefused(as, "unknown_tool")); return undefined }
     return await callGateway({
       person: token.userId, apps: caller.apps, cacheKey: JSON.stringify([token.userId, token.code, token.clientId, caller.permissions]),
       // The request itself was counted at the gate, so the first app is; every further app counts again (rule 6).
@@ -258,8 +260,9 @@ async function callApps(caller: Caller["Service"], name: string, input: unknown)
       asks: (app, tool, byDefault) => inPlace(() => readSnapshot((c) => asks(c, token.userId, app, tool, byDefault))),
       propose: (call) => inPlace(() => propose(token, call)),
       outcome: (id) => inPlace(() => proposalOutcome(token, id)),
-      done: (app, _kind, tool, outcome) => app === null ? auditRefused(as, outcome)
-        : asActor(as, () => writeAudit(pool, as.actor, "mcp.call", { userId: token.userId, app, ...(tool && { operation: tool }), status: outcome })),
+      // The gate and each database step have already given their places back. A record waits for its own, never refused.
+      done: (app, _kind, tool, outcome) => record(() => app === null ? auditRefused(as, outcome)
+        : asActor(as, () => writeAudit(pool, as.actor, "mcp.call", { userId: token.userId, app, ...(tool && { operation: tool }), status: outcome }))),
     }, name, input, caller.signal)
   } catch (e) {
     console.error("mcp app call failed", e instanceof Error ? e.name : "unknown")
@@ -286,20 +289,7 @@ const servers = MCP_RESOURCE ? {
 } : undefined
 
 /** Rule 11: calls at work at once, never more than half the pool, so sign-in always finds a database connection. */
-let free = Math.max(1, Math.min(4, Math.floor(poolMax / 2)))
-const queue: (() => void)[] = []
-/** `leave` gives the place back early: a request to an app holds none while it waits (contract/designs/mcp-gateway.md rule 7). */
-type Turn = <T>(f: (leave: () => void) => Promise<T>, busy: () => T) => Promise<T>
-const inTurn: Turn = async (f, busy) => {
-  if (free > 0) free--
-  else {
-    if (queue.length >= 32) return busy()
-    await new Promise<void>((go) => queue.push(go))
-  }
-  let left = false
-  const leave = () => { if (left) return; left = true; const next = queue.shift(); if (next) next(); else free++ }
-  try { return await f(leave) } finally { leave() }
-}
+const inTurn: Turn = queueOf(Math.max(1, Math.min(4, Math.floor(poolMax / 2))))
 
 /** Checks its host itself, like mcp(): the router also matches other spellings of the path, such as a trailing slash. */
 export const mcpMetadata = (host: string | undefined) => !onMcpHost(host) ? new Response(null, { status: 404 }) : Response.json({ resource: MCP_RESOURCE, resource_name: "Noovoleum", authorization_servers: [`${origin}/api/auth`], scopes_supported: MCP_SCOPES, bearer_methods_supported: ["header"] },
@@ -317,7 +307,7 @@ export async function mcp(r: Request): Promise<Response> {
   return inTurn((leave) => answer(token, r, body, leave).catch((e) => {
     console.error("mcp request failed", e instanceof Error ? e.name : "unknown")
     return json(503, "unavailable")
-  }), () => json(503, "busy", { "retry-after": "1" }))
+  }), () => json(503, "busy", { "retry-after": "1" }), { person: token.userId, signal: r.signal })
 }
 
 async function answer(token: McpToken, r: Request, body: string, leave: () => void): Promise<Response> {

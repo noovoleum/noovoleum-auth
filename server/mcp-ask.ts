@@ -113,9 +113,10 @@ export async function changeAsk(s: Session, r: Request, app: string) {
   })
 }
 
-/** POST /v1/mcp/asks/:app: the app's actions with their kind, asked through the person's own connections (rule P16).
+/** POST /v1/mcp/asks/:app: the app's actions with their kind, asked through the person's own connections (rule P16). It waits for a
+ *  place like any agent request, and stops when the browser that asked leaves (`signal`).
  *  ponytail: the five newest that reach the app. What an older one says differently does not show. */
-export async function askTools(s: Session, app: string) {
+export async function askTools(s: Session, app: string, signal?: AbortSignal) {
   if (!App.safeParse(app).success) return refuse(404, "not_found")
   if (!(await readSnapshot((c) => appsFor(c, s.user.id))).some((p) => p.startsWith(`${app}:`))) return refuse(404, "not_found")
   const userId = s.user.id, tools = new Map<string, { tool: string; title: string; kind: Asks }>()
@@ -127,24 +128,29 @@ export async function askTools(s: Session, app: string) {
     for (const m of rows) {
       if (reached === 5) break
       const token = { userId, code: m.code, clientId: m.client_id, exp: Math.floor(Date.now() / 1000) + 60 }
-      let opens = 0 // one before each page of the list, so from the second on the app has answered
+      let asked = false
+      const open = async () => ({ ...await openApp(token, app, false, null), sent: () => { asked = true } })
       try {
-        for (const t of await toolsOf(userId, app, () => { opens++; return openApp(token, app, false, null) })) {
+        for (const t of await toolsOf(userId, app, open, signal)) {
           const known = tools.get(t.tool)
           tools.set(t.tool, known ? { ...known, kind: joined(known.kind, t.kind) } : t)
         }
       } catch (e) {
         const code = e instanceof ManifestError ? e.code : "unavailable"
-        if (opens === 1 && (code === "not_connected" || code === "app_not_granted")) continue
+        if (!asked && (code === "not_connected" || code === "app_not_granted")) continue
         error = code
-        if (opens === 1 && code === "rate_limited") continue // no app was asked
-        if (code === "busy") break // nor here, and another connection has the same places
+        if (code === "busy" || code === "cancelled") break
+        if (!asked && code !== "rate_limited") {
+          if (!reached) throw e
+          break
+        }
+      } finally {
+        if (asked) reached++ // one per connection, even if the browser left during the first page
       }
-      reached++
     }
     if (reached) await writeAudit(pool, `user:${userId}`, "mcp.actions_read", { userId, app, status: error ?? "ok" })
   })
-  if (!reached && error) return refuse(error === "busy" ? 503 : 429, error)
+  if (!reached && error) return refuse(error === "busy" ? 503 : error === "cancelled" ? 499 : 429, error)
   return Response.json({ connected: reached > 0, error, tools: [...tools.values()] }, { headers: noStore })
 }
 
