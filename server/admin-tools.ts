@@ -141,5 +141,9 @@ export async function describeChange(c: Reader, tool: string, a: any) {
   const apps = (await c.query(`select a.app,coalesce(a.display_name_override,a.manifest->>'display_name',a.app) name,
       encode(sha256(a.icon_png),'hex') icon_hash,cl.disabled from acl_app a left join "oauthClient" cl on cl."clientId"=a.client_id
       where a.app=any($1) order by a.app`, [permissions.map((p) => p.split(":")[0])])).rows
-  return { org, people, roles, apps, catalog, allowed: permissions.filter(limit.allowsPermission), everything: limit.everything }
+  // Taking away an exact entry changes nothing while a wildcard entry covers it: that has to be said before the yes, not after.
+  const covered = (p: string) => { const at = p.lastIndexOf(":"), resource = p.slice(0, at), action = p.slice(at + 1)
+    return limit.rows.some((r) => (r.resource === "*" || r.action === "*") && (r.resource === "*" || r.resource === resource) && (r.action === "*" || r.action === action)) }
+  return { org, people, roles, apps, catalog, allowed: permissions.filter(limit.allowsPermission), everything: limit.everything,
+    ...(tool === "allowed_permissions_change" && { still_allowed: remove.filter(covered) }) }
 }

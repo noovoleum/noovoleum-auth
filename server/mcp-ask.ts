@@ -81,10 +81,14 @@ const appsFor = async (c: Reader, userId: string) =>
   [...new Set([...await mcpHeld(userId, "app", c), ...(await mcpHeld(userId, "admin", c)).filter((p) => p.startsWith("auth:")),
     ...(await c.query<{ app: string }>(`select distinct app||':' app from mcp_setting where user_id=$1`, [userId])).rows.map((r) => r.app)])]
 
-/** A group replaces its exceptions. Allow is expanded to the named, non-critical actions only. */
+/** A group replaces its exceptions. Allow is expanded to the named, non-critical actions only. An exception that asked or blocked
+ *  takes the group's choice instead of going: its action may have moved to the other group, where only that row still holds it (P12). */
 export async function saveSettings(c: Reader, userId: string, app: string, changes: Pick<Change, "tool" | "reads" | "to" | "shown">[]) {
   for (const { tool, reads, to, shown } of changes) {
-    if (!tool) await c.query(`delete from mcp_setting where user_id=$1 and app=$2 and reads=$3`, [userId, app, reads])
+    if (!tool) {
+      await c.query(`delete from mcp_setting where user_id=$1 and app=$2 and reads=$3 and ($4 or tool='' or setting='allow')`, [userId, app, reads, to === "allow"])
+      await c.query(`update mcp_setting set setting=$4,at=clock_timestamp() where user_id=$1 and app=$2 and reads=$3`, [userId, app, reads, to])
+    }
     const names = tool || to !== "allow" ? [tool] : shown ?? []
     if (names.length) {
       await c.query(`delete from mcp_setting where user_id=$1 and app=$2 and reads<>$3 and tool<>'' and tool=any($4)`, [userId, app, reads, names])

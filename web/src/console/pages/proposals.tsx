@@ -105,6 +105,8 @@ function Change({ proposal: p }: { proposal: Proposal }) {
   const old = facts.roles?.[0]?.permissions ?? [], next = a.permissions ?? []
   const added = next.filter((x) => !old.includes(x)), removed = old.filter((x) => !next.includes(x)), kept = next.filter((x) => old.includes(x))
   const named = [...a.add ?? [], ...a.remove ?? []]
+  // Taken off the list, but a wildcard entry still allows it: never shown as something that ends.
+  const stays = (a.remove ?? []).filter((x) => facts.still_allowed?.includes(x)), ends = (a.remove ?? []).filter((x) => !stays.includes(x))
   const member = facts.people?.find((x) => x.member === a.member)
   const given = (id: string, verb: "allows" | "allowed") => { const r = role(id); return <p key={`${verb}-${id}`}>{verb === "allows" ? "Give" : "Take away"} role {r ? <>{quoted(r.name)} · <code>{r.id}</code>, which {verb} {permissions(r.permissions)}</> : <><code>{id}</code>, which no longer exists</>}</p> }
   return <section className="space-y-2 text-sm [overflow-wrap:anywhere]" aria-label="What changes">
@@ -138,7 +140,8 @@ function Change({ proposal: p }: { proposal: Proposal }) {
     {p.tool === "allowed_permissions_change" && <>
       <p>{facts.everything ? "All permissions are already allowed. Nothing will change." : "Change which permissions the organization can grant."}</p>
       {!!a.add?.length && <p>Allow: {permissions(a.add)}</p>}
-      {!!a.remove?.length && <p>Stop allowing: {permissions(a.remove)}</p>}
+      {!!ends.length && <p>Stop allowing: {permissions(ends)}</p>}
+      {!!stays.length && <p className="text-tone-warning">Still allowed after this, because a wider entry covers it: {permissions(stays)}</p>}
     </>}
     {p.tool === "allowed_permissions_change" && facts.roles?.map((r) => <div key={r.uid} className="space-y-1">{current(r)}
       <p className="text-muted-foreground">Named here: {permissions(named.filter((x) => r.permissions.includes(x)))}</p></div>)}

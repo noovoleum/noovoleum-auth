@@ -104,8 +104,9 @@ async function store(c: Reader, token: McpToken, client: string | null, call: Ca
     const { rows: [m] } = await c.query<{ id: string; code_identifier: string }>(`select id,code_identifier from mcp_connection where user_id=$1 and code_identifier=$2 and client_id=$3`, [token.userId, token.code, token.clientId])
     if (!m) return refuse(401, "not_connected")
     // A registration's key is not part of what is asked: the same app, address, callbacks and registry is the same call, so a
-    // second key gets the open request back unchanged, and a no still counts for the day whatever key comes next.
-    const hash = callHash(m.code_identifier, call.app, call.tool, call.kind === "admin" && call.tool === "app_register" ? JSON.stringify((({ secret_key: _, ...rest }) => rest)(JSON.parse(call.args))) : call.args)
+    // second key gets the open request back unchanged, and a no still counts for the day whatever key comes next. Taken from the
+    // facts, where callbacks left out and an empty list are the same.
+    const hash = callHash(m.code_identifier, call.app, call.tool, call.kind === "admin" && call.tool === "app_register" ? JSON.stringify({ app: JSON.parse(call.args).app, ...JSON.parse(call.facts!) }) : call.args)
     const { rows: [open] } = await c.query<Row>(`select * from mcp_proposal where connection_id=$1 and call_hash=$2 and status in ('open','running')`, [m.id, hash])
     const late = open !== undefined && open.expires_at.getTime() <= Date.now()
     if (open && (open.status === "running" || (!late && open.definition === call.definition))) return open
@@ -159,6 +160,8 @@ const isOpen = (p: Row, digest: unknown) => {
 }
 /** Rule P15: "don't ask again" is not there for a tool that always asks, nor while every change asks. */
 const canRemember = async (c: Reader, p: Row) => !p.critical && !(await settings(c, p.user_id, p.app)).some((r) => !r.tool && r.reads === p.reads || r.tool === p.tool && r.setting === "block")
+/** What the person chose for this action, as a read and as a change: saving one takes the other away, so a newer one of either counts. */
+const chosenFor = async (c: Reader, p: Row) => (await settings(c, p.user_id, p.app)).filter((r) => r.tool === p.tool).sort((a, b) => Number(a.reads) - Number(b.reads))
 /** GET /v1/mcp/proposals: this person's own, 30 days. At most 200, but never without one that waits or whose outcome is unknown. Arguments while it can still be decided, and when its outcome is unknown. A row made by a release that knew no critical flag has only its locked one, which says the same. */
 export const listProposals = async (s: Session) => {
   const { rows } = await pool.query<Row & { every: boolean }>(`select p.*,exists(select 1 from mcp_setting a where a.user_id=$1 and a.app=p.app and ((a.tool='' and a.reads=p.reads) or (a.tool=p.tool and a.setting='block'))) every from (select * from mcp_proposal where user_id=$1 and created_at>now()-interval '30 days'
@@ -249,7 +252,7 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
     await (verify ?? refuse(503, "agent_renewing"))(c, { held, locked: p.proof === "window" })
     await c.query(`update mcp_proposal set status='running',decided_at=clock_timestamp() where id=$1`, [id])
     await record(c, p, "approved")
-    return { p, args, before: (await settings(c, userId, p.app)).find((r) => r.tool === p.tool && r.reads === p.reads) }
+    return { p, args, before: await chosenFor(c, p) }
   }))
   const headers = { ...noStore, ...(cookies[0] && { "set-cookie": cookies[0] }) }
   if (!approved) return refuse(409, "proposal_cancelled")
@@ -268,9 +271,9 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
   // On its own, so that it can never undo the record above. Only when it was sent, so for the version of the tool the person saw, and not over what they
   // chose on another page meanwhile, also when that is what it was before, or when every change asks since.
   const remembered = status !== "tool_changed" && status !== "not_sent" && await asActor(actor, () => transaction(async (c) => {
-    const now = (await settings(c, userId, p.app)).find((r) => r.tool === p.tool && r.reads === p.reads)
-    if (now?.setting === "allow" && now.reads === p.reads) return true // already so, nothing to record
-    if (now?.at !== before?.at || !await canRemember(c, p)) return false
+    const now = await chosenFor(c, p)
+    if (now.length === 1 && now[0]!.setting === "allow" && now[0]!.reads === p.reads) return true // already so, nothing to record
+    if (JSON.stringify(now) !== JSON.stringify(before) || !await canRemember(c, p)) return false
     await saveSettings(c, userId, p.app, [{ tool: p.tool, reads: p.reads, to: "allow" }])
     return true
   })).catch((e) => { console.error("mcp choice not saved", e instanceof Error ? e.name : "unknown"); return false })

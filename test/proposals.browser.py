@@ -358,9 +358,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     ("role-replaced", "Replace an app role", "app_role_save", {"role": "reviewer", "name": "Read only", "permissions": ["warden:ticket:view", "warden:ticket:close", "warden:report:read", "warden:ticket:shred", "warden:ticket:view", "warden:ticket:close"], "version": 2},
                      {"org": ORG, "people": [devi, sari], "roles": [{"uid": "r-review", "id": "reviewer", "version": 1, "name": "Reviewer", "permissions": ["warden:ticket:view", "warden:ticket:merge"], "members": 2}], "apps": [warden],
                       "catalog": ["warden:report:read", "warden:ticket:close", "warden:ticket:merge", "warden:ticket:view"], "allowed": ["warden:ticket:view", "warden:ticket:merge"], "everything": False}, {}),
-                    ("allowed", "Change allowed permissions", "allowed_permissions_change", {"add": ["warden:report:read"], "remove": ["warden:ticket:merge"]},
+                    ("allowed", "Change allowed permissions", "allowed_permissions_change", {"add": ["warden:report:read"], "remove": ["warden:ticket:merge", "warden:ticket:view"]},
                      {"org": ORG, "people": [devi], "roles": [{**review, "permissions": ["warden:ticket:view", "warden:ticket:merge"], "members": 1}], "apps": [warden],
-                      "catalog": ["warden:report:read", "warden:ticket:merge", "warden:ticket:view"], "allowed": ["warden:ticket:view", "warden:ticket:merge"], "everything": False}, {}),
+                      "catalog": ["warden:report:read", "warden:ticket:merge", "warden:ticket:view"], "allowed": ["warden:ticket:view", "warden:ticket:merge"], "everything": False, "still_allowed": ["warden:ticket:view"]}, {}),
                 ]
                 for kind, title, tool, args, facts, more in kinds:
                     state["items"] = [admin(kind, title, tool, args, facts, **more)]
@@ -403,7 +403,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         card.get_by_text("Unchanged: 1 permission").click()
                     elif kind == "allowed":
                         expect(card).to_contain_text("Allow: warden:report:read")
-                        expect(card).to_contain_text("Stop allowing: warden:ticket:merge")
+                        expect(card.get_by_text("Stop allowing:")).to_have_text("Stop allowing: warden:ticket:merge")  # only what really ends
+                        expect(card.get_by_text("Still allowed after this")).to_have_text("Still allowed after this, because a wider entry covers it: warden:ticket:view")
                         expect(card).to_contain_text("Current role: \"Reviewer\" · reviewer · version 1 · 1 member")
                         expect(card).to_contain_text("Named here: warden:ticket:merge")
                         expect(card).to_contain_text("Person: \"Devi Lestari\" · devi@example.test · Active")
