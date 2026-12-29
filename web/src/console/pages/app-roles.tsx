@@ -1,50 +1,83 @@
-import { useId, useState, type FormEvent } from "react"
+import { useEffect, useId, useMemo, useState, type ReactNode } from "react"
+import { Link, useNavigate } from "@tanstack/react-router"
 import { useQuery } from "@tanstack/react-query"
 import { useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { KeyRound, Plus } from "lucide-react"
 import {
-  QueryState,
-  Button, Card, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, EmptyState, Field,
-  FieldLabel, Input, ScrollArea, toast,
+  Alert, AlertDescription, Button, EmptyState, Field, FieldLabel, Input, QueryState, Skeleton, Tabs, TabsContent,
+  TabsList, TabsTrigger, toast,
 } from "@noovoleum/ui"
 import { platformOrgGrantable, TEMPLATE_MAX } from "../../../../shared/grants.ts"
 import { AssignPicker } from "../components/assign-picker"
+import { countExtraPermissions, extraNoticeText, PermissionPicker, type PickerApp } from "../components/permission-picker"
 import { ConfirmButton } from "../confirm"
 import { allows, appsAtom, ceilingAtom } from "../data"
-import { ApiError, appRolePath, appRolesQuery, changeMemberRoles, json, orgMembersQuery, useRefreshAccess, type AppRole, type OrgMember } from "../directory-data"
-import { PageHeader, useMe } from "../shell"
+import {
+  ApiError, appRolePath, appRolesQuery, changeMemberRoles, json, orgMembersQuery, useRefreshAccess,
+  type AppRole, type OrgMember,
+} from "../directory-data"
+import { orgRef, PageHeader, useMe } from "../shell"
 import { OrgAppsNote } from "./ceiling"
-import { PermissionGrid, PermissionList, type AppPerms } from "./permission-grid"
+import { RolesTable, UnsavedBar, useUnsavedLeaveGuard, type RoleListRow, type RolePerson } from "./role-parts"
 
 /** The id is permanent and appears in tokens as `template_<id>`. */
 const idFor = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^[^a-z]+/, "").slice(0, 48).replace(/_+$/, "") || `role_${crypto.randomUUID().slice(0, 8)}`
 const nameOf = (m: OrgMember) => m.user.name || m.user.email || "Unnamed user"
 const message = (e: unknown) => e instanceof Error ? e.message : "Could not save the change."
+const sortedKey = (xs: Iterable<string>) => [...new Set(xs)].sort().join("\n")
 
 /** Roles in the platform organization. Who administers Auth is set on Instance admins (CONSOLE §0.2) and never shown here; these roles
  *  open apps and can never carry anything that administers Auth. */
 export function PlatformRoles({ orgId }: { orgId: string }) {
   const me = useMe()
+  const slug = orgRef(me, orgId)
   const allowed = me.orgManage === true
-  const refresh = useRefreshAccess()
   const roles = useQuery({ ...appRolesQuery(orgId, me.user.id), enabled: allowed })
   const people = useQuery({ ...orgMembersQuery(me, orgId), enabled: allowed })
   const apps = useAtomValue(appsAtom)
   const ceiling = useAtomValue(ceilingAtom(orgId))
-  const [editing, setEditing] = useState<AppRole | "new" | null>(null)
-  const [giving, setGiving] = useState<string | null>(null)
 
   const appList = AsyncResult.isSuccess(apps) ? apps.value : []
-  const known = new Set(appList.flatMap((a) => a.permissions))
+  const registered = useMemo(() => new Set(appList.flatMap((a) => a.permissions)), [appList])
   // Only what the server accepts here: never a permission that administers Auth.
-  const grantable = appList.map((a) => ({ app: a.app, permissions: a.permissions.filter(platformOrgGrantable) })).filter((a) => a.permissions.length)
+  const grantable: PickerApp[] = useMemo(
+    () => appList
+      .map((a) => ({ app: a.app, displayName: a.displayName, descriptions: a.descriptions, permissions: a.permissions.filter(platformOrgGrantable) }))
+      .filter((a) => a.permissions.length),
+    [appList],
+  )
   const within = (p: string) => AsyncResult.isSuccess(ceiling) && allows(ceiling.value, p)
   const ready = AsyncResult.isSuccess(apps) && AsyncResult.isSuccess(ceiling)
   // A fresh installation allows this organization only what administers Auth.
   const noneAllowed = ready && !grantable.some((a) => a.permissions.some(within))
-  const newButton = <Button disabled={!ready || noneAllowed} onClick={() => setEditing("new")}><Plus aria-hidden />New role</Button>
-  const given = roles.data?.find((r) => r.id === giving)
+  const stale = roles.fetchStatus !== "idle"
+  const newDisabled = !ready || noneAllowed || stale
+  const newButton = newDisabled
+    ? <Button disabled><Plus aria-hidden />New role</Button>
+    : <Button asChild><Link to="/orgs/$orgId/roles/-/new" params={{ orgId: slug }}><Plus aria-hidden />New role</Link></Button>
+
+  const membersById = useMemo(() => {
+    const map = new Map<string, RolePerson>()
+    for (const m of people.data?.items ?? []) {
+      map.set(m.id, { id: m.id, name: nameOf(m), email: m.user.email })
+    }
+    return map
+  }, [people.data?.items])
+
+  const tableRows: RoleListRow[] = useMemo(
+    () => (roles.data ?? []).map((r) => ({
+      key: r.id,
+      name: r.name,
+      permissions: r.permissions,
+      peopleCount: r.members.length,
+      people: people.isSuccess
+        ? r.members.map((id) => membersById.get(id) ?? { id, name: id })
+        : undefined,
+    })),
+    [roles.data, people.isSuccess, membersById],
+  )
+
   return <>
     <PageHeader title="Roles" description="What people here can open and do in your apps. A person can hold several." actions={allowed && !!roles.data?.length && newButton} />
     <OrgAppsNote orgId={orgId} pinned />
@@ -55,108 +88,432 @@ export function PlatformRoles({ orgId }: { orgId: string }) {
         <QueryState pending={roles.isPending} pendingLabel="Loading roles" error={roles.error} errorTitle="Could not load roles" onRetry={() => void roles.refetch()} retrying={roles.isFetching}>
           {roles.data?.length === 0
             ? <EmptyState icon={KeyRound} title="No roles yet" description="For example “Warden user”, which opens Warden. Create one, then give it to people." action={newButton} />
-            : <Card className="gap-0 divide-y py-0">{roles.data?.map((r) => <AppRoleRow key={r.id} orgId={orgId} role={r} known={known} stale={roles.fetchStatus !== "idle"} canEdit={ready}
-                edit={() => setEditing(r)} give={() => setGiving(r.id)} refresh={refresh} />)}</Card>}
+            : <RolesTable orgId={orgId} rows={tableRows} apps={grantable} known={registered} stale={stale} />}
         </QueryState>
       </>}
     </section>
-    {editing && <AppRoleDialog orgId={orgId} role={editing === "new" ? null : editing} apps={grantable} allowed={within}
-      onClose={async (saved) => { if (saved) await refresh(); setEditing(null) }} />}
-    {given && <Dialog open onOpenChange={(open) => { if (!open) setGiving(null) }}>
-      <DialogContent className="max-h-[90svh] overflow-y-auto sm:max-w-xl">
-        <DialogHeader><DialogTitle>People with {given.name}</DialogTitle><DialogDescription>Choose who holds this role. Changes reach them within 5 minutes.</DialogDescription></DialogHeader>
-        <QueryState pending={people.isPending} pendingLabel="Loading people" error={people.error} errorTitle="Could not load people" onRetry={() => void people.refetch()} retrying={people.isFetching}>
-          <AssignPicker noun={{ one: "person", many: "people" }} held={new Set(given.members)} disabled={roles.fetchStatus !== "idle"}
-            items={(people.data?.items ?? []).map((m) => ({ id: m.id, name: nameOf(m), group: "Members", detail: m.user.name ? m.user.email : undefined }))}
-            save={async (add, remove) => {
-              // One request per person: a refusal part way keeps what was saved, and the list is read again either way.
-              try {
-                for (const id of add) await changeMemberRoles(orgId, id, [given.id], [])
-                for (const id of remove) await changeMemberRoles(orgId, id, [], [given.id])
-                toast.success(`People with ${given.name} saved`)
-              } finally { await refresh() }
-            }} />
-          {/* ponytail: the member list stops at 100. Search on the server when the organization outgrows it. */}
-          {people.data?.more && <p className="text-xs text-muted-foreground">Only the first 100 members can be chosen here.</p>}
-        </QueryState>
-      </DialogContent>
-    </Dialog>}
   </>
 }
 
-function AppRoleRow({ orgId, role, known, stale, canEdit, edit, give, refresh }: {
-  orgId: string; role: AppRole; known: ReadonlySet<string>; stale: boolean; canEdit: boolean; edit: () => void; give: () => void; refresh: () => Promise<unknown>
-}) {
-  const [error, setError] = useState<string | null>(null)
-  const remove = async () => {
-    setError(null)
-    try { await json(appRolePath(orgId, role.id), { method: "DELETE" }); toast.success(`${role.name} deleted`); await refresh() }
-    catch (e) { setError(message(e)) }
-  }
-  return <div role="group" aria-label={role.name} className="grid gap-3 px-4 py-3 lg:grid-cols-[12rem_1fr_auto] lg:items-start">
-    <div className="min-w-0"><p className="text-sm font-medium [overflow-wrap:anywhere]">{role.name}</p><p className="text-sm text-muted-foreground">{role.members.length === 1 ? "1 person" : `${role.members.length} people`}</p></div>
-    <PermissionList perms={role.permissions} known={known} />
-    {/* Nothing here acts while the roles are being read again; Edit also copies this one, and saving writes the whole copy. */}
-    <div className="flex flex-wrap gap-1">
-      <Button variant="outline" size="sm" disabled={stale} aria-label={`People with ${role.name}`} onClick={give}>People</Button>
-      <Button variant="outline" size="sm" disabled={!canEdit || stale} aria-label={`Edit ${role.name}`} onClick={edit}>Edit</Button>
-      <ConfirmButton mode="hold" label="Delete" variant="ghost" size="sm" disabled={stale} aria-label={`Delete ${role.name}`} description={`Delete ${role.name}. People with this role now: ${role.members.length}. They lose what it allows.`} onConfirm={remove} />
-    </div>
-    {error && <p role="alert" className="text-sm text-destructive lg:col-span-3">{error}</p>}
-  </div>
-}
+/** Platform org role create (`/roles/-/new`) and detail (`/roles/$roleId` with Permissions + People tabs). */
+export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string | null; tab: "permissions" | "people" }) {
+  const me = useMe()
+  const navigate = useNavigate()
+  const refresh = useRefreshAccess()
+  const slug = orgRef(me, orgId)
+  const allowed = me.orgManage === true
+  const isNew = roleId === null
 
-/** Stays open until the page has read the roles again, like the role dialog. */
-function AppRoleDialog({ orgId, role, apps, allowed, onClose }: {
-  orgId: string; role: AppRole | null; apps: AppPerms[]; allowed: (p: string) => boolean; onClose: (saved: boolean) => void
-}) {
+  const roles = useQuery({ ...appRolesQuery(orgId, me.user.id), enabled: allowed && !isNew })
+  const people = useQuery({ ...orgMembersQuery(me, orgId), enabled: allowed && !isNew })
+  const apps = useAtomValue(appsAtom)
+  const ceiling = useAtomValue(ceilingAtom(orgId))
+
+  const appList = AsyncResult.isSuccess(apps) ? apps.value : []
+  const registered = useMemo(() => new Set(appList.flatMap((a) => a.permissions)), [appList])
+  const grantable: PickerApp[] = useMemo(
+    () => appList
+      .map((a) => ({ app: a.app, displayName: a.displayName, descriptions: a.descriptions, permissions: a.permissions.filter(platformOrgGrantable) }))
+      .filter((a) => a.permissions.length),
+    [appList],
+  )
+  const grantableSet = useMemo(() => new Set(grantable.flatMap((a) => a.permissions)), [grantable])
+  const ready = AsyncResult.isSuccess(apps) && AsyncResult.isSuccess(ceiling)
+  const catalogFailed = AsyncResult.isFailure(apps) || AsyncResult.isFailure(ceiling)
+  const role: AppRole | undefined = !isNew ? roles.data?.find((r) => r.id === roleId) : undefined
+
   const nameId = useId()
-  const [name, setName] = useState(role?.name ?? "")
-  const [selected, setSelected] = useState(() => new Set(role?.permissions))
+  // Snapshot of the role when the draft was initialized from a fresh read.
+  const [snapshot, setSnapshot] = useState<{ name: string; permissions: string[]; version: number } | null>(null)
+  const [name, setName] = useState("")
+  const [selected, setSelected] = useState<Set<string>>(() => new Set())
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  // The server refuses a permission its app no longer registers or this organization is no longer allowed, so an edit drops it.
-  const offered = new Set(apps.flatMap((a) => a.permissions).filter(allowed))
-  const permissions = [...selected].filter((p) => offered.has(p)), dropped = [...selected].filter((p) => !offered.has(p))
-  const save = async (event: FormEvent) => {
-    event.preventDefault()
-    if (busy) return
+  const [conflict, setConflict] = useState<string | null>(null)
+  const [deletedElsewhere, setDeletedElsewhere] = useState(false)
+  // Kept here and not in the picker: a failed refresh takes the picker off the page, not what was picked.
+  const picks = useState<ReadonlyMap<string, boolean>>(new Map())
+  const peopleDirty = !!role && !!people.data?.items.some((m) => picks[0].has(m.id) && picks[0].get(m.id) !== role.members.includes(m.id))
+
+  const stale = !isNew && roles.fetchStatus !== "idle"
+  const trimmed = name.trim()
+
+  // Initialize from a fresh copy only; detect concurrent version changes without overwriting unsaved edits.
+  useEffect(() => {
+    if (isNew || !role || roles.fetchStatus !== "idle") return
+    if (!snapshot) {
+      setSnapshot({ name: role.name, permissions: [...role.permissions], version: role.version })
+      setName(role.name)
+      setSelected(new Set(role.permissions))
+      return
+    }
+    if (role.version !== snapshot.version) {
+      const sameDraft = trimmed === snapshot.name && sortedKey(selected) === sortedKey(snapshot.permissions)
+      if (sameDraft) {
+        setSnapshot({ name: role.name, permissions: [...role.permissions], version: role.version })
+        setName(role.name)
+        setSelected(new Set(role.permissions))
+        setConflict(null)
+        setDeletedElsewhere(false)
+      } else {
+        setConflict("Someone else changed this role while you were editing. Reload it to see the latest version before saving.")
+      }
+    }
+  }, [isNew, role, roles.fetchStatus, snapshot, trimmed, selected])
+
+  // Detect deletion elsewhere while editing.
+  useEffect(() => {
+    if (isNew || !snapshot || roles.fetchStatus !== "idle" || roles.isError) return
+    if (roles.isSuccess && !role) {
+      setDeletedElsewhere(true)
+      setConflict("This role was deleted elsewhere.")
+    }
+  }, [isNew, snapshot, roles.fetchStatus, roles.isSuccess, roles.isError, role])
+
+  const baseSet = useMemo(() => new Set(snapshot?.permissions ?? []), [snapshot])
+  const added = useMemo(() => [...selected].filter((p) => !baseSet.has(p)).length, [selected, baseSet])
+  const removed = useMemo(() => [...baseSet].filter((p) => !selected.has(p)).length, [selected, baseSet])
+  const nameChanged = !isNew && snapshot !== null && trimmed !== snapshot.name
+  const dirty = isNew ? trimmed.length > 0 || selected.size > 0 : snapshot !== null && (added > 0 || removed > 0 || nameChanged)
+
+  const { allowLeave, dialog: leaveDialog } = useUnsavedLeaveGuard(dirty || peopleDirty)
+
+  const extraCounts = useMemo(
+    () => ready ? countExtraPermissions(selected, grantableSet, registered) : { unregistered: 0, disallowed: 0, total: 0 },
+    [ready, selected, grantableSet, registered],
+  )
+  const unregisteredSelected = useMemo(() => [...selected].filter((p) => !registered.has(p) && !p.includes("*")), [selected, registered])
+  const tooMany = selected.size > TEMPLATE_MAX
+  const canSave = ready && !stale && !conflict && trimmed.length > 0 && selected.size > 0 && !tooMany && (isNew || dirty)
+
+  const discard = () => {
+    setError(null)
+    if (isNew) {
+      setName("")
+      setSelected(new Set())
+    } else if (snapshot) {
+      setName(snapshot.name)
+      setSelected(new Set(snapshot.permissions))
+    }
+  }
+
+  const reloadRole = async () => {
+    setError(null)
+    setConflict(null)
+    setDeletedElsewhere(false)
+    const res = await roles.refetch()
+    const fresh = res.data?.find((r) => r.id === roleId)
+    if (fresh) {
+      setSnapshot({ name: fresh.name, permissions: [...fresh.permissions], version: fresh.version })
+      setName(fresh.name)
+      setSelected(new Set(fresh.permissions))
+    } else if (res.isSuccess) {
+      setDeletedElsewhere(true)
+      setConflict("This role was deleted elsewhere.")
+    }
+  }
+
+  const save = async () => {
+    if (busy || !canSave) return
     setBusy(true)
     setError(null)
+    const targetId = isNew ? idFor(trimmed) : roleId!
+    const nextVersion = (snapshot?.version ?? 0) + 1
+    // Send the full selection without silently dropping unregistered or disallowed permissions.
+    const permissions = [...selected].sort()
     try {
-      await json(appRolePath(orgId, role?.id ?? idFor(name.trim())), { method: "PUT", body: JSON.stringify({ name: name.trim(), permissions, version: (role?.version ?? 0) + 1 }) })
-      toast.success(`${name.trim()} saved`)
-      onClose(true)
+      await json(appRolePath(orgId, targetId), {
+        method: "PUT",
+        body: JSON.stringify({ name: trimmed, permissions, version: nextVersion }),
+      })
+      toast.success(`${trimmed} saved`)
+      if (isNew) {
+        allowLeave()
+      } else {
+        setName(trimmed)
+        setSnapshot({ name: trimmed, permissions, version: nextVersion })
+        setSelected(new Set(permissions))
+        setConflict(null)
+        setDeletedElsewhere(false)
+      }
+      await refresh()
+      if (isNew) {
+        void navigate({ to: "/orgs/$orgId/roles/$roleId", params: { orgId: slug, roleId: targetId }, search: { tab: "permissions" }, replace: true })
+      } else {
+        setBusy(false)
+      }
     } catch (e) {
-      setError(e instanceof ApiError && e.code === "template_version" ? (role ? "Someone else changed this role. Close this and open it again." : "Another role has this name, a very similar one, or had it before. Choose a different name.") : message(e))
+      if (e instanceof ApiError && e.code === "template_version") {
+        if (isNew) {
+          setError("Another role has this name, a very similar one, or had it before. Choose a different name.")
+        } else {
+          setConflict("Someone else changed this role while you were editing. Reload it to see the latest version before saving.")
+        }
+      } else if (e instanceof ApiError && e.code === "invalid_template") {
+        setError("Some selected permissions can’t be part of a role. Remove them before saving.")
+      } else if (e instanceof ApiError && e.code === "outside_ceiling") {
+        setError(
+          unregisteredSelected.length > 0
+            ? `Remove permissions that are no longer registered before saving: ${unregisteredSelected.join(", ")}.`
+            : "One or more selected permissions are outside this organization’s apps and features.",
+        )
+      } else {
+        setError(message(e))
+      }
       setBusy(false)
     }
   }
+
+  const remove = async () => {
+    if (!role) return
+    setError(null)
+    try {
+      await json(appRolePath(orgId, role.id), { method: "DELETE" })
+      toast.success(`${role.name} deleted`)
+      allowLeave()
+      await refresh()
+      void navigate({ to: "/orgs/$orgId/roles", params: { orgId: slug }, replace: true })
+    } catch (e) {
+      setError(message(e))
+    }
+  }
+
+  const toggle = (p: string, on: boolean) => {
+    setError(null)
+    setSelected((prev) => {
+      const next = new Set(prev)
+      if (on) next.add(p)
+      else next.delete(p)
+      return next
+    })
+  }
+
+  const toggleMany = (changes: ReadonlyArray<{ permission: string; on: boolean }>) => {
+    setError(null)
+    setSelected((prev) => {
+      const next = new Set(prev)
+      for (const c of changes) {
+        if (c.on) next.add(c.permission)
+        else next.delete(c.permission)
+      }
+      return next
+    })
+  }
+
+  const crumb = (
+    <div className="mb-1 text-sm text-muted-foreground">
+      <Link to="/orgs/$orgId/roles" params={{ orgId: slug }} className="hover:text-foreground hover:underline">Roles</Link>
+      <span className="mx-1.5">/</span>
+    </div>
+  )
+
+  let body: ReactNode
+  if (!allowed) {
+    body = <>
+      {crumb}
+      <PageHeader title="Roles" />
+      <p className="text-sm text-muted-foreground">Your access doesn’t include managing roles here.</p>
+    </>
+  } else if (!isNew && (roles.isPending || (roles.isSuccess && !snapshot && role))) {
+    body = <>
+      {crumb}
+      <QueryState pending pendingLabel="Loading role" error={null} errorTitle="Could not load role" onRetry={() => void roles.refetch()}>{null}</QueryState>
+    </>
+  } else if (!isNew && roles.isError) {
+    body = <>
+      {crumb}
+      <QueryState pending={false} error={roles.error} errorTitle="Could not load role" onRetry={() => void roles.refetch()} retrying={roles.isFetching}>{null}</QueryState>
+    </>
+  } else if (!isNew && !role && !snapshot) {
+    body = <>
+      {crumb}
+      <EmptyState
+        icon={KeyRound}
+        title="Role not found"
+        description="This role may have been deleted."
+        action={<Button asChild variant="outline"><Link to="/orgs/$orgId/roles" params={{ orgId: slug }}>Back to roles</Link></Button>}
+      />
+    </>
+  } else {
+    const heading = isNew ? (trimmed || "New role") : (trimmed || "Unnamed role")
+    const peopleCount = role?.members.length ?? 0
+
+    const permissionsBody = (
+      <div className="space-y-4">
+        {catalogFailed && (
+          <p role="alert" className="text-sm text-destructive">Could not load the apps, so permissions can’t be edited. Reload the page to try again.</p>
+        )}
+        {conflict && (
+          <Alert variant="destructive">
+            <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+              <span>{conflict}</span>
+              {role && !deletedElsewhere && (
+                <Button type="button" variant="outline" size="sm" onClick={() => void reloadRole()}>
+                  Reload role
+                </Button>
+              )}
+            </AlertDescription>
+          </Alert>
+        )}
+        <Field>
+          <FieldLabel htmlFor={nameId}>Name</FieldLabel>
+          <Input
+            id={nameId}
+            disabled={busy || !!conflict}
+            value={name}
+            onChange={(e) => { setError(null); setName(e.target.value) }}
+            placeholder="Warden user"
+            maxLength={100}
+            autoComplete="off"
+          />
+        </Field>
+        {extraCounts.total > 0 && (
+          <Alert>
+            <AlertDescription>{extraNoticeText(extraCounts.unregistered, extraCounts.disallowed)}</AlertDescription>
+          </Alert>
+        )}
+        {tooMany && (
+          <p role="alert" className="text-sm text-destructive">
+            A role holds up to {TEMPLATE_MAX} permissions, and this one has {selected.size}. Split it into two.
+          </p>
+        )}
+        {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+        {catalogFailed ? null : !AsyncResult.isSuccess(apps) || !AsyncResult.isSuccess(ceiling) ? (
+          <Skeleton className="h-32 w-full" aria-label="Loading permissions" />
+        ) : (
+          <PermissionPicker
+            apps={grantable}
+            registered={registered}
+            allApps={appList}
+            selected={selected}
+            stored={snapshot?.permissions}
+            allowed={(p) => allows(ceiling.value, p)}
+            orgId={orgId}
+            canOpenAppsAndFeatures={!!me.orgRead}
+            readOnly={busy || !!conflict}
+            onToggle={toggle}
+            onToggleMany={toggleMany}
+          />
+        )}
+      </div>
+    )
+
+    body = (
+      <div className="space-y-4">
+        <div>
+          {crumb}
+          <PageHeader
+            title={heading}
+            description={isNew ? "Pick what it allows in each app. You choose the people afterwards." : undefined}
+            actions={!isNew && role && !deletedElsewhere && (
+              <ConfirmButton
+                mode="hold"
+                label="Delete"
+                variant="outline"
+                className="text-tone-error hover:text-tone-error"
+                disabled={stale || busy}
+                aria-label={`Delete ${role.name}`}
+                description={`Delete ${role.name}. People with this role now: ${peopleCount}. They lose what it allows.`}
+                onConfirm={remove}
+              />
+            )}
+          />
+        </div>
+
+        {isNew ? (
+          permissionsBody
+        ) : (
+          <Tabs
+            value={tab}
+            onValueChange={(next) => {
+              if (next === "permissions" || next === "people") {
+                void navigate({
+                  to: "/orgs/$orgId/roles/$roleId",
+                  params: { orgId: slug, roleId: roleId! },
+                  search: { tab: next },
+                  replace: true,
+                })
+              }
+            }}
+          >
+            <TabsList variant="line" className="w-full justify-start border-b">
+              <TabsTrigger value="permissions" className="flex-none px-3">
+                Permissions
+                {dirty && tab !== "permissions" && (
+                  <>
+                    <span aria-hidden className="ml-1.5 inline-block size-1.5 rounded-full bg-primary" />
+                    <span className="sr-only"> (unsaved changes)</span>
+                  </>
+                )}
+              </TabsTrigger>
+              <TabsTrigger value="people" className="flex-none px-3">
+                People <span className="ml-1 text-xs text-muted-foreground tabular-nums">{peopleCount}</span>
+              </TabsTrigger>
+            </TabsList>
+            <TabsContent value="permissions" className="pt-4">
+              {permissionsBody}
+            </TabsContent>
+            <TabsContent value="people" keepMounted className="space-y-3 pt-4">
+              <p className="text-sm text-muted-foreground">Choose who holds this role. Changes reach them within 5 minutes.</p>
+              <QueryState
+                pending={people.isPending}
+                pendingLabel="Loading people"
+                error={people.error}
+                errorTitle="Could not load people"
+                onRetry={() => void people.refetch()}
+                retrying={people.isFetching}
+              >
+                {role && (
+                  <AssignPicker
+                    noun={{ one: "person", many: "people" }}
+                    held={new Set(role.members)}
+                    disabled={stale}
+                    picks={picks}
+                    items={(people.data?.items ?? []).map((m) => ({
+                      id: m.id,
+                      name: nameOf(m),
+                      group: "Members",
+                      detail: m.user.name ? m.user.email : undefined,
+                    }))}
+                    save={async (add, removeIds) => {
+                      try {
+                        for (const id of add) await changeMemberRoles(orgId, id, [role.id], [])
+                        for (const id of removeIds) await changeMemberRoles(orgId, id, [], [role.id])
+                        toast.success(`People with ${role.name} saved`)
+                      } finally {
+                        await refresh()
+                      }
+                    }}
+                  />
+                )}
+                {people.data?.more && <p className="text-xs text-muted-foreground">Only the first 100 members can be chosen here.</p>}
+              </QueryState>
+            </TabsContent>
+          </Tabs>
+        )}
+
+        {dirty && (isNew || tab === "permissions") && (
+          <UnsavedBar
+            added={added}
+            removed={removed}
+            nameChanged={nameChanged}
+            isNew={isNew}
+            selectedCount={selected.size}
+            peopleCount={peopleCount}
+            canSave={canSave}
+            busy={busy}
+            onDiscard={discard}
+            onSave={() => void save()}
+          />
+        )}
+      </div>
+    )
+  }
+
   return (
-    <Dialog open onOpenChange={(o) => !o && !busy && onClose(false)}>
-      <DialogContent className="max-h-[90svh] sm:max-w-3xl" initialFocus="content">
-        <DialogHeader>
-          <DialogTitle>{role ? `Edit ${role.name}` : "New role"}</DialogTitle>
-          <DialogDescription>{role ? "Changes reach everyone with this role within 5 minutes." : "Pick what it allows in each app. You choose the people afterwards."}</DialogDescription>
-        </DialogHeader>
-        <form className="grid min-h-0 gap-4" onSubmit={save}>
-          <Field>
-            <FieldLabel htmlFor={nameId}>Name</FieldLabel>
-            <Input id={nameId} disabled={busy} value={name} onChange={(e) => setName(e.target.value)} placeholder="Warden user" maxLength={100} autoComplete="off" autoFocus />
-          </Field>
-          <ScrollArea className="max-h-[50svh] pr-3">
-            <PermissionGrid apps={apps} selected={selected} allowed={allowed} readOnly={busy}
-              onToggle={(p, on) => setSelected((s) => { const n = new Set(s); on ? n.add(p) : n.delete(p); return n })} />
-          </ScrollArea>
-          {dropped.length > 0 && <p role="status" className="text-sm text-muted-foreground [overflow-wrap:anywhere]">Saving removes permissions this role can no longer give: {dropped.join(", ")}.{!permissions.length && " Choose at least one other permission to save."}</p>}
-          {permissions.length > TEMPLATE_MAX && <p role="alert" className="text-sm text-destructive">A role holds up to {TEMPLATE_MAX} permissions, and this one has {permissions.length}. Split it into two.</p>}
-          {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-          <DialogFooter>
-            <Button type="button" variant="outline" disabled={busy} onClick={() => onClose(false)}>Cancel</Button>
-            <Button type="submit" disabled={busy || !name.trim() || !permissions.length || permissions.length > TEMPLATE_MAX}>{busy ? "Saving…" : "Save role"}</Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+    <>
+      {body}
+      {leaveDialog}
+    </>
   )
 }

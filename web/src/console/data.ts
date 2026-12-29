@@ -49,9 +49,31 @@ export const overviewAtom = AuthApi.query("console", "overview", { reactivityKey
 export const ceilingAtom = Atom.family((orgId: string) => AuthApi.query("console", "ceiling", { params: { orgId }, reactivityKeys: [`ceiling:${orgId}`] }))
 export const setCeiling = AuthApi.mutation("console", "setCeiling")
 
-const APP_TITLE: Record<string, string> = { sso: "Single sign-on", ucoapp: "UcoApp" }
-/** An app by its id, where only its permissions are at hand. */
-export const appTitle = (app: string) => APP_TITLE[app] ?? app.charAt(0).toUpperCase() + app.slice(1)
+const APP_TITLE: Record<string, string> = { auth: "Auth", sso: "Single sign-on", ucoapp: "UcoApp" }
+/** An app's display name: published/overridden name first, then built-in titles, then simple lowercase IDs.
+ *  Hyphenated or underscored IDs are kept verbatim rather than mangled by capitalizing the first letter. */
+const appTitle = (app: string, displayName?: string) => {
+  const named = displayName?.trim()
+  if (named) return named
+  if (Object.hasOwn(APP_TITLE, app)) return APP_TITLE[app]!
+  return /^[a-z]+$/.test(app) ? app.charAt(0).toUpperCase() + app.slice(1) : app
+}
+export type AppNameInfo = { name: string; disambiguate?: string; text: string }
+/** Display names for a set of apps, adding the app ID beside the name only when two apps share the same display name. */
+export function appDisplayNames(apps: ReadonlyArray<{ app: string; displayName?: string }>): Map<string, AppNameInfo> {
+  const resolved = apps.map((a) => ({ app: a.app, name: appTitle(a.app, a.displayName) }))
+  const counts = new Map<string, number>()
+  for (const r of resolved) {
+    const key = r.name.toLowerCase()
+    counts.set(key, (counts.get(key) ?? 0) + 1)
+  }
+  const map = new Map<string, AppNameInfo>()
+  for (const r of resolved) {
+    const dup = (counts.get(r.name.toLowerCase()) ?? 0) > 1
+    map.set(r.app, dup ? { name: r.name, disambiguate: r.app, text: `${r.name} (${r.app})` } : { name: r.name, text: r.name })
+  }
+  return map
+}
 export const permissionKey = (resource: string, action: string) => `${resource}:${action}`
 export const splitPermission = (p: string) => [p.slice(0, p.lastIndexOf(":")), p.slice(p.lastIndexOf(":") + 1)] as const
 /** Whether an organization's ceiling covers `p`: the server's own rule, where either half may be stored as `*`. */
