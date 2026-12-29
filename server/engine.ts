@@ -846,8 +846,10 @@ export async function changeApp(c: Reader, actor: string, app: string, change: {
   if (display_name !== undefined && (await c.query(`update acl_app set display_name_override=$2 where app=$1 and display_name_override is distinct from $2`, [app, display_name])).rowCount)
     await writeAudit(c, `user:${actor}`, "app.name_changed", { app })
   if (icon !== undefined) {
-    if (!(await c.query(`update acl_app set icon_png=$2 where app=$1 and client_id is not null`, [app, icon])).rowCount) return err(404,"not_found")
-    await writeAudit(c, `user:${actor}`, "app.icon_changed", { app })
+    // An icon that is already there changes nothing: no event for a write that did not happen.
+    const changed = await c.query(`update acl_app set icon_png=$2 where app=$1 and client_id is not null and icon_png is distinct from $2`, [app, icon])
+    if (!changed.rowCount && !(await c.query(`select 1 from acl_app where app=$1 and client_id is not null`, [app])).rowCount) return err(404,"not_found")
+    if (changed.rowCount) await writeAudit(c, `user:${actor}`, "app.icon_changed", { app })
   }
   if (disabled !== undefined && (await c.query(`update "oauthClient" set disabled=$2,"updatedAt"=now()
     where "clientId"=(select client_id from acl_app where app=$1) and disabled is distinct from $2`, [app, disabled])).rowCount)

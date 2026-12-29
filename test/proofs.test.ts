@@ -18367,6 +18367,8 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     expect(await decideAdmin((await requests()).find((p) => p.id === stale.proposal))).toEqual([409, "state_changed"])
     await approved(t, "app_change", args)
     expect(await q(`select display_name_override,icon_png is not null present from acl_app where app=$1`, [app])).toEqual([{ display_name_override: "Example", present: true }])
+    await approved(t, "app_change", { app, icon: args.icon }) // the same icon again: nothing changed, so no event
+    expect((await q(`select count(*)::int n from event_outbox where data->>'app'=$1 and data->>'mcp_client'=$2 and type='app.icon_changed'`, [app, client]))[0].n).toBe(1)
     await approved(t, "app_disable", { app, disabled: true })
     const pending = (await tool(t, "app_disable", { app, disabled: false })).value
     const p = (await requests()).find((p) => p.id === pending.proposal)
@@ -18497,6 +18499,17 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     expect(await used()).toBe(spent + 1) // only the one approval that ran
     expect(await q(`select display_name_override from acl_app where app=any($1) order by app`, [[app, other]])).toEqual([{ display_name_override: null }, { display_name_override: "Plain" }])
   }), 120_000)
+
+  test("a row from an older server shows its locked flag as critical", () => at(async () => {
+    await fresh()
+    const t = (await connect()).access_token, app = `older${hex}`
+    await newApp(app)
+    const p = await pendingFor(t, "app_disable", { app, disabled: true })
+    await qa(`update mcp_proposal set critical=null,irreversible=null,proof=null where id=$1`, [p.id])
+    const shown = (await requests()).find((x) => x.id === p.id)!
+    expect(shown).toMatchObject({ status: "open", critical: true, irreversible: true, locked: true, can_remember: false })
+    expect(await decideAdmin(shown)).toEqual([409, "proposal_changed"]) // the older digest covered none of what is shown now
+  }), 60_000)
 
   test("a change that writes more after its event gives the event and the raw row", () => at(async () => {
     await fresh(); await steps.reset()
@@ -19893,6 +19906,27 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await qa(`insert into mcp_setting(user_id,app,reads,tool,setting) values($1,$2,false,'ticket_close','allow')`, [me, A])
     expect((await pageOf((await offer()).query)).page.unasked).toEqual([A])
     await qa(`delete from mcp_setting where user_id=$1`, [me])
+  }))
+
+  test("a connection that ended while a search waited in line is a token question, not a missing permission", () => at(async () => {
+    await clean(); await fresh(); await steps.reset()
+    const t = (await connect([aView, aEdit])).access_token
+    expect(JSON.parse((await use(t, "search", { app: A, query: "ticket" })).text!).tools.length).toBeGreaterThan(0) // the list is kept for a while now
+    const held = Promise.withResolvers<void>()
+    let sent = 0
+    onCall = async () => { sent++; await held.promise }
+    const two = [tried(t, "ticket_show", { n: 1 }), tried(t, "ticket_show", { n: 2 })]
+    let late: ReturnType<typeof use> | undefined
+    try {
+      for (let n = 0; sent < 2; n++) { expect(n).toBeLessThan(1000); await Bun.sleep(5) }
+      const queued = await queueBarrier(srv, "gateway")
+      late = use(t, "search", { app: A, query: "ticket" })
+      await queued("wait", 1)
+      for (const m of await (await req(host, "/v1/mcp/connections", { jar })).json() as { id: string }[]) expect((await req(host, `/v1/mcp/connections/${m.id}`, { method: "DELETE", jar, headers: { origin: ORIGIN } })).status).toBe(200)
+      held.resolve()
+      const answer = await late
+      expect([answer.status, answer.error, await Promise.all(two)]).toEqual([401, "invalid_token", ["ran", "ran"]])
+    } finally { held.resolve(); await Promise.allSettled([...two, ...(late ? [late] : [])]); onCall = async () => {} }
   }))
 
   test("a person chooses what asks them: only with their own yes to be asked less, never for what cannot be undone, and only for themselves", () => at(async () => {

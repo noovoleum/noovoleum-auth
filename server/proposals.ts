@@ -6,7 +6,7 @@ import { needsStrong } from "../shared/step-up.ts"
 import { adminTool, describeChange, proofFor, keyHash } from "./admin-tools.ts"
 import { ManifestError } from "./acl.ts"
 import { writeAudit } from "./audit-write.ts"
-import { asActor, pool, readSnapshot, type Reader } from "./db.ts"
+import { asActor, pool, readSnapshot, type Actor, type Reader } from "./db.ts"
 import { boundedBody, stepUp, transaction } from "./engine.ts"
 import { mcpConnection, mcpSignedIn, type McpToken } from "./guards.ts"
 import { MCP_ADMIN_TOOLS, MCP_RESOURCE } from "./mcp-resource.ts"
@@ -24,7 +24,7 @@ type Status = "open" | "running" | "done" | "failed" | "unknown" | "not_sent" | 
 type Row = {
   id: string; user_id: string; connection_id: string; code_identifier: string; client_id: string; client_name: string | null
   app: string; app_name: string; tool: string; title: string; definition: string; call_hash: string; digest: string; arguments: string | null; result: string | null
-  kind: "app" | "admin"; critical: boolean; irreversible: boolean; proof: "plain" | "window"; facts: string | null
+  kind: "app" | "admin"; critical: boolean | null; irreversible: boolean | null; locked: boolean; proof: "plain" | "window" | null; facts: string | null
   reads: boolean; status: Status; created_at: Date; expires_at: Date; finished_at: Date | null
 }
 /** What a person says yes to. The end time is in it, so nothing about a stored proposal can move after it was shown. Keyed, like the
@@ -159,16 +159,17 @@ const isOpen = (p: Row, digest: unknown) => {
 }
 /** Rule P15: "don't ask again" is not there for a tool that always asks, nor while every change asks. */
 const canRemember = async (c: Reader, p: Row) => !p.critical && !(await settings(c, p.user_id, p.app)).some((r) => !r.tool && r.reads === p.reads || r.tool === p.tool && r.setting === "block")
-/** GET /v1/mcp/proposals: this person's own, 30 days. At most 200, but never without one that waits or whose outcome is unknown. Arguments while it can still be decided, and when its outcome is unknown. */
+/** GET /v1/mcp/proposals: this person's own, 30 days. At most 200, but never without one that waits or whose outcome is unknown. Arguments while it can still be decided, and when its outcome is unknown. A row made by a release that knew no critical flag has only its locked one, which says the same. */
 export const listProposals = async (s: Session) => {
   const { rows } = await pool.query<Row & { every: boolean }>(`select p.*,exists(select 1 from mcp_setting a where a.user_id=$1 and a.app=p.app and ((a.tool='' and a.reads=p.reads) or (a.tool=p.tool and a.setting='block'))) every from (select * from mcp_proposal where user_id=$1 and created_at>now()-interval '30 days'
     order by status in ('open','running','unknown') desc,created_at desc,id limit 200) p order by created_at desc,id`, [s.user.id])
   return Response.json(await Promise.all(rows.map(async (p) => {
     const status = p.status === "open" && p.expires_at.getTime() <= Date.now() ? "expired" : p.status
+    const critical = p.critical ?? p.locked
     return { id: p.id, app: p.app, app_name: p.app_name, tool: p.tool, title: p.title, agent: p.client_name, status, created_at: p.created_at, expires_at: p.expires_at, finished_at: p.finished_at,
-      kind: p.kind, reads: p.reads, critical: p.critical, irreversible: p.irreversible, proof: p.proof,
-      locked: p.critical, ...(status === "open" && { digest: p.digest, ...(p.facts && { facts: JSON.parse(await unseal(p.facts)) }),
-        strong: p.kind === "admin" && needsStrong(adminTool(p.tool) ? [adminTool(p.tool)!.permission] : []), can_remember: !p.critical && !p.every }), ...((status === "open" || status === "unknown") && { arguments: await unseal(p.arguments!) }) }
+      kind: p.kind, reads: p.reads, critical, irreversible: p.irreversible ?? p.locked, proof: p.proof,
+      locked: critical, ...(status === "open" && { digest: p.digest, ...(p.facts && { facts: JSON.parse(await unseal(p.facts)) }),
+        strong: p.kind === "admin" && needsStrong(adminTool(p.tool) ? [adminTool(p.tool)!.permission] : []), can_remember: !critical && !p.every }), ...((status === "open" || status === "unknown") && { arguments: await unseal(p.arguments!) }) }
   })), { headers: noStore })
 }
 
@@ -231,7 +232,7 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
     return { carried: await allowedOrRenewing(c, p) ?? refuse(503, "agent_renewing"), locked: p.proof === "window" }
   })
   // No access means cancellation below. A plain approval still has a session check to run under the lock.
-  const verify = !carried.length ? undefined : await asActor(actor, () => stepUp(userId, s.session.id, carried, { request: r, body: b!, cookies, locked }, async () => true))
+  const verify: Verify | undefined = !carried.length ? undefined : await asActor(actor, () => stepUp(userId, s.session.id, carried, { request: r, body: b!, cookies, locked }, async () => true))
   const approved = await asActor(actor, () => transaction(async (c) => {
     const p = await mine(c, s, id, true)
     isOpen(p, digest)
@@ -250,9 +251,10 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
     await record(c, p, "approved")
     return { p, args, before: (await settings(c, userId, p.app)).find((r) => r.tool === p.tool && r.reads === p.reads) }
   }))
+  const headers = { ...noStore, ...(cookies[0] && { "set-cookie": cookies[0] }) }
   if (!approved) return refuse(409, "proposal_cancelled")
   if (approved === "state_changed") return refuse(409, "state_changed")
-  if (typeof approved === "string") return Response.json({ status: approved }, { headers: { ...noStore, ...(cookies[0] && { "set-cookie": cookies[0] }) } })
+  if (!("p" in approved)) return Response.json({ status: approved.status, ...("remembered" in approved && { remembered: approved.remembered }) }, { headers })
   const { p, args, before } = approved
   // From here it may have happened: whatever is not a clear answer is `unknown`, and nothing sends it again.
   const { status, result } = await run(tokenOf(p), { app: p.app, tool: p.tool, definition: p.definition, args, reads: p.reads }).catch((e) => {
@@ -262,7 +264,6 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
   const kept = result === null ? null : await seal(result)
   // Not ours to end any more: the sweep gave up on it, and what it wrote is what everybody reads.
   const ended = await asActor(actor, () => transaction((c) => end(c, p, "running", status, kept))), shown = ended ? status : "unknown"
-  const headers = { ...noStore, ...(cookies[0] && { "set-cookie": cookies[0] }) }
   if (!remember) return Response.json({ status: shown }, { headers })
   // On its own, so that it can never undo the record above. Only when it was sent, so for the version of the tool the person saw, and not over what they
   // chose on another page meanwhile, also when that is what it was before, or when every change asks since.

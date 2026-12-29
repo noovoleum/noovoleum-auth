@@ -134,8 +134,8 @@ export async function changeAsk(s: Session, r: Request, app: string) {
   }
   return asActor({ actor: `user:${userId}`, userId, op: "mcp.ask.change" }, async () => {
     const before = await readSnapshot(current)
-    const verify = await stepUp(userId, s.session.id, before.held, { request: r, body: { method, code }, cookies, locked: before.locked }, async () => true)
-    // Never trust a browser's classification of a tool. No app request while holding the access lock.
+    // The app's own word on what may run comes before any proof: with nothing connected, no code and no attempt is spent and
+    // nothing is saved, and a group is never loosened on an empty or failed list.
     if (changes.some((x) => x.to === "allow" && (x.tool || x.shown?.length))) {
       const { connected, error, tools } = await (await askTools(s, app, r.signal)).json() as { connected: boolean; error: string | null; tools: { tool: string; kind: Asks }[] }
       if (!connected) return refuse(409, "app_not_connected")
@@ -147,6 +147,8 @@ export async function changeAsk(s: Session, r: Request, app: string) {
         if (x.shown) x.shown = [...new Set(x.shown.filter(allowed))]
       }
     }
+    const verify = await stepUp(userId, s.session.id, before.held, { request: r, body: { method, code }, cookies, locked: before.locked }, async () => true)
+    // No app request while holding the access lock.
     await transaction(async (c) => {
       await verify(c, await current(c))
       await saveSettings(c, userId, app, changes)
@@ -201,6 +203,7 @@ export async function askTools(s: Session, app: string, signal?: AbortSignal) {
   return Response.json({ connected: reached > 0, error, tools: [...tools.values()] }, { headers: noStore })
 }
 
-/** For the page that connects an agent: the apps with an action that runs only because the person said so. */
+/** For the page that connects an agent: the apps with a change that runs only because the person said so. A read allowed by
+ *  choice says nothing about changes. */
 export const appsUnasked = async (c: Reader, userId: string) =>
-  (await c.query<{ app: string }>(`select distinct app from mcp_setting where user_id=$1 and setting='allow' order by app`, [userId])).rows.map((r) => r.app)
+  (await c.query<{ app: string }>(`select distinct app from mcp_setting where user_id=$1 and setting='allow' and not reads order by app`, [userId])).rows.map((r) => r.app)

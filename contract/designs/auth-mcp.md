@@ -213,7 +213,8 @@ P1 to P11 are tests in `test/proofs.test.ts`, under "MCP admin tools act as the 
 ## Storage and rollback
 
 New `mcp_connection` rows keep the approving session ID in `approved_in`, not a session foreign key. Migration deletes older session-bound admin grants and their refresh tokens. Calls and renewal also reject those grants. Its audit class is
-`open`, like `session`, because expired sessions are removed without an actor. Rollback: unset `MCP_RESOURCE`;
+`open`, like `session`, because expired sessions are removed without an actor. While a release before this one runs beside it, its sweep cancels open admin
+requests, because it knows no admin kind; the ones made after it left are safe. Rollback: unset `MCP_RESOURCE`;
 the tables can stay. Before rolling forward again remove sessionless admin grants; the older release could not maintain their revocation rules.
 
 ## Differences in the build
