@@ -39,7 +39,8 @@ export function AssignPicker({ noun, items, held, inherited, disabled, picks, sa
   const submit = async () => {
     setBusy(true)
     setError(null)
-    try { await save(add, remove); setDraft(new Map()) }
+    // Only what was saved goes: the page may have taken newer picks while the save was running.
+    try { await save(add, remove); setDraft((d) => new Map([...d].filter(([id, on]) => draft.get(id) !== on))) }
     catch (e) { setError(e instanceof Error ? e.message : "Could not save the change.") }
     finally { setBusy(false) }
   }
