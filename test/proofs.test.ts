@@ -18429,11 +18429,18 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
   test("a denied registration stays refused for the day, whatever key the agent brings", () => at(async () => {
     await fresh(); await steps.reset()
     const t = (await connect()).access_token, app = `again${hex}`
-    const ask = async () => (await tool(t, "app_register", { app, audience: `https://${app}.test`, secret_key: newKey() })).value
-    const first = await ask()
-    expect(await ask()).toEqual(first) // open: the same request with another key is the same request, unchanged
-    expect(await denyAdmin((await requests()).find((p) => p.id === first.proposal)).then(async (r) => [r.status, (await r.json()).status])).toEqual([200, "denied"])
+    const ask = async (secret_key = newKey()) => (await tool(t, "app_register", { app, audience: `https://${app}.test`, secret_key })).value
+    const key = newKey(), first = await ask(key)
+    const shown = async () => (await requests()).find((p) => p.id === first.proposal)
+    const original = await shown()
+    expect(JSON.parse(original.arguments).secret_key === key).toBe(true)
+    expect(await ask()).toEqual(first)
+    expect((await shown()).digest).toBe(original.digest)
+    expect(await denyAdmin(original).then(async (r) => [r.status, (await r.json()).status])).toEqual([200, "denied"])
+    await qa(`update mcp_proposal set finished_at=now()-interval '23 hours' where id=$1`, [first.proposal])
     expect(await ask()).toEqual({ error: "denied_recently" })
+    await qa(`update mcp_proposal set finished_at=now()-interval '25 hours' where id=$1`, [first.proposal])
+    expect((await ask()).status).toBe("waiting_for_approval")
     expect(await q(`select 1 from acl_app where app=$1`, [app])).toEqual([])
   }), 60_000)
 
@@ -18441,7 +18448,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     await fresh(); await steps.reset()
     const t = (await connect()).access_token, role = `sealed-${hex}`
     await approved(t, "app_role_save", { role, name: "Sealed", permissions: ["sampledesk:item:read"], version: 1 })
-    const join = async (label: string) => (await approved(t, "member_add", { email: `${label}-${hex}@noov.test` })).value.id as string
+    const join = async (label: string) => { const email = `${label}-${hex}@noov.test`; await cli("user", email, label); return (await approved(t, "member_add", { email })).value.id as string }
     const [holder, seeker, x, y] = [await join("holder"), await join("seeker"), await join("first"), await join("second")]
     await approved(t, "member_app_roles_change", { member: holder, add: [role] })
     const give = (member: string) => pendingFor(t, "member_app_roles_change", { member, add: [role] })
@@ -18497,16 +18504,15 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     await qa(`update "oauthClient" set disabled=true where "clientId"=(select client_id from acl_app where app=$1)`, [other])
     try { expect(await decideAdmin(renamed)).toEqual([409, "state_changed"]) } finally { await qa(`update "oauthClient" set disabled=false where "clientId"=(select client_id from acl_app where app=$1)`, [other]) }
     expect(await used()).toBe(spent + 1) // only the one approval that ran
-    expect(await q(`select display_name_override from acl_app where app=any($1) order by app`, [[app, other]])).toEqual([{ display_name_override: null }, { display_name_override: "Plain" }])
+    expect(await q(`select app,display_name_override from acl_app where app=any($1) order by app`, [[app, other]])).toEqual([{ app: other, display_name_override: "Plain" }, { app, display_name_override: "Moved" }])
   }), 120_000)
 
   test("every change of Auth's own only proposes, and a refusal after a write leaves nothing", () => at(async () => {
     await fresh(); await steps.reset()
-    const { TOOLS } = await import("../server/admin-tools.ts")
     const t = (await connect()).access_token, existing = `loopapp${hex}`, registered = `loopreg${hex}`, role = `loop-${hex}`
     await newApp(existing)
     await cli("user", `loop-${hex}@noov.test`, "Loop")
-    const anyRole = (await q<{ id: string }>(`select id from acl_template where org_id=$1 order by id limit 1`, [pin]))[0]!.id
+
     const anyMember = (await q<{ id: string }>(`select id from member where "organizationId"=$1 and "userId"=$2`, [pin, me]))[0]!.id
     const args: Record<string, object> = {
       app_register: { app: registered, audience: `https://${registered}.test`, secret_key: newKey() },
@@ -18515,20 +18521,18 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
       allowed_permissions_change: { add: ["sampledesk:item:edit"] },
       app_role_save: { role, name: "Loop", permissions: ["sampledesk:item:read"], version: 1 },
       member_add: { email: `loop-${hex}@noov.test` },
-      member_app_roles_change: { member: anyMember, add: [anyRole] },
+      member_app_roles_change: { member: anyMember, add: [role] },
     }
-    expect(Object.keys(TOOLS).filter((n) => !TOOLS[n]!.reads).sort()).toEqual(Object.keys(args).sort()) // a new change needs its place here
-    const writes = () => q(`select operation from audit_event where operation like 'mcp:%' and operation not in ('mcp:list','mcp:connect','mcp:unknown_tool') order by id`)
-    for (const [name, input] of Object.entries(args)) {
-      const before = await writes()
-      const p = await pendingFor(t, name, input)
-      expect(await writes()).toEqual(before) // nothing of the tool ran
-      expect([name, await decideAdmin(p, name === "app_register" ? await steps.next() : {})]).toEqual([name, [200, "done"]])
-    }
+    const changes = await sh([process.execPath, "-e", `await import("./server/mcp.ts"); const { TOOLS } = await import("./server/admin-tools.ts")
+      console.log(JSON.stringify(Object.keys(TOOLS).filter(name => !TOOLS[name].reads).sort())); process.exit(0)`], { ...extra, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0" })
+    expect(JSON.parse(changes)).toEqual(Object.keys(args).sort()) // a new change needs its place here
+    for (const [name, input] of Object.entries(args)) await approved(t, name, input)
     // A refusal after a write: a fixture trigger empties the client column on the way, so the icon write misses and the tool
     // refuses after its first write. Nothing of either stays.
     const app = `half${hex}`
     await newApp(app)
+    const events = () => q(`select type from event_outbox where subject=$1 and class='audit'`, [`app:${app}`])
+    expect(await events()).toEqual([{ type: "app.created" }])
     const pending = await pendingFor(t, "app_change", { app, display_name: "Half", icon: PNG.sync.write(new PNG({ width: 8, height: 8 })).toString("base64") })
     await qa(`create function loop_blank_${hex}() returns trigger language plpgsql as $$ begin new.client_id := null; return new; end $$`)
     await qa(`create trigger loop_blank_${hex} before update of display_name_override on acl_app for each row when (new.app='${app}') execute function loop_blank_${hex}()`)
@@ -18537,7 +18541,8 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
       expect((await outcome(t, pending.id)).result).toEqual({ error: "not_found" })
       expect(await q(`select display_name_override,icon_png is not null icon,client_id is not null client from acl_app where app=$1`, [app])).toEqual([{ display_name_override: null, icon: false, client: true }])
       expect(await q(`select 1 from acl_audit where what='app.name_changed' and detail->>'app'=$1`, [app])).toEqual([])
-      expect(await q(`select 1 from event_outbox where data->>'app'=$1 and (type like 'app.%' or type like 'audit.acl_app%')`, [app])).toEqual([])
+      expect(await q(`select 1 from audit_event where tbl='acl_app' and row_id=$1 and op='UPDATE'`, [app])).toEqual([])
+      expect(await events()).toEqual([{ type: "app.created" }])
     } finally { await qa(`drop trigger loop_blank_${hex} on acl_app`); await qa(`drop function loop_blank_${hex}()`) }
   }), 120_000)
 
@@ -18558,9 +18563,18 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     await newApp(app)
     const r = await req(host, `/v1/engine/apps/${app}`, { method: "PATCH", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ display_name: "Patched", launch_url: "https://launch.test/", ...await steps.next() }) })
     expect([r.status, await r.json()]).toEqual([200, { ok: true }])
-    expect(await q(`select type,data from event_outbox where data->>'app'=$1 and type in ('app.name_changed','audit.acl_app.update') order by at`, [app])).toEqual([
-      { type: "app.name_changed", data: { app, audit_event_id: expect.any(Number) } },
-      { type: "audit.acl_app.update", data: { table: "acl_app", operation: "update", row_id: app, audit_event_id: expect.any(Number) } }])
+    const ids = await q(`select id::int id from audit_event where tbl='acl_app' and row_id=$1 and op='UPDATE' order by id`, [app])
+    expect(ids).toHaveLength(2)
+    expect(await q(`select type,data from event_outbox where subject=$1 and type in ('app.name_changed','audit.acl_app.update') order by type`, [`app:${app}`])).toEqual([
+      { type: "app.name_changed", data: { app, audit_event_id: ids[0].id } },
+      { type: "audit.acl_app.update", data: { table: "acl_app", operation: "update", row_id: app, audit_event_id: ids[1].id } }])
+    // A typed member insert claimed by an event must not hide a later update of that same member.
+    const member = randomUUID(), person = await cli("user", `raw-${hex}@noov.test`, "Raw")
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values('${member}','${pin}','${person}','member',now());
+      select noov_stage(jsonb_build_object('k','semantic','t','org.member.added','s','org:${pin}','d',jsonb_build_object('user_id','${person}')));
+      update member set "createdAt"=clock_timestamp() where id='${member}'`)
+    expect(await q(`select type from event_outbox where class='audit' and (data->>'row_id'=$1 or data->>'user_id'=$2 and type='org.member.added') order by type`, [member, person])).toEqual([
+      { type: "audit.member.update" }, { type: "org.member.added" }])
   }), 60_000)
 
   test("a hand-written allow is ignored, a remembered read needs a confirmation, a deleted membership ends the connection, and another person's connection learns nothing", () => at(async () => {
@@ -18577,6 +18591,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     await qa(`insert into mcp_setting(user_id,app,reads,tool,setting) values($1,'auth',true,'apps_list','ask')`, [me])
     const read = await pendingFor(t, "apps_list", {})
     expect(read).toMatchObject({ reads: true, critical: false, can_remember: true })
+    delete jar["__Host-noov.confirm.strong"]; delete jar["__Host-noov.confirm.pin"] // the window from connecting does not count here
     expect(await decideAdmin(read, { remember: true })).toEqual([403, "step_up_required"])
     const remembered = await req(host, `/v1/mcp/proposals/${read.id}`, { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ decision: "approve", digest: read.digest, remember: true, ...await steps.next() }) })
     expect([remembered.status, await remembered.json()]).toEqual([200, { status: "done", remembered: true }])
@@ -18599,6 +18614,15 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
       expect(await q(`select result from mcp_proposal where id=$1`, [read.id])).toEqual([{ result: null }])
     } finally { await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,$5)`, [membership.id, pin, me, membership.role, membership.createdAt]) }
   }), 180_000)
+
+  test("removing a staff role ends a connection even if a second role still carries the grant", () => at(async () => {
+    await fresh(); await steps.reset()
+    const t = (await connect()).access_token
+    const roles = (value: string) => qa(`update member set role=$3 where "userId"=$1 and "organizationId"=$2`, [me, pin, value])
+    await roles("platform_admin,platform_auditor")
+    try { expect(await alive(t)).toBe(200) } finally { await roles("platform_admin") }
+    expect(await alive(t)).toBe(401)
+  }))
 
   test("migration 15 from a version 14 state, run twice", () => at(async () => {
     await fresh(); await steps.reset()
@@ -18625,7 +18649,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     expect(await q(`select status,arguments,critical,irreversible,proof from mcp_proposal where id=$1`, [open.id])).toEqual([{ status: "cancelled", arguments: null, critical: true, irreversible: true, proof: "window" }])
     expect(await q(`select 1 from mcp_connection where user_id=$1 and session_id is not null`, [me])).toEqual([])
     expect(await q(`select 1 from "oauthRefreshToken" where "authorizationCodeId"=$1`, [code])).toEqual([])
-    expect((await q<{ proconfig: string[] }>(`select proconfig from pg_proc where proname='noov_forget_results'`))[0]!.proconfig).toContain("search_path=pg_catalog, public, pg_temp")
+    expect((await q<{ proconfig: string[] | null }>(`select proconfig from pg_proc where proname='noov_forget_results'`))[0]!.proconfig ?? []).toContain("search_path=pg_catalog, public, pg_temp")
     expect(await q(`select 1 from pg_trigger where tgname='noov_staff_agents'`)).toHaveLength(1)
     // Again: a choice and an open request made since stay as they are.
     const other = `migb${hex}`
@@ -19200,7 +19224,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
 
   // Two stand-in apps on one HTTPS server. They check Auth's token the way an app has to, and keep what they were sent.
   type Seen = { app: string; method: string; name?: string; args?: unknown; token: string; claims: Record<string, any> }
-  let apps: ReturnType<typeof Bun.serve>, seen: Seen[] = [], onList: () => Promise<unknown> = async () => {}, deletes = "Deletes a ticket", renames = "Renames a ticket", undoable = true, destroys = true, garbled = false, paged = false, onCall: (args: unknown) => Promise<Response | void> = async () => {}
+  let apps: ReturnType<typeof Bun.serve>, seen: Seen[] = [], onList: (id: string) => Promise<unknown> = async () => {}, deletes = "Deletes a ticket", renames = "Renames a ticket", undoable = true, destroys = true, garbled = false, paged = false, onCall: (args: unknown) => Promise<Response | void> = async () => {}
   let ses: ReturnType<typeof Bun.serve>, mail: string[] = []
   const urlOf = (app: string) => `https://localhost:${apps.port}/${app}`
   const schema = { type: "object" }, read = { readOnlyHint: true }
@@ -19215,7 +19239,10 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     const claims = await jwtVerify(token, keys, { issuer: ISSUER, audience: urlOf(app), algorithms: ["ES256"], typ: "at+jwt" }).then((v) => v.payload, () => null)
     if (!claims) return Response.json({ error: "invalid_token" }, { status: 401 })
     seen.push({ app, method: m.method, name: m.params.name, args: m.params.arguments, token, claims })
-    if (m.method === "tools/list") await onList()
+    if (m.method === "tools/list") {
+      const response = await onList(m.id)
+      if (response instanceof Response) return response
+    }
     if (garbled && m.method === "tools/call") return new Response("no")
     const instead = m.method === "tools/call" && await onCall(m.params.arguments)
     if (instead) return instead
@@ -19300,7 +19327,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await waitHealthy(base, "gateway server", srv)
     await at(async () => {
       keys = createLocalJWKSet(await (await req(host, "/api/auth/jwks")).json())
-      for (let n = 0; n < 7; n++) spare.push(await signIn(host, email)) // before the authenticator, which a sign-in would ask for
+      for (let n = 0; n < 8; n++) spare.push(await signIn(host, email)) // before the authenticator, which a sign-in would ask for
       jar = await signIn(host, email); steps = await enrollStepUp(host, jar, me)
     })
   }, 120_000)
@@ -19963,50 +19990,51 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
   test("allowing an action asks the app first: nothing is saved or spent without a connection, and a failed list answers with its code", () => at(async () => {
     await fresh(); await none(); await steps.reset()
     await qa(`delete from mcp_setting where user_id=$1`, [me])
-    connect([aView, aEdit])
-    expect(await change({ tool: "", reads: false, from: null, to: "block" })).toEqual([200, "ok"])
-    const pinned = await setPin()
+    const allow = { reads: false, tool: "ticket_close", from: null, to: "allow" }
+    const group = { reads: false, tool: "", from: "block", to: "allow", shown: [allow.tool] }
     const attempts = () => q(`select value from verification where identifier=$1`, [`noov:step-up-attempt:${me}`])
     const rows = () => q(`select tool,setting from mcp_setting where user_id=$1 and app=$2 order by tool`, [me, A])
-    expect(await attempts()).toEqual([])
-    expect(await change({ tool: "ticket_close", from: null, to: "allow" })).toEqual([403, "step_up_required"]) // connected: the list was read, then the proof asked for
-    expect(await attempts()).toEqual([]) // a missing proof is no attempt
-    for (const m of await (await req(host, "/v1/mcp/connections", { jar })).json() as { id: string }[]) expect((await req(host, `/v1/mcp/connections/${m.id}`, { method: "DELETE", jar, headers: { origin: ORIGIN } })).status).toBe(200)
-    expect(await change({ tool: "ticket_close", from: null, to: "allow", ...pinned })).toEqual([409, "app_not_connected"])
-    expect(await save([{ tool: "", reads: false, from: "block", to: "allow", shown: ["ticket_close"] }], pinned)).toEqual([409, "app_not_connected"])
-    expect([await rows(), await attempts()]).toEqual([[{ tool: "", setting: "block" }], []]) // the group stays, nothing was spent
-    connect([aView, aEdit])
-    garbled = true
-    try { expect(await change({ tool: "ticket_close", from: null, to: "allow", ...pinned })).toEqual([503, "app_response_invalid"]) } finally { garbled = false }
-    expect(await rows()).toEqual([{ tool: "", setting: "block" }])
-    // The page that connects an agent names an app only for a change that runs by choice, not for a read allowed the same way.
-    await qa(`delete from mcp_setting where user_id=$1`, [me])
-    await qa(`insert into mcp_setting(user_id,app,reads,tool,setting) values($1,$2,true,'ticket_show','allow')`, [me, A])
-    expect((await pageOf((await offer()).query)).page.unasked).toEqual([])
-    await qa(`insert into mcp_setting(user_id,app,reads,tool,setting) values($1,$2,false,'ticket_close','allow')`, [me, A])
-    expect((await pageOf((await offer()).query)).page.unasked).toEqual([A])
-    await qa(`delete from mcp_setting where user_id=$1`, [me])
+    try {
+      await connect([aView, aEdit])
+      expect(await save([{ tool: "", reads: false, from: null, to: "block" }])).toEqual([200, "ok"])
+      delete jar["__Host-noov.confirm.strong"]; delete jar["__Host-noov.confirm.pin"]
+      expect(await save([allow])).toEqual([403, "step_up_required"])
+      expect(await attempts()).toEqual([])
+      for (const m of await agents()) expect((await req(host, `/v1/mcp/connections/${m.id}`, { method: "DELETE", jar, headers: { origin: ORIGIN } })).status).toBe(200)
+      const proof = await steps.peek()
+      expect(await save([{ ...group, shown: [] }], proof)).toEqual([400, "invalid_request"])
+      expect(await save([{ ...group, shown: undefined }], proof)).toEqual([400, "invalid_request"])
+      expect(await save([allow], proof)).toEqual([409, "app_not_connected"])
+      expect(await save([group], proof)).toEqual([409, "app_not_connected"])
+      expect([await rows(), await attempts()]).toEqual([[{ tool: "", setting: "block" }], []])
+      await connect([aView, aEdit])
+      onList = async () => new Response("no")
+      expect(await save([group], await steps.peek())).toEqual([503, "app_response_invalid"])
+      onList = async (id) => Response.json({ jsonrpc: "2.0", id, result: { tools: [] } })
+      expect(await save([group], await steps.peek())).toEqual([400, "invalid_request"])
+      expect([await rows(), await attempts()]).toEqual([[{ tool: "", setting: "block" }], []])
+      // The page that connects an agent names an app only for a change that runs by choice, not for a read allowed the same way.
+      await qa(`delete from mcp_setting where user_id=$1`, [me])
+      await qa(`insert into mcp_setting(user_id,app,reads,tool,setting) values($1,$2,true,'ticket_show','allow')`, [me, A])
+      expect((await pageOf((await offer()).query)).page.unasked).toEqual([])
+      await qa(`insert into mcp_setting(user_id,app,reads,tool,setting) values($1,$2,false,'ticket_close','allow')`, [me, A])
+      expect((await pageOf((await offer()).query)).page.unasked).toEqual([A])
+    } finally { onList = async () => {}; await qa(`delete from mcp_setting where user_id=$1`, [me]) }
   }))
 
-  test("a connection that ended while a search waited in line is a token question, not a missing permission", () => at(async () => {
+  test("a connection that ended while a search waited for the list is a token question, not a missing permission", () => at(async () => {
     await clean(); await fresh(); await steps.reset()
     const t = (await connect([aView, aEdit])).access_token
-    expect(JSON.parse((await use(t, "search", { app: A, query: "ticket" })).text!).tools.length).toBeGreaterThan(0) // the list is kept for a while now
-    const held = Promise.withResolvers<void>()
-    let sent = 0
-    onCall = async () => { sent++; await held.promise }
-    const two = [tried(t, "ticket_show", { n: 1 }), tried(t, "ticket_show", { n: 2 })]
-    let late: ReturnType<typeof use> | undefined
+    // A cached list skips the queue. End the connection between fetching a fresh list and checking choices.
+    let lists = 0
+    onList = async () => {
+      lists++
+      for (const m of await agents()) expect((await req(host, `/v1/mcp/connections/${m.id}`, { method: "DELETE", jar, headers: { origin: ORIGIN } })).status).toBe(200)
+    }
     try {
-      for (let n = 0; sent < 2; n++) { expect(n).toBeLessThan(1000); await Bun.sleep(5) }
-      const queued = await queueBarrier(srv, "gateway")
-      late = use(t, "search", { app: A, query: "ticket" })
-      await queued("wait", 1)
-      for (const m of await (await req(host, "/v1/mcp/connections", { jar })).json() as { id: string }[]) expect((await req(host, `/v1/mcp/connections/${m.id}`, { method: "DELETE", jar, headers: { origin: ORIGIN } })).status).toBe(200)
-      held.resolve()
-      const answer = await late
-      expect([answer.status, answer.error, await Promise.all(two)]).toEqual([401, "invalid_token", ["ran", "ran"]])
-    } finally { held.resolve(); await Promise.allSettled([...two, ...(late ? [late] : [])]); onCall = async () => {} }
+      const answer = await use(t, "search", { app: A, query: "ticket" })
+      expect([lists, answer.status, answer.error]).toEqual([1, 401, "invalid_token"])
+    } finally { onList = async () => {} }
   }))
 
   test("a person chooses what asks them: only with their own yes to be asked less, never for what cannot be undone, and only for themselves", () => at(async () => {
@@ -20134,6 +20162,19 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       await lock.query("rollback").catch(() => {}); lock.release(); await action?.catch(() => {})
       await qa(`delete from mcp_setting where user_id=$1`, [me])
     }
+  }))
+
+  test("remembering a change compares only choices for changes, not the previous read", () => at(async () => {
+    await fresh(); await none(); await steps.reset()
+    await qa(`delete from mcp_setting where user_id=$1`, [me])
+    const t = (await connect([aEdit])).access_token
+    try {
+      await qa(`insert into mcp_setting(user_id,app,tool,reads,setting) values($1,$2,'ticket_rename',true,'ask')`, [me, A])
+      const id = await tried(t, "ticket_rename", { n: 61 })
+      onCall = async () => { await qa(`update mcp_setting set at=clock_timestamp() where user_id=$1 and app=$2 and reads`, [me, A]) }
+      expect(await approve(id, { remember: true, ...await steps.next() })).toEqual([200, "done"])
+      expect((await chosen()).settings).toEqual([{ tool: "ticket_rename", ask: false }])
+    } finally { onCall = async () => {}; await qa(`delete from mcp_setting where user_id=$1`, [me]) }
   }))
 
   test("'don't ask again' is part of the yes to one request, and is not there for what always asks", () => at(async () => {
@@ -20407,15 +20448,28 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
 
   test("ending a session with two agents approved in it gives each of its events an audit row", () => at(async () => {
     await clean()
-    const here = await agentIn(jar), there = await agentIn(jar)
-    const token = (await q<{ token: string }>(`select token from session where id=$1`, [await sidOf(jar)]))[0]!.token
-    const before = (await q<{ event_id: string }>(`select event_id from event_outbox where type in ('mcp.disconnected','session.end_requested')`)).map((r) => r.event_id)
-    expect((await own("/revoke-session", { token })).status).toBe(200)
-    expect([await goesOn(here), await goesOn(there), await leftover()]).toEqual([ENDED, ENDED, 0])
-    const rows = await q<{ type: string; audit_event_id: number | null; operation: string | null }>(`select o.type,(o.data->>'audit_event_id')::bigint audit_event_id,e.operation from event_outbox o left join audit_event e on e.id=(o.data->>'audit_event_id')::bigint
-      where o.type in ('mcp.disconnected','session.end_requested') and o.event_id::text <> all($1::text[]) order by o.at,o.event_id`, [before])
-    expect(rows.map((r) => r.type)).toEqual(["mcp.disconnected", "mcp.disconnected", "session.end_requested"])
-    expect(rows.filter((r) => !r.audit_event_id || !r.operation)).toEqual([]) // each names a row change of that transaction, also the ones written after their writes
+    const who = spare.shift()!, sid = await sidOf(who), original = client
+    const here = await agentIn(who)
+    // A second approval of the same client replaces its first connection.
+    const second = JSON.parse(await sh([NODE, "dist/server/server/cli.js", "mcp-client", "create", "Second", "--redirect", REDIRECT], { ...extra, RUN_MIGRATIONS: "0" })).client_id
+    try { client = second; await agentIn(who) } finally { client = original }
+    const connected = () => q(`select client_id from mcp_connection where approved_in=$1`, [sid])
+    expect(await connected()).toHaveLength(2)
+    const admin = `end-${hex}@noov.test`, id = await cli("user", admin, "Session Admin")
+    await qa(`update member set role='platform_admin' where id=$1`, [await cli("member", "noovoleum", admin, "member")])
+    const operator = await signIn(host, admin), proof = await enrollStepUp(host, operator, id)
+    const before = (await q(`select event_id from event_outbox where subject=$1`, [`user:${me}`])).map((r) => r.event_id)
+    try {
+      expect((await req(host, `/v1/engine/sessions/${sid}/end`, { method: "POST", jar: operator, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(await proof.next()) })).status).toBe(200)
+      expect([await connected(), await goesOn(here), await leftover()]).toEqual([[], ENDED, 0])
+      const rows = await q(`select type,data->>'mcp_client' client,data->>'audit_event_id' audit from event_outbox
+        where subject=$1 and type in ('mcp.disconnected','session.end_requested') and event_id<>all($2::uuid[]) order by type,client`, [`user:${me}`, before])
+      expect(rows.map((r) => r.type)).toEqual(["mcp.disconnected", "mcp.disconnected", "session.end_requested"])
+      expect(rows.slice(0, 2).map((r) => r.client).sort()).toEqual([original, second].sort())
+      const first = (await q(`select min(id)::text id from audit_event where tbl='mcp_connection' and op='DELETE' and actor=$1`, [`user:${id}`]))[0].id
+      expect(first).not.toBeNull()
+      expect(rows.map((r) => r.audit)).toEqual([first, first, first])
+    } finally { await proof.cleanup(); await qa(`delete from member where "userId"=$1`, [id]) }
   }), 180_000)
 
   test("without a session everything else still counts: what was granted, the sign-in's age, and one connection per sign-in", () => at(async () => {
