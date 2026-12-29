@@ -305,6 +305,31 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(card.get_by_role("status").first).to_have_text("Denied")
                 assert posts[-1] == ("p-rename", {"decision": "deny", "digest": "digest-p-rename"}), posts[-1]
 
+                # Critical does not mean irreversible. Only the stored images are rendered.
+                special = 'Example\n"\t\u202e'
+                state.update(recent=0, items=[{**proposals()[0], "kind": "admin", "title": "Change an app", "tool": "app_change", "app": "auth",
+                    "agent": special, "app_name": "Auth", "critical": True, "irreversible": False, "expires_at": iso(hours=12),
+                    "facts": {"org": "test", "app": {"name": special, "app": "example", "icon": "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR4nGOoML+DFTEMLQkAfQJiwSibVOQAAAAASUVORK5CYII="}},
+                    "arguments": json.dumps({"app": "example", "display_name": 'New "Example"', "icon": "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR4nGPgijqBFTEMLQkAHvtLASub/+UAAAAASUVORK5CYII="})}])
+                page.goto(origin + "/approvals?id=p-later")
+                card = page.get_by_role("article", name="Change an app")
+                expect(card).to_contain_text("12 hours left")
+                expect(card).to_contain_text("Example⟨U+000A⟩\"⟨U+0009⟩⟨U+202E⟩")
+                expect(card).not_to_contain_text("can’t be undone")
+                expect(card.get_by_role("checkbox")).to_have_count(0)
+                expect(card.get_by_role("img")).to_have_count(2)
+                assert card.get_by_role("button", name="Approve").evaluate("e => getComputedStyle(e).backgroundColor") != red
+                shot("admin-app")
+                card.get_by_text("Show PNG data").click()
+                expect(card.get_by_text('"iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR4nGPgijqBFTEMLQkAHvtLASub/+UAAAAASUVORK5CYII="', exact=True)).to_be_visible()
+                state["items"][0].update(title="Switch on", tool="app_disable", proof="window", strong=True, arguments=json.dumps({"app":"example", "disabled":False}))
+                page.reload()
+                card = page.get_by_role("article", name="Switch on")
+                card.get_by_role("button", name="Approve").click()
+                expect(card.get_by_role("button", name="Confirm with passkey")).to_be_visible()
+                expect(card.get_by_role("button", name="Use your PIN")).to_have_count(0)
+                shot("admin-confirm")
+
                 # 7. Approval Settings: everything as it is now, and nothing to save.
                 state["items"] = rename()
                 page.goto(origin + "/approvals")

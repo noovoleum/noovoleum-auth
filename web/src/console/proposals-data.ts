@@ -4,6 +4,11 @@ import { ApiError, json } from "./directory-data"
 
 export type ProposalStatus = "open" | "running" | "done" | "failed" | "unknown" | "not_sent" | "tool_changed" | "denied" | "expired" | "cancelled"
 export type Proposal = { id: string; app: string; app_name: string; tool: string; title: string; agent: string | null; status: ProposalStatus
+  kind?: "admin" | "app"; reads?: boolean; critical?: boolean; irreversible?: boolean; proof?: "plain" | "window"; strong?: boolean
+  facts?: { org: string; app?: { app: string; name: string; original_name: string; disabled: boolean; icon: string | null; icon_hash: string | null }
+    roles?: { uid: string; id: string; version: number; name: string; permissions: string[]; members: number }[]
+    people?: { id: string; member: string | null; name: string; email: string; active: boolean; roles: string[] }[]
+    apps?: { app: string; name: string; icon_hash: string | null; disabled: boolean }[]; allowed?: string[]; everything?: boolean }
   created_at: string; expires_at: string; finished_at: string | null; locked: boolean; can_remember?: boolean; digest?: string; arguments?: string }
 
 export const proposalsQuery = (user: string) => queryOptions({ queryKey: ["mcp-proposals", user], retry: false, refetchInterval: 15_000,
