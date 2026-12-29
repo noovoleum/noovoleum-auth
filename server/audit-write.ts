@@ -330,15 +330,16 @@ export async function eraseAuditPiiByEmail(c: Reader, email: string) {
     [email],
   )
   const rows = updated.rowCount ?? updated.rows.length
-  const uniqueIds = [...new Set(updated.rows.map((r) => r.audit_id))]
-    .sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : BigInt(a) > BigInt(b) ? 1 : 0))
-  const truncated = uniqueIds.length > MAX_ERASE_RECEIPT_IDS
-  // Written even when no slot matched, like `--user`: an erasure is always dated.
-  await writeAudit(c, "system:cli", "audit.pii_erased", {
-    scope: "unlinked_email",
-    auditIds: truncated ? uniqueIds.slice(0, MAX_ERASE_RECEIPT_IDS) : uniqueIds,
-    rows,
-    ...(truncated && { truncated: true }),
-  })
+  if (rows) {
+    const uniqueIds = [...new Set(updated.rows.map((r) => r.audit_id))]
+      .sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : BigInt(a) > BigInt(b) ? 1 : 0))
+    const truncated = uniqueIds.length > MAX_ERASE_RECEIPT_IDS
+    await writeAudit(c, "system:cli", "audit.pii_erased", {
+      scope: "unlinked_email",
+      auditIds: truncated ? uniqueIds.slice(0, MAX_ERASE_RECEIPT_IDS) : uniqueIds,
+      rows,
+      ...(truncated && { truncated: true }),
+    })
+  }
   return rows
 }

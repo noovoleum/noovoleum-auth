@@ -223,56 +223,63 @@ const PROJECTION = `a.id::text as id, to_char((a.at at time zone 'UTC'), 'YYYY-M
 const FROM = `from acl_audit a
   left join acl_audit_pii author on author.audit_id=a.id and author.slot='actor'
   left join acl_audit_pii subject on subject.audit_id=a.id and subject.slot='detail'`
-// Organization view: a person is named only when they are a member of THIS organization now, not deleted, joined before
-// the event, and neither erased on the row's copy nor by an erasure receipt at or after the event. Invitations carry only
-// the address stored on their own row, never a lookup. $1 is the organization id.
-const ORG_CTE = `with erased as (
+// Organization view: the page of rows is picked first, then names are joined on those rows only. `actor` is the stored
+// pseudonym and `detail` carries no sidecar email or name (IP stays, masked). A person is named only when they are a
+// member of THIS organization now, not deleted, joined before the event, and neither erased on the row's copy nor by an
+// erasure receipt at or after the event. Invitations show only the address stored on their own row of this organization.
+// $1 is the organization id.
+const orgQuery = (w: { sql: string; values: unknown[] }, limit: number) => `with erased as (
   select detail->>'userId' as uid, max(at) as last_at from acl_audit
   where what = 'audit.pii_erased' and detail->>'userId' is not null group by 1
-)`
-const ORG_FROM = `cross join lateral (
+), page as (
+  select a.* from acl_audit a ${w.sql} order by a.at desc, a.id desc limit ${limit}
+)
+select a.id::text as id, to_char((a.at at time zone 'UTC'), 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as at,
+  a.actor as actor, a.what, ${TYPE_SQL} as type, 'audit' as class, ${SUBJECT_SQL} as subject,
+  coalesce(a.detail,'{}'::jsonb) || (coalesce(subject.pii,'{}'::jsonb) - 'email' - 'name') as detail,
+  ids.actor_uid as org_actor_uid,
+  ((author.audit_id is not null and author.pii is null) or (ea.last_at is not null and ea.last_at >= a.at)) as org_actor_erased,
+  oa.name as org_actor_name, oa.email as org_actor_email,
+  ids.person_uid as org_person_uid,
+  ((subject.audit_id is not null and subject.pii is null) or (ep.last_at is not null and ep.last_at >= a.at)) as org_person_erased,
+  case when a.what in ('invitation.create','invitation.cancel') and a.detail->>'orgId' = $1 and subject.pii is not null then subject.pii->>'email' end as org_invite_email,
+  op.name as org_person_name, op.email as org_person_email
+from page a
+  left join acl_audit_pii author on author.audit_id=a.id and author.slot='actor'
+  left join acl_audit_pii subject on subject.audit_id=a.id and subject.slot='detail'
+  cross join lateral (
     select coalesce(author.user_id, case when a.actor ~ '^user:' then substr(a.actor, 6) end) as actor_uid,
       case when a.what in ('invitation.create','invitation.cancel') then null
         else coalesce(a.detail->>'userId', subject.user_id) end as person_uid
   ) ids
+  left join erased ea on ea.uid = ids.actor_uid
+  left join erased ep on ep.uid = ids.person_uid
   left join lateral (
     select u.name, u.email from "user" u
     join member m on m."userId" = u.id and m."organizationId" = $1
     where u.id = ids.actor_uid and u.deleted_at is null and m."createdAt" <= a.at
-      and not exists (select 1 from erased e where e.uid = u.id and e.last_at >= a.at)
+      and (ea.last_at is null or ea.last_at < a.at)
     limit 1
   ) oa on true
   left join lateral (
     select u.name, u.email from "user" u
     join member m on m."userId" = u.id and m."organizationId" = $1
     where u.id = ids.person_uid and u.deleted_at is null and m."createdAt" <= a.at
-      and not exists (select 1 from erased e where e.uid = u.id and e.last_at >= a.at)
+      and (ep.last_at is null or ep.last_at < a.at)
     limit 1
-  ) op on true`
-const ORG_PROJECTION = `ids.actor_uid as org_actor_uid,
-  ((author.audit_id is not null and author.pii is null) or exists (select 1 from erased e where e.uid = ids.actor_uid and e.last_at >= a.at)) as org_actor_erased,
-  oa.name as org_actor_name, oa.email as org_actor_email,
-  ids.person_uid as org_person_uid,
-  ((subject.audit_id is not null and subject.pii is null) or exists (select 1 from erased e where e.uid = ids.person_uid and e.last_at >= a.at)) as org_person_erased,
-  case when a.what in ('invitation.create','invitation.cancel') and subject.pii is not null then subject.pii->>'email' end as org_invite_email,
-  op.name as org_person_name, op.email as org_person_email`
+  ) op on true
+order by a.at desc, a.id desc`
 export type AuditSelection =
   | { kind: "invalid"; error: ManifestError }
   | { kind: "page"; items: AuditRow[]; next: string | null }
   | { kind: "rows"; rows: AuditRow[] }
 
-const selection = (org: boolean) => ({
-  cte: org ? `${ORG_CTE} ` : "",
-  projection: org ? `${PROJECTION}, ${ORG_PROJECTION}` : PROJECTION,
-  from: org ? `${FROM} ${ORG_FROM}` : FROM,
-})
-
 export async function selectAuditPage(c: Reader, f: AuditFilters, orgId?: string, view: AuditView = "none"): Promise<AuditSelection> {
   const org = view === "organization" && !!orgId
   const w = where(f, orgId, view, org ? [orgId] : [])
   if ("error" in w) return { kind: "invalid", error: w.error! }
-  const s = selection(org)
-  const { rows } = await c.query<AuditRow>(`${s.cte}select ${s.projection} ${s.from} ${w.sql} order by a.at desc, a.id desc limit ${f.limit + 1}`, w.values)
+  const sql = org ? orgQuery(w, f.limit + 1) : `select ${PROJECTION} ${FROM} ${w.sql} order by a.at desc, a.id desc limit ${f.limit + 1}`
+  const { rows } = await c.query<AuditRow>(sql, w.values)
   const items = rows.slice(0, f.limit)
   return { kind: "page", items, next: rows.length > f.limit ? encodeCursor(items.at(-1)!) : null }
 }
@@ -281,8 +288,8 @@ export async function selectAuditExport(c: Reader, f: AuditFilters, orgId?: stri
   const org = view === "organization" && !!orgId
   const w = where({ ...f, before: undefined, limit: 10_000 }, orgId, view, org ? [orgId] : [])
   if ("error" in w) return { kind: "invalid", error: w.error! }
-  const s = selection(org)
-  const { rows } = await c.query<AuditRow>(`${s.cte}select ${s.projection} ${s.from} ${w.sql} order by a.at desc, a.id desc limit 10001`, w.values)
+  const sql = org ? orgQuery(w, 10001) : `select ${PROJECTION} ${FROM} ${w.sql} order by a.at desc, a.id desc limit 10001`
+  const { rows } = await c.query<AuditRow>(sql, w.values)
   return { kind: "rows", rows: rows.slice(0, 10_000) }
 }
 
@@ -377,16 +384,16 @@ export const presentAudit = (row: AuditRow, view: AuditView): PresentedAudit => 
       ? { ...row.detail, name: "[redacted]" } : row.detail),
   }
   if (view !== "organization") return shown
-  // Organization view: a name and email from `user` only for a current member who joined before the event; erasure wins;
-  // every other person is the outside label without an address. Invitations show only the address stored on their row.
-  if (!row.org_actor_erased && row.org_actor_uid) {
-    if (row.org_actor_email != null) {
+  // Organization view: a user row with no name to show always gets the outside label (erased or not); system and client
+  // actors keep none. An invitation row shows only its stored address, and only when the row is this organization's.
+  if (row.org_actor_uid) {
+    if (!row.org_actor_erased && row.org_actor_email != null) {
       shown.actorName = row.org_actor_name ?? row.org_actor_email
       shown.actorEmail = row.org_actor_email
     } else shown.actorName = OUTSIDE_ORGANIZATION
   }
-  if (!row.org_person_erased && row.org_person_uid) {
-    if (row.org_person_email != null) {
+  if (row.org_person_uid) {
+    if (!row.org_person_erased && row.org_person_email != null) {
       shown.personName = row.org_person_name ?? row.org_person_email
       shown.personEmail = row.org_person_email
     } else shown.personName = OUTSIDE_ORGANIZATION

@@ -225,7 +225,18 @@ test("organization view refuses address filters, accepts a user id, and never se
   expect(sqls[0]).toContain("strpos(a.what")
   expect(sqls[0]).not.toContain("subject.pii::text")
   expect(sqls[0]).toContain("a.actor = $")
+  // Page first, then names on those rows only; the stored pseudonym and a detail without sidecar email or name.
+  expect(sqls[0]).toContain("page as (")
+  expect(sqls[0]).toContain("from page a")
+  expect(sqls[0]).toContain("a.actor as actor")
+  expect(sqls[0]).toContain("coalesce(subject.pii,'{}'::jsonb) - 'email' - 'name'")
+  expect(sqls[0]).not.toContain("piiErased")
+  expect(sqls[0]).toContain(`m."organizationId" = $1`)
   expect(sqls[0]).toContain(`m."createdAt" <= a.at`)
+  expect(sqls[0]).toContain("a.detail->>'orgId' = $1")
+  expect(sqls[0]).toContain("left join erased ea on ea.uid = ids.actor_uid")
+  expect(sqls[0]).toContain("ea.last_at >= a.at")
+  expect(sqls[0]).toContain("ea.last_at < a.at")
   expect(sqls[0]).toContain("audit.pii_erased")
   // The full view keeps searching the stored detail and sidecar.
   sqls.length = 0
@@ -239,7 +250,7 @@ test("organization view refuses address filters, accepts a user id, and never se
   expect((await selectAuditPage(db, address, "org-one", "organization")).kind).toBe("invalid")
 })
 
-test("organization view presents a name and email only when the row names a member, and erasure omits the name", () => {
+test("organization view presents a name and email only when the row names a member, and an erased person gets the outside label", () => {
   const base = { id: "1", at: "2026-10-15T10:00:00.000000Z", actor: "user:one", what: "member.role", type: "org.member.role_changed",
     class: "audit", subject: "org:org-one", detail: { orgId: "org-one", userId: "one", email: "d***@nusantara.test", ip: "203.0.113.45" } }
   const member = presentAudit({ ...base, org_actor_uid: "one", org_actor_erased: false, org_actor_name: "Devi", org_actor_email: "devi@nusantara.test",
@@ -251,18 +262,26 @@ test("organization view presents a name and email only when the row names a memb
   expect(outside).not.toHaveProperty("actorEmail")
   expect(outside).not.toHaveProperty("personEmail")
   const erased = presentAudit({ ...base, org_actor_uid: "one", org_actor_erased: true, org_person_uid: "one", org_person_erased: true }, "organization")
-  expect(erased).not.toHaveProperty("actorName")
-  expect(erased).not.toHaveProperty("personName")
+  expect(erased).toMatchObject({ actorName: OUTSIDE_ORGANIZATION, personName: OUTSIDE_ORGANIZATION })
+  expect(erased).not.toHaveProperty("actorEmail")
+  expect(erased).not.toHaveProperty("personEmail")
+  const system = presentAudit({ ...base, actor: "system:cli", org_actor_uid: null, org_person_uid: null, org_invite_email: null }, "organization")
+  expect(system).not.toHaveProperty("actorName")
+  expect(system).not.toHaveProperty("personName")
   const invited = presentAudit({ ...base, what: "invitation.create", org_actor_uid: "one", org_actor_erased: false, org_actor_name: "Devi",
     org_actor_email: "devi@nusantara.test", org_person_uid: null, org_person_erased: false, org_invite_email: "invitee@nusantara.test" }, "organization")
   expect(invited).toMatchObject({ actorName: "Devi", personEmail: "invitee@nusantara.test" })
   expect(invited).not.toHaveProperty("personName")
+  const erasedInvite = presentAudit({ ...base, what: "invitation.create", org_actor_uid: "one", org_actor_erased: false, org_actor_name: "Devi",
+    org_actor_email: "devi@nusantara.test", org_person_uid: null, org_person_erased: true, org_invite_email: null }, "organization")
+  expect(erasedInvite).not.toHaveProperty("personEmail")
+  expect(erasedInvite).not.toHaveProperty("personName")
   // None and full do not carry the organization fields.
   expect(presentAudit({ ...base, org_actor_uid: "one", org_actor_email: "devi@nusantara.test" }, "none")).not.toHaveProperty("actorName")
   expect(presentAudit({ ...base, org_actor_uid: "one", org_actor_email: "devi@nusantara.test" }, "full")).not.toHaveProperty("actorName")
 })
 
-test("erasure is dated even when no sidecar slot held PII", async () => {
+test("erasure is dated even when no sidecar slot held PII for a user, but an email erasure with no slot is not", async () => {
   const calls: unknown[][] = []
   const db: Reader = { query: async (sql, values = []) => { if (sql.includes("insert into acl_audit")) calls.push(values); return { rows: [], rowCount: 0 } } }
   expect(await eraseAuditPii(db, "person-one")).toBe(0)
@@ -272,8 +291,5 @@ test("erasure is dated even when no sidecar slot held PII", async () => {
   ]])
   calls.length = 0
   expect(await eraseAuditPiiByEmail(db, "nobody@nusantara.test")).toBe(0)
-  expect(calls).toEqual([[
-    "[]", "system:cli", "audit.pii_erased", JSON.stringify({ scope: "unlinked_email", auditIds: [], rows: 0 }), null,
-    true, "audit.pii_erased", "system:auth", [], JSON.stringify({ scope: "unlinked_email", audit_ids: [], rows: 0 }),
-  ]])
+  expect(calls).toEqual([])
 })
