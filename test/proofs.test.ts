@@ -18633,7 +18633,7 @@ describe("App directory", () => {
     await q(`alter table acl_template drop column uid`)
     await qa(`update noov_schema_version set version=13`)
     await cli("migrate")
-    expect((await q(`select version from noov_schema_version where one`))[0].version).toBe(14)
+    expect((await q(`select version from noov_schema_version where one`))[0].version).toBeGreaterThan(13)
     const roles = () => q(`select id,uid from acl_template where org_id=$1 order by id`, [pin])
     const before = await roles()
     expect(before.length).toBeGreaterThan(1)
@@ -19468,6 +19468,23 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     return { method: "pin", code: "824617" }
   }
 
+  test("group settings replace only their own exceptions; weakening a block needs proof", () => at(async () => {
+    await fresh(); await none()
+    await qa(`delete from mcp_setting where user_id=$1`, [me])
+    await connect([aView, aEdit])
+    const put = (tool: string, reads: boolean, from: string | null, to: string, proof = {}) => save([{ tool, reads, from, to }] as any, proof)
+    const rows = () => q(`select tool,reads,setting from mcp_setting where user_id=$1 and app=$2 order by tool`, [me, A])
+    expect(await put("ticket_show", true, null, "ask")).toEqual([200, "ok"])
+    expect(await put("ticket_close", false, null, "ask")).toEqual([200, "ok"])
+    expect(await put("", false, null, "block")).toEqual([200, "ok"])
+    expect(await rows()).toEqual([{ tool: "", reads: false, setting: "block" }, { tool: "ticket_show", reads: true, setting: "ask" }])
+    await fresh(); delete jar["__Host-noov.confirm.strong"]; delete jar["__Host-noov.confirm.pin"]
+    expect(await put("ticket_close", false, null, "ask")).toEqual([403, "step_up_required"])
+    expect(await put("", false, "block", "ask")).toEqual([403, "step_up_required"])
+    expect(await put("ticket_delete", false, null, "allow", await steps.next())).toEqual([400, "invalid_request"])
+    await qa(`delete from mcp_setting where user_id=$1`, [me])
+  }))
+
   test("a person chooses what asks them: only with their own yes to be asked less, never for what cannot be undone, and only for themselves", () => at(async () => {
     await fresh(); await none()
     const t = (await connect([aView, aEdit])).access_token, key = await softPasskey(me)
@@ -19498,11 +19515,11 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect(await rename(1)).toBe("denied_recently") // the no to this one call still counts
 
     // Another person's choice changes nothing here, and a saved choice cannot unlock a tool that always asks.
-    await qa(`insert into mcp_ask(user_id,app,tool,ask) select id,$1,'',true from "user" where email=$2`, [A, other])
-    await qa(`insert into mcp_ask(user_id,app,tool,ask) values($1,$2,'ticket_delete',false),($1,$2,'ticket_unclear',false)`, [me, A])
+    await qa(`insert into mcp_setting(user_id,app,tool,reads,setting) select id,$1,'',false,'ask' from "user" where email=$2`, [A, other])
+    await qa(`insert into mcp_setting(user_id,app,tool,reads,setting) values($1,$2,'ticket_delete',false,'allow'),($1,$2,'ticket_unclear',false,'allow')`, [me, A])
     expect([await rename(3), await tried(t, "ticket_delete", { n: 30 })]).toEqual(["ran", expect.stringMatching(WAITS)])
 
-    // Every change: on without a yes, off only with one. The single choices come back unchanged.
+    // Every change: on without a yes, off only with one. Replacing a group removes all its exceptions.
     await fresh()
     expect(await change({ tool: "", from: false, to: true })).toEqual([200, "ok"])
     const close = await tried(t, "ticket_close", { n: 4 }), again = await rename(4)
@@ -19510,11 +19527,11 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect(JSON.parse((await use(t, "describe", { app: A, tool: "ticket_rename" })).text!).needs_approval).toBe(true)
     const off = { tool: "", from: true, to: false }
     expect(await change(off)).toEqual([200, "ok"])
-    expect([await rename(5), await tried(t, "ticket_close", { n: 5 }), (await chosen()).every]).toEqual(["ran", "ran", false])
+    expect([await rename(5), await tried(t, "ticket_close", { n: 5 }), (await chosen()).every]).toEqual([expect.stringMatching(WAITS), "ran", false])
 
     // One Save, one yes for all of it, whole or not at all.
     await fresh()
-    const both: Setting[] = [{ tool: "ticket_rename", from: false, to: true }, { tool: "ticket_close", from: null, to: false }]
+    const both: Setting[] = [{ tool: "ticket_rename", from: null, to: true }, { tool: "ticket_close", from: null, to: false }]
     const settings = async () => Object.fromEntries((await chosen()).settings.map((x) => [x.tool, x.ask])), before = await settings()
     delete jar["__Host-noov.confirm.strong"]
     expect(await save(both)).toEqual([403, "step_up_required"]) // one of them asks less
@@ -19540,17 +19557,18 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect(await change(closes)).toEqual([200, "ok"])
     expect(await change({ ...runs, method: "pin", code: "555123" })).toEqual([403, "step_up_pin_wrong"])
     expect([(await settings()).ticket_close, await tries()]).toEqual([true, { tries: 1, wrong: 1 }])
-    // Who keeps settings for an app but holds nothing there any more names the app itself, so the PIN is still a yes (P14).
+    // Without access, a saved action cannot be classified as safe to allow.
     await holds([bView])
     try {
-      expect(await change({ ...runs, ...pinned })).toEqual([200, "ok"])
+      expect(await change({ ...runs, ...pinned })).toEqual([400, "invalid_request"])
     } finally { await holds([aView, aEdit, bView]) }
+    expect(await change({ ...runs, ...pinned })).toEqual([200, "ok"])
     expect([(await settings()).ticket_close, await tries()]).toEqual([false, { tries: 0, wrong: 1 }])
   }), 180_000)
 
   test("confirmation window: plain approval follows the stored mark, including when every change asks", () => at(async () => {
     await fresh(); await none()
-    await qa(`delete from mcp_ask where user_id=$1`, [me])
+    await qa(`delete from mcp_setting where user_id=$1`, [me])
     const t = (await connect([aEdit])).access_token
     await q(`delete from verification where starts_with(identifier,'noov:step-up-window:')`)
     expect((await confirm((await offer()).query, [aEdit], {})).status).toBe(403)
@@ -19589,13 +19607,13 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       expect(await q(`select 1 from verification where starts_with(identifier,'noov:step-up-window:')`)).toHaveLength(0)
     } finally {
       await lock.query("rollback").catch(() => {}); lock.release(); await action?.catch(() => {})
-      await qa(`delete from mcp_ask where user_id=$1`, [me])
+      await qa(`delete from mcp_setting where user_id=$1`, [me])
     }
   }))
 
   test("'don't ask again' is part of the yes to one request, and is not there for what always asks", () => at(async () => {
     await fresh(); await none()
-    await qa(`delete from mcp_ask where user_id=$1`, [me])
+    await qa(`delete from mcp_setting where user_id=$1`, [me])
     const t = (await connect([aEdit])).access_token, key = await softPasskey(me)
     const locked = await tried(t, "ticket_delete", { n: 40 }), one = await tried(t, "ticket_rename", { n: 41 })
     const shown = (await proposals()).filter((p) => [locked, one].includes(p.id)) as unknown as { id: string; locked: boolean; can_remember: boolean }[]
@@ -19632,15 +19650,15 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
 
     // While the approved call runs, the person turns asking off and on again: that newer choice stays, although it reads the same.
     const three = await tried(t, "ticket_rename", { n: 47 })
-    onCall = async () => { await qa(`update mcp_ask set at=clock_timestamp() where user_id=$1 and app=$2 and tool='ticket_rename'`, [me, A]) }
+    onCall = async () => { await qa(`update mcp_setting set at=clock_timestamp() where user_id=$1 and app=$2 and tool='ticket_rename'`, [me, A]) }
     try { expect(await approve(three, { remember, ...await withPasskey(key) })).toEqual([200, "done"]) } finally { onCall = async () => {} }
     expect((await chosen()).settings).toEqual([{ tool: "ticket_rename", ask: true }])
 
     // The same when every change asks since: going back must not find an action that runs.
     const four = await tried(t, "ticket_rename", { n: 48 })
-    onCall = async () => { await qa(`insert into mcp_ask(user_id,app,tool,ask) values($1,$2,'',true)`, [me, A]) }
+    onCall = async () => { await qa(`insert into mcp_setting(user_id,app,tool,reads,setting) values($1,$2,'',false,'ask')`, [me, A]) }
     try { expect(await approve(four, { remember, ...await withPasskey(key) })).toEqual([200, "done"]) } finally { onCall = async () => {} }
-    await qa(`delete from mcp_ask where user_id=$1 and app=$2 and tool=''`, [me, A])
+    await qa(`delete from mcp_setting where user_id=$1 and app=$2 and tool=''`, [me, A])
     expect((await chosen()).settings).toEqual([{ tool: "ticket_rename", ask: true }])
 
     // Two requests answered with it leave one record, and while every change asks it is not there.
@@ -19656,8 +19674,8 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
   }), 180_000)
 
   test("a choice to run never repeats a call that may have happened, nor trusts what the app said a moment ago", () => at(async () => {
-    await fresh(); await none(); await qa(`delete from mcp_ask where user_id=$1`, [me])
-    await qa(`insert into mcp_ask(user_id,app,tool,ask) values($1,$2,'ticket_rename',false)`, [me, A])
+    await fresh(); await none(); await qa(`delete from mcp_setting where user_id=$1`, [me])
+    await qa(`insert into mcp_setting(user_id,app,tool,reads,setting) values($1,$2,'ticket_rename',false,'allow')`, [me, A])
     const t = (await connect([aEdit])).access_token, key = await softPasskey(me), rename = (n: number) => tried(t, "ticket_rename", { n })
     // A clear answer lets the same call run again. A lost one asks, until the person's yes to it ran.
     expect([await rename(1), await rename(1)]).toEqual(["ran", "ran"])

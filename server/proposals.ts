@@ -10,7 +10,7 @@ import { mcpConnection, mcpSignedIn, type McpToken } from "./guards.ts"
 import { MCP_RESOURCE } from "./mcp-resource.ts"
 import { derivedKey, origin } from "./keys.ts"
 import { appsOf } from "./mcp-apps.ts"
-import { callHash, saveSettings, sentMark, setting } from "./mcp-ask.ts"
+import { callHash, saveSettings, sentMark, settings } from "./mcp-ask.ts"
 
 const refuse = (status: number, code: string): never => { throw new ManifestError(status, code) }
 const noStore = { "cache-control": "no-store" }
@@ -112,10 +112,10 @@ const isOpen = (p: Row, digest: unknown) => {
   if (digest !== p.digest) return refuse(409, "proposal_changed")
 }
 /** Rule P15: "don't ask again" is not there for a tool that always asks, nor while every change asks. */
-const canRemember = async (c: Reader, p: Row) => !p.locked && !(await setting(c, p.user_id, p.app, ""))?.ask
+const canRemember = async (c: Reader, p: Row) => !p.locked && !(await settings(c, p.user_id, p.app)).some((r) => !r.tool && !r.reads || r.tool === p.tool && r.setting === "block")
 /** GET /v1/mcp/proposals: this person's own, 30 days. At most 200, but never without one that waits or whose outcome is unknown. Arguments while it can still be decided, and when its outcome is unknown. */
 export const listProposals = async (s: Session) => {
-  const { rows } = await pool.query<Row & { every: boolean }>(`select *,exists(select 1 from mcp_ask a where a.user_id=$1 and a.app=p.app and a.tool='') every from (select * from mcp_proposal where user_id=$1 and created_at>now()-interval '30 days'
+  const { rows } = await pool.query<Row & { every: boolean }>(`select *,exists(select 1 from mcp_setting a where a.user_id=$1 and a.app=p.app and ((a.tool='' and not a.reads) or (a.tool=p.tool and a.setting='block'))) every from (select * from mcp_proposal where user_id=$1 and created_at>now()-interval '30 days'
     order by status in ('open','running','unknown') desc,created_at desc,id limit 200) p order by created_at desc,id`, [s.user.id])
   return Response.json(await Promise.all(rows.map(async (p) => {
     const status = p.status === "open" && p.expires_at.getTime() <= Date.now() ? "expired" : p.status
@@ -161,7 +161,7 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
     await (verify ?? refuse(503, "agent_renewing"))(c, { held, locked: p.locked }) // its access came back just now
     await c.query(`update mcp_proposal set status='running',decided_at=clock_timestamp() where id=$1`, [id])
     await record(c, p, "approved")
-    return { p, args, before: await setting(c, userId, p.app, p.tool) }
+    return { p, args, before: (await settings(c, userId, p.app)).find((r) => r.tool === p.tool) }
   }))
   if (!approved) return refuse(409, "proposal_cancelled")
   const { p, args, before } = approved
@@ -178,10 +178,10 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
   // On its own, so that it can never undo the record above. Only when it was sent, so for the version of the tool the person saw, and not over what they
   // chose on another page meanwhile, also when that is what it was before, or when every change asks since.
   const remembered = status !== "tool_changed" && status !== "not_sent" && await asActor(actor, () => transaction(async (c) => {
-    const now = await setting(c, userId, p.app, p.tool)
-    if (now?.ask === false) return true // already so, nothing to record
+    const now = (await settings(c, userId, p.app)).find((r) => r.tool === p.tool)
+    if (now?.setting === "allow" && !now.reads) return true // already so, nothing to record
     if (now?.at !== before?.at || !await canRemember(c, p)) return false
-    await saveSettings(c, userId, p.app, [{ tool: p.tool, to: false }])
+    await saveSettings(c, userId, p.app, [{ tool: p.tool, reads: false, to: "allow" }])
     return true
   })).catch((e) => { console.error("mcp choice not saved", e instanceof Error ? e.name : "unknown"); return false })
   return Response.json({ status: shown, remembered }, { headers })

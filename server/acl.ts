@@ -16,7 +16,7 @@ import { approvalOwnedWrite, platformOrgGrantable, tenantGrantable } from "../sh
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
-export const MIGRATION_VERSION = 14
+export const MIGRATION_VERSION = 15
 
 // Better Auth checks role writes against ac.statements and authorizes builtin roles via role.statements.
 // Both are plain objects held by reference, so we mutate them in place when the catalog changes (no redeploy).
@@ -158,6 +158,16 @@ export async function migrate(backfillAudit = false) {
     -- What a person chose to be asked about, for all their agents (mcp-gateway.md P12). An empty tool is "every change".
     create table if not exists mcp_ask (user_id text not null references "user"(id) on delete cascade, app text not null references acl_app(app) on delete cascade,
       tool text not null, ask boolean not null, at timestamptz not null default clock_timestamp(), primary key (user_id, app, tool), check (tool<>'' or ask));
+    do $$ begin
+      if to_regclass('public.mcp_setting') is null then
+        create table mcp_setting (user_id text not null references "user"(id) on delete cascade,
+          app text not null references acl_app(app) on delete cascade, reads boolean not null, tool text not null,
+          setting text not null check (setting in ('allow','ask','block') and (tool<>'' or setting<>'allow')),
+          at timestamptz not null default clock_timestamp(), primary key (user_id, app, reads, tool));
+        insert into mcp_setting select user_id,app,false,tool,case when ask then 'ask' else 'allow' end,at from mcp_ask a
+          where tool='' or not exists (select 1 from mcp_ask g where g.user_id=a.user_id and g.app=a.app and g.tool='');
+      end if;
+    end $$;
     -- contract/designs/mcp-gateway.md rule 1: a token for an app's MCP address must never be good for another app, so every
     -- audience and MCP address shares one primary key, which also holds between two writes at the same moment.
     alter table acl_app add column if not exists mcp_url text;
