@@ -20092,10 +20092,10 @@ describe("Application usage read", () => {
       const callerJar = await signIn(host, caller.email)
       const outsiderJar = await signIn(host, ownerYes.email)
 
-      // 1. Full read rights (app:read + org:read + user:read) + app allowed in platform org too.
+      // 1. Full read rights (app:read + org:read + user:read), org:manage for app roles, + app allowed in platform org too.
       await setPlatformCeiling({
         "auth:app": ["read"],
-        "auth:org": ["read"],
+        "auth:org": ["read", "manage"],
         "auth:user": ["read"],
         [`${app}:box`]: ["read"],
       })
@@ -20121,13 +20121,15 @@ describe("Application usage read", () => {
         { id: platAttached.id, org_count: 1 },
       ])
 
-      // 2. Without auth:user:read -> organizations and roles present, people MISSING (not empty).
+      // 2. Without auth:user:read -> organizations and roles present, people MISSING (not empty). Without auth:org:manage the
+      // app role is not named either: the app-role list refuses the same caller.
       await setPlatformCeiling({ "auth:app": ["read"], "auth:org": ["read"], [`${app}:box`]: ["read"] })
       const noPeopleRes = await req(host, `/v1/engine/apps/${app}/usage`, { jar: callerJar })
       expect(noPeopleRes.status).toBe(200)
       const noPeople = await noPeopleRes.json()
       expect(noPeople.organizations.total).toBe(2)
-      expect(noPeople.roles.total).toBe(2)
+      expect([noPeople.roles.total, noPeople.roles.items.map((r: { id: string }) => r.id)]).toEqual([1, ["alpha_role"]])
+      expect((await req(host, `/v1/engine/orgs/${platform}/templates`, { jar: callerJar })).status).toBe(403)
       expect("people" in noPeople).toBe(false)
 
       // 3. Without auth:org:read -> people present, organizations and roles MISSING (not empty).

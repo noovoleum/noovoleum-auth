@@ -318,21 +318,7 @@ function ApplicationFactsCard({ client, q, className }: { client: Client; q: str
         <div className="space-y-1 px-4 py-2.5">
           <dt className="text-xs font-medium text-muted-foreground">Client ID</dt>
           <dd className="flex min-w-0 items-center justify-between gap-2">
-            <HoverCard openDelay={200}>
-              <HoverCardTrigger asChild>
-                <button type="button" className="min-w-0 text-left font-mono text-xs [overflow-wrap:anywhere] underline decoration-dotted decoration-muted-foreground/60 underline-offset-4 hover:decoration-foreground focus-visible:rounded-sm focus-visible:ring-2 focus-visible:ring-ring">
-                  {client.client_id}
-                </button>
-              </HoverCardTrigger>
-              <HoverCardContent align="end" className="w-80 space-y-2 p-3 text-xs">
-                <p className="font-semibold text-foreground">Full Client ID</p>
-                <code className="block select-all rounded border bg-muted/50 px-2 py-1.5 font-mono text-[11px] [overflow-wrap:anywhere]">{client.client_id}</code>
-                <div className="flex items-center justify-between gap-2 pt-1">
-                  <span className="text-muted-foreground">OAuth client identifier</span>
-                  <Button type="button" variant="outline" size="xs" onClick={() => void copy(client.client_id, "Client ID")}><Copy className="size-3" aria-hidden="true" /> Copy</Button>
-                </div>
-              </HoverCardContent>
-            </HoverCard>
+            <code className="min-w-0 font-mono text-xs [overflow-wrap:anywhere]">{client.client_id}</code>
             <Button type="button" variant="outline" size="sm" aria-label="Copy client ID" onClick={() => void copy(client.client_id, "Client ID")}><Copy className="size-3.5" aria-hidden="true" /> Copy</Button>
           </dd>
         </div>
@@ -388,6 +374,7 @@ function WhereUsedCard({ appName, usage, pending, error, onRetry, expectAny, cla
   className?: string
 }) {
   const id = useId()
+  const { orgs, orgManage } = useMe()
   const [openKind, setOpenKind] = useState<UsageKind | null>(null)
   const hasAny = usage !== undefined && (usage.organizations !== undefined || usage.roles !== undefined || usage.people !== undefined)
   if (!hasAny) {
@@ -519,7 +506,7 @@ function WhereUsedCard({ appName, usage, pending, error, onRetry, expectAny, cla
           {openKind === "roles" && usage.roles && <>
             <DialogHeader>
               <DialogTitle>Roles granting {appName} ({usage.roles.total})</DialogTitle>
-              <DialogDescription>Roles that carry at least one allowed permission of {appName}.</DialogDescription>
+              <DialogDescription>Roles that carry at least one allowed permission of {appName}.{orgManage !== true && " App roles are not listed: your access doesn’t include them."}</DialogDescription>
             </DialogHeader>
             {usage.roles.items.length ? (
               <ul className="divide-y border-y text-sm">
@@ -529,9 +516,10 @@ function WhereUsedCard({ appName, usage, pending, error, onRetry, expectAny, cla
                       <div className={cn("truncate font-medium", r.kind === "custom" && "font-mono text-xs")}>{r.name}</div>
                       <div className="text-xs text-muted-foreground">{r.org_name} · {r.permissions} {r.permissions === 1 ? "permission" : "permissions"}</div>
                     </div>
-                    <Button variant="outline" size="sm" asChild>
+                    {/* Only the platform organization has a page for an app role. */}
+                    {(r.kind === "custom" || orgs.some((o) => o.id === r.org_id && o.pinned)) && <Button variant="outline" size="sm" asChild>
                       <Link to="/orgs/$orgId/roles/$roleId" params={{ orgId: r.org_slug, roleId: r.id }} search={{ tab: "permissions" }} onClick={() => setOpenKind(null)}>Open</Link>
-                    </Button>
+                    </Button>}
                   </li>
                 ))}
               </ul>
@@ -989,7 +977,7 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchA
           <div className="space-y-1">
             <dt className="text-xs font-semibold">Consent prompt</dt>
             <dd className="space-y-1.5 text-xs text-muted-foreground">
-              <p className="text-foreground">{client.skip_consent ? "Skipped — trusted internal app" : "Asked on first sign-in (provider policy)"}</p>
+              <p className="text-foreground">{client.skip_consent ? "Skipped for this application" : "Asked on first sign-in (provider policy)"}</p>
               <div className="flex flex-wrap gap-1"><TechChip>{client.skip_consent ? "skip_consent: true" : "skip_consent: false"}</TechChip></div>
             </dd>
           </div>
@@ -1388,6 +1376,8 @@ function Redirects({ client, canEdit, patchApp }: { client: Client; canEdit: boo
   const [error, setError] = useState("")
   const id = useId()
   const values = client.redirects ?? []
+  // The old /redirects address arrives here as #redirects, before this section exists for the router to scroll to.
+  useEffect(() => { if (window.location.hash === "#redirects") document.getElementById("redirects")?.scrollIntoView() }, [])
   const kept = draft === null ? null : new Set(redirectLines(draft))
   const removing = kept === null ? [] : values.filter((uri) => !kept.has(uri))
   function save(event: FormEvent<HTMLFormElement>) {
@@ -1586,9 +1576,9 @@ function Agents({ client, canEdit, confirm }: { client: Client; canEdit: boolean
             <div className="min-w-0">
               <HoverCard openDelay={200}>
                 <HoverCardTrigger asChild>
-                  <button type="button" className="block max-w-full truncate font-mono text-xs text-muted-foreground underline decoration-dotted decoration-muted-foreground/60 underline-offset-4 hover:text-foreground focus-visible:rounded-sm focus-visible:ring-2 focus-visible:ring-ring" title={agent.client_id}>
+                  <code tabIndex={0} className="block max-w-full truncate font-mono text-xs text-muted-foreground underline decoration-dotted decoration-muted-foreground/60 underline-offset-4 hover:text-foreground focus-visible:rounded-sm focus-visible:ring-2 focus-visible:ring-ring" title={agent.client_id}>
                     {agent.client_id}
-                  </button>
+                  </code>
                 </HoverCardTrigger>
                 <HoverCardContent align="start" className="w-80 space-y-2 p-3 text-xs">
                   <p className="font-semibold text-foreground">Agent Client ID</p>

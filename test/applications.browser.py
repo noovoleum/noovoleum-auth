@@ -667,6 +667,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             used.get_by_role("button", name="Roles granting Partner Portal 2", exact=True).click()
             role_dialog = page.get_by_role("dialog", name="Roles granting Partner Portal (2)")
             expect(role_dialog.get_by_role("link", name="Open", exact=True).first).to_have_attribute("href", "/orgs/willow/roles/dispatcher?tab=permissions")
+            # An app role outside the platform organization has no page of its own: named, without a link.
+            expect(role_dialog.get_by_text("Portal operator", exact=True)).to_be_visible()
+            expect(role_dialog.get_by_role("link", name="Open", exact=True)).to_have_count(1)
             page.keyboard.press("Escape")
             expect(role_dialog).to_have_count(0)
             used.get_by_role("button", name="People with access 3", exact=True).click()
@@ -877,6 +880,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("heading", name="Connection details", exact=True)).to_be_visible()
             page.goto(origin + "/applications/clients/partner-portal/redirects?q=54f636a2")
             expect(page).to_have_url(origin + "/applications/clients/partner-portal?q=54f636a2#redirects")
+            expect(page.get_by_role("heading", name="Redirect URIs", exact=True)).to_be_in_viewport()
             expect(page.get_by_text("https://partner.example/new/callback", exact=True)).to_be_visible()
             page.get_by_role("navigation", name="Application sections").get_by_role("link", name="Permissions", exact=True).click()
             expect(page.get_by_role("heading", name="Permission source", exact=True)).to_be_visible()
@@ -1177,6 +1181,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(used.get_by_role("button", name="Organizations with Partner Portal 2", exact=True)).to_be_visible()
             expect(used.get_by_role("button", name="Roles granting Partner Portal 2", exact=True)).to_be_visible()
             expect(used.get_by_role("button", name="People with access", exact=False)).to_have_count(0)
+            org["pinned"] = True
+            authority["orgManage"] = False
+            page.reload()
+            used.get_by_role("button", name="Roles granting Partner Portal 2", exact=True).click()
+            expect(role_dialog.get_by_text("App roles are not listed", exact=False)).to_be_visible()
+            expect(role_dialog.get_by_role("link", name="Open", exact=True).nth(1)).to_have_attribute("href", "/orgs/cedar/roles/portal_ops?tab=permissions")
+            page.keyboard.press("Escape")
+            del org["pinned"]
+            authority["orgManage"] = True
             authority.update(orgRead=False, userRead=True)
             page.reload()
             expect(used.get_by_role("button", name="People with access 3", exact=True)).to_be_visible()

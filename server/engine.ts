@@ -871,13 +871,14 @@ function parseRolePermissionList(raw: string | null): string[] {
 /** Where one application is used: organizations with it in their effective ceiling, roles granting at least one of its
  *  allowed permissions, and active people who hold access (matching orgAccess: tenant owner/admin + custom roles +
  *  linked templates; platform org linked templates only). Each part is included only when the caller holds that kind's
- *  existing staff read capability. One query per kind, no per-row requests. */
+ *  existing staff read capability; app roles (templates) are listed only with auth:org:manage, as in listAppRoles, but the
+ *  people who hold one always count. One query per kind, no per-row requests. */
 export async function readAppUsage(c: Reader, actor: string, app: string): Promise<AppUsage> {
   const held = new Set(await platformPermissions(actor, c))
   const canOrgs = held.has("auth:org:read")
-  const canRoles = held.has("auth:org:read")
+  const canAppRoles = held.has("auth:org:manage")
   const canPeople = held.has("auth:user:read")
-  if (!canOrgs && !canRoles && !canPeople) return {}
+  if (!canOrgs && !canPeople) return {}
   const pid = await platformOrgId(c)
   // Query 1 (organizations): eligible active orgs whose root-first path ceilings allow >= 1 catalog permission of `app`.
   const { rows: orgRows } = await c.query<{ org_id: string; slug: string; name: string; perms: string[]; catalog: string[] | null }>(`
@@ -941,7 +942,7 @@ export async function readAppUsage(c: Reader, actor: string, app: string): Promi
   const out: AppUsage = {}
   if (canOrgs) out.organizations = { total: orgList.length, items: orgList.slice(0, USAGE_LIMIT) }
   if (!orgList.length) {
-    if (canRoles) out.roles = { total: 0, items: [] }
+    if (canOrgs) out.roles = { total: 0, items: [] }
     if (canPeople) out.people = { total: 0, items: [] }
     return out
   }
@@ -966,11 +967,11 @@ export async function readAppUsage(c: Reader, actor: string, app: string): Promi
     const rawPerms = row.kind === "custom" ? parseRolePermissionList(row.raw_perm) : Array.isArray(row.arr_perm) ? row.arr_perm : []
     const matched = new Set(rawPerms.filter((p) => org.perms.has(p)))
     if (!matched.size) continue
-    matchedRoles.push({ id: row.id, name: row.name, kind: row.kind, org_id: org.id, org_slug: org.slug, org_name: org.name, permissions: matched.size })
+    if (row.kind === "custom" || canAppRoles) matchedRoles.push({ id: row.id, name: row.name, kind: row.kind, org_id: org.id, org_slug: org.slug, org_name: org.name, permissions: matched.size })
     if (row.kind === "custom") { customOrgIds.push(org.id); customRoleNames.push(row.id) }
     else { tplOrgIds.push(org.id); tplRoleIds.push(row.id) }
   }
-  if (canRoles) out.roles = { total: matchedRoles.length, items: matchedRoles.slice(0, USAGE_LIMIT) }
+  if (canOrgs) out.roles = { total: matchedRoles.length, items: matchedRoles.slice(0, USAGE_LIMIT) }
   if (canPeople) {
     const tenantOrgIds = orgIds.filter((id) => id !== pid)
     if (!tenantOrgIds.length && !customOrgIds.length && !tplOrgIds.length) {
