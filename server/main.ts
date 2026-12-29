@@ -633,7 +633,7 @@ const consentContext = (req: HttpServerRequest.HttpServerRequest) => db(async ()
     user: { name: s.user.name, email: s.user.email }, binding: s.user.id, permissions: [],
     ...await readSnapshot(async (c) => {
       const kind = await mcpKind(offer.get("client_id"), c), held = await mcpHeld(s.user.id, kind, c), { lacking, asked } = await besideGrants(s.user.id, kind, held, offer.get("noov_asked"), c)
-      return { kind, grants: await grantsFor(kind, held, c), lacking, asked, ...(kind === "app" && { until: new Date(new Date(s.session.createdAt).getTime() + MAX_AUTH_AGE_MS) }), unasked: kind === "app" ? await appsUnasked(c, s.user.id) : [] }
+      return { kind, grants: await grantsFor(kind, held, c), lacking, asked, until: new Date(new Date(s.session.createdAt).getTime() + MAX_AUTH_AGE_MS), unasked: kind === "app" ? await appsUnasked(c, s.user.id) : [] }
     }) }, { headers: { "cache-control": "no-store" } })
   // r1 M4: signed claims.userinfo names (bounded by claims_supported, as the provider does) disclose the same rows.
   let claimed: string[] = []

@@ -137,7 +137,7 @@ export async function migrate(backfillAudit = false) {
       code_identifier text not null, permissions text[] not null, created_at timestamptz not null default clock_timestamp(), unique (session_id, client_id));
     -- Where an app client's permissions were held when they were granted: [{id, scope, permissions}] (mcp-gateway.md rule 5).
     alter table mcp_connection add column if not exists orgs jsonb not null default '[]';
-    -- An app client's connection has no session and outlives the sign-in (mcp-gateway.md rule 18); an admin client's ends with it.
+    -- New connections of both kinds are independent of the browser session (mcp-gateway.md rule 18).
     -- approved_in is where the person approved it: no foreign key, because that session can be gone.
     alter table mcp_connection alter column session_id drop not null;
     alter table mcp_connection add column if not exists approved_in text;
@@ -547,6 +547,27 @@ export async function migrate(backfillAudit = false) {
     await migrateIdentity(client)
     await client.query(AUDIT_TRIGGERS)
     await migrateAudit(client, backfillAudit)
+    // An old admin approval was for one session only. It cannot authorize a lasting connection.
+    await client.query(`with ended as (delete from mcp_connection m using "oauthClient" cl where m.client_id=cl."clientId"
+      and cl.metadata->>'noovMcpClient'='admin' and m.session_id is not null returning m.code_identifier)
+      delete from "oauthRefreshToken" where "authorizationCodeId" in (select code_identifier from ended)`)
+    // Revoke on the membership write itself, including the CLI, even if the role is immediately restored.
+    await client.query(`create or replace function noov_staff_agents() returns trigger language plpgsql
+      set search_path = pg_catalog, public, pg_temp as $$
+      declare retained text[] := '{}';
+      begin
+        if not exists(select 1 from noov_platform where org_id=old."organizationId") then return null; end if;
+        if tg_op='UPDATE' and old."organizationId"=new."organizationId" and old."userId"=new."userId" then retained := string_to_array(new.role,','); end if;
+        with lost as (select permission from unnest(string_to_array(old.role,',')) r,
+          lateral jsonb_array_elements_text('${JSON.stringify(PLATFORM_ROLES)}'::jsonb->r) permission where not (r=any(retained))),
+        ended as (delete from mcp_connection m using "oauthClient" cl where m.user_id=old."userId" and m.client_id=cl."clientId"
+          and cl.metadata->>'noovMcpClient'='admin' and m.permissions && array(select permission from lost) returning m.code_identifier)
+        delete from "oauthRefreshToken" where "authorizationCodeId" in (select code_identifier from ended);
+        return null;
+      end $$;
+      drop trigger if exists noov_staff_agents on member;
+      create trigger noov_staff_agents after delete or update of role,"userId","organizationId" on member for each row execute function noov_staff_agents()`)
+
   // System-owned capabilities are code-defined, never an application-supplied manifest.
     const systemOrigin = new URL(process.env.ISSUER ?? `${process.env.BETTER_AUTH_URL}/api/auth`).origin
     await client.query(`insert into acl_app(app,audience) values('auth',$1) on conflict(app) do nothing`, [systemOrigin])

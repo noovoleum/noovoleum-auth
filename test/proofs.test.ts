@@ -18450,6 +18450,12 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     }
     const roleIs = (role: string) => qa(`update member set role=$3 where "organizationId"=$1 and "userId"=$2`, [pin, me, role])
     await cut("role", () => roleIs("platform_auditor"), () => roleIs("platform_admin"))
+    expect(await alive(t.access_token)).toBe(401)
+    expect((await post({ grant_type: "refresh_token", refresh_token: t.refresh_token })).status).toBe(400)
+    await fresh(); t = await connect()
+    await qa(`update mcp_connection set session_id=approved_in where user_id=$1`, [me])
+    expect([await alive(t.access_token), (await post({ grant_type: "refresh_token", refresh_token: t.refresh_token })).status]).toEqual([401, 400])
+    await fresh(); t = await connect()
     const verified = (is: boolean) => qa(`update "user" set "emailVerified"=$2 where id=$1`, [me, is])
     await cut("instance admin address", () => verified(false), () => verified(true)) // CONSOLE §0.4
     await cut("suspended", () => qa(`update "user" set banned=true where id=$1`, [me]), () => qa(`update "user" set banned=false where id=$1`, [me]))
@@ -18457,7 +18463,9 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     for (const metadata of ['{"noovMcpClient":"app"}', "{}", null]) expect([metadata, await qa(`update "oauthClient" set metadata=$2 where "clientId"=$1`, [client, metadata]).then(() => "changed", (e) => e.code)]).toEqual([metadata, "23514"]) // its kind is fixed
     await cut("resource", () => qa(`update "oauthResource" set disabled=true where identifier=$1`, [RES]), () => qa(`update "oauthResource" set disabled=false where identifier=$1`, [RES]))
     await cut("link", () => qa(`update "oauthClientResource" set "resourceId"=$2 where "clientId"=$1`, [client, AUD]), () => qa(`update "oauthClientResource" set "resourceId"=$2 where "clientId"=$1`, [client, RES]))
-    await cut("session expiry", () => qa(`update session set "expiresAt"=now()-interval '1 second' where "userId"=$1`, [me]), () => qa(`update session set "expiresAt"=now()+interval '1 day' where "userId"=$1`, [me]))
+    await qa(`update session set "expiresAt"=now()-interval '1 second' where "userId"=$1`, [me])
+    expect(await alive(t.access_token)).toBe(200)
+    await qa(`update session set "expiresAt"=now()+interval '1 day' where "userId"=$1`, [me])
 
     // A role lost after the call was let in, while its write waits for the lock, stops the write. PostgreSQL serves the lock
     // in order: the check in front of the call, then `taker`, then the write.
@@ -18478,6 +18486,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     } finally { for (const c of [holder, taker]) { await c.query("rollback").catch(() => {}); c.release() } await roleIs("platform_admin") }
 
     // So does the token running out during that wait. A server with short-lived tokens issues it.
+    await fresh(); t = await connect()
     const brief = await bootServer({ ACCESS_TOKEN_TTL: "15" })
     try {
       await waitHealthy(brief.url, "short token server", brief.child)
@@ -18535,9 +18544,11 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     beside = await connect(ALL, second)
     expect([await both(beside.access_token), await listed()]).toEqual([[200, 200], 2])
     expect((await req(host, "/api/auth/sign-out", { method: "POST", jar: second, headers: { ...json(0), origin: ORIGIN }, body: "{}" })).status).toBe(200)
-    expect(await both(beside.access_token)).toEqual([200, 401])
-    expect((await post({ grant_type: "refresh_token", refresh_token: beside.refresh_token })).status).toBe(400)
-    expect((await q(`select 1 from mcp_connection where user_id=$1`, [me])).length).toBe(1)
+    expect(await both(beside.access_token)).toEqual([200, 200])
+    expect((await tool(beside.access_token, "apps_list")).error).toBe(false)
+    expect((await tool(beside.access_token, "app_role_save", { role: "after", name: "After", permissions: [], version: 1 })).value.status).toBe("waiting_for_approval")
+    expect((await post({ grant_type: "refresh_token", refresh_token: beside.refresh_token })).status).toBe(200)
+    expect((await q(`select 1 from mcp_connection where user_id=$1`, [me])).length).toBe(2)
     await qa(`update "user" set deleted_at=now() where id=$1`, [me]) // the last thing this describe does as this person
     expect(await alive(t.access_token)).toBe(401)
   }), 400_000)
@@ -20006,7 +20017,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await clean()
     const lost = await agentIn(jar)
     await holds([bView])
-    try { expect([(await call(lost.access_token, A, "ticket_show")).error, (await goesOn(lost))[1], (await agents()).length]).toEqual(["unknown_app", 400, 1]) } finally { await holds([aView, aEdit, bView]) }
+    try { expect([(await call(lost.access_token, A, "ticket_show")).error, (await goesOn(lost))[1], (await agents()).length]).toEqual(["no_permission", 400, 1]) } finally { await holds([aView, aEdit, bView]) }
     expect(await goesOn(lost)).toEqual(GOES_ON)
     // Approved again in the same sign-in, also over a connection from before the release, which had a session.
     const before = await agentIn(jar, [aView, aEdit])
