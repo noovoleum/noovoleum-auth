@@ -9927,6 +9927,126 @@ describe("F4 audit", () => {
     }
   })
 
+  test("org audit names come from user only for current members who joined before the event", async () => {
+    const tag = randomBytes(4).toString("hex"), marker = `f4n-${tag}`, outside = "Someone outside this organization"
+    const ownerEmail = `${marker}-owner@nusantara.test`, ownerName = "Nadia Owner"
+    const memberEmail = `${marker}-member@nusantara.test`, memberName = "Bima Member"
+    const ownerId = await cli("user", ownerEmail, ownerName)
+    const orgId = await cli("org", `${marker}-org`, "F4 Names", ownerEmail)
+    const memberId = await cli("user", memberEmail, memberName)
+    await qa(`update member set "createdAt"=now()-interval '3 hours' where "organizationId"=$1 and "userId"=$2`, [orgId, ownerId])
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'member',now()-interval '30 minutes')`, [randomUUID(), orgId, memberId])
+    const early = new Date(Date.now() - 60 * 60_000).toISOString(), late = new Date(Date.now() - 10 * 60_000).toISOString()
+    const earlyRow = (await qa<{ id: string }>(`insert into acl_audit(at,actor,what,detail) values($1,$2,$3,$4) returning id::text`,
+      [early, `user:${memberId}`, `${marker}.early`, JSON.stringify({ orgId, userId: memberId, role: "member" })]))[0]!.id
+    await qa(`insert into acl_audit(at,actor,what,detail) values($1,$2,$3,$4)`,
+      [late, `user:${memberId}`, `${marker}.late`, JSON.stringify({ orgId, userId: memberId })])
+    await qa(`insert into acl_audit_pii(audit_id,slot,user_id,pii) values($1,'detail',$2,$3)`, [earlyRow, memberId, JSON.stringify({ ip: "203.0.113.45" })])
+    const owner = await signIn(host(), ownerEmail)
+    const path = `/v1/orgs/${orgId}/audit`
+    const rows = (await page(await list(owner, path, { action: marker }))).items as (AuditRow & Record<string, any>)[]
+    const earlyShown = rows.find((r) => r.what === `${marker}.early`)!, lateShown = rows.find((r) => r.what === `${marker}.late`)!
+    // Added after the event: no name, no address, the outside label, and the stored IP stays masked.
+    expect(earlyShown).toMatchObject({ actorName: outside, personName: outside })
+    expect(earlyShown).not.toHaveProperty("actorEmail")
+    expect(earlyShown).not.toHaveProperty("personEmail")
+    expect(earlyShown.detail.ip).toBe("203.0.113.x")
+    expect(lateShown).toMatchObject({ actorName: memberName, actorEmail: memberEmail, personName: memberName, personEmail: memberEmail })
+    // The person filter takes the user's id, an address is refused, and stored personal data is not searchable.
+    expect((await list(owner, path, { action: marker, actor: memberEmail })).status).toBe(400)
+    expect((await list(owner, path, { action: marker, actor: `user:${memberId}` })).status).toBe(200)
+    expect((await page(await list(owner, path, { action: marker, q: memberEmail }))).items).toEqual([])
+    expect((await page(await list(owner, path, { action: marker, q: "203.0.113.45" }))).items).toEqual([])
+    expect((await page(await list(owner, path, { action: marker, q: `${marker}.late` }))).items.map((r) => r.what)).toEqual([`${marker}.late`])
+  })
+
+  test("org audit names hide left, deleted, invited and instance-admin people, and an invitation shows only its stored address", async () => {
+    const tag = randomBytes(4).toString("hex"), marker = `f4o-${tag}`, outside = "Someone outside this organization"
+    const ownerEmail = `${marker}-owner@nusantara.test`, ownerName = "Nadia Owner"
+    const ownerId = await cli("user", ownerEmail, ownerName)
+    const orgId = await cli("org", `${marker}-org`, "F4 Outside", ownerEmail)
+    await qa(`update member set "createdAt"=now()-interval '3 hours' where "organizationId"=$1 and "userId"=$2`, [orgId, ownerId])
+    const owner = await signIn(host(), ownerEmail)
+    const path = `/v1/orgs/${orgId}/audit`
+    const at = new Date(Date.now() - 60 * 60_000).toISOString()
+    const leftEmail = `${marker}-left@nusantara.test`, leftId = await cli("user", leftEmail, "Lina Left")
+    const delEmail = `${marker}-deleted@nusantara.test`, delId = await cli("user", delEmail, "Dodi Deleted")
+    const inviteeEmail = `${marker}-invitee@nusantara.test`, inviteeId = await cli("user", inviteeEmail, "Ines Invitee")
+    for (const id of [leftId, delId])
+      await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'member',now()-interval '2 hours')`, [randomUUID(), orgId, id])
+    await qa(`update "user" set deleted_at=now() where id=$1`, [delId])
+    await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [orgId, leftId])
+    for (const row of [
+      { actor: `user:${leftId}`, what: `${marker}.left`, detail: { orgId, userId: leftId } },
+      { actor: `user:${delId}`, what: `${marker}.deleted`, detail: { orgId, userId: delId } },
+      { actor: `user:${securityId}`, what: `${marker}.admin`, detail: { orgId, userId: securityId } },
+      { actor: `user:${inviteeId}`, what: `${marker}.invited`, detail: { orgId, userId: inviteeId } },
+    ]) await qa(`insert into acl_audit(at,actor,what,detail) values($1,$2,$3,$4)`, [at, row.actor, row.what, JSON.stringify(row.detail)])
+    // An invitation to that address stores its address on its own row only, even though a user has that address.
+    const invitationId = (await qa<{ id: string }>(`insert into acl_audit(at,actor,what,detail) values($1,$2,$3,$4) returning id::text`,
+      [at, `user:${ownerId}`, "invitation.create", JSON.stringify({ orgId, role: "member" })]))[0]!.id
+    await qa(`insert into acl_audit_pii(audit_id,slot,user_id,pii) values($1,'detail',$2,$3)`, [invitationId, inviteeId, JSON.stringify({ email: inviteeEmail })])
+    // An invitation to a member shows only its stored address, never the person's current name or email.
+    const staleEmail = `${marker}-stale@nusantara.test`, member2Email = `${marker}-member2@nusantara.test`, member2Name = "Mira Member"
+    const member2Id = await cli("user", member2Email, member2Name)
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'member',now()-interval '2 hours')`, [randomUUID(), orgId, member2Id])
+    const staleInvitation = (await qa<{ id: string }>(`insert into acl_audit(at,actor,what,detail) values($1,$2,$3,$4) returning id::text`,
+      [at, `user:${ownerId}`, "invitation.create", JSON.stringify({ orgId, role: "admin" })]))[0]!.id
+    await qa(`insert into acl_audit_pii(audit_id,slot,user_id,pii) values($1,'detail',$2,$3)`, [staleInvitation, member2Id, JSON.stringify({ email: staleEmail })])
+    const rows = (await page(await list(owner, path, { action: marker }))).items as (AuditRow & Record<string, any>)[]
+    for (const what of [`${marker}.left`, `${marker}.deleted`, `${marker}.admin`, `${marker}.invited`]) {
+      const row = rows.find((r) => r.what === what)!
+      expect(row).toMatchObject({ actorName: outside, personName: outside })
+      expect(row).not.toHaveProperty("actorEmail")
+      expect(row).not.toHaveProperty("personEmail")
+    }
+    const invitations = (await page(await list(owner, path, { action: "invitation.create", limit: "200" }))).items.filter((r) => r.actor === `user:${ownerId}`) as (AuditRow & Record<string, any>)[]
+    const invited = invitations.find((r) => r.detail.role === "member")!
+    expect(invited).toMatchObject({ actorName: ownerName, actorEmail: ownerEmail, personEmail: inviteeEmail })
+    expect(invited).not.toHaveProperty("personName")
+    const staleShown = invitations.find((r) => r.detail.role === "admin")!
+    expect(staleShown).toMatchObject({ actorName: ownerName, actorEmail: ownerEmail, personEmail: staleEmail })
+    expect(staleShown).not.toHaveProperty("personName")
+    expect(JSON.stringify(staleShown)).not.toContain(member2Email)
+  })
+
+  test("org audit erasure wins even with nothing stored, and an erased copy hides the name", async () => {
+    const tag = randomBytes(4).toString("hex"), marker = `f4e-${tag}`
+    const ownerEmail = `${marker}-owner@nusantara.test`, ownerName = "Nadia Owner"
+    const ownerId = await cli("user", ownerEmail, ownerName)
+    const orgId = await cli("org", `${marker}-org`, "F4 Erasure", ownerEmail)
+    await qa(`update member set "createdAt"=now()-interval '3 hours' where "organizationId"=$1 and "userId"=$2`, [orgId, ownerId])
+    const erEmail = `${marker}-erased@nusantara.test`, erName = "Eka Erased", erId = await cli("user", erEmail, erName)
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'member',now()-interval '2 hours')`, [randomUUID(), orgId, erId])
+    const at = new Date(Date.now() - 30 * 60_000).toISOString()
+    // A row without any stored sidecar copy: erasing the person must still hide the name.
+    await qa(`insert into acl_audit(at,actor,what,detail) values($1,$2,$3,$4)`,
+      [at, `user:${erId}`, `${marker}.hook`, JSON.stringify({ orgId, userId: erId })])
+    const owner = await signIn(host(), ownerEmail)
+    const path = `/v1/orgs/${orgId}/audit`
+    const before = (await page(await list(owner, path, { action: marker }))).items[0]!
+    expect(before).toMatchObject({ actorName: erName, actorEmail: erEmail, personName: erName, personEmail: erEmail })
+    const receipts = async () => q<{ detail: Record<string, unknown> }>(`select detail from acl_audit where what='audit.pii_erased' and detail->>'userId'=$1`, [erId])
+    expect(await receipts()).toHaveLength(0)
+    await cli("audit", "erase", "--user", erId)
+    // Nothing was stored, yet the erasure is dated and the earlier name is gone.
+    expect(await receipts()).toEqual([{ detail: { userId: erId } }])
+    const after = (await page(await list(owner, path, { action: marker }))).items[0]!
+    expect(after).not.toHaveProperty("actorName")
+    expect(after).not.toHaveProperty("actorEmail")
+    expect(after).not.toHaveProperty("personName")
+    expect(after).not.toHaveProperty("personEmail")
+    // A row whose stored copy was erased hides the name even when the person is a member who joined before it.
+    const memberEmail = `${marker}-copy@nusantara.test`, memberName = "Mira Copy", memberId = await cli("user", memberEmail, memberName)
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'member',now()-interval '2 hours')`, [randomUUID(), orgId, memberId])
+    const copyRow = (await qa<{ id: string }>(`insert into acl_audit(at,actor,what,detail) values($1,$2,$3,$4) returning id::text`,
+      [new Date(Date.now() - 10 * 60_000).toISOString(), `user:${memberId}`, `${marker}.copy`, JSON.stringify({ orgId, userId: memberId })]))[0]!.id
+    await qa(`insert into acl_audit_pii(audit_id,slot,user_id,pii) values($1,'actor',$2,null),($1,'detail',$2,null)`, [copyRow, memberId])
+    const copyShown = (await page(await list(owner, path, { action: `${marker}.copy` }))).items[0]!
+    expect(copyShown).not.toHaveProperty("actorName")
+    expect(copyShown).not.toHaveProperty("personName")
+  })
+
   test("export is POST + step-up, audited, filter-scoped, CSV-safe and org-scoped", async () => {
     const marker = `f4-export-${hex}`
     await addRows([
@@ -11570,9 +11690,11 @@ describe("f4b-2 audit PII erasure follow-ups", () => {
       expect(JSON.stringify(inviteReceipt.detail).toLowerCase()).not.toContain(invitee.toLowerCase())
       expect(await q(`select 1 from acl_audit_pii where audit_id=$1`, [inviteReceipt.id])).toEqual([])
 
-      // Idempotent repeat erases nothing and writes no duplicate receipt.
+      // Idempotent repeat erases nothing, and still dates the erasure so earlier names stay hidden.
       expect(await cli("audit", "erase", "--email", invitee.toLowerCase())).toBe("Erased 0 audit PII slots.")
-      expect((await eraseReceipts()).length).toBe(afterInvitee.length)
+      const afterRepeat = await eraseReceipts()
+      expect(afterRepeat.length).toBe(afterInvitee.length + 1)
+      expect(afterRepeat.at(-1)!.detail).toEqual({ scope: "unlinked_email", auditIds: [], rows: 0 })
 
       // For a user who changed addresses, --email erases only the unlinked slot and leaves linked slots to --user.
       expect(await cli("audit", "erase", "--email", oldEmail)).toBe("Erased 1 audit PII slots.")

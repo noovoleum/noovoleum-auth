@@ -128,7 +128,7 @@ These roles are shown only in Instance settings, never on an organization's own 
 | 6 | **Instance admins**: who holds which platform role, owners, and the elevation requests of page 12 | `auth:platform:read` | add/remove staff, picked from the users on a listed domain (§0.4), and change role (`auth:platform.staff:manage`), directly; owner changes (`platform_owner` only) too (§1) | platform only |
 | 7 | **Apps & clients**: catalog + which roles use each permission, tombstones, OAuth clients (redirect URIs, API audience, registration policy, first-party, contract majors, last used) | `auth:app:read` | create/disable client, rotate secret (shown once), edit redirect URIs, edit API audience (breaks tokens and agent clients issued for the old audience; already-minted access tokens stay valid until they expire (default 5 min); re-provision agent clients after), set registration policy (`auth:app:manage`) | platform only |
 | 8 | **Sessions**: browser sessions + the OAuth grants (apps) hanging off each, residual token lifetime, back-channel delivery state (C14) | `auth:session:read` | Platform only: end session (ends all its app grants; the affected apps are shown before confirming), revoke one shared app grant (`auth:session:revoke`) | platform: all. Org admin: "revoke this org's app access" for a member, which writes a per-user/org/app revocation record that issuance, refresh, overflow and decisions all honour. It never touches the shared refresh token or session, and shows the remaining token lifetime (≤ 300 s). No IP/UA without `auth:audit.pii:read` (N15, R3-M4) |
-| 9 | **Audit log**: filters on time, type, class, actor, subject, action prefix and search text. `type` and `subject` are exact matches on the row's semantic outbox type and subject (`org:…`, `user:…`, `app:…`, `detection:…`). The evidence log holds audit-class rows only, so the page offers the `contract` and `approval` classes as not in this log | `auth:audit:read` | export (`auth:audit:export`, step-up; exports are audited and freeze the current filter scope) | platform: all. Org admin: only events whose `org_path` **as stored at write time** is within their current subtree; never user-level events, never detection alerts (`security.alert` is platform-only, whatever org it is about); a re-parent never reveals events from before the move (N15). IP/email masked unless `auth:audit.pii:read` |
+| 9 | **Audit log**: filters on time, type, class, actor, subject, action prefix and search text. `type` and `subject` are exact matches on the row's semantic outbox type and subject (`org:…`, `user:…`, `app:…`, `detection:…`). The evidence log holds audit-class rows only, so the page offers the `contract` and `approval` classes as not in this log | `auth:audit:read` | export (`auth:audit:export`, step-up; exports are audited and freeze the current filter scope) | platform: all. Org admin: only events whose `org_path` **as stored at write time** is within their current subtree; never user-level events, never detection alerts (`security.alert` is platform-only, whatever org it is about); a re-parent never reveals events from before the move (N15). Instance staff with `auth:audit.pii:read` see the stored values; without it they see masked stored values. An org owner or admin gets the organization view: `actorName`/`actorEmail` and `personName`/`personEmail` come from `user` only when the person is a member of that organization now, not deleted, and joined before the event (`member."createdAt" <= at`); everybody else is `Someone outside this organization` without an address, instance admins included; an invitation shows its stored address only on its own row, never by looking the person up; IP is always masked; `q` searches the event name only; the actor filter takes `user:<id>` and refuses an address. Erasure wins: no name on a row with an erased copy, nor for events at or before the person's latest `audit.pii_erased`. Export stays for instance staff |
 | 10 | **Security settings**: password + MFA policy (platform / per org), lifetimes, email domains, rate limits, IdP connections, impersonation switch | `auth:settings:read` | edit (`auth:settings:manage`, step-up, before/after audited) | platform only |
 | 11 | **System**: signing keys (`not_before`, age, next rotation), version/migrations, webhook endpoints + delivery log, audit sink and archive status, last checkpoint verification | `auth:system:read` | request key rotation (`not_before = now + 24 h`, contract §4.2), retry webhook, test sink (`auth:system:manage`, step-up). A console rotation request writes only an audited pending row; it never writes a signing key. An operator runs `cli key rotate --requests` as the owner/migration role to publish the key and mark the row done or failed, because the runtime role must not write signing keys (JWKS publishes every stored row). The System page lists pending, done and failed requests. A scheduled owner job is not part of this flow. Its Changelog section lists the last 100 merges to `main` with the version each one became; the image build writes the list from git, and the version in the sidebar opens it | platform only |
 | 12 | **Access requests**, on page 6 (`/approvals` leads there): pending elevation requests ordered by decision deadline, recent history with self-approval / withdrawal / expiry markers. | `auth:platform:read` | approve / deny (`elevationDecide` capability, step-up), withdraw own request (`elevationRequest` capability) | platform only |
@@ -415,9 +415,14 @@ Auth, oauth-provider or `/v1` route has no mapping.
   existing holds.
 - **Personal data (PII):** audit rows are pseudonymous **from creation**: they hold ids only, and email,
   name and IP live in a separate erasable table joined at read time. `detail` uses per-event field
-  allowlists, never secrets, tokens or passwords. IP and email are masked without
-  `auth:audit.pii:read`. Erasure removes the joined PII; legal hold still applies, and no erasure
-  guarantee is claimed beyond the retention policy.
+  allowlists, never secrets, tokens or passwords. Reads have three views: `none` (stored values masked),
+  `organization` (an org owner or admin: `actorName`/`actorEmail` and `personName`/`personEmail` from
+  `user` only for a current member who joined before the event, otherwise `Someone outside this
+  organization`; an invitation's stored address on its own row; IP always masked; `q` searches the
+  event name only) and `full` (stored values, with `auth:audit.pii:read`). Erasure wins: no name on a
+  row with an erased copy, nor for events at or before the person's latest `audit.pii_erased`. Erasure
+  removes the joined PII; legal hold still applies, and no erasure guarantee is claimed beyond the
+  retention policy.
 - **Sinks:** each sink keeps its own lease-fenced `(epoch, seq)` acknowledged cursor, an external
   watchdog checks lag, and archiving/purging runs under a separate role. Every archive is read back
   before purge, and a restore drill (with old-primary fencing and epoch rotation per `APPROVALS.md` §8.1)
@@ -437,7 +442,8 @@ Auth, oauth-provider or `/v1` route has no mapping.
   no detail, in every environment.
 - To erase a subject's console audit PII, run `cli audit erase --user <id>` with the migration database role,
   not the runtime role. The command is idempotent; it retains the evidence and marks the corresponding PII
-  slots erased, writing an ids-only `audit.pii_erased` receipt (`system:cli`) when any slot changes. Any
+  slots erased, and always writes an ids-only `audit.pii_erased` receipt (`system:cli`), also when no slot
+  changed, so the erasure is dated for later reads. Any
   slot on legal hold blocks the entire request. The operator records holds on the matching `acl_audit_pii`
   slots (`legal_hold`) before authorizing erasure. `--user <id>` covers slots linked to the user ID and
   unlinked slots holding the user's current email address (for example an invitation sent before they had an
@@ -447,9 +453,9 @@ Auth, oauth-provider or `/v1` route has no mapping.
   `cli audit erase --email <addr>` with the migration database role: it enforces the same legal-hold check
   (any held slot carrying that address, or belonging to a user who currently holds it, blocks the request),
   erases only matching unlinked slots, and writes an ids-only `audit.pii_erased` receipt (`system:cli`,
-  carrying the erased `auditIds` and slot count, never the address; above 1000 distinct ids it carries the
-  1000 lowest and adds `truncated: true`). Neither form erases account data, earlier backups, or external
-  copies.
+  also when it matched nothing, carrying the erased `auditIds` and slot count, never the address; above
+  1000 distinct ids it carries the 1000 lowest and adds `truncated: true`). Neither form erases account
+  data, earlier backups, or external copies.
 
 ## 5. Route inventory (R3-m9)
 The repo keeps one version-pinned file, `contract/routes.json`, generated from the pinned Better Auth

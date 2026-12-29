@@ -20,7 +20,15 @@ export type AuditFilters = {
   q?: string
   limit: number
 }
-export type AuditRow = { id: string; at: string; actor: string; what: string; type: string; class: string; subject: string; detail: unknown }
+/** Who may see personal data in an audit read: `none` (masked), `organization` (a member's name and email to that organization),
+ *  or `full` (stored copies, with `auth:audit.pii:read`). */
+export type AuditView = "none" | "organization" | "full"
+export const OUTSIDE_ORGANIZATION = "Someone outside this organization"
+export type AuditRow = { id: string; at: string; actor: string; what: string; type: string; class: string; subject: string; detail: unknown
+  // Organization view only; present when the query ran with it.
+  org_actor_uid?: string | null; org_actor_erased?: boolean; org_actor_name?: string | null; org_actor_email?: string | null
+  org_person_uid?: string | null; org_person_erased?: boolean; org_person_name?: string | null; org_person_email?: string | null
+  org_invite_email?: string | null }
 
 const bad = (code: string, detail = code): never => { throw new ManifestError(400, code, detail) }
 const CONTROL = /[\u0000-\u001f\u007f]/
@@ -150,11 +158,12 @@ export function auditFilters(input: URLSearchParams | Record<string, string | un
 }
 
 const PSEUDONYMOUS_ACTOR = /^(user|client|system)(:[A-Za-z0-9._-]+)?$/
-export const auditActorError = (f: AuditFilters, pii: boolean) => {
+export const auditActorError = (f: AuditFilters, view: AuditView) => {
   if (f.actor === undefined) return undefined
   if (f.actor === "") return new ManifestError(400, "invalid_filter")
-  if (f.actorInvalidSyntax) return new ManifestError(400, pii ? "invalid_actor" : "invalid_filter")
-  if (!pii && (!PSEUDONYMOUS_ACTOR.test(f.actor) || !isAuditIdentifier(f.actor))) return new ManifestError(400, "invalid_filter")
+  const full = view === "full"
+  if (f.actorInvalidSyntax) return new ManifestError(400, full ? "invalid_actor" : "invalid_filter")
+  if (!full && (!PSEUDONYMOUS_ACTOR.test(f.actor) || !isAuditIdentifier(f.actor))) return new ManifestError(400, "invalid_filter")
   return undefined
 }
 // The SQL twin of outbox.ts's semanticAuditEvent: same type table, same subject precedence (a detection, then org, user,
@@ -173,20 +182,21 @@ const SUBJECT_SQL = `case
   when a.detail->>'app' is not null then 'app:' || (a.detail->>'app')
   else 'system:auth' end`
 
-function where(f: AuditFilters, orgId: string | undefined, pii: boolean) {
-  const actorError = auditActorError(f, pii)
+function where(f: AuditFilters, orgId: string | undefined, view: AuditView, initial: unknown[] = []) {
+  const actorError = auditActorError(f, view)
   if (actorError) return { error: actorError }
-  const sql: string[] = [], values: unknown[] = []
+  const sql: string[] = [], values: unknown[] = [...initial]
   const add = (expression: (n: number) => string, value: unknown) => {
     values.push(value)
     sql.push(expression(values.length))
   }
+  const full = view === "full"
   // Tenant scope is the write-time subtree, never user-level rows (org_path null and no org id), and never detection
   // output: an alert about an org is platform-only (APPROVALS §6, CONSOLE page 9), whatever org_path its row carries.
   if (orgId) add((n) => `((coalesce(a.org_path @> array[$${n}]::text[], false) or (a.org_path is null and a.detail->>'orgId' = $${n})) and a.what <> 'security.alert')`, orgId)
   if (f.from) add((n) => `a.at >= $${n}::timestamptz`, f.from)
   if (f.to) add((n) => `a.at ${f.toExclusive ? "<" : "<="} $${n}::timestamptz`, f.to)
-  if (f.actor) add((n) => pii ? `(a.actor = $${n} or author.pii->>'email' = $${n} or author.pii->>'ip' = $${n})` : `a.actor = $${n}`, f.actor)
+  if (f.actor) add((n) => full ? `(a.actor = $${n} or author.pii->>'email' = $${n} or author.pii->>'ip' = $${n})` : `a.actor = $${n}`, f.actor)
   if (f.action) add((n) => `starts_with(a.what, $${n})`, f.action)
   if (f.type) add((n) => `${TYPE_SQL} = $${n}`, f.type)
   if (f.class && f.class !== "audit") sql.push(`false`)
@@ -194,7 +204,7 @@ function where(f: AuditFilters, orgId: string | undefined, pii: boolean) {
   if (f.q) {
     values.push(f.q)
     const n = values.length
-    sql.push(pii ? `(strpos(a.what, $${n}) > 0 or strpos(a.detail::text, $${n}) > 0 or strpos(subject.pii::text, $${n}) > 0)` : `strpos(a.what, $${n}) > 0`)
+    sql.push(full ? `(strpos(a.what, $${n}) > 0 or strpos(a.detail::text, $${n}) > 0 or strpos(subject.pii::text, $${n}) > 0)` : `strpos(a.what, $${n}) > 0`)
   }
   if (f.before) {
     values.push(f.before.at, f.before.id)
@@ -213,23 +223,66 @@ const PROJECTION = `a.id::text as id, to_char((a.at at time zone 'UTC'), 'YYYY-M
 const FROM = `from acl_audit a
   left join acl_audit_pii author on author.audit_id=a.id and author.slot='actor'
   left join acl_audit_pii subject on subject.audit_id=a.id and subject.slot='detail'`
+// Organization view: a person is named only when they are a member of THIS organization now, not deleted, joined before
+// the event, and neither erased on the row's copy nor by an erasure receipt at or after the event. Invitations carry only
+// the address stored on their own row, never a lookup. $1 is the organization id.
+const ORG_CTE = `with erased as (
+  select detail->>'userId' as uid, max(at) as last_at from acl_audit
+  where what = 'audit.pii_erased' and detail->>'userId' is not null group by 1
+)`
+const ORG_FROM = `cross join lateral (
+    select coalesce(author.user_id, case when a.actor ~ '^user:' then substr(a.actor, 6) end) as actor_uid,
+      case when a.what in ('invitation.create','invitation.cancel') then null
+        else coalesce(a.detail->>'userId', subject.user_id) end as person_uid
+  ) ids
+  left join lateral (
+    select u.name, u.email from "user" u
+    join member m on m."userId" = u.id and m."organizationId" = $1
+    where u.id = ids.actor_uid and u.deleted_at is null and m."createdAt" <= a.at
+      and not exists (select 1 from erased e where e.uid = u.id and e.last_at >= a.at)
+    limit 1
+  ) oa on true
+  left join lateral (
+    select u.name, u.email from "user" u
+    join member m on m."userId" = u.id and m."organizationId" = $1
+    where u.id = ids.person_uid and u.deleted_at is null and m."createdAt" <= a.at
+      and not exists (select 1 from erased e where e.uid = u.id and e.last_at >= a.at)
+    limit 1
+  ) op on true`
+const ORG_PROJECTION = `ids.actor_uid as org_actor_uid,
+  ((author.audit_id is not null and author.pii is null) or exists (select 1 from erased e where e.uid = ids.actor_uid and e.last_at >= a.at)) as org_actor_erased,
+  oa.name as org_actor_name, oa.email as org_actor_email,
+  ids.person_uid as org_person_uid,
+  ((subject.audit_id is not null and subject.pii is null) or exists (select 1 from erased e where e.uid = ids.person_uid and e.last_at >= a.at)) as org_person_erased,
+  case when a.what in ('invitation.create','invitation.cancel') and subject.pii is not null then subject.pii->>'email' end as org_invite_email,
+  op.name as org_person_name, op.email as org_person_email`
 export type AuditSelection =
   | { kind: "invalid"; error: ManifestError }
   | { kind: "page"; items: AuditRow[]; next: string | null }
   | { kind: "rows"; rows: AuditRow[] }
 
-export async function selectAuditPage(c: Reader, f: AuditFilters, orgId?: string, pii = false): Promise<AuditSelection> {
-  const w = where(f, orgId, pii)
+const selection = (org: boolean) => ({
+  cte: org ? `${ORG_CTE} ` : "",
+  projection: org ? `${PROJECTION}, ${ORG_PROJECTION}` : PROJECTION,
+  from: org ? `${FROM} ${ORG_FROM}` : FROM,
+})
+
+export async function selectAuditPage(c: Reader, f: AuditFilters, orgId?: string, view: AuditView = "none"): Promise<AuditSelection> {
+  const org = view === "organization" && !!orgId
+  const w = where(f, orgId, view, org ? [orgId] : [])
   if ("error" in w) return { kind: "invalid", error: w.error! }
-  const { rows } = await c.query<AuditRow>(`select ${PROJECTION} ${FROM} ${w.sql} order by a.at desc, a.id desc limit ${f.limit + 1}`, w.values)
+  const s = selection(org)
+  const { rows } = await c.query<AuditRow>(`${s.cte}select ${s.projection} ${s.from} ${w.sql} order by a.at desc, a.id desc limit ${f.limit + 1}`, w.values)
   const items = rows.slice(0, f.limit)
   return { kind: "page", items, next: rows.length > f.limit ? encodeCursor(items.at(-1)!) : null }
 }
 
-export async function selectAuditExport(c: Reader, f: AuditFilters, orgId?: string, pii = false): Promise<AuditSelection> {
-  const w = where({ ...f, before: undefined, limit: 10_000 }, orgId, pii)
+export async function selectAuditExport(c: Reader, f: AuditFilters, orgId?: string, view: AuditView = "none"): Promise<AuditSelection> {
+  const org = view === "organization" && !!orgId
+  const w = where({ ...f, before: undefined, limit: 10_000 }, orgId, view, org ? [orgId] : [])
   if ("error" in w) return { kind: "invalid", error: w.error! }
-  const { rows } = await c.query<AuditRow>(`select ${PROJECTION} ${FROM} ${w.sql} order by a.at desc, a.id desc limit 10001`, w.values)
+  const s = selection(org)
+  const { rows } = await c.query<AuditRow>(`${s.cte}select ${s.projection} ${s.from} ${w.sql} order by a.at desc, a.id desc limit 10001`, w.values)
   return { kind: "rows", rows: rows.slice(0, 10_000) }
 }
 
@@ -309,26 +362,48 @@ export function maskPii(value: unknown): unknown {
 /** Runs one response's masking under a fresh work budget (synchronous, so the module-level counter is not shared). */
 const withBudget = <T>(work: () => T): T => { budget = RESPONSE_BUDGET; try { return work() } finally { budget = RESPONSE_BUDGET } }
 export const isAuditIdentifier = (value: string) => withBudget(() => maskString(value) === value)
-export const presentAudit = (row: AuditRow, pii: boolean) => ({
-  at: row.at,
-  actor: pii ? row.actor : maskString(row.actor),
-  what: row.what,
-  type: row.type,
-  class: row.class,
-  subject: row.subject,
-  detail: pii ? row.detail : maskPii(row.detail && typeof row.detail === "object" && Object.hasOwn(row.detail, "name")
-    ? { ...row.detail, name: "[redacted]" } : row.detail),
-})
+export type PresentedAudit = { at: string; actor: string; what: string; type: string; class: string; subject: string; detail: unknown
+  actorName?: string; actorEmail?: string; personName?: string; personEmail?: string }
+export const presentAudit = (row: AuditRow, view: AuditView): PresentedAudit => {
+  const full = view === "full"
+  const shown: PresentedAudit = {
+    at: row.at,
+    actor: full ? row.actor : maskString(row.actor),
+    what: row.what,
+    type: row.type,
+    class: row.class,
+    subject: row.subject,
+    detail: full ? row.detail : maskPii(row.detail && typeof row.detail === "object" && Object.hasOwn(row.detail, "name")
+      ? { ...row.detail, name: "[redacted]" } : row.detail),
+  }
+  if (view !== "organization") return shown
+  // Organization view: a name and email from `user` only for a current member who joined before the event; erasure wins;
+  // every other person is the outside label without an address. Invitations show only the address stored on their row.
+  if (!row.org_actor_erased && row.org_actor_uid) {
+    if (row.org_actor_email != null) {
+      shown.actorName = row.org_actor_name ?? row.org_actor_email
+      shown.actorEmail = row.org_actor_email
+    } else shown.actorName = OUTSIDE_ORGANIZATION
+  }
+  if (row.org_invite_email != null) shown.personEmail = row.org_invite_email
+  else if (!row.org_person_erased && row.org_person_uid) {
+    if (row.org_person_email != null) {
+      shown.personName = row.org_person_name ?? row.org_person_email
+      shown.personEmail = row.org_person_email
+    } else shown.personName = OUTSIDE_ORGANIZATION
+  }
+  return shown
+}
 
 const csvCell = (value: unknown) => {
   let s = String(value ?? "")
   if (/^(?:[\t\r\n ]*[=+\-@]|[\u0000-\u001f\u007f])/.test(s)) s = `'${s}`
   return `"${s.replace(/"/g, '""')}"`
 }
-export const presentAudits = (rows: AuditRow[], pii: boolean) => withBudget(() => rows.map((row) => presentAudit(row, pii)))
-export function auditCsv(rows: AuditRow[], pii: boolean) {
+export const presentAudits = (rows: AuditRow[], view: AuditView) => withBudget(() => rows.map((row) => presentAudit(row, view)))
+export function auditCsv(rows: AuditRow[], view: AuditView) {
   const body = withBudget(() => rows.map((row) => {
-    const shown = presentAudit(row, pii)
+    const shown = presentAudit(row, view)
     return [row.id, shown.at, shown.actor, shown.what, JSON.stringify(shown.detail ?? null)].map(csvCell).join(",")
   }))
   return `${["id", "at", "actor", "what", "detail"].join(",")}\n${body.join("\n")}${body.length ? "\n" : ""}`

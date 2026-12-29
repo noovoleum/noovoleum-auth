@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
-import { auditCsv, maskPii } from "../server/audit-log.ts"
-import { eraseAuditPiiByEmail, writeAudit, type AuditEvent } from "../server/audit-write.ts"
+import { auditActorError, auditCsv, auditFilters, maskPii, OUTSIDE_ORGANIZATION, presentAudit, selectAuditPage } from "../server/audit-log.ts"
+import { eraseAuditPii, eraseAuditPiiByEmail, writeAudit, type AuditEvent } from "../server/audit-write.ts"
 import type { Reader } from "../server/db.ts"
 
 test("audit writer drops unknown fields and keeps no detail or name of an unknown event", async () => {
@@ -96,18 +96,18 @@ test("audit PII masker does not overwrite colliding masked object keys", () => {
 })
 
 test("CSV export uses the same masker", () => {
-  const csv = auditCsv([{ id: "1", at: "2026-10-15T10:00:00.000000Z", actor: "user:raisal", what: "member.role", type: "acl", class: "member", subject: "user:raisal", detail: { note: "ip:2001:db8::1" } }], false)
+  const csv = auditCsv([{ id: "1", at: "2026-10-15T10:00:00.000000Z", actor: "user:raisal", what: "member.role", type: "acl", class: "member", subject: "user:raisal", detail: { note: "ip:2001:db8::1" } }], "none")
   expect(csv).toContain("ip:2001:x")
   expect(csv).not.toContain("2001:db8")
 })
 
 test("one response shares one masking budget: once spent, later values are redacted unread", () => {
   const row = (id: number) => ({ id: String(id), at: "2026-10-15T10:00:00.000000Z", actor: "user:x", what: "member.role", type: "acl", class: "member", subject: "user:x", detail: { n: "1:".repeat(1000) } })
-  const lines = auditCsv(Array.from({ length: 400 }, (_, i) => row(i)), false).trim().split("\n").slice(1)
+  const lines = auditCsv(Array.from({ length: 400 }, (_, i) => row(i)), "none").trim().split("\n").slice(1)
   expect(lines[0]).not.toContain("[redacted]")
   expect(lines.at(-1)).toContain("[redacted]")
   // A fresh response starts with a fresh budget.
-  expect(auditCsv([row(0)], false)).not.toContain("[redacted]")
+  expect(auditCsv([row(0)], "none")).not.toContain("[redacted]")
 }, 30_000) // spends the whole 5M-call budget on purpose; bun's 5 s default fails on a 2-vCPU runner
 
 test("eraseAuditPiiByEmail validates addresses, deduplicates and sorts auditIds numerically, caps receipts, and never stores the address", async () => {
@@ -215,4 +215,65 @@ test("org.reparented keeps a null parent: moving to or from root is visible in t
     JSON.stringify({ orgId: "nusantara", previousParentId: null, parentId: "hq", affects_descendants: true }),
     JSON.stringify({ orgId: "nusantara", parentId: "hq", affects_descendants: true }),
   ])
+})
+
+test("organization view refuses address filters, accepts a user id, and never searches stored personal data", async () => {
+  const sqls: string[] = []
+  const db: Reader = { query: async (sql) => { sqls.push(sql); return { rows: [], rowCount: 0 } } }
+  const filters = auditFilters({ q: "devi@nusantara.test", actor: "user:person-one" })
+  expect((await selectAuditPage(db, filters, "org-one", "organization")).kind).toBe("page")
+  expect(sqls[0]).toContain("strpos(a.what")
+  expect(sqls[0]).not.toContain("subject.pii::text")
+  expect(sqls[0]).toContain("a.actor = $")
+  expect(sqls[0]).toContain(`m."createdAt" <= a.at`)
+  expect(sqls[0]).toContain("audit.pii_erased")
+  // The full view keeps searching the stored detail and sidecar.
+  sqls.length = 0
+  await selectAuditPage(db, filters, "org-one", "full")
+  expect(sqls[0]).toContain("strpos(subject.pii::text")
+  // An address is refused for the organization view and for none, and allowed for full.
+  const address = auditFilters({ actor: "devi@nusantara.test" })
+  expect(auditActorError(address, "organization")?.code).toBe("invalid_filter")
+  expect(auditActorError(address, "none")?.code).toBe("invalid_filter")
+  expect(auditActorError(address, "full")).toBeUndefined()
+  expect((await selectAuditPage(db, address, "org-one", "organization")).kind).toBe("invalid")
+})
+
+test("organization view presents a name and email only when the row names a member, and erasure omits the name", () => {
+  const base = { id: "1", at: "2026-10-15T10:00:00.000000Z", actor: "user:one", what: "member.role", type: "org.member.role_changed",
+    class: "audit", subject: "org:org-one", detail: { orgId: "org-one", userId: "one", email: "d***@nusantara.test", ip: "203.0.113.45" } }
+  const member = presentAudit({ ...base, org_actor_uid: "one", org_actor_erased: false, org_actor_name: "Devi", org_actor_email: "devi@nusantara.test",
+    org_person_uid: "one", org_person_erased: false, org_person_name: "Devi", org_person_email: "devi@nusantara.test" }, "organization")
+  expect(member).toMatchObject({ actor: "user:one", actorName: "Devi", actorEmail: "devi@nusantara.test", personName: "Devi", personEmail: "devi@nusantara.test" })
+  expect((member.detail as Record<string, unknown>).ip).toBe("203.0.113.x")
+  const outside = presentAudit({ ...base, org_actor_uid: "admin", org_actor_erased: false, org_person_uid: "admin", org_person_erased: false }, "organization")
+  expect(outside).toMatchObject({ actorName: OUTSIDE_ORGANIZATION, personName: OUTSIDE_ORGANIZATION })
+  expect(outside).not.toHaveProperty("actorEmail")
+  expect(outside).not.toHaveProperty("personEmail")
+  const erased = presentAudit({ ...base, org_actor_uid: "one", org_actor_erased: true, org_person_uid: "one", org_person_erased: true }, "organization")
+  expect(erased).not.toHaveProperty("actorName")
+  expect(erased).not.toHaveProperty("personName")
+  const invited = presentAudit({ ...base, what: "invitation.create", org_actor_uid: "one", org_actor_erased: false, org_actor_name: "Devi",
+    org_actor_email: "devi@nusantara.test", org_person_uid: null, org_person_erased: false, org_invite_email: "invitee@nusantara.test" }, "organization")
+  expect(invited).toMatchObject({ actorName: "Devi", personEmail: "invitee@nusantara.test" })
+  expect(invited).not.toHaveProperty("personName")
+  // None and full do not carry the organization fields.
+  expect(presentAudit({ ...base, org_actor_uid: "one", org_actor_email: "devi@nusantara.test" }, "none")).not.toHaveProperty("actorName")
+  expect(presentAudit({ ...base, org_actor_uid: "one", org_actor_email: "devi@nusantara.test" }, "full")).not.toHaveProperty("actorName")
+})
+
+test("erasure is dated even when no sidecar slot held PII", async () => {
+  const calls: unknown[][] = []
+  const db: Reader = { query: async (sql, values = []) => { if (sql.includes("insert into acl_audit")) calls.push(values); return { rows: [], rowCount: 0 } } }
+  expect(await eraseAuditPii(db, "person-one")).toBe(0)
+  expect(calls).toEqual([[
+    "[]", "system:cli", "audit.pii_erased", JSON.stringify({ userId: "person-one" }), null,
+    true, "audit.pii_erased", "user:person-one", [], JSON.stringify({ user_id: "person-one" }),
+  ]])
+  calls.length = 0
+  expect(await eraseAuditPiiByEmail(db, "nobody@nusantara.test")).toBe(0)
+  expect(calls).toEqual([[
+    "[]", "system:cli", "audit.pii_erased", JSON.stringify({ scope: "unlinked_email", auditIds: [], rows: 0 }), null,
+    true, "audit.pii_erased", "system:auth", [], JSON.stringify({ scope: "unlinked_email", audit_ids: [], rows: 0 }),
+  ]])
 })
