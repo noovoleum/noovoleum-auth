@@ -3178,7 +3178,8 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
       return req(host(), "/v1/apps/customperm", { method: "PUT", headers: { ...sdk, ...(current.ok ? { "if-match": current.headers.get("etag")! } : { "if-none-match": "*" }) }, body: JSON.stringify(body) })
     }
     const rows = async () => (await q<{ p: string }>(`select resource||':'||action p from acl_permission where app='customperm' order by 1`)).map((r) => r.p)
-    const catalog = async () => ((await (await req(host(), "/v1/apps", { jar: admin })).json()) as { app: string; permissions: string[] }[]).find((x) => x.app === "customperm")?.permissions
+    const catalogEntry = async () => ((await (await req(host(), "/v1/apps", { jar: admin })).json()) as { app: string; displayName?: string; permissions: string[]; descriptions?: Record<string, string> }[]).find((x) => x.app === "customperm")
+    const catalog = async () => (await catalogEntry())?.permissions
     const su = await enrollStepUp(host(), admin, ids["admin@noov.test"]!)
     try {
       if (adminMember) await qa(`update member set role='platform_owner' where id=$1`, [adminMember.id])
@@ -3199,13 +3200,19 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
       expect(r.status).toBe(200)
       expect(await r.json()).toEqual({ app: "customperm", permissions: ["customperm:box:read", "customperm:ops:export"], manifest_permissions: [], custom_permissions: ["customperm:box:read", "customperm:ops:export"] })
       expect(await rows()).toEqual(["customperm:box:read", "customperm:ops:export"])
-      expect(await catalog()).toEqual(["customperm:box:read", "customperm:ops:export"])
+      expect(await catalogEntry()).toMatchObject({ app: "customperm", permissions: ["customperm:box:read", "customperm:ops:export"], descriptions: { ops: "Export ops data" } })
       const audited = await q(`select actor, detail from acl_audit where what='app.custom_permissions' and detail->>'app'='customperm' order by at`)
       expect(audited).toHaveLength(1)
       expect(audited[0]).toMatchObject({ actor: `user:${ids["admin@noov.test"]}`, detail: { app: "customperm", removed: [], restored: [] } })
       // App registration (SDK PUT) that omits them keeps them; a manifest removal of a perm that is also custom keeps it.
-      expect((await putManifest(manifest(1, { box: ["read", "write"] }))).status).toBe(200)
+      expect((await putManifest({ manifest_version: 1, display_name: "Custom", permissions: { box: { actions: ["read", "write"], description: "Box inventory" } } })).status).toBe(200)
       expect(await rows()).toEqual(["customperm:box:read", "customperm:box:write", "customperm:ops:export"])
+      expect(await catalogEntry()).toMatchObject({ displayName: "Custom", descriptions: { box: "Box inventory", ops: "Export ops data" } })
+      // Display-name override wins on GET /v1/apps; clearing it falls back to the manifest display_name.
+      expect((await call("", "PATCH", { display_name: "Custom Override", ...(await su.next()) })).status).toBe(200)
+      expect((await catalogEntry())?.displayName).toBe("Custom Override")
+      expect((await call("", "PATCH", { display_name: null, ...(await su.next()) })).status).toBe(200)
+      expect((await catalogEntry())?.displayName).toBe("Custom")
       expect((await putManifest(manifest(2, { box: ["write"] }))).status).toBe(200) // no removal confirmation needed
       expect(await rows()).toEqual(["customperm:box:read", "customperm:box:write", "customperm:ops:export"])
       // Refetch from /.well-known/permissions.json also keeps them.
@@ -3219,10 +3226,10 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
       // The app-owned manifest read is unchanged: only what the app registered.
       const own = await req(host(), "/v1/apps/customperm", { headers: sdk })
       expect(own.status).toBe(200)
-      expect((await own.json()).permissions).toEqual({ box: { actions: ["write"] }, reports: { actions: ["read"] } })
+      expect((await own.json()).permissions).toEqual({ box: { actions: ["write"], description: "Box inventory" }, reports: { actions: ["read"] } })
       // The console detail splits both sources.
       const detail = await (await call("")).json()
-      expect(detail.manifest_permissions).toEqual({ box: { actions: ["write"] }, reports: { actions: ["read"] } })
+      expect(detail.manifest_permissions).toEqual({ box: { actions: ["write"], description: "Box inventory" }, reports: { actions: ["read"] } })
       expect(detail.custom_permissions).toEqual({ box: { actions: ["read"] }, ops: { actions: ["export"], description: "Export ops data" } })
       const [lastSafe] = await q(`select detail from acl_audit where what='app.custom_permissions' and detail->>'app'='customperm' order by id desc limit 1`)
       expect(lastSafe.detail.custom_permissions).toEqual({ box: { actions: ["read"] }, ops: { actions: ["export"] } })
@@ -3235,6 +3242,7 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
       r = await custom({ box: { actions: ["read"] } }, { confirm_removals: ["customperm:ops:export"] })
       expect(r.status).toBe(200)
       expect(await rows()).toEqual(["customperm:box:read", "customperm:box:write", "customperm:reports:read"])
+      expect((await catalogEntry())?.descriptions).toEqual({ box: "Box inventory" })
       expect((await q(`select 1 from acl_tombstone where app='customperm' and permission='customperm:ops:export'`)).length).toBe(1)
       const last = (await q(`select actor, detail from acl_audit where what='app.custom_permissions' and detail->>'app'='customperm' order by at desc limit 1`))[0]
       expect(last).toMatchObject({ actor: `user:${ids["admin@noov.test"]}`, detail: { removed: ["customperm:ops:export"], custom_permissions: { box: { actions: ["read"] } } } })

@@ -72,8 +72,12 @@ export const Me = Schema.Struct({
 })
 export const RegisteredApp = Schema.Struct({
   app: Schema.String,
+  /** Display name (`display_name_override` or manifest `display_name`), when set. */
+  displayName: Schema.optional(Schema.String),
   audience: Schema.String,
   permissions: Schema.Array(Schema.String),
+  /** Published per-resource descriptions (`{ "<resource>": "<description>" }`). */
+  descriptions: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   updatedAt: Schema.String,
   /** Present only for platform app managers on configurable registrations. */
   launchUrl: Schema.optional(Schema.NullOr(Schema.String)),
@@ -148,7 +152,9 @@ export class ConsoleGroup extends HttpApiGroup.make("console")
     HttpApiEndpoint.get("appOverview", "/v1/me/apps/overview", { success: Schema.Array(PersonalApp) }),
     HttpApiEndpoint.get("myApps", "/v1/me/apps", { success: Schema.Array(LauncherApp) })
       .annotate(OpenApi.Summary, "Launch links for apps the signed-in user can access"),
-    HttpApiEndpoint.get("apps", "/v1/apps", { success: Schema.Array(RegisteredApp) }).annotate(OpenApi.Summary, "Permission catalog registered by every app"),
+    HttpApiEndpoint.get("apps", "/v1/apps", { success: Schema.Array(RegisteredApp) })
+      .annotate(OpenApi.Summary, "Permission catalog registered by every app")
+      .annotate(OpenApi.Description, "Returns every registered app's active permissions, optional display name, and published per-resource descriptions."),
     HttpApiEndpoint.get("ceiling", "/v1/orgs/:orgId/ceiling", { params: OrgId, success: Ceiling, error: Forbidden })
       .annotate(OpenApi.Summary, "What an org may ever grant (its members, or platform staff who can read organizations)"),
     HttpApiEndpoint.put("setCeiling", "/v1/orgs/:orgId/ceiling", { params: OrgId, payload: SetCeiling, success: Ceiling, error: Forbidden })

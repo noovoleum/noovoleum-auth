@@ -417,6 +417,9 @@ the issuer is identical everywhere.
 `PUT /v1/apps/{app}`, body
 `{ manifest_version, display_name, permissions: { "<resource>": { actions[], description? } } }`.
 `GET /v1/apps/{app}` returns the stored body plus its `ETag`.
+`GET /v1/apps` (session-authenticated console catalog) returns each app's active `permissions`,
+optional `displayName` (override or manifest `display_name`), and `descriptions` (one published
+description per active resource, keyed by `<resource>`).
 
 1. **Auth.** A machine token with scope `apps:register` and audience `https://auth.noovoleum.com/v1/apps`
    (audiences are derived from the configured issuer origin, never hardcoded).

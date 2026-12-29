@@ -153,12 +153,49 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
       const { id } = yield* CurrentUser
       return yield* db(() => readSnapshot(async (c) => {
         const canEdit = await platformCapability(id, "auth:app:manage", c)
-        const { rows } = await c.query<{ app: string; audience: string; updated_at: Date; perms: string[] | null; client_id: string | null; launch_url: string | null }>(
-          `select a.app, a.audience, a.updated_at, a.client_id, a.launch_url,
+        const { rows } = await c.query<{
+          app: string
+          display_name: string | null
+          audience: string
+          updated_at: Date
+          perms: string[] | null
+          manifest_perms: Record<string, { description?: unknown }> | null
+          custom_perms: Record<string, { description?: unknown }> | null
+          client_id: string | null
+          launch_url: string | null
+        }>(
+          `select a.app, coalesce(nullif(a.display_name_override, ''), nullif(a.manifest->>'display_name', '')) display_name,
+             a.audience, a.updated_at, a.client_id, a.launch_url,
+             a.manifest->'permissions' manifest_perms, a.custom_permissions custom_perms,
              array_remove(array_agg(p.resource || ':' || p.action order by p.resource, p.action), null) perms
            from acl_app a left join acl_permission p using (app) group by a.app order by a.app`)
-        return rows.map((r) => ({ app: r.app, audience: r.audience, permissions: r.perms ?? [], updatedAt: r.updated_at.toISOString(),
-          ...(canEdit && r.client_id && { launchUrl: r.launch_url }) }))
+        return rows.map((r) => {
+          const perms = r.perms ?? []
+          const descriptions: Record<string, string> = {}
+          const seen = new Set<string>()
+          const prefix = `${r.app}:`
+          for (const perm of perms) {
+            const fullRes = perm.slice(0, perm.lastIndexOf(":"))
+            const res = fullRes.startsWith(prefix) ? fullRes.slice(prefix.length) : fullRes
+            if (seen.has(res)) continue
+            seen.add(res)
+            const fromManifest = r.manifest_perms?.[res]?.description
+            const fromCustom = r.custom_perms?.[res]?.description
+            const desc = typeof fromManifest === "string" && fromManifest.length ? fromManifest
+              : typeof fromCustom === "string" && fromCustom.length ? fromCustom
+              : undefined
+            if (desc !== undefined) descriptions[res] = desc
+          }
+          return {
+            app: r.app,
+            ...(r.display_name ? { displayName: r.display_name } : {}),
+            audience: r.audience,
+            permissions: perms,
+            descriptions,
+            updatedAt: r.updated_at.toISOString(),
+            ...(canEdit && r.client_id && { launchUrl: r.launch_url }),
+          }
+        })
       }))
     }),
     ceiling: ({ params }) =>
