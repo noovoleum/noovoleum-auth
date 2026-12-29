@@ -483,7 +483,7 @@ function WhereUsedCard({ appName, usage, pending, error, onRetry, expectAny, cla
                   ) : (
                     <p className="text-muted-foreground">None yet.</p>
                   )}
-                  <p className="border-t pt-2 text-muted-foreground">Click to open the full list and links.</p>
+                  <p className="border-t pt-2 text-muted-foreground">Click to see them with links.</p>
                 </HoverCardContent>
               </HoverCard>
             </li>
@@ -1061,7 +1061,7 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchA
                 <p className="mt-0.5 text-xs text-muted-foreground">
                   {client.disabled
                     ? `${appName} is currently disabled. People and agents cannot sign in or refresh tokens.`
-                    : `Stops all new sign-ins, token refreshes, and agent calls to ${appName} immediately.`}
+                    : `Stops new sign-ins, token refreshes, and agent calls through Auth to ${appName}. Tokens already issued can last until they expire.`}
                 </p>
               </div>
               {canEdit && !secret && (
