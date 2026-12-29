@@ -834,7 +834,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 return ceiling_["everything"] or perm in ceiling_["permissions"] or f"{res}:*" in ceiling_["permissions"] or f"*:{act}" in ceiling_["permissions"]
 
             def usage(r):
-                org = urlsplit(r.request.url).path.split("/")[3]
+                org = urlsplit(r.request.url).path.split("/")[4]
                 if not viewer.get("orgRead"):
                     return refuse(r, 403, "forbidden")
                 items = []

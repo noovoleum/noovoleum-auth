@@ -1086,7 +1086,7 @@ export async function readOrgUsage(c: Reader, actor: string, org: string): Promi
     }
   }
   for (const { kind, org, id, name, permissions } of granted) {
-    out.roles.items.push({ id, name, kind, org_id: org.id, org_slug: org.slug, org_name: org.name, permissions, holders: holding(org.id, kind, id) })
+    out.roles.items.push({ id, name, kind, org_id: org.id, org_slug: org.slug, org_name: org.name, permissions, holders: holding(org.id, kind === "custom" ? "word" : "template", id) })
   }
   out.roles.total = out.roles.items.length
   return out

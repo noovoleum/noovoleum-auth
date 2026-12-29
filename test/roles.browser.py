@@ -452,7 +452,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             def handle_usage(r):
                 # Who uses what, from the same rows: owners and administrators hold everything allowed there, roles what the
                 # limit leaves of their permissions, app roles only for those who may list them (always this reader).
-                org = urlsplit(r.request.url).path.split("/")[3]
+                org = urlsplit(r.request.url).path.split("/")[4]
                 here = ceilings.get(org, {"everything": False, "permissions": []})
 
                 def inside(p):
@@ -989,7 +989,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.reload()
             expect(page.get_by_role("checkbox", name="nexus:firmware:deploy", exact=True)).to_be_disabled()
             page.get_by_role("button", name="Why nexus:firmware:deploy is unavailable", exact=True).click()
-            expect(page.get_by_text("To add it, contact Noovoleum.", exact=True)).to_be_visible()
+            popover = page.locator('[data-slot="popover-content"]')
+            expect(popover.get_by_text("To add it, contact Noovoleum.", exact=True)).to_be_visible()
             expect(page.get_by_role("link", name="Apps and features", exact=True)).to_have_count(0)
             page.keyboard.press("Escape")
             # The row under the feature names this organization and, for somebody who may not open the page, only the way to ask.
