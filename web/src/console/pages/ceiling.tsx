@@ -98,6 +98,7 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
   const refreshApps = useAtomRefresh(appsAtom), refresh = useAtomRefresh(ceilingAtom(orgId))
   const save = useAtomSet(setCeiling, { mode: "promiseExit" })
   const usage = useQuery(orgUsageQuery(orgId, me))
+  const used = usage.isSuccess ? usage.data : undefined // after a failed refresh the old numbers are not claimed any more
   // As stored: with what is not shown here, and with each `*`, which also covers what an app adds later.
   // Null while clean so the very first render after load already reflects `stored` without an effect flash.
   const [draft, setDraft] = useState<string[] | null>(null)
@@ -182,7 +183,7 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
   // Who uses each app and each feature: the roles that grant something of it inside the limit.
   const byApp = useMemo(() => {
     const apps = new Map<string, Held[]>(), features = new Map<string, Held[]>()
-    for (const r of usage.data?.roles.items ?? []) {
+    for (const r of used?.roles.items ?? []) {
       const entry = held(r)
       const seen = new Set<string>()
       for (const p of r.permissions) {
@@ -193,18 +194,19 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
       }
     }
     return { apps, features }
-  }, [usage.data, me.orgs, orgId])
+  }, [used, me.orgs, orgId])
   const usageOf = (app: string, resource: string | null): PickerUsage | undefined => {
-    const roles = resource === null ? byApp.apps.get(app) : byApp.features.get(`${app}:${resource}`)
-    return roles && (group(roles))
+    // An app says "0 roles" once that is known; a feature without a role says nothing.
+    const roles = resource === null ? byApp.apps.get(app) ?? (used && []) : byApp.features.get(`${app}:${resource}`)
+    return roles && group(roles)
   }
   // Who loses what: the roles that grant a taken feature inside the limit, and the people holding them, counted once.
   const impact = useMemo(() => {
-    if (!taken.length || !usage.data) return undefined
+    if (!taken.length || !used) return undefined
     const gone = new Set(taken)
-    const affected = usage.data.roles.items.map((r) => ({ r, lost: r.permissions.filter((p) => gone.has(p)) })).filter((x) => x.lost.length)
+    const affected = used.roles.items.map((r) => ({ r, lost: r.permissions.filter((p) => gone.has(p)) })).filter((x) => x.lost.length)
     return { affected, people: new Set(affected.flatMap((x) => x.r.holders)).size }
-  }, [taken, usage.data])
+  }, [taken, used])
   const nameOf = (r: OrgUsageRole) => {
     const entry = held(r)
     return entry.link
@@ -219,7 +221,9 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
         : "Still reading who uses these features; the effect of taking features away is not known yet."
       : impact?.affected.length
         ? "Review the roles above before saving."
-        : "No existing role loses access. Reaches members within 5 minutes."
+        : !used?.app_roles_included
+          ? "No role listed here loses access. App roles are not listed, so the effect on them is unknown."
+          : "No existing role loses access. Reaches members within 5 minutes."
   if (!me.orgRead) return <p role="alert">You don’t have access to this directory.</p>
   return <>
     <PageHeader title={APPS_AND_FEATURES} description="What this organization can use. No role there can allow more than this." />
@@ -268,7 +272,7 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
           <ul className="mt-1 grid gap-1">
             {impact.affected.map(({ r, lost }) => <li key={`${r.kind}:${r.org_id}:${r.id}`}>{nameOf(r)} <span className="text-muted-foreground">({count(r.holders.length, "person", "people")}) {r.kind === "builtin" ? "lose" : "loses"} {lost.map(feature).join(", ")}.</span></li>)}
           </ul>
-          {!usage.data?.app_roles_included && <p className="mt-1 text-muted-foreground">App roles are not listed, so more roles may be affected.</p>}
+          {!used?.app_roles_included && <p className="mt-1 text-muted-foreground">App roles are not listed, so more roles may be affected.</p>}
         </div>
       )}
     />}

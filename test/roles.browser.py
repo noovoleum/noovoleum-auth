@@ -460,7 +460,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 name = "Noovoleum" if org == "noovoleum" else "Nusantara Energi"
                 items = []
-                for word, label in (("owner", "Owners"), ("admin", "Administrators")):
+                for word, label in (("owner", "Owners"), ("admin", "Administrators")) if org != "noovoleum" else ():  # there the words give nothing
                     holders = sorted(m["id"] for m in members if word in m["role"].split(","))
                     perms = sorted(p for a in APPS for p in a["permissions"] if inside(p) and not p.startswith(("auth:", "sso:")))
                     if holders and perms:  # like the read: a role that uses nothing there is not listed
@@ -994,6 +994,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(popover.get_by_text("To add it, contact Noovoleum.", exact=True)).to_be_visible()
             expect(page.get_by_role("link", name="Apps and features", exact=True)).to_have_count(0)
             page.keyboard.press("Escape")
+            expect(popover).to_have_count(0)
             # The row under the feature names this organization and, for somebody who may not open the page, only the way to ask.
             tenant_nexus = page.locator('section[aria-label="Nexus"]')
             expect(tenant_nexus.get_by_text("Nusantara Energi may not use this.", exact=True)).to_be_visible()

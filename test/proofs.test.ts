@@ -20296,20 +20296,17 @@ describe("Organization usage read", () => {
     const full = await res.json()
     expect([full.app_roles_included, full.roles.total, full.roles.items.length]).toEqual([true, 9, 9])
     const items = full.roles.items as Row[]
-    // The organizations below come first (by name); in each, owners and administrators hold everything that is allowed there.
-    expect(items.map((r) => r.org_slug)).toEqual([cSlug, cSlug, cSlug, pSlug, pSlug, pSlug, pSlug, pSlug, pSlug])
-    expect(items.map((r) => r.id)).toEqual(["owner", "c_view", "tpl_c", "owner", "admin", "p_ops", "p_view", "p_wide", "tpl_p"])
-    expect(items.map((r) => r.kind)).toEqual(["builtin", "custom", "template", "builtin", "builtin", "custom", "custom", "custom", "template"])
-    expect(items.filter((r) => r.kind === "builtin").map((r) => r.name)).toEqual(["Owners", "Owners", "Administrators"])
-    row(items[0]!, "owner", "builtin", cSlug, ids(["ownerc"]), [read, telemetry])
-    row(items[1]!, "c_view", "custom", cSlug, ids(["carol"]), [read]) // write is outside the child's limit
-    row(items[2]!, "tpl_c", "template", cSlug, ids(["dave"]), [read]) // an app role in an ordinary organization
-    row(items[3]!, "owner", "builtin", pSlug, ids(["ownerp"]), [read, telemetry, write])
-    row(items[4]!, "admin", "builtin", pSlug, ids(["adminp"]), [read, telemetry, write])
-    row(items[5]!, "p_ops", "custom", pSlug, ids(["alice", "banover", "bob"]), [read, write]) // a ban that is over still holds; a suspension and a deletion do not
-    row(items[6]!, "p_view", "custom", pSlug, ids(["alice"]), [read]) // the person with two roles
-    row(items[7]!, "p_wide", "custom", pSlug, ids(["wide"]), [read]) // only what is inside today's limit
-    row(items[8]!, "tpl_p", "template", pSlug, ids(["erin"]), [read])
+    // In each organization the owners and administrators hold everything that is allowed there.
+    const at = (slug: string, id: string) => items.find((r) => r.org_slug === slug && r.id === id)!
+    row(at(cSlug, "owner"), "owner", "builtin", cSlug, ids(["ownerc"]), [read, telemetry])
+    row(at(cSlug, "c_view"), "c_view", "custom", cSlug, ids(["carol"]), [read]) // write is outside the child's limit
+    row(at(cSlug, "tpl_c"), "tpl_c", "template", cSlug, ids(["dave"]), [read]) // an app role in an ordinary organization
+    row(at(pSlug, "owner"), "owner", "builtin", pSlug, ids(["ownerp"]), [read, write, telemetry])
+    row(at(pSlug, "admin"), "admin", "builtin", pSlug, ids(["adminp"]), [read, write, telemetry])
+    row(at(pSlug, "p_ops"), "p_ops", "custom", pSlug, ids(["alice", "banover", "bob"]), [read, write]) // a ban that is over still holds; a suspension and a deletion do not
+    row(at(pSlug, "p_view"), "p_view", "custom", pSlug, ids(["alice"]), [read]) // the person with two roles
+    row(at(pSlug, "p_wide"), "p_wide", "custom", pSlug, ids(["wide"]), [read]) // only what is inside today's limit
+    row(at(pSlug, "tpl_p"), "tpl_p", "template", pSlug, ids(["erin"]), [read])
     // No name or address of a person; nothing of a role with nothing inside the limit, of the suspended organization or its
     // child, of the organization with an empty limit, or of the unrelated organization.
     expect(JSON.stringify(full)).not.toMatch(/@noov\.test|Usage Caller|Alice/)
@@ -20334,6 +20331,12 @@ describe("Organization usage read", () => {
     expect(other.status).toBe(200)
     expect((await other.json()).roles).toEqual({ total: 1, items: [{ id: "owner", name: "Owners", kind: "builtin", org_id: orgs[uSlug]!, org_slug: uSlug, org_name: "Usage Unrelated", permissions: [read], holders: ids(["owneru"]) }] })
 
+    // In the platform organization the words owner and admin give nothing (orgAccess), so nobody is listed under them.
+    await qa(`insert into member(id, "organizationId", "userId", role, "createdAt") values ($1, $2, $3, 'admin', now())`, [randomUUID(), platform, people.none!.id])
+    const own = await usage(platform, callerJar)
+    expect(own.status).toBe(200)
+    expect(((await own.json()).roles.items as Row[]).filter((r) => r.org_id === platform && r.kind === "builtin")).toEqual([])
+
     // Refused callers get what the organization's own read gives: signed out, without the read, a malformed id, unknown.
     const same = async (ref: string, jar?: Jar) => {
       const [u, o] = [await usage(ref, jar), await req(host, `/v1/engine/orgs/${ref}`, { jar })]
@@ -20346,7 +20349,7 @@ describe("Organization usage read", () => {
     expect(await same("Bad!", callerJar)).toBe(400)
     expect(await same(`missing-${hex}`, callerJar)).toBe(404)
     // The id works as the address does, and only GET is this read.
-    expect((await usage(orgs[pSlug]!!, callerJar)).status).toBe(200)
+    expect((await usage(orgs[pSlug]!, callerJar)).status).toBe(200)
     expect((await req(host, `/v1/engine/orgs/${pSlug}/usage`, { method: "POST", jar: callerJar, headers: { ...json(0), origin: ORIGIN }, body: "{}" })).status).toBe(404)
   }, 120_000)
 
@@ -20369,7 +20372,7 @@ describe("Organization usage read", () => {
     // limit, a suspended parent, a current suspension and a deleted person do not.
     for (const tag of ["ownerp", "adminp", "alice", "bob", "wide", "banover", "erin", "ownerc", "carol", "dave", "owneru"]) expect(expected.has(people[tag]!.id)).toBe(true)
     for (const tag of ["none", "banned", "deleted", "owners", "sam", "ownere", "eve", "caller", "narrow"]) expect(expected.has(people[tag]!.id)).toBe(false)
-    expect(answer.roles.items.map((r: { id: string; org_slug: string }) => [r.id, r.org_slug])).toEqual([["c_view", cSlug], ["p_ops", pSlug], ["p_view", pSlug], ["p_wide", pSlug], ["tpl_c", cSlug], ["tpl_p", pSlug]])
+    expect(answer.roles.items.map((r: { id: string; org_slug: string }) => [r.id, r.org_slug])).toEqual([["tpl_c", cSlug], ["c_view", cSlug], ["tpl_p", pSlug], ["p_ops", pSlug], ["p_view", pSlug], ["p_wide", pSlug]]) // by name
     expect(answer.organizations.items.map((o: { id: string; allowed: number }) => `${o.id}:${o.allowed}`).sort()).toEqual([`${orgs[cSlug]!}:2`, `${orgs[pSlug]!}:3`, `${orgs[uSlug]!}:1`].sort())
   }, 120_000)
 })

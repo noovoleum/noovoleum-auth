@@ -1080,9 +1080,10 @@ export async function readOrgUsage(c: Reader, actor: string, org: string): Promi
   const holders = new Map(rows.map((r) => [`${r.org_id}:${r.kind}:${r.role_id}`, r.user_ids]))
   const holding = (orgId: string, kind: "word" | "template", id: string) => holders.get(`${orgId}:${kind}:${id}`) ?? []
   for (const o of orgs) {
+    if (o.id === pid) continue // there the words owner and admin give nothing (orgAccess)
     for (const [id, name] of [["owner", "Owners"], ["admin", "Administrators"]] as const) {
       const users = holding(o.id, "word", id)
-      if (users.length && o.perms.length) out.roles.items.push({ id, name, kind: "builtin", org_id: o.id, org_slug: o.slug, org_name: o.name, permissions: [...o.perms].sort(), holders: users })
+      if (users.length && o.perms.size) out.roles.items.push({ id, name, kind: "builtin", org_id: o.id, org_slug: o.slug, org_name: o.name, permissions: [...o.perms].sort(), holders: users })
     }
   }
   for (const { kind, org, id, name, permissions } of granted) {

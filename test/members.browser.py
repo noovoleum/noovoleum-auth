@@ -323,7 +323,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(option("dispatcher")).to_contain_text("nexus:box:read")
             expect(option("dispatcher")).to_have_attribute("aria-checked", "false")
             save = page.get_by_role("button", name="Save roles", exact=True)
-            expect(save).to_have_count(0)  # saved: nothing left to save
+            expect(save).to_be_disabled()  # saved: nothing left to save
             if phone:
                 assert option("dispatcher").bounding_box()["height"] >= 44
             shot("roles")
@@ -840,7 +840,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 items = []
                 for o in sorted([org] + below.get(org, []), key=NAMES.get):
                     here = ceilings.get(o, {"everything": False, "permissions": []})
-                    for word, name in (("owner", "Owners"), ("admin", "Administrators")):
+                    for word, name in (("owner", "Owners"), ("admin", "Administrators")) if o != "noovoleum" else ():  # there the words give nothing
                         holders = sorted(m["user"]["id"] for m in rosters[o] if word in m["role"].split(","))
                         perms = sorted(p for p in catalog if not p.startswith(("auth:", "sso:")) and inside(p, here))
                         if holders and perms:  # like the read: a role that uses nothing there is not listed
@@ -876,7 +876,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # Who uses what is read with the page, for a viewer too: per app the roles and the people (each counted once), per
             # feature the roles; the roles stand behind the badge and open their page.
             nexus = page.get_by_role("region", name="Nexus", exact=True)
-            expect(nexus.get_by_role("button", name=re.compile(r"^\d+ roles? ·"))).to_have_count(0)  # Nexus is not included: no number is claimed
+            expect(nexus.get_by_text("0 roles", exact=True)).to_be_visible()  # Nexus is not included
             expect(page.get_by_role("button", name="2 roles · 2 people", exact=True)).to_have_count(2)  # Warden and its Device feature
             warden_use = page.get_by_role("button", name="2 roles · 2 people", exact=True).first
             if not phone:
@@ -964,6 +964,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(bar).to_contain_text("Could not read who uses these features, so the effect of taking features away is unknown.")
             expect(bar.get_by_text("Taking away", exact=False)).to_have_count(0)
             expect(page.get_by_role("button", name=re.compile(r"^\d+ roles? ·"))).to_have_count(0)  # no number while unknown
+            expect(page.get_by_text("0 roles", exact=True)).to_have_count(0)
             shot("org-apps-unknown")
             bar.get_by_role("button", name="Discard", exact=True).click()
             expect(bar).to_have_count(0)
@@ -984,6 +985,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             if not phone:
                 page.get_by_role("navigation", name="Breadcrumb").get_by_role("link", name="Nusantara Energi", exact=True).click()
                 expect(apps.get_by_role("listitem").first).to_have_text("NexusAll features")
+            # Nobody listed loses anything, but this reader does not see the app roles: the page does not promise that nobody does.
+            rosters["nusantara"][0]["role"] = "member"
+            sign_in_as("dewi", orgRead=True, ceilingManage=True)
+            page.goto(origin + "/system/organizations/nusantara/apps")
+            commissioning.click()
+            expect(bar).to_contain_text("No role listed here loses access. App roles are not listed, so the effect on them is unknown.")
+            bar.get_by_role("button", name="Discard", exact=True).click()
+            expect(bar).to_have_count(0)
+            rosters["nusantara"][0]["role"] = "owner"
             # The organization's own view names its apps and where more come from.
             sign_in_as("ratna")
             page.goto(origin + "/orgs/nusantara/roles")

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react"
 import { Link, useBlocker, useNavigate } from "@tanstack/react-router"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
-import { AsyncResult } from "effect/reactivity"
+import { useAtom, useAtomRefresh, useAtomValue } from "@effect/atom-react"
+import { AsyncResult, Atom } from "effect/reactivity"
 import { Schema } from "effect"
 import {
   AppIcon, Badge, Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle,
@@ -57,6 +57,10 @@ type Client = typeof Client.Type
 type IssuedClient = typeof IssuedClient.Type
 type AppUsage = typeof AppUsage.Type
 const registryKey = ["oauth-applications"] as const
+// Unsaved redirect lines and scope ticks of one application. Every tab is a route of its own, so the page is built again on a
+// tab change; an atom outlives that moment, and goes when the application is left (the registry drops an unused one after 400 ms).
+const redirectDraftAtom = Atom.family((_key: string) => Atom.make<string | null>(null))
+const scopePicksAtom = Atom.family((_key: string) => Atom.make<{ profile: boolean; email: boolean } | null>(null))
 const engineUrl = (app?: string) => `/v1/engine/apps${app ? `/${encodeURIComponent(app)}` : ""}`
 const detailPath = "/applications/clients/$app" as const
 const generalPath = "/applications/clients/$app/general" as const
@@ -564,15 +568,14 @@ export function ClientPage(props: ClientPageProps) {
 }
 
 function ClientDetail({ app, q, tab: current }: ClientPageProps) {
-  const { appRead, appManage, orgRead, orgManage, userRead } = useMe()
+  const { user, appRead, appManage, orgRead, orgManage, userRead } = useMe()
   const cache = useQueryClient()
   const rotation = useRef(false)
   const sections = useRef<HTMLElement>(null)
   const [stepUp, setStepUp] = useState<UserAction>()
   const [iconRevision, setIconRevision] = useState(0)
-  // Unsaved redirect lines and scope ticks: kept here, so switching tabs keeps them instead of dropping them without a word.
-  const [redirectDraft, setRedirectDraft] = useState<string | null>(null)
-  const [scopePicks, setScopePicks] = useState<{ profile: boolean; email: boolean } | null>(null)
+  const [redirectDraft, setRedirectDraft] = useAtom(redirectDraftAtom(`${user.id}:${app}`))
+  const [scopePicks, setScopePicks] = useAtom(scopePicksAtom(`${user.id}:${app}`))
   const query = useQuery({ queryKey: [...registryKey, app], queryFn: ({ signal }) => request(Client, app, { signal }), enabled: () => appRead === true && !rotation.current, retry: false, staleTime: 0 })
   const usageQuery = useQuery({
     queryKey: [...registryKey, app, "usage", orgRead === true, orgManage === true, userRead === true],
