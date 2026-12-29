@@ -819,12 +819,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # Drop server role count to 5 (<= 5) and trigger reconnect refetch while search text is active.
             app_roles[:] = [x for x in app_roles if x["id"] != "extra_2"]
             before_gets = templates_get_count[0]
-            page.evaluate("""() => {
-              const orig = Date.now;
-              Date.now = () => orig() + 60000;
-              window.dispatchEvent(new Event("online"));
-              setTimeout(() => { Date.now = orig; }, 500);
-            }""")
+            page.evaluate("() => { const now = Date.now; Date.now = () => now() + 60000 }")  # past the 30 s staleTime; reconnecting refetches stale reads
+            ctx.set_offline(True)
+            ctx.set_offline(False)
             for _ in range(100):
                 if templates_get_count[0] > before_gets:
                     break
