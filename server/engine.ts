@@ -72,7 +72,7 @@ const data = async (r: Request) => {
   try { const v = JSON.parse(text); if (v && typeof v === "object" && !Array.isArray(v)) return v as Record<string, any> } catch { /* invalid */ }
   return err(400, "invalid_request")
 }
-function checkedIcon(bytes: Buffer) {
+export function checkedIcon(bytes: Buffer) {
   if (bytes.length < 33 || bytes.subarray(0,8).toString("hex") !== "89504e470d0a1a0a" || bytes.toString("ascii",12,16) !== "IHDR" || bytes.readUInt32BE(8) !== 13) return err(400,"invalid_icon")
   const width = bytes.readUInt32BE(16), height = bytes.readUInt32BE(20)
   // Non-interlaced, 8-bit PNG keeps the decoder's allocations bounded by these dimensions.
@@ -835,6 +835,26 @@ export const provisionAppFromCLI = (user: string,app: string,b: Record<string,an
 // Console actions that more than one caller runs. Each takes the caller's open transaction or snapshot and returns the
 // body, not a Response. The caller checks the shape of any ID it passes, and for listApps, readApp and readOrg also the
 // permission.
+export function appDisplayName(name: unknown) {
+  if (name === null) return null
+  if (typeof name !== "string" || !name.trim() || name.length>100 || /[\u0000-\u001f\u007f]/.test(name)) return err(400,"invalid_display_name")
+  return name.trim()
+}
+
+export async function changeApp(c: Reader, actor: string, app: string, change: { display_name?: string | null; icon?: Buffer | null; disabled?: boolean }) {
+  const { display_name, icon, disabled } = change
+  if (display_name !== undefined && (await c.query(`update acl_app set display_name_override=$2 where app=$1 and display_name_override is distinct from $2`, [app, display_name])).rowCount)
+    await writeAudit(c, `user:${actor}`, "app.name_changed", { app })
+  if (icon !== undefined) {
+    if (!(await c.query(`update acl_app set icon_png=$2 where app=$1 and client_id is not null`, [app, icon])).rowCount) return err(404,"not_found")
+    await writeAudit(c, `user:${actor}`, "app.icon_changed", { app })
+  }
+  if (disabled !== undefined && (await c.query(`update "oauthClient" set disabled=$2,"updatedAt"=now()
+    where "clientId"=(select client_id from acl_app where app=$1) and disabled is distinct from $2`, [app, disabled])).rowCount)
+    await writeAudit(c, `user:${actor}`, disabled ? "app.disabled" : "app.enabled", { app })
+  return { ok: true }
+}
+
 export const listApps = async (c: Reader) => {
   const rows = (await c.query(`select ${appFields} from ${appJoin} order by a.app`)).rows
   const items = []
@@ -1326,7 +1346,7 @@ export async function engine(r: Request) {
         const icon = r.method === "PUT" ? checkedIcon(await boundedBody(r)) : null
         return transaction(async (c) => {
           if (!await platform(s.userId,c)) return err(403,"forbidden")
-          if (!(await c.query(`update acl_app set icon_png=$2 where app=$1 and client_id is not null`,[app,icon])).rowCount) return err(404,"not_found")
+          await changeApp(c, s.userId, app, { icon })
           return reply({ ok:true })
         })
       }
@@ -1868,12 +1888,7 @@ export async function engine(r: Request) {
           if (Object.keys(b).some((k) => !["disabled","redirects","registry_url","launch_url","display_name","scopes","audience","method","code"].includes(k))) return err(400,"invalid_request")
           const nextAud = "audience" in b ? safeURL(b.audience) : undefined
           if (nextAud !== undefined && reservedAudience(nextAud)) return err(400,"invalid_audience")
-          let nextDisplayName: string | null | undefined
-          if ("display_name" in b) {
-            const name: unknown = b.display_name
-            if (name !== null && (typeof name !== "string" || !name.trim() || name.length>100 || /[\u0000-\u001f\u007f]/.test(name))) return err(400,"invalid_display_name")
-            nextDisplayName = typeof name === "string" ? name.trim() : null
-          }
+          const nextDisplayName = "display_name" in b ? appDisplayName(b.display_name) : undefined
           if ("scopes" in b && (!Array.isArray(b.scopes) || b.scopes.length>2 || !b.scopes.every((scope: unknown) => scope === "profile" || scope === "email"))) return err(400,"invalid_scopes")
           const nextLaunchUrl = "launch_url" in b ? launchUrl(b.launch_url) : undefined
           if ("disabled" in b && typeof b.disabled !== "boolean") return err(400,"invalid_request")
@@ -1909,9 +1924,7 @@ export async function engine(r: Request) {
                 await writeAudit(c,`user:${s.userId}`,"app.audience",{ app, before: a.audience, after: nextAud })
               }
             }
-            if (nextDisplayName !== undefined) {
-              await c.query(`update acl_app set display_name_override=$2 where app=$1 and display_name_override is distinct from $2`,[app, nextDisplayName])
-            }
+            await changeApp(c, s.userId, app, { display_name: nextDisplayName, disabled: b.disabled })
             if ("scopes" in b) {
               const scopes = (await c.query<{ scopes: string[] | null }>(`select scopes from "oauthClient" where "clientId"=$1 for update`,[a.client_id])).rows[0]?.scopes
               if (!Array.isArray(scopes)) return err(409,"scope_policy_unset")
@@ -1921,9 +1934,6 @@ export async function engine(r: Request) {
             if (nextLaunchUrl !== undefined) {
               if (!a.client_id) return err(404,"not_found")
               await c.query(`update acl_app set launch_url=$2 where app=$1 and launch_url is distinct from $2`, [app, nextLaunchUrl])
-            }
-            if ("disabled" in b) {
-              await c.query(`update "oauthClient" set disabled=$2,"updatedAt"=now() where "clientId"=$1`,[a.client_id,b.disabled])
             }
             if (nextRedirects !== undefined) {
               await c.query(`update "oauthClient" set "redirectUris"=$2,"grantTypes"=$3,"responseTypes"=$4,"postLogoutRedirectUris"=$5,"updatedAt"=now() where "clientId"=$1`,

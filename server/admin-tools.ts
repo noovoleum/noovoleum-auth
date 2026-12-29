@@ -4,7 +4,7 @@ import { platformOrgGrantable } from "../shared/grants.ts"
 import { platformOrgId, ceiling, ManifestError, replaceCeiling } from "./acl.ts"
 import { confirmationRoute } from "./confirmation.ts"
 import type { Reader } from "./db.ts"
-import { addMember, changeMemberRoles, listApps, listAppRoles, PERM, provisionApp, provisionCheck, readApp, readOrg, saveAppRole } from "./engine.ts"
+import { appDisplayName, changeApp, checkedIcon, addMember, changeMemberRoles, listApps, listAppRoles, PERM, provisionApp, provisionCheck, readApp, readOrg, saveAppRole } from "./engine.ts"
 import { byResource } from "./guards.ts"
 
 const refuse = (status: number, code: string): never => { throw new ManifestError(status, code) }
@@ -38,6 +38,12 @@ export const TOOLS: Record<string, Tool> = {
       const { client_secret, ...out } = await provisionApp(c, actor, name, b)
       return { ...out, client_secret_encrypted: publicEncrypt({ key, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" }, Buffer.from(client_secret)).toString("base64") }
     } },
+  app_change: { route: "PATCH /v1/engine/apps/:app", description: "Change the name or PNG icon shown for an application. Send null to reset either override.", permission: "auth:app:manage",
+    input: z.strictObject({ app, display_name: z.string().max(100).nullable().optional(), icon: z.string().describe("Base64 PNG, up to 40 KiB decoded").nullable().optional() })
+      .refine((a) => a.display_name !== undefined || a.icon !== undefined),
+    run: (c, actor, _org, a) => changeApp(c, actor, a.app, { display_name: a.display_name, icon: a.icon == null ? a.icon : Buffer.from(a.icon, "base64") }) },
+  app_disable: { route: "PATCH /v1/engine/apps/:app", description: "Switch an application off or back on.", permission: "auth:app:manage",
+    input: z.strictObject({ app, disabled: z.boolean() }), run: (c, actor, _org, a) => changeApp(c, actor, a.app, { disabled: a.disabled }) },
   org_get: { description: "Show the Noovoleum organization and its members (the first 100).", permission: "auth:org:read", reads: true, input: none, run: (c, _actor, org) => readOrg(c, org) },
   allowed_permissions_get: { description: "List the permissions the Noovoleum organization may give out.", permission: "auth:org:read", reads: true, input: none,
     run: async (c, _actor, org) => { const { rows, everything } = await ceiling(org, c); return { everything, permissions: rows.map((r) => `${r.resource}:${r.action}`).sort() } } },
@@ -69,11 +75,25 @@ export const TOOLS: Record<string, Tool> = {
 export const adminTool = (name: string) => Object.hasOwn(TOOLS, name) ? TOOLS[name] : undefined
 export const keyHash = (pem: string) => createHash("sha256").update(secretKey(pem).export({ type: "spki", format: "der" })).digest("hex")
 
+/** Normalize media before entering the transaction. Stored bytes are the only bytes the approver sees or installs. */
+export function prepareAdmin(name: string, args: Record<string, unknown>) {
+  if (name === "app_register") keyHash(String(args.secret_key))
+  if (name !== "app_change") return
+  if (args.display_name !== undefined) args.display_name = appDisplayName(args.display_name)
+  if (typeof args.icon === "string") {
+    const png = Buffer.from(args.icon, "base64")
+    if (png.length > 40 * 1024 || png.toString("base64") !== args.icon) return refuse(400, "invalid_icon")
+    args.icon = checkedIcon(png).toString("base64")
+  }
+}
+
 /** Look up the console rule, including its body-dependent branches. No implicit write route. */
 export function proofFor(t: Tool, args: Record<string, unknown>) {
   if (t.reads) return "plain"
-  const [method, path] = t.route?.split(" ") ?? []
-  const rule = method && path && confirmationRoute(method, path, args)?.rule
+  const { app: _, icon, ...body } = args
+  const route = t === TOOLS.app_change && body.display_name === undefined ? `${icon === null ? "DELETE" : "PUT"} /v1/engine/apps/:app/icon` : t.route
+  const [method, path] = route?.split(" ") ?? []
+  const rule = method && path && confirmationRoute(method, path, body)?.rule
   if (rule === "session" || rule === "plain") return "plain"
   return rule === "window" ? rule : refuse(409, "unknown_tool")
 }
@@ -86,6 +106,14 @@ export async function describeChange(c: Reader, tool: string, a: any) {
     if (a.app === "sso") return refuse(400, "invalid_app")
     const { aud, rs, source } = await provisionCheck(c, a.app, a)
     return { org, audience: aud, redirects: rs, registry: source }
+  }
+  if (tool === "app_change" || tool === "app_disable") {
+    if (a.app === "auth" || a.app === "sso") return refuse(400, "invalid_app")
+    const { rows: [app] } = await c.query(`select a.app,a.client_id,coalesce(a.display_name_override,a.manifest->>'display_name',a.app) name,
+      coalesce(a.manifest->>'display_name',a.app) original_name, a.display_name_override, cl.disabled, encode(sha256(a.icon_png),'hex') icon_hash,
+      encode(a.icon_png,'base64') icon from acl_app a join "oauthClient" cl on cl."clientId"=a.client_id where a.app=$1`, [a.app])
+    if (!app) return refuse(404, "not_found")
+    return { org, app }
   }
   const { add = [], remove = [] } = a as { add?: string[]; remove?: string[] }
   const named = [...add, ...remove]

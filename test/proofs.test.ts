@@ -18208,7 +18208,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     expect((await raw(t.access_token, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "app_register", arguments: {} } }, { "mcp-name": "apps_list" })).status).toBe(400) // the label cannot lie
     expect((await raw(t.access_token, { jsonrpc: "2.0", id: 2, method: "server/discover", params: { pad: "x".repeat(65 * 1024) } })).status).toBe(413)
     const names = (await answer(await raw(t.access_token, { jsonrpc: "2.0", id: 3, method: "tools/list" }))).result.tools.map((x: any) => x.name)
-    expect(names).toEqual(["apps_list", "app_get", "app_register", "org_get", "allowed_permissions_get", "allowed_permissions_change", "app_roles_list", "app_role_save", "member_add", "member_app_roles_change", "proposal_get"])
+    expect(names).toEqual(["apps_list", "app_get", "app_register", "app_change", "app_disable", "org_get", "allowed_permissions_get", "allowed_permissions_change", "app_roles_list", "app_role_save", "member_add", "member_app_roles_change", "proposal_get"])
 
     // The token opens nothing else.
     const elsewhere = (p: string) => req(host, p, { headers: { authorization: `Bearer ${t.access_token}` } })
@@ -18271,6 +18271,34 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     expect(by("mcp.refused")).toContain("unknown_tool")
     expect(rows.filter((r) => r.what !== "mcp.refused" || r.name !== null).every((r) => r.client === client && r.name === "Hermes")).toBe(true)
     expect((await q(`select 1 from acl_audit where what='member.add' and detail->>'userId'=$1`, [newbie])).length).toBe(1)
+  }), 120_000)
+
+  test("approval binds the existing app and normalized icon; switching on requires strong confirmation", () => at(async () => {
+    await fresh()
+    const app = `icon${hex}`, t = (await connect()).access_token
+    await cli("app", "create", app, "--audience", `https://${app}.test/api`, "--redirect", `https://${app}.test/cb`)
+    const png = PNG.sync.write(new PNG({ width: 8, height: 8 })), interlaced = Buffer.from(png)
+    interlaced[28] = 1
+    for (const bad of [Buffer.from("bad"), interlaced, Buffer.alloc(40961)])
+      expect((await tool(t, "app_change", { app, icon: bad.toString("base64") })).value.error).toBe("invalid_icon")
+    for (const app of ["auth", "sso"]) for (const [name, args] of [["app_change", { app, icon: null }], ["app_disable", { app, disabled: true }]] as const)
+      expect((await tool(t, name, args)).value.error).toBe("invalid_app")
+    const args = { app, display_name: "Example", icon: png.toString("base64") }
+    const stale = (await tool(t, "app_change", args)).value
+    await qa(`update acl_app set display_name_override='Another' where app=$1`, [app])
+    expect(await decideAdmin((await requests()).find((p) => p.id === stale.proposal))).toEqual([409, "state_changed"])
+    await approved(t, "app_change", args)
+    expect(await q(`select display_name_override,icon_png is not null present from acl_app where app=$1`, [app])).toEqual([{ display_name_override: "Example", present: true }])
+    await approved(t, "app_disable", { app, disabled: true })
+    const pending = (await tool(t, "app_disable", { app, disabled: false })).value
+    const p = (await requests()).find((p) => p.id === pending.proposal)
+    expect(p).toMatchObject({ strong: true, proof: "window" })
+    delete jar["__Host-noov.confirm.strong"]
+    expect(await decideAdmin(p)).toEqual([403, "step_up_required"])
+    expect(await decideAdmin(p, { method: "pin", code: "824617" })).toEqual([403, "step_up_strong_required"])
+    expect(await decideAdmin(p, await steps.next())).toEqual([200, "done"])
+    expect(await q(`select distinct type from event_outbox where data->>'app'=$1 and data->>'mcp_client'=$2 order by type`, [app,client])).toEqual(
+      ["app.disabled", "app.enabled", "app.icon_changed", "app.name_changed"].map((type) => ({ type })))
   }), 120_000)
 
   test("admin requests bind the exact people and roles, and reads use the same gate", () => at(async () => {

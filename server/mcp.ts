@@ -6,7 +6,7 @@ import { Cause, Context, Effect } from "effect"
 import { McpProtocol, McpSchema, McpServer } from "effect/ai"
 import { HttpRouter } from "effect/http"
 import { z } from "zod"
-import { id, keyHash, TOOLS } from "./admin-tools.ts"
+import { id, prepareAdmin, TOOLS } from "./admin-tools.ts"
 import { ManifestError, platformOrgId } from "./acl.ts"
 import { writeAudit } from "./audit-write.ts"
 import { auth } from "./auth.ts"
@@ -27,7 +27,7 @@ const noStore = { "cache-control": "no-store" }
 // ---- what a connection may be given -------------------------------------------------------------------------------------
 /** The permissions an admin client can be granted: the ones its tools use, in the words of the consent page. */
 const ADMIN_GRANTS: { name: string; actions: Record<string, string> }[] = [
-  { name: "Apps", actions: { "auth:app:read": "See", "auth:app:manage": "Register" } },
+  { name: "Apps", actions: { "auth:app:read": "See", "auth:app:manage": "Register and change apps" } },
   { name: "Members and app roles", actions: { "auth:org:read": "See", "auth:org:manage": "Change" } },
   { name: "Apps and features", actions: { "auth:org.ceiling:manage": "Change" } },
 ]
@@ -174,7 +174,7 @@ async function callTool(caller: Caller["Service"], name: string, input: unknown)
     const args = tool.input.safeParse(input)
     if (!args.success) { await auditRefused(as, "invalid_arguments"); return text({ error: "invalid_arguments", fields: [...new Set(args.error.issues.map((i) => i.path.join(".") || i.code))] }, true) }
     const { token } = caller
-    if (name === "app_register") keyHash(String(args.data.secret_key))
+    prepareAdmin(name, args.data)
     return text(await asActor(as, () => transaction(async (c) => {
       // Again under the lock the write holds: a role or connection that went away since the gate stops it here.
       const live = await mcpConnection(c, token)
