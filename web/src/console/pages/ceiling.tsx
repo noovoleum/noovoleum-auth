@@ -275,5 +275,5 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
         </div>
       )}
     />}
-  </>}
+  </>
 }
