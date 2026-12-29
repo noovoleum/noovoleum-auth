@@ -330,6 +330,79 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(card.get_by_role("button", name="Use your PIN")).to_have_count(0)
                 shot("admin-confirm")
 
+                # Auth's own requests, one of each kind: what changes in words, permissions apart, every address in ASCII.
+                ORG = "noovoleum"
+                sari = {"id": "u-sari", "member": "m-sari", "name": "Sari Wijaya", "email": EMAIL, "active": True, "roles": ["ops"]}
+                devi = {"id": "u-devi", "member": "m-devi", "name": "Devi Lestari", "email": "devi@example.test", "active": True, "roles": ["reviewer"]}
+                warden = {"app": "warden", "name": "Warden", "icon_hash": None, "disabled": False}
+                review = {"uid": "r-review", "id": "reviewer", "version": 1, "name": "Reviewer", "permissions": ["warden:ticket:view", "warden:report:read"]}
+                ops = {"uid": "r-ops", "id": "ops", "version": 3, "name": "Operations", "permissions": ["warden:ticket:edit"]}
+                example = {"app": "example", "name": "Example", "original_name": "example", "display_name_override": None, "icon": None, "icon_hash": None}
+                look_alike = "https://\u0430pp.example.test"  # a Cyrillic a where a Latin one is expected
+                callbacks = ["https://example.test/sign-in", "https://example.test/\u00e2n"]
+
+                def admin(kind, title, tool, args, facts, **more):
+                    return {"id": f"a-{kind}", "app": "auth", "app_name": "Auth", "title": title, "tool": tool, "agent": "Hermes", "status": "open", "kind": "admin",
+                            "critical": True, "irreversible": False, "reads": False, "proof": "plain", "strong": False, "locked": True, "can_remember": False, "digest": f"d-{kind}",
+                            "created_at": iso(minutes=-40), "expires_at": iso(hours=20), "finished_at": None, "facts": facts, "arguments": json.dumps(args), **more}
+
+                kinds = [
+                    ("register", "Register an application", "app_register", {"app": "example", "audience": look_alike, "redirects": callbacks, "registry_url": "https://example.test/permissions.json"},
+                     {"org": ORG, "audience": look_alike, "redirects": callbacks, "registry": "https://example.test/permissions.json"}, {"proof": "window", "strong": True}),
+                    ("change", "Change an app", "app_change", {"app": "example", "display_name": "New \"Example\""}, {"org": ORG, "app": {**example, "icon_hash": "ab12"}}, {}),
+                    ("switch-on", "Switch an app on", "app_disable", {"app": "example", "disabled": False}, {"org": ORG, "app": {**example, "disabled": True}}, {"proof": "window", "strong": True}),
+                    ("member", "Add a member", "member_add", {"email": EMAIL}, {"org": ORG, "people": [{**sari, "member": None, "roles": []}], "roles": [], "apps": [], "catalog": [], "allowed": [], "everything": False}, {}),
+                    ("member-roles", "Change a member's app roles", "member_app_roles_change", {"member": "m-sari", "add": ["reviewer"], "remove": ["ops"]},
+                     {"org": ORG, "people": [sari], "roles": [ops, review], "apps": [warden], "catalog": ["warden:report:read", "warden:ticket:edit", "warden:ticket:view"], "allowed": ["warden:ticket:view"], "everything": False}, {}),
+                    ("role-replaced", "Replace an app role", "app_role_save", {"role": "reviewer", "name": "Reviewer", "permissions": ["warden:ticket:view", "warden:ticket:close", "warden:report:read"], "version": 2},
+                     {"org": ORG, "people": [devi, sari], "roles": [{"uid": "r-review", "id": "reviewer", "version": 1, "name": "Reviewer", "permissions": ["warden:ticket:view", "warden:ticket:merge"], "members": 2}], "apps": [warden],
+                      "catalog": ["warden:report:read", "warden:ticket:close", "warden:ticket:merge", "warden:ticket:view"], "allowed": ["warden:ticket:view", "warden:ticket:merge"], "everything": False}, {}),
+                    ("allowed", "Change allowed permissions", "allowed_permissions_change", {"add": ["warden:report:read"], "remove": ["warden:ticket:merge"]},
+                     {"org": ORG, "people": [devi], "roles": [{**review, "permissions": ["warden:ticket:view", "warden:ticket:merge"], "members": 1}], "apps": [warden],
+                      "catalog": ["warden:report:read", "warden:ticket:merge", "warden:ticket:view"], "allowed": ["warden:ticket:view", "warden:ticket:merge"], "everything": False}, {}),
+                ]
+                for kind, title, tool, args, facts, more in kinds:
+                    state["items"] = [admin(kind, title, tool, args, facts, **more)]
+                    page.goto(origin + "/approvals?id=a-" + kind)
+                    card = page.get_by_role("article", name=title)
+                    expect(card.get_by_text("can’t be undone")).to_have_count(0)  # critical, not irreversible
+                    expect(card.get_by_role("checkbox")).to_have_count(0)  # never "don't ask again"
+                    if kind == "register":
+                        expect(card).to_contain_text("Address: https://xn--")  # the host as a browser goes there
+                        expect(card).not_to_contain_text("\u0430pp")
+                        expect(card).to_contain_text("Sign-in callbacks: https://example.test/sign-in https://example.test/\\u{e2}n")
+                        expect(card).to_contain_text("Registry: https://example.test/permissions.json")
+                        expect(card.locator("dd").filter(has_text="xn--")).to_have_count(1)  # the request's own address, the same way
+                    elif kind == "change":
+                        expect(card).to_contain_text("Change the name to \"New \"Example\"\".")
+                        expect(card).to_contain_text("Current app: \"Example\" · example · On")
+                    elif kind == "switch-on":
+                        expect(card).to_contain_text("Switch this app on.")
+                        expect(card).to_contain_text("Current app: \"Example\" · example · Off")
+                        expect(card.get_by_text("Confirm with a passkey or authenticator, not a PIN.")).to_be_visible()
+                    elif kind == "member":
+                        expect(card).to_contain_text("Member: \"Sari Wijaya\" · " + EMAIL + " · Active")
+                    elif kind == "member-roles":
+                        expect(card).to_contain_text("Change the app roles for member \"Sari Wijaya\" · " + EMAIL + ":")
+                        expect(card).to_contain_text("Give role \"Reviewer\" · reviewer, which allows warden:ticket:view, warden:report:read (not allowed now)")
+                        expect(card).to_contain_text("Take away role \"Operations\" · ops, which allowed warden:ticket:edit (not allowed now)")
+                        expect(card.get_by_text("Current role:")).to_have_count(0)
+                    elif kind == "role-replaced":
+                        expect(card).to_contain_text("Replace role \"Reviewer\" · reviewer · version 2 · 2 members")
+                        expect(card).to_contain_text("Added: warden:ticket:close (not allowed now), warden:report:read (not allowed now)")
+                        expect(card).to_contain_text("Removed: warden:ticket:merge")
+                        expect(card.get_by_text("warden:ticket:view", exact=True)).to_have_count(0)  # folded with its number
+                        card.get_by_text("Unchanged: 1 permission").click()
+                        expect(card.get_by_text("warden:ticket:view", exact=True)).to_be_visible()
+                        card.get_by_text("Unchanged: 1 permission").click()
+                    elif kind == "allowed":
+                        expect(card).to_contain_text("Allow: warden:report:read")
+                        expect(card).to_contain_text("Stop allowing: warden:ticket:merge")
+                        expect(card).to_contain_text("Current role: \"Reviewer\" · reviewer · version 1 · 1 member")
+                        expect(card).to_contain_text("Named here: warden:ticket:merge")
+                        expect(card).to_contain_text("Person: \"Devi Lestari\" · devi@example.test · Active")
+                    shot("admin-" + kind)
+
                 # 7. Approval Settings: everything as it is now, and nothing to save.
                 state["items"] = rename()
                 page.goto(origin + "/approvals")

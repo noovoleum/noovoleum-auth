@@ -1,6 +1,6 @@
 // What agents ask this person to approve (contract/designs/mcp-gateway.md, Proposals): the waiting ones and the last 30 days.
 // Everything about a call comes from an agent or an app, so it is shown as plain text and in full.
-import { useState } from "react"
+import { Fragment, useState } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
 import { ChevronLeft, Lock, ShieldCheck } from "lucide-react"
@@ -65,6 +65,8 @@ function Items({ title, items, selected }: { title: string; items: Proposal[]; s
 /** Every text in quotes, as it is: "false" is not false, whatever letters it is written with. */
 const written = (v: unknown) => JSON.stringify(v)
 const nameOf = (k: string) => /^[\w.-]+$/.test(k) ? k : JSON.stringify(k)
+/** What an address is called in a request and in its facts: shown the way a browser would go there, never as look-alikes. */
+const ADDRESS = new Set(["audience", "redirects", "registry", "registry_url"])
 function Arguments({ value }: { value: string }) {
   const rows = Object.entries(JSON.parse(value) as Record<string, unknown>)
   if (!rows.length) return <p className="text-sm text-muted-foreground">Sent without any details.</p>
@@ -73,20 +75,42 @@ function Arguments({ value }: { value: string }) {
       <dt className="bg-muted/60 px-3 py-2 text-muted-foreground whitespace-pre-wrap [overflow-wrap:anywhere]">{plain(nameOf(k))}</dt>
       <dd className="px-3 py-2 font-mono whitespace-pre-wrap [overflow-wrap:anywhere]">{(k === "secret_key" || k === "icon") && typeof v === "string"
         ? <details><summary className="cursor-pointer touch:min-h-11">Show {k === "icon" ? "PNG data" : "public key"}</summary><bdi>{plain(written(v))}</bdi></details>
-        : <bdi>{plain(written(v))}</bdi>}</dd>
+        : <bdi>{(ADDRESS.has(k) ? ascii : plain)(written(v))}</bdi>}</dd>
     </div>)}
   </dl>
 }
 
 const ascii = (s: string) => plain(s).replace(/[^\x20-\x7e]/gu, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`)
+/** An address as a browser goes there: the host in its ASCII form, anything else outside ASCII by its number. */
+const address = (s: string) => { try { return ascii(new URL(s).href) } catch { return ascii(s) } }
 const quoted = (s: string) => <bdi className="font-medium">{plain(JSON.stringify(s))}</bdi>
+type Args = { app?: string; display_name?: string | null; icon?: string | null; disabled?: boolean; permissions?: string[]; name?: string; role?: string; version?: number; member?: string; add?: string[]; remove?: string[] }
+type Role = NonNullable<Proposal["facts"]>["roles"] extends (infer R)[] | undefined ? R : never
 function Change({ proposal: p }: { proposal: Proposal }) {
   const facts = p.facts!, app = facts.app
-  const a = JSON.parse(p.arguments!) as { app?: string; display_name?: string | null; icon?: string | null; disabled?: boolean; permissions?: string[]; name?: string; role?: string; member?: string; add?: string[]; remove?: string[] }
+  const a = JSON.parse(p.arguments!) as Args
   const picture = (label: string, png?: string | null) => <figure className="space-y-1"><figcaption>{label}</figcaption>{png
     ? <img alt={label} src={`data:image/png;base64,${png}`} className="size-14 rounded-lg object-contain" /> : <span>Default icon</span>}</figure>
+  // Permissions the organization does not allow now are marked where they are named; with everything allowed there is nothing to mark.
+  const short = (permission: string) => !facts.everything && !!facts.allowed && !facts.allowed.includes(permission)
+  const permissions = (items: string[]) => items.length
+    ? <span className="[overflow-wrap:anywhere]">{items.map((x, i) => <Fragment key={x}>{i > 0 && ", "}<code>{plain(x)}</code>{short(x) && <span className="text-tone-warning"> (not allowed now)</span>}</Fragment>)}</span>
+    : <span className="text-muted-foreground">none</span>
+  const role = (id: string) => facts.roles?.find((r) => r.id === id)
+  const current = (r: Role) => <p key={r.uid}>Current role: {quoted(r.name)} · <code>{r.id}</code> · version {r.version}{r.members !== undefined && <> · {r.members} {r.members === 1 ? "member" : "members"}</>}<br />{permissions(r.permissions)}</p>
+  // A role replaced: what the holders gain and lose, apart; what stays the same is folded with its number.
+  const old = facts.roles?.[0]?.permissions ?? [], next = a.permissions ?? []
+  const added = next.filter((x) => !old.includes(x)), removed = old.filter((x) => !next.includes(x)), kept = next.filter((x) => old.includes(x))
+  const named = [...a.add ?? [], ...a.remove ?? []]
+  const member = facts.people?.find((x) => x.member === a.member)
+  const given = (id: string, verb: "allows" | "allowed") => { const r = role(id); return <p key={`${verb}-${id}`}>{verb === "allows" ? "Give" : "Take away"} role {r ? <>{quoted(r.name)} · <code>{r.id}</code>, which {verb} {permissions(r.permissions)}</> : <><code>{id}</code>, which no longer exists</>}</p> }
   return <section className="space-y-2 text-sm [overflow-wrap:anywhere]" aria-label="What changes">
-    {p.tool === "app_register" && <p>Register {quoted(a.app!)} and give the agent its encrypted client secret.</p>}
+    {p.tool === "app_register" && <>
+      <p>Register {quoted(a.app!)} and give the agent its encrypted client secret.</p>
+      {facts.audience && <p>Address: <bdi className="font-mono">{address(facts.audience)}</bdi></p>}
+      <p>Sign-in callbacks: {facts.redirects?.length ? facts.redirects.map((u) => <bdi key={u} className="block font-mono">{address(u)}</bdi>) : <span className="text-muted-foreground">none</span>}</p>
+      <p>Registry: {facts.registry ? <bdi className="font-mono">{address(facts.registry)}</bdi> : <span className="text-muted-foreground">none</span>}</p>
+    </>}
     {app && <>
       <p>Current app: {quoted(app.name)} · <code>{app.app}</code> · {app.disabled ? "Off" : "On"}</p>
       {a.disabled !== undefined && <p>Switch this app <strong>{a.disabled ? "off" : "on"}</strong>.</p>}
@@ -94,15 +118,28 @@ function Change({ proposal: p }: { proposal: Proposal }) {
       {a.icon !== undefined && <div className="flex gap-6">{picture("Current icon", app.icon)}{picture("New icon", a.icon)}</div>}
     </>}
     {p.tool === "member_add" && <p>Add this person as a member without admin access.</p>}
-    {p.tool === "member_app_roles_change" && <p>Change the app roles for member <code>{a.member}</code>.</p>}
-    {p.tool === "app_role_save" && <p>{facts.roles?.length ? "Replace" : "Create"} role {quoted(a.name!)} with these permissions: <code>{a.permissions?.join(", ") || "none"}</code>.</p>}
-    {p.tool === "allowed_permissions_change" && <p>{facts.everything ? "All permissions are already allowed. Nothing will change." : "Change which permissions the organization can grant."}</p>}
-    {!!a.add?.length && <p>Give: <code>{a.add.join(", ")}</code></p>}
-    {!!a.remove?.length && <p>Take away: <code>{a.remove.join(", ")}</code></p>}
-    {facts.roles?.map((role) => <p key={role.uid}>Current role: {quoted(role.name)} · <code>{role.id}</code> · version {role.version} · {role.members} members<br /><code>{role.permissions.join(", ") || "No permissions"}</code></p>)}
+    {p.tool === "member_app_roles_change" && <>
+      <p>Change the app roles for {member ? <>member {quoted(member.name)} · <bdi>{ascii(member.email)}</bdi></> : <>member <code>{a.member}</code></>}:</p>
+      {(a.add ?? []).map((id) => given(id, "allows"))}
+      {(a.remove ?? []).map((id) => given(id, "allowed"))}
+    </>}
+    {p.tool === "app_role_save" && (facts.roles?.length
+      ? <>
+        <p>Replace role {quoted(a.name!)} · <code>{a.role}</code> · version {a.version}{facts.roles[0]!.members !== undefined && <> · {facts.roles[0]!.members} {facts.roles[0]!.members === 1 ? "member" : "members"}</>}</p>
+        <p>Added: {permissions(added)}</p>
+        <p>Removed: {permissions(removed)}</p>
+        {kept.length > 0 && <details><summary className="cursor-pointer text-muted-foreground touch:min-h-11">Unchanged: {kept.length} {kept.length === 1 ? "permission" : "permissions"}</summary>{permissions(kept)}</details>}
+      </>
+      : <p>Create role {quoted(a.name!)} with these permissions: {permissions(next)}</p>)}
+    {p.tool === "allowed_permissions_change" && <>
+      <p>{facts.everything ? "All permissions are already allowed. Nothing will change." : "Change which permissions the organization can grant."}</p>
+      {!!a.add?.length && <p>Allow: {permissions(a.add)}</p>}
+      {!!a.remove?.length && <p>Stop allowing: {permissions(a.remove)}</p>}
+    </>}
+    {p.tool !== "app_role_save" && facts.roles?.map((r) => <div key={r.uid} className="space-y-1">{current(r)}
+      {p.tool === "allowed_permissions_change" && <p className="text-muted-foreground">Named here: {permissions(named.filter((x) => r.permissions.includes(x)))}</p>}</div>)}
     {facts.people?.map((person) => <p key={person.id}>{person.member === a.member ? "Member" : "Person"}: {quoted(person.name)} · <bdi>{ascii(person.email)}</bdi> · {person.active ? "Active" : "Inactive"}<br /><code>{person.id}</code>{!!person.roles.length && <> · {person.roles.join(", ")}</>}</p>)}
     {facts.apps?.map((item) => <p key={item.app}>App: {quoted(item.name)} · <code>{item.app}</code> · {item.disabled ? "Off" : "On"}</p>)}
-    {!!facts.roles?.length && <p>Currently allowed: <code>{facts.allowed?.join(", ") || "none"}</code></p>}
     <details><summary className="cursor-pointer text-muted-foreground touch:min-h-11">Current details</summary><Arguments value={JSON.stringify({ ...facts, ...(app && { app: { ...app, icon: undefined } }) })} /></details>
     <h3 className="font-medium">Exact request</h3>
   </section>
