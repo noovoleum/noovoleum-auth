@@ -514,13 +514,35 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             dispatcher_link = page.get_by_role("link", name="dispatcher", exact=True)
             expect(dispatcher_link).to_be_visible()
 
+            park_create = [False]
+            parked_creates = []
+
+            def handle_create_role(r):
+                if park_create[0]:
+                    park_create[0] = False
+                    parked_creates.append(r)
+                    return
+                r.fulfill(json=None)
+
+            page.route("**/api/auth/organization/create-role", handle_create_role)
+
             def create_role(name):
                 page.get_by_role("link", name="New role", exact=True).click()
                 page.get_by_label("Name", exact=True).fill(name)
                 page.get_by_role("button", name="Save role", exact=True).click()
 
+            # While creating a role, Save and Name stay disabled until the write finishes, then list stays loading until fresh.
+            park_create[0] = True
             hold_next[0] = "roles"
             create_role("loader")
+            for _ in range(100):
+                if parked_creates:
+                    break
+                page.wait_for_timeout(50)
+            assert parked_creates, "create-role was never sent"
+            expect(page.get_by_role("button", name="Saving…", exact=True)).to_be_disabled()
+            expect(page.get_by_label("Name", exact=True)).to_be_disabled()
+            parked_creates.pop().fulfill(json=None)
             wait_parked("the roles")
             page.wait_for_timeout(200)
             expect(page.get_by_role("status", name="Loading roles", exact=True)).to_be_visible()
@@ -548,7 +570,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             release()
             expect(page).to_have_url(origin + "/orgs/nusantara/roles")
             expect(dispatcher_link).to_be_visible()
-            # Nor does leaving the page before the new copy is in, and coming back.
+            page.unroute("**/api/auth/organization/create-role", handle_create_role)
+            # Nor does leaving the page via browser back before the new copy is in, and going forward again.
             rosters["brantika"].append(member("ratna", "owner"))
             page.goto(origin + "/orgs/brantika/roles")
             expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
@@ -567,11 +590,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.route("**/api/auth/organization/update-role", handle_update_role)
             page.get_by_role("button", name="Save role", exact=True).click()
             wait_parked("the roles")
-            visit("/orgs/brantika/roles")
+            page.go_back()
+            page.go_back()
             expect(page.get_by_role("heading", name="No custom roles yet", exact=True)).to_be_visible()
             release()
             hold_next[0] = "roles"
-            visit("/orgs/nusantara/roles")
+            page.go_forward()
             wait_parked("the roles")
             expect(page.get_by_role("button", name="dispatcher", exact=True)).to_be_disabled()
             release()

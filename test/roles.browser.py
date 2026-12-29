@@ -2,14 +2,16 @@
 
 Covers:
 - Display names (with ID disambiguation only on equal names, never title-casing hyphenated IDs)
-- Published resource descriptions (2-line clamp + full on hover/focus, verbatim text)
-- Locked permissions (outside org ceiling: visible, greyed, disabled, reason on hover/focus/tap + Apps and features link; bulk never ticks)
-- Vanished (unregistered) stored permissions (visible, removable, never silently dropped on save)
-- Wildcard (*) preservation in ceiling (Apps and features), including bulk select and single untick expansion
-- Bulk select and per-app count menus + search
-- Unsaved sticky bottom bar (added/removed/reach count, Discard, Save) + leave-with-unsaved confirmation
+- Published resource descriptions (2-line clamp on desktop + HoverCard, unclamped on touch, no title attribute, verbatim text)
+- Locked permissions (outside org ceiling: visible, greyed, disabled, reason on hover, keyboard focus, and tap + Apps and features link; bulk never ticks)
+- Vanished (unregistered), non-grantable registered, and stored `*` permissions (visible, removable, unified notice/badge/rows, never silently dropped on save)
+- Wildcard (*) preservation in ceiling (Apps and features), including bulk select, single untick expansion, and Clear selection ending empty
+- Bulk select ("Select all <action>", "Select everything", "Clear selection") and per-app count menus + search + folded app stays folded
+- Unsaved sticky bottom bar (Permissions tab only; People tab carries indicator on Permissions tab; leave guard on link and browser back from both tabs)
+- Name trimming (surrounding spaces alone are no change; saved name trims) and reserved name "New" refused
 - Tabs in URL (?tab=permissions, ?tab=people) with AssignPicker
-- Changed-meanwhile version conflict (platform 409 template_version + tenant concurrent change detection) with Reload role
+- Changed-meanwhile version conflict (platform 409 template_version + tenant concurrent change detection) with Reload role, and deleted-elsewhere without Reload
+- Tenant page waits for slow/failed ceiling (read-only + error alert) and translates server refusals to plain sentences
 - Hold-to-delete naming people count
 - Dynamic 2-line permission chips vs "N of M" with HoverCard on desktop, resize, and phone (390px)
 - Built-in roles explanation on ordinary orgs only
@@ -202,7 +204,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 {
                     "id": "nexus_ops",
                     "name": "Nexus operations",
-                    "permissions": ["nexus:alerts:view", "nexus:box:read", "nexus:inventory:view", "nexus:tickets:view", "nexus:tickets:create", "nexus:tickets:assign", "nexus:retired:old", "ghostapp:legacy:read"],
+                    "permissions": [
+                        "nexus:alerts:view", "nexus:box:read", "nexus:inventory:view",
+                        "nexus:tickets:view", "nexus:tickets:create", "nexus:tickets:assign",
+                        "nexus:retired:old", "ghostapp:legacy:read",
+                        "nexus:box:*", "ucoapp:station:restrict",
+                    ],
                     "version": 2,
                     "members": ["m-ratna", "m-devi"],
                 },
@@ -281,6 +288,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             ceiling_puts = []
             force_version_conflict = [False]
             reject_vanished_on_put = [True]
+            tenant_update_error = [None]
+            ceiling_mode = ["ok"]
+            parked_ceilings = []
 
             def settle():
                 page.wait_for_function("!document.querySelector('[data-starting-style],[data-ending-style]') && document.getAnimations().every(a => a.playState !== 'running')")
@@ -303,6 +313,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             def handle_ceiling(r):
                 org = urlsplit(r.request.url).path.split("/")[3]
+                if r.request.method == "GET":
+                    if ceiling_mode[0] == "fail":
+                        return r.fulfill(status=500, json={"code": "unavailable"})
+                    if ceiling_mode[0] == "hold":
+                        parked_ceilings.append((r, org))
+                        return
                 if r.request.method == "PUT":
                     body = r.request.post_data_json
                     ceiling_puts.append((org, body))
@@ -325,14 +341,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         template_puts.append((tid, body))
                         if force_version_conflict[0]:
                             force_version_conflict[0] = False
-                            # Simulate someone else bumping version on the server meanwhile.
                             for item in app_roles:
                                 if item["id"] == tid:
                                     item["version"] += 1
                                     item["name"] = "Nexus operations (updated)"
                             return r.fulfill(status=409, content_type="application/problem+json", body=json.dumps({"code": "template_version"}))
                         known_set = {p for a in APPS for p in a["permissions"]}
-                        if reject_vanished_on_put[0] and any(p not in known_set for p in body["permissions"]):
+                        if reject_vanished_on_put[0] and any(p not in known_set or p == "ucoapp:station:restrict" for p in body["permissions"]):
                             return r.fulfill(status=403, content_type="application/problem+json", body=json.dumps({"code": "outside_ceiling"}))
                         existing = next((x for x in app_roles if x["id"] == tid), None)
                         if existing:
@@ -373,6 +388,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if url.path.endswith("/organization/list-roles"):
                     return r.fulfill(json=tenant_roles)
                 if url.path.endswith("/organization/update-role"):
+                    if tenant_update_error[0]:
+                        status, msg = tenant_update_error[0]
+                        tenant_update_error[0] = None
+                        return r.fulfill(status=status, json={"message": msg})
                     body = r.request.post_data_json
                     tenant_updates.append(body)
                     for item in tenant_roles:
@@ -399,19 +418,17 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.route("**/v1/orgs/*/ceiling", handle_ceiling)
             page.route("**/v1/engine/orgs/**", handle_engine)
 
-            # 1. Platform Roles list: shared DataTable, display names, dynamic 2-line chips vs "15 of 16" HoverCard, no Built-in roles card.
+            # 1. Platform Roles list: shared DataTable, display names, dynamic 2-line chips vs "23 of 24" HoverCard, no Built-in roles card.
             page.goto(origin + "/orgs/noovoleum/roles")
             expect(page.get_by_role("heading", name="Roles", exact=True)).to_be_visible()
             expect(page.get_by_role("table", name="Roles", exact=True)).to_be_visible()
             expect(page.get_by_text("Built-in roles", exact=True)).to_have_count(0)
-            # Display name used (never "Portal-admin-dev"), collision ID shown only for Portal Sync.
             expect(page.get_by_text("Portal Admin (dev)", exact=True).first).to_be_visible()
             expect(page.get_by_text(re.compile(r"Portal-admin-dev"))).to_have_count(0)
             expect(page.get_by_text(re.compile(r"Legacy-tool"))).to_have_count(0)
             expect(page.get_by_text("Portal Sync (portal-a)")).to_be_visible()
             expect(page.get_by_text("Portal Sync (portal-b)")).to_be_visible()
 
-            # Small role fits in <= 2 lines as chips; large role ("Nexus manager", 23 of 24) collapses to "23 of 24" with HoverCard.
             expect(page.get_by_text("Staff: access", exact=True)).to_be_visible()
             manager_row = page.locator("tbody tr", has_text="Nexus manager")
             count_trigger = manager_row.get_by_role("button", name="23 of 24", exact=True)
@@ -422,93 +439,178 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.mouse.move(0, 0)
             shot("platform-roles-list")
 
-            # Dynamic resize check (1440 -> 390 -> 1440): a medium role switches cleanly when resized.
             if width == 1440 and theme == "light":
                 ops_row = page.locator("tbody tr", has_text="Nexus operations")
-                expect(ops_row.get_by_text("Box: read", exact=True)).to_be_visible()
+                expect(ops_row.get_by_text("Tickets: view, create, assign", exact=True)).to_be_visible()
                 page.set_viewport_size({"width": 390, "height": 900})
                 expect(ops_row.get_by_role("button", name="6 of 24", exact=True)).to_be_visible()
                 page.set_viewport_size({"width": 1440, "height": 900})
-                expect(ops_row.get_by_text("Box: read", exact=True)).to_be_visible()
+                expect(ops_row.get_by_text("Tickets: view, create, assign", exact=True)).to_be_visible()
 
-            # 2. Open role detail page (/orgs/noovoleum/roles/nexus_ops): picker, descriptions, locked, vanished, bulk, unsaved, leave guard, version conflict, delete.
+            # 1b. Platform /roles/new rejects reserved name "New" (M7).
+            page.get_by_role("link", name="New role", exact=True).click()
+            expect(page).to_have_url(origin + "/orgs/noovoleum/roles/new")
+            page.get_by_label("Name", exact=True).fill("New")
+            expect(page.get_by_text("Choose a different name.", exact=True)).to_be_visible()
+            page.get_by_role("button", name=re.compile(r"^Nexus:")).click()
+            page.get_by_role("menuitem", name="Select all View", exact=True).click()
+            expect(page.get_by_role("button", name="Save role", exact=True)).to_be_disabled()
+            page.get_by_role("button", name="Discard", exact=True).click()
+            page.get_by_role("main").get_by_role("link", name="Roles", exact=True).click()
+
+            # 2. Open role detail page (/orgs/noovoleum/roles/nexus_ops):
+            #    S1 (unregistered + stored `*` + registered-not-grantable), M3 (description no title / unclamped on touch),
+            #    M5 (folded app stays folded), Q8 (locked hover/focus/tap), bulk Select all + Clear, M1 (People tab),
+            #    leave guard on browser back, S3 (trailing space), 409 conflict + Reload, hold delete.
             page.get_by_role("link", name="Nexus operations", exact=True).click()
             expect(page).to_have_url(re.compile(r"/orgs/noovoleum/roles/nexus_ops(\?tab=permissions)?$"))
             expect(page.get_by_role("heading", name="Nexus operations", exact=True)).to_be_visible()
 
-            # Vanished permissions (both on Nexus and on ghostapp) are visible, checked, and removable.
+            # S1: unified alert counts (2 unregistered: retired + ghostapp; 2 not allowed in roles: nexus:box:* + ucoapp:station:restrict).
+            expect(page.get_by_text("This role includes 2 permissions no longer registered and 2 that can’t be part of a role. Uncheck to remove before saving.", exact=True)).to_be_visible()
             vanished_nexus = page.get_by_role("checkbox", name="nexus:retired:old", exact=True)
             vanished_ghost = page.get_by_role("checkbox", name="ghostapp:legacy:read", exact=True)
-            expect(vanished_nexus).to_be_visible()
-            expect(vanished_nexus).to_be_checked()
-            expect(vanished_ghost).to_be_visible()
-            expect(vanished_ghost).to_be_checked()
+            wildcard_box = page.get_by_role("checkbox", name="nexus:box:*", exact=True)
+            nongrantable_restrict = page.get_by_role("checkbox", name="ucoapp:station:restrict", exact=True)
+            for box in (vanished_nexus, vanished_ghost, wildcard_box, nongrantable_restrict):
+                expect(box).to_be_visible()
+                expect(box).to_be_checked()
+            expect(page.get_by_text("Every action", exact=True)).to_be_visible()
+            # Registered-but-not-grantable shows "Can’t be part of a role." and NEVER "No longer registered" or "unregistered".
+            uco_section = page.locator('section[aria-label="UcoApp"]')
+            expect(uco_section.get_by_text("Can’t be part of a role.", exact=True)).to_be_visible()
+            expect(uco_section.get_by_text("1 not allowed in roles", exact=True)).to_be_visible()
+            assert "No longer registered" not in (uco_section.text_content() or "")
+            assert "unregistered" not in (uco_section.text_content() or "").lower()
+            # Can only be unticked: once unticked, becomes disabled (Discard brings it back).
+            nongrantable_restrict.click()
+            expect(nongrantable_restrict).not_to_be_checked()
+            expect(nongrantable_restrict).to_be_disabled()
+            page.get_by_role("button", name="Discard", exact=True).click()
+            expect(nongrantable_restrict).to_be_checked()
 
-            # Published description shown (2-line clamp) + verbatim "Old names, do not use" on portal-a.
-            expect(page.get_by_text("View: View active alarms;", exact=False)).to_be_visible()
+            # M3: description has no title attribute; on phone it is unclamped (line-clamp: none).
+            box_desc = page.get_by_role("button", name=re.compile(r"^Read: Inspect station list"))
+            expect(box_desc).to_be_visible()
+            assert box_desc.get_attribute("title") is None, "description trigger must not carry duplicate title"
+            if phone:
+                clamp = box_desc.evaluate("el => getComputedStyle(el).webkitLineClamp")
+                assert clamp == "none", f"description must not be clamped on touch, got {clamp!r}"
+
+            # Published verbatim "Old names, do not use" on portal-a + display names & collision IDs.
             page.get_by_role("button", name=re.compile(r"^Portal Sync\s*portal-a")).click()
             expect(page.get_by_text("Old names, do not use", exact=True)).to_be_visible()
-            # Uniquely named apps do not show their ID beside the name.
             expect(page.get_by_role("button", name=re.compile(r"^Portal Admin \(dev\)$"))).to_be_visible()
             expect(page.get_by_role("button", name=re.compile(r"^legacy-tool$"))).to_be_visible()
 
-            # Locked permission (nexus:firmware:deploy): visible, disabled, greyed; explains why on hover/focus/tap with Apps and features link.
+            # M5: folding an app with extra permissions stays folded even after toggling another app's checkbox!
+            nexus_toggle = page.locator('section[aria-label="Nexus"] button[aria-expanded]').first
+            nexus_toggle.click()
+            expect(nexus_toggle).to_have_attribute("aria-expanded", "false")
+            page.get_by_role("checkbox", name="portal-a:feed:read", exact=True).click()
+            expect(nexus_toggle).to_have_attribute("aria-expanded", "false")
+            page.get_by_role("button", name="Discard", exact=True).click()
+            nexus_toggle.click()
+            expect(nexus_toggle).to_have_attribute("aria-expanded", "true")
+
+            # Locked permission (nexus:firmware:deploy): visible, disabled; explains why on hover, keyboard focus, AND tap!
             locked_box = page.get_by_role("checkbox", name="nexus:firmware:deploy", exact=True)
             expect(locked_box).to_be_visible()
             expect(locked_box).not_to_be_checked()
             expect(locked_box).to_be_disabled()
             why_btn = page.get_by_role("button", name="Why nexus:firmware:deploy is unavailable", exact=True)
+            reason = page.get_by_text("This organization does not have this feature.", exact=True)
+            if not phone:
+                # Hover opens, moving away closes.
+                why_btn.hover()
+                expect(reason).to_be_visible()
+                expect(page.get_by_role("link", name="Apps and features", exact=True)).to_have_attribute("href", "/system/organizations/noovoleum/apps")
+                page.mouse.move(0, 0)
+                expect(reason).to_be_hidden()
+                # Keyboard focus (Tab) opens, Escape closes, returns focus to trigger, and does not re-open.
+                page.get_by_role("button", name=re.compile(r"^Deploy: Roll out signed firmware")).focus()
+                page.keyboard.press("Tab")
+                expect(reason).to_be_visible()
+                page.keyboard.press("Escape")
+                expect(reason).to_be_hidden()
+                expect(why_btn).to_be_focused()
+            # Tap / click opens, Escape closes.
             why_btn.click()
-            expect(page.get_by_text("This organization does not have this feature.", exact=True)).to_be_visible()
+            expect(reason).to_be_visible()
             expect(page.get_by_role("link", name="Apps and features", exact=True)).to_have_attribute("href", "/system/organizations/noovoleum/apps")
             page.keyboard.press("Escape")
-            expect(page.get_by_text("This organization does not have this feature.", exact=True)).to_be_hidden()
+            expect(reason).to_be_hidden()
 
             shot("platform-role-detail")
 
-            # Bulk select (per-app count menu) NEVER ticks locked permissions.
-            page.get_by_role("button", name=re.compile(r"^Nexus: \d+ of 24 allowed\. Select several$")).click()
+            # Bulk select: "Select all View", "Clear selection", and "Select everything" (never ticks locked or vanished).
+            nexus_menu = page.get_by_role("button", name=re.compile(r"^Nexus: \d+ of 24 allowed\. Select several$"))
+            nexus_menu.click()
+            page.get_by_role("menuitem", name="Select all View", exact=True).click()
+            expect(page.get_by_role("checkbox", name="nexus:deployments:view", exact=True)).to_be_checked()
+            expect(page.get_by_role("checkbox", name="nexus:routes:view", exact=True)).to_be_checked()
+            expect(page.get_by_role("checkbox", name="nexus:box:command", exact=True)).not_to_be_checked()
+            nexus_menu.click()
+            page.get_by_role("menuitem", name="Clear selection", exact=True).click()
+            expect(page.get_by_role("checkbox", name="nexus:deployments:view", exact=True)).not_to_be_checked()
+            expect(page.get_by_role("checkbox", name="nexus:box:read", exact=True)).not_to_be_checked()
+            # Clear selection leaves vanished/wildcard untouched (never silently dropped).
+            expect(vanished_nexus).to_be_checked()
+            expect(wildcard_box).to_be_checked()
+            nexus_menu.click()
             page.get_by_role("menuitem", name="Select everything", exact=True).click()
             expect(page.get_by_role("checkbox", name="nexus:box:command", exact=True)).to_be_checked()
             expect(locked_box).not_to_be_checked()
-            # Sticky bottom unsaved bar shows added count and reach.
             unsaved = page.get_by_role("region", name="Unsaved changes", exact=True)
             expect(unsaved).to_be_visible()
             expect(unsaved).to_contain_text("17 added")
             expect(unsaved).to_contain_text("Reaches 2 people within 5 minutes.")
             shot("platform-role-unsaved")
 
-            # Switching to People tab keeps unsaved changes AND updates URL (?tab=people) without asking to leave!
+            # M1: Switching to People tab hides UnsavedBar (only Save people shown), marks Permissions tab as unsaved,
+            #     and leave guard still protects browser back from People tab!
             page.get_by_role("tab", name=re.compile(r"^People")).click()
             expect(page).to_have_url(origin + "/orgs/noovoleum/roles/nexus_ops?tab=people")
-            expect(page.get_by_role("region", name="Unsaved changes", exact=True)).to_be_visible()
+            expect(unsaved).to_have_count(0)
+            expect(page.get_by_role("button", name="Save people", exact=True)).to_be_visible()
+            expect(page.get_by_role("tab", name=re.compile(r"Permissions.*unsaved", re.I))).to_be_visible()
             expect(page.get_by_role("option", name=re.compile("^Devi"))).to_have_attribute("aria-checked", "true")
             shot("platform-role-people")
-            page.get_by_role("tab", name="Permissions", exact=True).click()
-            expect(page).to_have_url(origin + "/orgs/noovoleum/roles/nexus_ops?tab=permissions")
-
-            # Leaving the page with unsaved changes asks first; Stay keeps draft; Discard clears bar.
-            page.get_by_role("main").get_by_role("link", name="Roles", exact=True).click()
+            # Browser Back from People tab is guarded!
+            page.go_back()
             leave = page.get_by_role("alertdialog", name="Leave without saving?")
             expect(leave).to_be_visible()
             leave.get_by_role("button", name="Stay", exact=True).click()
             expect(leave).to_have_count(0)
-            expect(page).to_have_url(re.compile(r"/orgs/noovoleum/roles/nexus_ops"))
+            expect(page).to_have_url(origin + "/orgs/noovoleum/roles/nexus_ops?tab=people")
+            page.get_by_role("tab", name=re.compile(r"^Permissions")).click()
+            expect(page).to_have_url(origin + "/orgs/noovoleum/roles/nexus_ops?tab=permissions")
+            expect(unsaved).to_be_visible()
+
+            # Leave guard on link click + Discard clears bar.
+            page.get_by_role("main").get_by_role("link", name="Roles", exact=True).click()
+            expect(leave).to_be_visible()
+            leave.get_by_role("button", name="Stay", exact=True).click()
+            expect(leave).to_have_count(0)
             unsaved.get_by_role("button", name="Discard", exact=True).click()
             expect(unsaved).to_have_count(0)
             expect(page.get_by_role("checkbox", name="nexus:box:command", exact=True)).not_to_be_checked()
 
-            # Vanished permissions are NEVER silently dropped on save: saving while still checked sends them in the payload!
+            # Vanished/extra permissions are NEVER silently dropped on save: saving while still checked sends them!
             page.get_by_role("checkbox", name="nexus:box:command", exact=True).click()
             template_puts.clear()
             unsaved.get_by_role("button", name="Save role", exact=True).click()
             expect(page.get_by_text("Remove permissions that are no longer registered before saving", exact=False)).to_be_visible()
-            assert len(template_puts) == 1 and "nexus:retired:old" in template_puts[0][1]["permissions"] and "ghostapp:legacy:read" in template_puts[0][1]["permissions"], template_puts
+            assert len(template_puts) == 1
+            for extra_p in ("nexus:retired:old", "ghostapp:legacy:read", "nexus:box:*", "ucoapp:station:restrict"):
+                assert extra_p in template_puts[0][1]["permissions"], template_puts
 
-            # Unchecking both vanished permissions removes them cleanly; test changed-meanwhile (409 template_version) + Reload role!
+            # Unchecking all 4 extra permissions removes them; test changed-meanwhile (409 template_version) + Reload role!
             vanished_nexus.click()
             vanished_ghost.click()
-            expect(unsaved).to_contain_text("1 added, 2 removed")
+            wildcard_box.click()
+            nongrantable_restrict.click()
+            expect(unsaved).to_contain_text("1 added, 4 removed")
             force_version_conflict[0] = True
             unsaved.get_by_role("button", name="Save role", exact=True).click()
             expect(page.get_by_text("Someone else changed this role while you were editing.", exact=False)).to_be_visible()
@@ -516,13 +618,23 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("heading", name="Nexus operations (updated)", exact=True)).to_be_visible()
             expect(unsaved).to_have_count(0)
 
-            # Now uncheck both vanished permissions and save cleanly!
+            # S3: Surrounding spaces alone are no change; saving a name with trailing space trims it and clears UnsavedBar!
+            name_in = page.get_by_label("Name", exact=True)
+            name_in.fill("  Nexus operations (updated)  ")
+            expect(unsaved).to_have_count(0)
+            # Remove all 4 extra permissions + rename with trailing space -> save -> clean and trimmed!
             page.get_by_role("checkbox", name="nexus:retired:old", exact=True).click()
             page.get_by_role("checkbox", name="ghostapp:legacy:read", exact=True).click()
+            page.get_by_role("checkbox", name="nexus:box:*", exact=True).click()
+            page.get_by_role("checkbox", name="ucoapp:station:restrict", exact=True).click()
+            name_in.fill("Nexus operations trimmed  ")
             template_puts.clear()
             unsaved.get_by_role("button", name="Save role", exact=True).click()
             expect(unsaved).to_have_count(0)
-            assert len(template_puts) == 1 and "nexus:retired:old" not in template_puts[0][1]["permissions"] and "ghostapp:legacy:read" not in template_puts[0][1]["permissions"], template_puts
+            expect(name_in).to_have_value("Nexus operations trimmed")
+            assert len(template_puts) == 1 and template_puts[0][1]["name"] == "Nexus operations trimmed", template_puts
+            for extra_p in ("nexus:retired:old", "ghostapp:legacy:read", "nexus:box:*", "ucoapp:station:restrict"):
+                assert extra_p not in template_puts[0][1]["permissions"], template_puts
 
             # Search + Global Bulk select: only affects filtered grantable permissions.
             search_box = page.get_by_role("searchbox", name="Search permissions", exact=True)
@@ -537,7 +649,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             search_box.fill("")
 
             # Hold-to-delete names the number of people and requires holding.
-            del_btn = page.get_by_role("button", name="Delete Nexus operations (updated)", exact=True)
+            del_btn = page.get_by_role("button", name="Delete Nexus operations trimmed", exact=True)
             desc_id = del_btn.get_attribute("aria-describedby")
             assert "People with this role now: 2" in page.locator(f"#{desc_id}").text_content()
             hold(del_btn, ms=250)
@@ -545,9 +657,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page).to_have_url(re.compile(r"/orgs/noovoleum/roles/nexus_ops"))
             hold(del_btn)
             expect(page).to_have_url(origin + "/orgs/noovoleum/roles")
-            expect(page.get_by_role("link", name="Nexus operations (updated)")).to_have_count(0)
+            expect(page.get_by_role("link", name="Nexus operations trimmed")).to_have_count(0)
 
-            # 3. Ordinary (tenant) organization: Built-in roles card stays, role detail page + People tab + changed-meanwhile refusal!
+            # 3. Ordinary (tenant) organization: Built-in roles card stays, S2 slow/failed ceiling, M9 plain refusal,
+            #    changed-meanwhile refusal, and M2 deleted elsewhere (no Reload button, not "Only members…").
             page.goto(origin + "/orgs/nusantara/roles")
             expect(page.get_by_text("Built-in roles", exact=True)).to_be_visible()
             expect(page.get_by_text("full control, with every app it has", exact=False)).to_be_visible()
@@ -555,9 +668,27 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.locator("tbody tr", has_text="full_ops").get_by_role("button", name="23 of 24", exact=True)).to_be_visible()
             shot("tenant-roles-list")
 
-            page.get_by_role("link", name="dispatcher", exact=True).click()
-            expect(page).to_have_url(re.compile(r"/orgs/nusantara/roles/dispatcher"))
-            expect(page.get_by_role("checkbox", name="nexus:box:read", exact=True)).to_be_checked()
+            # S2: Slow ceiling on tenant role page keeps picker read-only until loaded.
+            ceiling_mode[0] = "hold"
+            parked_ceilings.clear()
+            page.goto(origin + "/orgs/nusantara/roles/dispatcher")
+            expect(page.get_by_role("heading", name="dispatcher", exact=True)).to_be_visible()
+            expect(page.get_by_role("checkbox", name="nexus:box:edit", exact=True)).to_be_disabled()
+            expect(page.get_by_role("button", name="Bulk select", exact=True)).to_have_count(0)
+            while parked_ceilings:
+                req_c, org_c = parked_ceilings.pop()
+                req_c.fulfill(json=ceilings[org_c])
+            ceiling_mode[0] = "ok"
+            expect(page.get_by_role("checkbox", name="nexus:box:edit", exact=True)).to_be_enabled()
+
+            # S2: Failed ceiling on tenant role page shows the error alert and keeps checkboxes disabled.
+            ceiling_mode[0] = "fail"
+            page.reload()
+            expect(page.get_by_text("Could not load the apps, so permissions can’t be edited. Reload the page to try again.", exact=True)).to_be_visible()
+            expect(page.get_by_role("checkbox", name="nexus:firmware:deploy", exact=True)).to_be_disabled()
+            expect(page.get_by_role("button", name="Bulk select", exact=True)).to_have_count(0)
+            ceiling_mode[0] = "ok"
+
             # Locked permission when orgRead is False says "contact Noovoleum" instead of link.
             me_state["orgRead"] = False
             page.reload()
@@ -568,8 +699,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.keyboard.press("Escape")
             me_state["orgRead"] = True
 
-            # Changed-meanwhile on tenant role: mutate server copy before clicking Save -> refused, never calls update-role!
+            # M9: Tenant server refusals turn into plain sentences.
             page.get_by_role("checkbox", name="nexus:box:edit", exact=True).click()
+            tenant_update_error[0] = (403, "outside org ceiling: nexus:box:edit")
+            page.get_by_role("button", name="Save role", exact=True).click()
+            expect(page.get_by_text("One or more selected permissions are outside this organization’s apps and features.", exact=True)).to_be_visible()
+            tenant_update_error[0] = (400, "unregistered permission: nexus:box:edit")
+            page.get_by_role("button", name="Save role", exact=True).click()
+            expect(page.get_by_text("Remove permissions that are no longer registered before saving.", exact=True)).to_be_visible()
+
+            # Changed-meanwhile on tenant role: mutate server copy before clicking Save -> refused, never calls update-role!
             tenant_roles[0]["permission"] = {"nexus:box": ["read"]}
             tenant_updates.clear()
             page.get_by_role("button", name="Save role", exact=True).click()
@@ -578,7 +717,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("button", name="Reload role", exact=True).click()
             expect(page.get_by_role("checkbox", name="nexus:box:command", exact=True)).not_to_be_checked()
 
-            # 4. Ceiling (Apps and features): shared PermissionPicker, wildcard (*) preserved across bulk select + untick expansion!
+            # M2: Tenant role deleted elsewhere shows deletion alert (NOT "Only members…") and NO Reload button!
+            page.get_by_role("checkbox", name="nexus:box:edit", exact=True).click()
+            tenant_roles[:] = [r for r in tenant_roles if r["role"] != "dispatcher"]
+            page.get_by_role("button", name="Save role", exact=True).click()
+            expect(page.get_by_text("This role was deleted elsewhere.", exact=True)).to_be_visible()
+            expect(page.get_by_text("Only members of this organization can see its permissions.", exact=True)).to_have_count(0)
+            expect(page.get_by_role("button", name="Reload role", exact=True)).to_have_count(0)
+
+            # 4. Ceiling (Apps and features): shared PermissionPicker, wildcard (*) preserved across bulk select,
+            #    untick expansion, "Select all View", and "Clear selection" under `*` ends empty!
             page.goto(origin + "/system/organizations/nusantara/apps")
             expect(page.get_by_role("heading", name="Apps and features", exact=True)).to_be_visible()
             shot("ceiling-picker")
@@ -601,6 +749,27 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(save_ceiling).to_be_disabled()
             assert len(ceiling_puts) == 1
             assert sorted(ceiling_puts[0][1]["permissions"]["nexus:box"]) == ["edit", "read"], ceiling_puts
+
+            # "Clear selection" on Nexus (which still has nexus:alerts:*, nexus:routes:*, etc.) ends empty for Nexus while keeping auth:org!
+            nexus_bulk = page.get_by_role("button", name=re.compile(r"^Nexus: \d+ of 24 allowed\. Select several$"))
+            nexus_bulk.evaluate("el => { el.scrollIntoView({ block: 'start' }); window.scrollBy(0, -80); }")
+            nexus_bulk.click()
+            page.get_by_role("menuitem", name="Clear selection", exact=True).click()
+            ceiling_puts.clear()
+            save_ceiling.click()
+            expect(save_ceiling).to_be_disabled()
+            assert len(ceiling_puts) == 1
+            assert not any(k.startswith("nexus:") for k in ceiling_puts[0][1]["permissions"]), ceiling_puts
+            assert ceiling_puts[0][1]["permissions"]["auth:org"] == ["read"], ceiling_puts
+
+            # "Select all View" on Nexus ticks every *:view permission in Nexus cleanly.
+            nexus_bulk_zero = page.get_by_role("button", name=re.compile(r"^Nexus: 0 of 24 allowed\. Select several$"))
+            nexus_bulk_zero.evaluate("el => { el.scrollIntoView({ block: 'start' }); window.scrollBy(0, -80); }")
+            nexus_bulk_zero.click()
+            page.get_by_role("menuitem", name="Select all View", exact=True).click()
+            expect(page.get_by_role("checkbox", name="nexus:alerts:view", exact=True)).to_be_checked()
+            expect(page.get_by_role("checkbox", name="nexus:deployments:view", exact=True)).to_be_checked()
+            expect(page.get_by_role("checkbox", name="nexus:alerts:manage", exact=True)).not_to_be_checked()
 
             assert not errors, errors
             ctx.close()
