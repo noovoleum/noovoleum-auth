@@ -232,7 +232,7 @@ function UsageBadge({ usage, label }: { usage: PickerUsage; label: string }) {
           type="button"
           className="inline-flex min-h-6 touch:min-h-10 shrink-0 items-center gap-1.5 rounded-md bg-muted px-2 py-0.5 text-xs font-medium text-foreground hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
         >
-          <span>{label}</span>
+          <span>{label}</span>{" "}
           <span className="text-muted-foreground">· {usage.people} {usage.people === 1 ? "person" : "people"}</span>
         </button>
       </HoverCardTrigger>

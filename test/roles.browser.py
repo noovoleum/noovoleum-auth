@@ -449,6 +449,34 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.route("**/v1/orgs/*/ceiling", handle_ceiling)
             page.route("**/v1/engine/orgs/**", handle_engine)
 
+            def handle_usage(r):
+                # Who uses what, from the same rows: owners and administrators hold everything allowed there, roles what the
+                # limit leaves of their permissions, app roles only for those who may list them (always this reader).
+                org = urlsplit(r.request.url).path.split("/")[3]
+                here = ceilings.get(org, {"everything": False, "permissions": []})
+
+                def inside(p):
+                    return here["everything"] or p in here["permissions"] or f"{p.rpartition(':')[0]}:*" in here["permissions"]
+
+                name = "Noovoleum" if org == "noovoleum" else "Nusantara Energi"
+                items = []
+                for word, label in (("owner", "Owners"), ("admin", "Administrators")):
+                    holders = sorted(m["id"] for m in members if word in m["role"].split(","))
+                    if holders:
+                        items.append({"id": word, "name": label, "kind": "builtin", "org_id": org, "org_slug": org, "org_name": name,
+                                      "permissions": sorted(p for a in APPS for p in a["permissions"] if inside(p) and not p.startswith(("auth:", "sso:"))), "holders": holders})
+                for t in (app_roles if org == "noovoleum" else []):
+                    granted = sorted(p for p in t["permissions"] if inside(p))
+                    if granted:
+                        items.append({"id": t["id"], "name": t["name"], "kind": "template", "org_id": org, "org_slug": org, "org_name": name, "permissions": granted, "holders": sorted(t["members"])})
+                for role_ in (tenant_roles if org == "nusantara" else []):
+                    granted = sorted(f"{res}:{a}" for res, acts in role_["permission"].items() for a in acts if inside(f"{res}:{a}"))
+                    if granted:
+                        items.append({"id": role_["role"], "name": role_["role"], "kind": "custom", "org_id": org, "org_slug": org, "org_name": name,
+                                      "permissions": granted, "holders": sorted(m["id"] for m in members if role_["role"] in m["role"].split(","))})
+                r.fulfill(json={"app_roles_included": True, "roles": {"total": len(items), "items": items}})
+            page.route("**/v1/engine/orgs/*/usage", handle_usage)
+
             # 1. Platform Roles list: shared DataTable, display names, dynamic 2-line chips vs "23 of 24" HoverCard, no Built-in roles card.
             page.goto(origin + "/orgs/noovoleum/roles")
             expect(page.get_by_role("heading", name="Roles", exact=True)).to_be_visible()
@@ -580,6 +608,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("link", name="Apps and features", exact=True)).to_have_attribute("href", "/system/organizations/noovoleum/apps")
             page.keyboard.press("Escape")
             expect(reason).to_be_hidden()
+            # A feature the organization may not use at all says so in a row of its own, readable without a hover, with the way
+            # to the page that allows it for those who may open that page.
+            nexus_section = page.locator('section[aria-label="Nexus"]')
+            expect(nexus_section.get_by_text("Noovoleum may not use this.", exact=True)).to_be_visible()
+            expect(nexus_section.get_by_role("link", name="Allow in Apps and features →", exact=True)).to_have_attribute("href", "/system/organizations/noovoleum/apps")
+            shot("platform-role-locked-feature")
 
             shot("platform-role-detail")
 
@@ -958,6 +992,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("To add it, contact Noovoleum.", exact=True)).to_be_visible()
             expect(page.get_by_role("link", name="Apps and features", exact=True)).to_have_count(0)
             page.keyboard.press("Escape")
+            # The row under the feature names this organization and, for somebody who may not open the page, only the way to ask.
+            tenant_nexus = page.locator('section[aria-label="Nexus"]')
+            expect(tenant_nexus.get_by_text("Nusantara Energi may not use this.", exact=True)).to_be_visible()
+            expect(tenant_nexus.get_by_role("link", name="Allow in Apps and features →", exact=True)).to_have_count(0)
+            expect(tenant_nexus.get_by_text("To add it, contact Noovoleum.", exact=True)).to_be_visible()
             me_state["orgRead"] = True
 
             # Tenant People tab unsaved picks survive switching to Permissions and back, and trigger the leave guard!
