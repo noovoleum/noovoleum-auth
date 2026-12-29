@@ -12,7 +12,7 @@ import { ManifestError } from "./manifest-error.ts"
 import { FLUSH_OUTBOX_NOW, migrateAudit, writeAudit, type AuditEvent } from "./audit-write.ts"
 import { migrateKeyRotationRequests } from "./key-rotation-requests.ts"
 import { migrateElevationRequests } from "./elevation-requests.ts"
-import { approvalOwnedWrite, platformOrgGrantable } from "../shared/grants.ts"
+import { approvalOwnedWrite, platformOrgGrantable, tenantGrantable } from "../shared/grants.ts"
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
@@ -1097,9 +1097,6 @@ export async function pathCeiling(path: string[], app: string, c: Reader) {
   const { rows } = await c.query<{ resource: string; action: string }>(`select resource, action from acl_permission where app = $1`, [app])
   return rows.map((r) => `${r.resource}:${r.action}`).filter((p) => cs.every((c) => c.allowed(...split(p)))).sort()
 }
-
-/** What an organization other than the platform one can grant at all: nothing of Auth's own, no deferred write. */
-const tenantGrantable = (p: string) => !/^(auth|platform|system):/.test(p) && !approvalOwnedWrite(p)
 
 /** Every permission of these apps that somebody could hold in one of the user's organizations: orgAccess without the roles. */
 export async function orgReach(userId: string, audiences: string[], c: Reader): Promise<string[]> {

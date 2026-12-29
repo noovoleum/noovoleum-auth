@@ -20017,3 +20017,176 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     }
   }), 300_000)
 })
+
+describe("Application usage read", () => {
+  test("counts and short lists respect org ceilings, role grants, user status, and per-kind read rights", async () => {
+    const host = new URL(ORIGIN).host
+    const hex = randomBytes(4).toString("hex")
+    const app = `uapp${hex}`
+    const platform = await ORG("noovoleum")
+    const savedCeiling = await q<{ resource: string; action: string }>(`select resource, action from acl_org_ceiling where org_id=$1`, [platform])
+    const setPlatformCeiling = (perms: Record<string, string[]>) => cli("ceiling", "noovoleum", JSON.stringify(perms))
+    const mkUser = async (tag: string, name: string) => {
+      const email = `usage-${tag}-${hex}@noov.test`
+      const id = await cli("user", email, name)
+      return { id, email }
+    }
+    const caller = await mkUser("caller", "Usage Caller")
+    const ownerYes = await mkUser("owneryes", "Owner Yes")
+    const customHolder = await mkUser("custom", "Custom Holder")
+    const plainMember = await mkUser("plain", "Plain Member")
+    const suspendedMember = await mkUser("susp", "Suspended Member")
+    const ownerNo = await mkUser("ownerno", "Owner No")
+    const holderNo = await mkUser("holderno", "Holder No")
+    const platAttached = await mkUser("plat", "Platform Attached")
+    const createdOrgs: string[] = []
+    const createdUsers = [caller, ownerYes, customHolder, plainMember, suspendedMember, ownerNo, holderNo, platAttached].map((u) => u.id)
+    const tplId = `tpl_${hex}`
+    try {
+      await cli("app", "create", app, "--audience", `https://${app}.test`, "--redirect", `https://${app}.test/cb`)
+      await qa(`insert into acl_permission(app, resource, action) values ($1, $2, 'read'), ($1, $2, 'write')`, [app, `${app}:box`])
+
+      const orgYesSlug = `usage-yes-${hex}`
+      const orgNoSlug = `usage-no-${hex}`
+      const orgChildSlug = `usage-child-${hex}`
+      const orgSuspSlug = `usage-susp-${hex}`
+      const orgYes = await cli("org", orgYesSlug, "Usage Alpha", ownerYes.email)
+      const orgNo = await cli("org", orgNoSlug, "Usage Excluded", ownerNo.email)
+      const orgChild = await cli("org", orgChildSlug, "Usage Blocked Child", ownerNo.email, "--parent", orgNoSlug, "--kind", "unit")
+      const orgSusp = await cli("org", orgSuspSlug, "Usage Suspended", ownerYes.email)
+      createdOrgs.push(orgChild, orgSusp, orgYes, orgNo)
+
+      await cli("ceiling", orgYesSlug, JSON.stringify({ [`${app}:box`]: ["read", "write"] }))
+      await cli("ceiling", orgNoSlug, JSON.stringify({ "other:item": ["read"] }))
+      await cli("ceiling", orgChildSlug, JSON.stringify({ [`${app}:box`]: ["read"] }))
+      await cli("ceiling", orgSuspSlug, JSON.stringify({ [`${app}:box`]: ["read"] }))
+      await qa(`update organization set status='suspended' where id=$1`, [orgSusp])
+
+      // Roles: one matching custom role and one unrelated custom role in orgYes; one matching-perm role in orgNo (must be ignored because orgNo lacks the app).
+      await qa(`insert into "organizationRole"(id, "organizationId", role, permission, "createdAt") values ($1, $2, 'alpha_role', $3, now())`,
+        [randomUUID(), orgYes, JSON.stringify({ [`${app}:box`]: ["read"] })])
+      await qa(`insert into "organizationRole"(id, "organizationId", role, permission, "createdAt") values ($1, $2, 'other_role', $3, now())`,
+        [randomUUID(), orgYes, JSON.stringify({ "other:item": ["read"] })])
+      await qa(`insert into "organizationRole"(id, "organizationId", role, permission, "createdAt") values ($1, $2, 'ghost_role', $3, now())`,
+        [randomUUID(), orgNo, JSON.stringify({ [`${app}:box`]: ["read"] })])
+
+      // Members in orgYes and orgNo.
+      await cli("member", orgYesSlug, customHolder.email, "member")
+      await qa(`update member set role='member,alpha_role' where "organizationId"=$1 and "userId"=$2`, [orgYes, customHolder.id])
+      await cli("member", orgYesSlug, plainMember.email, "member")
+      await cli("member", orgYesSlug, suspendedMember.email, "member")
+      await qa(`update member set role='owner' where "organizationId"=$1 and "userId"=$2`, [orgYes, suspendedMember.id])
+      await qa(`update "user" set banned=true where id=$1`, [suspendedMember.id])
+      await cli("member", orgNoSlug, holderNo.email, "member")
+      await qa(`update member set role='member,ghost_role' where "organizationId"=$1 and "userId"=$2`, [orgNo, holderNo.id])
+
+      // Platform org: caller is platform_admin (no template attachment -> must not count in people); platAttached and customHolder are attached to tplId.
+      await qa(`insert into member(id, "organizationId", "userId", role, "createdAt") values ($1, $2, $3, 'platform_admin', now())`, [randomUUID(), platform, caller.id])
+      const platMemberId = await cli("member", "noovoleum", platAttached.email, "member")
+      const dupMemberId = await cli("member", "noovoleum", customHolder.email, "member")
+      await qa(`insert into acl_template(org_id, id, name, permissions, version) values ($1, $2, 'zeta_app_role', $3::jsonb, 1)`,
+        [platform, tplId, JSON.stringify([`${app}:box:read`])])
+      await qa(`insert into acl_attachment(org_id, template_id, member_id) values ($1, $2, $3), ($1, $2, $4)`,
+        [platform, tplId, platMemberId, dupMemberId])
+
+      const callerJar = await signIn(host, caller.email)
+      const outsiderJar = await signIn(host, ownerYes.email)
+
+      // 1. Full read rights (app:read + org:read + user:read) + app allowed in platform org too.
+      await setPlatformCeiling({
+        "auth:app": ["read"],
+        "auth:org": ["read"],
+        "auth:user": ["read"],
+        [`${app}:box`]: ["read"],
+      })
+      const fullRes = await req(host, `/v1/engine/apps/${app}/usage`, { jar: callerJar })
+      expect(fullRes.status).toBe(200)
+      expect(fullRes.headers.get("cache-control")).toBe("no-store")
+      const full = await fullRes.json()
+      expect(full.organizations.total).toBe(2)
+      expect(full.organizations.items.map((o: { id: string; allowed: number; total: number }) => ({ id: o.id, allowed: o.allowed, total: o.total }))).toEqual([
+        { id: platform, allowed: 1, total: 2 },
+        { id: orgYes, allowed: 2, total: 2 },
+      ])
+      expect(full.organizations.items.some((o: { id: string }) => [orgNo, orgChild, orgSusp].includes(o.id))).toBe(false)
+      expect(full.roles.total).toBe(2)
+      expect(full.roles.items.map((r: { id: string; kind: string; org_id: string; permissions: number }) => ({ id: r.id, kind: r.kind, org_id: r.org_id, permissions: r.permissions }))).toEqual([
+        { id: "alpha_role", kind: "custom", org_id: orgYes, permissions: 1 },
+        { id: tplId, kind: "template", org_id: platform, permissions: 1 },
+      ])
+      expect(full.people.total).toBe(3)
+      expect(full.people.items.map((p: { id: string; org_count: number }) => ({ id: p.id, org_count: p.org_count }))).toEqual([
+        { id: customHolder.id, org_count: 2 },
+        { id: ownerYes.id, org_count: 1 },
+        { id: platAttached.id, org_count: 1 },
+      ])
+
+      // 2. Without auth:user:read -> organizations and roles present, people MISSING (not empty).
+      await setPlatformCeiling({ "auth:app": ["read"], "auth:org": ["read"], [`${app}:box`]: ["read"] })
+      const noPeopleRes = await req(host, `/v1/engine/apps/${app}/usage`, { jar: callerJar })
+      expect(noPeopleRes.status).toBe(200)
+      const noPeople = await noPeopleRes.json()
+      expect(noPeople.organizations.total).toBe(2)
+      expect(noPeople.roles.total).toBe(2)
+      expect("people" in noPeople).toBe(false)
+
+      // 3. Without auth:org:read -> people present, organizations and roles MISSING (not empty).
+      await setPlatformCeiling({ "auth:app": ["read"], "auth:user": ["read"], [`${app}:box`]: ["read"] })
+      const noOrgRes = await req(host, `/v1/engine/apps/${app}/usage`, { jar: callerJar })
+      expect(noOrgRes.status).toBe(200)
+      const noOrg = await noOrgRes.json()
+      expect("organizations" in noOrg).toBe(false)
+      expect("roles" in noOrg).toBe(false)
+      expect(noOrg.people.total).toBe(3)
+
+      // 4. With auth:app:read only -> all three parts missing.
+      await setPlatformCeiling({ "auth:app": ["read"], [`${app}:box`]: ["read"] })
+      const appOnlyRes = await req(host, `/v1/engine/apps/${app}/usage`, { jar: callerJar })
+      expect(appOnlyRes.status).toBe(200)
+      expect(await appOnlyRes.json()).toEqual({})
+
+      // 5. Refused callers match the neighbouring read GET /v1/engine/apps/:app.
+      const unauthUsage = await req(host, `/v1/engine/apps/${app}/usage`)
+      const unauthApp = await req(host, `/v1/engine/apps/${app}`)
+      expect(unauthUsage.status).toBe(unauthApp.status)
+      expect(unauthUsage.status).toBe(401)
+
+      const outsiderUsage = await req(host, `/v1/engine/apps/${app}/usage`, { jar: outsiderJar })
+      const outsiderApp = await req(host, `/v1/engine/apps/${app}`, { jar: outsiderJar })
+      expect([outsiderUsage.status, await outsiderUsage.json()]).toEqual([outsiderApp.status, await outsiderApp.json()])
+      expect(outsiderUsage.status).toBe(403)
+
+      await setPlatformCeiling({ "auth:org": ["read"], "auth:user": ["read"] })
+      const noAppReadUsage = await req(host, `/v1/engine/apps/${app}/usage`, { jar: callerJar })
+      const noAppReadApp = await req(host, `/v1/engine/apps/${app}`, { jar: callerJar })
+      expect([noAppReadUsage.status, await noAppReadUsage.json()]).toEqual([noAppReadApp.status, await noAppReadApp.json()])
+      expect(noAppReadUsage.status).toBe(403)
+
+      await setPlatformCeiling({ "auth:app": ["read"] })
+      for (const bad of ["auth", "system", "platform", "Bad!"]) {
+        const u = await req(host, `/v1/engine/apps/${encodeURIComponent(bad)}/usage`, { jar: callerJar })
+        const a = await req(host, `/v1/engine/apps/${encodeURIComponent(bad)}`, { jar: callerJar })
+        expect([u.status, await u.json()]).toEqual([a.status, await a.json()])
+        expect(u.status).toBe(400)
+      }
+      const missingUsage = await req(host, `/v1/engine/apps/missing-${hex}/usage`, { jar: callerJar })
+      const missingApp = await req(host, `/v1/engine/apps/missing-${hex}`, { jar: callerJar })
+      expect([missingUsage.status, await missingUsage.json()]).toEqual([missingApp.status, await missingApp.json()])
+      expect(missingUsage.status).toBe(404)
+    } finally {
+      await qa(`delete from acl_template where org_id=$1 and id=$2`, [platform, tplId])
+      await qa(`delete from member where "organizationId"=$1 and "userId"=any($2::text[])`, [platform, createdUsers])
+      for (const orgId of createdOrgs) {
+        await qa(`delete from acl_org_ceiling where org_id=$1`, [orgId])
+        await qa(`delete from organization where id=$1`, [orgId])
+      }
+      const [appRow] = await q<{ client_id: string | null }>(`select client_id from acl_app where app=$1`, [app])
+      await qa(`delete from acl_app where app=$1`, [app])
+      if (appRow?.client_id) await qa(`delete from "oauthClient" where "clientId"=$1`, [appRow.client_id])
+      await qa(`delete from "oauthResource" where identifier=$1`, [`https://${app}.test`])
+      await qa(`delete from "user" where id=any($1::text[])`, [createdUsers])
+      const restored = Object.fromEntries(Object.entries(Object.groupBy(savedCeiling, (r) => r.resource)).map(([k, rows]) => [k, rows!.map((r) => r.action)]))
+      await setPlatformCeiling(restored)
+    }
+  }, 120_000)
+})
