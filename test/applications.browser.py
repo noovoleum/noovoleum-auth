@@ -242,10 +242,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                             {"id": "cedar", "slug": "cedar", "name": "Cedar Logistics", "allowed": 2, "total": 2},
                             {"id": "willow", "slug": "willow", "name": "Willow Services", "allowed": 1, "total": 2},
                         ]}
-                        body["roles"] = {"total": 2, "items": [
+                        # As the server: an app role is named only to a caller who may manage organizations.
+                        roles = [
                             {"id": "dispatcher", "name": "dispatcher", "kind": "custom", "org_id": "willow", "org_slug": "willow", "org_name": "Willow Services", "permissions": 1},
                             {"id": "portal_ops", "name": "Portal operator", "kind": "template", "org_id": "cedar", "org_slug": "cedar", "org_name": "Cedar Logistics", "permissions": 2},
-                        ]}
+                        ]
+                        roles = [role for role in roles if role["kind"] == "custom" or authority.get("orgManage")]
+                        body["roles"] = {"total": len(roles), "items": roles}
                     if authority.get("userRead"):
                         body["people"] = {"total": 3, "items": [
                             {"id": "user-1", "name": "Nara Putri", "email": "nara@willow.example", "org_name": "Willow Services", "org_count": 2},
@@ -1181,14 +1184,22 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(used.get_by_role("button", name="Organizations with Partner Portal 2", exact=True)).to_be_visible()
             expect(used.get_by_role("button", name="Roles granting Partner Portal 2", exact=True)).to_be_visible()
             expect(used.get_by_role("button", name="People with access", exact=False)).to_have_count(0)
+            # An app role of the platform organization links to its page; without the right to manage it is not named at all.
             org["pinned"] = True
-            authority["orgManage"] = False
             page.reload()
             used.get_by_role("button", name="Roles granting Partner Portal 2", exact=True).click()
-            expect(role_dialog.get_by_text("App roles are not listed", exact=False)).to_be_visible()
             expect(role_dialog.get_by_role("link", name="Open", exact=True).nth(1)).to_have_attribute("href", "/orgs/cedar/roles/portal_ops?tab=permissions")
+            expect(role_dialog.get_by_text("App roles are not listed", exact=False)).to_have_count(0)
             page.keyboard.press("Escape")
             del org["pinned"]
+            authority["orgManage"] = False
+            page.reload()
+            used.get_by_role("button", name="Roles granting Partner Portal 1", exact=True).click()
+            custom_only = page.get_by_role("dialog", name="Roles granting Partner Portal (1)")
+            expect(custom_only.get_by_text("App roles are not listed", exact=False)).to_be_visible()
+            expect(custom_only.get_by_text("dispatcher", exact=True)).to_be_visible()
+            expect(custom_only.get_by_text("Portal operator", exact=True)).to_have_count(0)
+            page.keyboard.press("Escape")
             authority["orgManage"] = True
             authority.update(orgRead=False, userRead=True)
             page.reload()

@@ -564,7 +564,7 @@ export function ClientPage(props: ClientPageProps) {
 }
 
 function ClientDetail({ app, q, tab: current }: ClientPageProps) {
-  const { appRead, appManage, orgRead, userRead } = useMe()
+  const { appRead, appManage, orgRead, orgManage, userRead } = useMe()
   const cache = useQueryClient()
   const rotation = useRef(false)
   const sections = useRef<HTMLElement>(null)
@@ -572,7 +572,7 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
   const [iconRevision, setIconRevision] = useState(0)
   const query = useQuery({ queryKey: [...registryKey, app], queryFn: ({ signal }) => request(Client, app, { signal }), enabled: () => appRead === true && !rotation.current, retry: false, staleTime: 0 })
   const usageQuery = useQuery({
-    queryKey: [...registryKey, app, "usage", orgRead === true, userRead === true],
+    queryKey: [...registryKey, app, "usage", orgRead === true, orgManage === true, userRead === true],
     queryFn: ({ signal }) => request(AppUsage, app, { signal }, "/usage"),
     enabled: () => appRead === true && !rotation.current && (orgRead === true || userRead === true),
     retry: false,
