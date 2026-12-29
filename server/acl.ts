@@ -617,8 +617,10 @@ const AUDIT_TRIGGERS = `
   alter table audit_event alter column xact set default pg_current_xact_id();
   -- AUTH-14 A1c (APPROVALS §8.5): ONE audit-class event_outbox row per audited write. Row triggers (noov_audit) and writeAudit
   -- STAGE entries in the transaction-local setting noov.outbox_stage; the deferred constraint trigger noov_outbox_flush writes
-  -- them once, at commit. A semantic event staged by writeAudit in the same transaction claims the write: it is the audit-class
-  -- row (plus the first audit_event id) and the trigger's rows are dropped. Without one (Better Auth's own transactions,
+  -- them once, at commit. A semantic event staged by writeAudit in the same transaction claims the raw rows staged before it,
+  -- back to the previous semantic event: it is the audit-class row, with the first of their audit_event ids, and those rows are
+  -- dropped. Raw rows staged after the last semantic event stand, so a request that writes more after its event gives both.
+  -- Without one (Better Auth's own transactions,
   -- operator SQL) each audited row change keeps its own row, derived by noov_audit into the same semantic type where the
   -- caller's writeAudit runs outside the writing transaction (member, organizationRole, invitation, session). Never zero.
   -- Contract-class rows stay a separate class (CONTRACT §9: other recipients, per-subject versions): one per (type, subject)
@@ -633,7 +635,7 @@ const AUDIT_TRIGGERS = `
   end $$;
   create or replace function noov_outbox_flush() returns trigger language plpgsql
     set search_path = pg_catalog, public, pg_temp as $$
-  declare st jsonb; entry jsonb; ver bigint; claimed boolean;
+  declare st jsonb; entry jsonb; first_audit bigint; ver bigint;
   begin
     -- Fires once per audit_event / acl_audit row inserted: the first call at commit flushes, the rest find an empty stage.
     st := coalesce(nullif(current_setting('noov.outbox_stage', true), ''), '[]')::jsonb;
@@ -652,9 +654,12 @@ const AUDIT_TRIGGERS = `
         values ('contract', entry->>'t', 1, entry->>'s', ver,
           array(select o.org from jsonb_array_elements_text(coalesce(nullif(entry->'p', 'null'::jsonb), '[]'::jsonb)) with ordinality as o(org, i) order by o.i), entry->'d');
     end loop;
-    -- Each semantic entry claims the writes since the previous one, excluding proof counters.
-    claimed := exists (select 1 from jsonb_array_elements(st) as x(v) where x.v->>'k' = 'semantic');
-    -- A semantic event claims the write. Otherwise a typed row noov_audit derived claims only the raw row it was derived
+    -- Each semantic entry claims the raw rows before it, back to the previous semantic entry: those are its write, and the first
+    -- of them is its audit_event_id. One that staged no raw row of its own (a write named by several events in a row) takes the
+    -- transaction's first audit id. A passkey's use counter moves before the action it confirms, and no semantic event describes
+    -- a passkey row. Raw rows after the last semantic entry stand: they belong to no event.
+    select min((x.v->>'a')::bigint) into first_audit from jsonb_array_elements(st) as x(v) where x.v->>'k' = 'audit' and x.v->>'tbl' is distinct from 'passkey';
+    -- Otherwise a typed row noov_audit derived claims only the raw row it was derived
     -- from (same table and row id); raw rows of other rows and other audited tables in the same transaction still stand.
     -- Rows identical but for their audit_event_id are one event (a bulk statement or a catalog seed is one write per row
     -- identity, not per row). Known ceiling: acl_permission (rid falls back to app), acl_org_ceiling (org_id) and
@@ -666,7 +671,7 @@ const AUDIT_TRIGGERS = `
         case when w.audit_id is not null then (w.v->'d') || jsonb_build_object('audit_event_id', w.audit_id) else w.v->'d' end
       from (
         select v,n,audit_id from (
-          select v,n,min((v->>'a')::bigint) filter (where v->>'k'='audit' and v->>'tbl' is distinct from 'passkey') over (partition by batch) audit_id
+          select v,n,coalesce(min((v->>'a')::bigint) filter (where v->>'k'='audit' and v->>'tbl' is distinct from 'passkey') over (partition by batch), first_audit) audit_id
           from (select v,n,count(*) filter (where v->>'k'='semantic') over (order by n rows between unbounded preceding and 1 preceding) batch
             from jsonb_array_elements(st) with ordinality as x(v,n)) staged
         ) linked where v->>'k'='semantic'
@@ -985,6 +990,9 @@ export async function applyRegistryCandidate(app: string, clientId: string, cand
     const previous = row.manifest ? normalizeManifest(row.manifest) : null
     const base = previous ? etag(previous) : null
     if (staged.hash !== candidateHash || (staged.base_etag ?? null) !== base || reviewedBase !== base) throw new ManifestError(409, "staged_candidate_stale")
+    // The staged candidate is cleared with the apply, before the event that names it, so consumers get the one event and no
+    // raw row after it. A refusal below rolls the whole transaction back, this with it.
+    await c.query(`update acl_registry set candidate=null,base_etag=null,error=null,error_at=null,updated_at=now() where app=$1`, [app])
     const result = await storeManifest(c, app, row, staged.candidate, confirmations, actor, "registry.apply", { app, hash: candidateHash })
     await c.query(`update acl_registry set candidate=null,base_etag=null,error=null,error_at=null,updated_at=now() where app=$1`, [app])
     if (!result.changed) await writeAudit(c, actor, "registry.apply", { app, hash: candidateHash, unchanged: true })

@@ -3164,6 +3164,8 @@ describe("P19 console R5: org audit log and registry refetch contract", () => {
       r = await call("/pull/apply", "POST", { candidate_hash: staged.registry_hash, base_etag: staged.registry_diff.base_etag })
       expect(await r.json()).toMatchObject({ code: "restore_unconfirmed", permissions: ["engineapp:box:write"] })
       expect((await call("/pull/apply", "POST", { candidate_hash: staged.registry_hash, base_etag: staged.registry_diff.base_etag, confirm_restores: ["engineapp:box:write"] })).status).toBe(200)
+      // Each apply is one event; the staged candidate it clears leaves no raw row after it.
+      expect(await q(`select type from event_outbox where subject='app:engineapp' and type='audit.acl_registry.update'`)).toEqual([])
       r = await call("", "PATCH", { registry_url: "https://unpinned.test/.well-known/permissions.json" })
       expect(r.status).toBe(400)
       expect((await r.json()).code).toBe("unsafe_registry")
@@ -8496,6 +8498,8 @@ describe("F9 registry refresh: staged periodic pull, apply confirmations and tru
       r = await engine(jar, app, "/pull/apply", "POST", { candidate_hash: d.registry_hash, base_etag: d.registry_diff.base_etag, confirm_removals: [`${app}:box:write`] })
       expect(r.status).toBe(200)
       expect((await catalog(jar, app)).sort()).toEqual([`${app}:box:export`, `${app}:box:read`])
+      // The apply is one event; the staged candidate it clears leaves no raw row after it.
+      expect(await q(`select type from event_outbox where subject=$1 and type='audit.acl_registry.update'`, [`app:${app}`])).toEqual([])
 
       const third = manifest(3, ["read", "write", "export"])
       await registryMode("ok", third)
@@ -18494,6 +18498,17 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     expect(await q(`select display_name_override from acl_app where app=any($1) order by app`, [[app, other]])).toEqual([{ display_name_override: null }, { display_name_override: "Plain" }])
   }), 120_000)
 
+  test("a change that writes more after its event gives the event and the raw row", () => at(async () => {
+    await fresh(); await steps.reset()
+    const app = `patched${hex}`
+    await newApp(app)
+    const r = await req(host, `/v1/engine/apps/${app}`, { method: "PATCH", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ display_name: "Patched", launch_url: "https://launch.test/", ...await steps.next() }) })
+    expect([r.status, await r.json()]).toEqual([200, { ok: true }])
+    expect(await q(`select type,data from event_outbox where data->>'app'=$1 and type in ('app.name_changed','audit.acl_app.update') order by at`, [app])).toEqual([
+      { type: "app.name_changed", data: { app, audit_event_id: expect.any(Number) } },
+      { type: "audit.acl_app.update", data: { table: "acl_app", operation: "update", row_id: app, audit_event_id: expect.any(Number) } }])
+  }), 60_000)
+
   test("a hand-written allow is ignored, a remembered read needs a confirmation, a deleted membership ends the connection, and another person's connection learns nothing", () => at(async () => {
     await fresh(); await steps.reset()
     const tokens = await connect(), t = tokens.access_token, app = `hand${hex}`
@@ -20246,6 +20261,19 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       expect((await req(host, `/v1/mcp/connections/${mine!.id}`, { method: "DELETE", jar, headers: { origin: ORIGIN } })).status).toBe(200)
       expect([what, await goesOn(t), await leftover()]).toEqual([what, ENDED, 0])
     }
+  }), 180_000)
+
+  test("ending a session with two agents approved in it gives each of its events an audit row", () => at(async () => {
+    await clean()
+    const here = await agentIn(jar), there = await agentIn(jar)
+    const token = (await q<{ token: string }>(`select token from session where id=$1`, [await sidOf(jar)]))[0]!.token
+    const before = (await q<{ event_id: string }>(`select event_id from event_outbox where type in ('mcp.disconnected','session.end_requested')`)).map((r) => r.event_id)
+    expect((await own("/revoke-session", { token })).status).toBe(200)
+    expect([await goesOn(here), await goesOn(there), await leftover()]).toEqual([ENDED, ENDED, 0])
+    const rows = await q<{ type: string; audit_event_id: number | null; operation: string | null }>(`select o.type,(o.data->>'audit_event_id')::bigint audit_event_id,e.operation from event_outbox o left join audit_event e on e.id=(o.data->>'audit_event_id')::bigint
+      where o.type in ('mcp.disconnected','session.end_requested') and o.event_id::text <> all($1::text[]) order by o.at,o.event_id`, [before])
+    expect(rows.map((r) => r.type)).toEqual(["mcp.disconnected", "mcp.disconnected", "session.end_requested"])
+    expect(rows.filter((r) => !r.audit_event_id || !r.operation)).toEqual([]) // each names a row change of that transaction, also the ones written after their writes
   }), 180_000)
 
   test("without a session everything else still counts: what was granted, the sign-in's age, and one connection per sign-in", () => at(async () => {
