@@ -18266,8 +18266,8 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     const t = await connect(["auth:app:read"])
     expect((await answer(await raw(t.access_token, { jsonrpc: "2.0", id: 1, method: "tools/list" }))).result.tools.map((x: any) => x.name)).toEqual(["apps_list", "app_get"])
     expect((await tool(t.access_token, "apps_list")).error).toBe(false)
-    expect((await tool(t.access_token, "app_role_save", { role: `no-${hex}`, name: "No", permissions: [], version: 1 })).value).toEqual({ error: "forbidden" })
-    expect((await tool(t.access_token, "org_get")).value).toEqual({ error: "forbidden" })
+    expect((await tool(t.access_token, "app_role_save", { role: `no-${hex}`, name: "No", permissions: [], version: 1 })).value).toEqual({ error: "no_permission" })
+    expect((await tool(t.access_token, "org_get")).value).toEqual({ error: "no_permission" })
     expect(await q(`select 1 from acl_template where id=$1`, [`no-${hex}`])).toEqual([])
     expect((await q(`select detail->'permissions' p from acl_audit where what='mcp.connected' and actor=$1 order by id desc limit 1`, [`user:${me}`]))[0].p).toEqual({ "auth:app": ["read"] })
 
@@ -18279,7 +18279,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     try {
       const left = await answer(await raw(both.access_token, { jsonrpc: "2.0", id: 1, method: "tools/list" }))
       expect(left.result.tools.map((x: any) => x.name)).toEqual(["apps_list", "app_get"])
-      expect((await tool(both.access_token, "allowed_permissions_change", { add: ["nexus:box:read"] })).value).toEqual({ error: "forbidden" })
+      expect((await tool(both.access_token, "allowed_permissions_change", { add: ["nexus:box:read"] })).value).toEqual({ error: "no_permission" })
     } finally { await setCeilingRows(limit) }
     const mine = async (who = jar) => { const r = await req(host, "/v1/mcp/connections", { jar: who }); return [r.status, r.status === 200 ? await r.json() : null] as [number, any] }
     const [status, list] = await mine()
@@ -19069,7 +19069,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await fresh(); seen = []
     const t = await connect([aEdit]) // a set of its own, so the call has to fetch the list first
     onList = () => holds([aView, bView])
-    try { expect((await call(t.access_token, A, "ticket_close")).error).toBe("app_not_granted") }
+    try { expect((await call(t.access_token, A, "ticket_close")).error).toBe("no_permission") }
     finally { onList = async () => {}; await holds([aView, aEdit, bView]) }
     expect(seen.map((s) => s.method)).toEqual(["tools/list"])
     expect((await call(t.access_token, A, "ticket_close")).text).toContain("ticket_close ran")
@@ -19117,8 +19117,8 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await fresh()
     const t = await connect([aView, aEdit])
     seen = []
-    expect((await call(t.access_token, B, "report_show")).error).toBe("unknown_app")
-    expect((await use(t.access_token, "describe", { app: B, tool: "report_show" })).error).toBe("unknown_app")
+    expect((await call(t.access_token, B, "report_show")).error).toBe("no_permission")
+    expect((await use(t.access_token, "describe", { app: B, tool: "report_show" })).error).toBe("no_permission")
     for (const tool of ["ticket_delete", "ticket_unclear"]) expect([tool, JSON.parse((await call(t.access_token, A, tool)).label!).status]).toEqual([tool, "waiting_for_approval"])
     expect((await call(t.access_token, A, "ticket_none")).error).toBe("unknown_tool")
     expect((await call(t.access_token, A, "ticket_close")).text).toContain("ticket_close ran")
@@ -19132,7 +19132,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     const all = [aView, aEdit, bView]
     const without = async (what: string, down: () => Promise<unknown>, up: () => Promise<unknown>) => {
       await down(); seen = []
-      expect([what, await works(), seen.filter((s) => s.app === A).length]).toEqual([what, ["unknown_app", "ok"], 0])
+      expect([what, await works(), seen.filter((s) => s.app === A).length]).toEqual([what, ["no_permission", "ok"], 0])
       await up()
       expect([what, await works()]).toEqual([what, ["ok", "ok"]])
     }
@@ -19467,6 +19467,40 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect((await req(host, "/v1/step-up/pin", { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ pin: "824617", ...await steps.next() }) })).status).toBe(200)
     return { method: "pin", code: "824617" }
   }
+
+  test("blocked actions disappear even from cached lists and cannot be approved or sent", () => at(async () => {
+    await fresh(); await none()
+    const t = (await connect([aView, aEdit])).access_token
+    const set = async (reads: boolean, tool: string, setting: string) => qa(`insert into mcp_setting(user_id,app,reads,tool,setting) values($1,$2,$3,$4,$5)
+      on conflict(user_id,app,reads,tool) do update set setting=excluded.setting`, [me,A,reads,tool,setting])
+    const clear = () => qa(`delete from mcp_setting where user_id=$1`, [me])
+    await clear()
+    try {
+      await set(false, "ticket_show", "ask") // a change became a read
+      const read = await tried(t, "ticket_show", {})
+      expect(read).toMatch(WAITS)
+      expect(await approve(read, {})).toEqual([200, "done"])
+      await clear()
+      expect(await tried(t, "ticket_show", {})).toBe("ran")
+      await set(true, "ticket_rename", "allow") // a read became a change
+      const first = await tried(t, "ticket_rename", { n: 1 }), second = await tried(t, "ticket_rename", { n: 2 })
+      expect(first).toMatch(WAITS)
+      await set(false, "", "block")
+      await set(true, "ticket_show", "block")
+      expect(JSON.parse((await use(t, "search", { app: A, query: "ticket" })).text!).tools).toEqual([])
+      for (const tool of ["ticket_show", "ticket_delete", "ticket_close", "ticket_rename"]) {
+        expect((await use(t, "describe", { app: A, tool })).error).toBe("blocked")
+        expect(await tried(t, tool, {})).toBe("blocked")
+      }
+      expect(await approve(first, {})).toEqual([409, "proposal_cancelled"])
+      expect(await inServer(`await sweepProposals(); console.log("swept")`)).toBe("swept")
+      expect(await status(second)).toBe("cancelled")
+      await clear()
+      const third = await tried(t, "ticket_rename", { n: 3 })
+      onList = async () => { await set(false, "ticket_rename", "block") }
+      expect(await approve(third, {})).toEqual([200, "not_sent"])
+    } finally { onList = async () => {}; await clear() }
+  }))
 
   test("group settings replace only their own exceptions; weakening a block needs proof", () => at(async () => {
     await fresh(); await none()

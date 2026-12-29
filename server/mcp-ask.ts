@@ -36,17 +36,19 @@ export function decide(rows: Saved[], tool: string, kind: Asks): Choice {
   if (prior === "block" || choice === "block") return "block"
   return kind === "always" || prior === "ask" ? "ask" : choice
 }
-export const asks = async (c: Reader, userId: string, app: string, tool: string, byDefault: boolean) =>
-  decide(await settings(c, userId, app), tool, byDefault ? "asks" : "runs") !== "allow"
 /** A destructive call that runs by choice leaves this before it is sent, and takes it away when the app gave a clear answer. What
  *  stays may have happened: a lost answer, or a server that stopped on the way. */
 export const sentMark = (hash: string) => `noov:mcp-sent:${hash}`
 /** Rule P13, in the transaction that records the call as started: why it may not start, or the mark it left. A choice to run never repeats a call: not one
  *  that waits for its person or is on its way, not one they just denied, not one that may have happened and was not repeated with a yes
  *  since. One they approved and that just ran is not repeated either: the agent asks for its outcome this way, not for a second run. */
-export async function mayStart(c: Reader, t: McpToken, app: string, tool: string, change: { asks: boolean; args: string }): Promise<{ no: "needs_approval" | "already_ran"; proposal?: string } | { mark?: string }> {
+export async function mayStart(c: Reader, t: McpToken, app: string, tool: string, change: { kind: Asks; args: string; approved?: boolean }): Promise<{ no: "blocked" | "needs_approval" | "already_ran"; proposal?: string } | { mark?: string }> {
   const ask = { no: "needs_approval" } as const
-  if (await asks(c, t.userId, app, tool, change.asks)) return ask
+  const choice = decide(await settings(c, t.userId, app), tool, change.kind)
+  if (choice === "block") return { no: "blocked" }
+  if (change.approved) return {}
+  if (choice === "ask") return ask
+  if (change.kind === "reads") return {}
   const { rows: [m] } = await c.query<{ id: string; code_identifier: string }>(`select id,code_identifier from mcp_connection where user_id=$1 and code_identifier=$2 and client_id=$3`, [t.userId, t.code, t.clientId])
   if (!m) return ask
   const hash = callHash(m.code_identifier, app, tool, change.args)
@@ -56,7 +58,7 @@ export async function mayStart(c: Reader, t: McpToken, app: string, tool: string
   if (last?.status === "done" && last.recent) return { no: "already_ran", proposal: last.id }
   if (last && last.status !== "done") return ask
   if ((await c.query(`select 1 from verification where identifier=$1 and "expiresAt">clock_timestamp()`, [sentMark(hash)])).rowCount) return ask
-  if (!change.asks) return {}
+  if (change.kind !== "asks") return {}
   await c.query(`insert into verification(id,identifier,value,"expiresAt","createdAt","updatedAt") values($1,$2,'',clock_timestamp()+interval '30 days',now(),now())`, [randomUUID(), sentMark(hash)])
   return { mark: sentMark(hash) }
 }
@@ -179,7 +181,7 @@ export async function askTools(s: Session, app: string, signal?: AbortSignal) {
         }
       } catch (e) {
         const code = e instanceof ManifestError ? e.code : "unavailable"
-        if (!asked && (code === "not_connected" || code === "app_not_granted")) continue
+        if (!asked && (code === "not_connected" || code === "no_permission")) continue
         error = code
         if (code === "busy" || code === "cancelled") break
         if (!asked && code !== "rate_limited") {

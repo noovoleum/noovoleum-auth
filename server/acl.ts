@@ -154,6 +154,7 @@ export async function migrate(backfillAudit = false) {
     create unique index if not exists mcp_proposal_open_call on mcp_proposal (connection_id, call_hash) where status='open';
     create index if not exists mcp_proposal_person on mcp_proposal (user_id, created_at desc);
     alter table mcp_proposal add column if not exists locked boolean not null default true; -- its tool always asks
+    alter table mcp_proposal add column if not exists reads boolean not null default false;
     alter table mcp_proposal alter column session_id drop not null; -- not written any more
     -- What a person chose to be asked about, for all their agents (mcp-gateway.md P12). An empty tool is "every change".
     create table if not exists mcp_ask (user_id text not null references "user"(id) on delete cascade, app text not null references acl_app(app) on delete cascade,
