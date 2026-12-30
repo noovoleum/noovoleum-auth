@@ -377,6 +377,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(bar()).to_contain_text("details changed")
                 expect(bar().get_by_text("added", exact=False)).to_have_count(0)
                 shot("org-template-details")
+                page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")  # a toast lies over the bar on a phone
                 # A conflict: somebody else saved first. Delete is off meanwhile. A reload that fails keeps the edit and the
                 # conflict; one that succeeds shows their version.
                 state["put_status"], state["put_code"] = 409, "org_template_version"
