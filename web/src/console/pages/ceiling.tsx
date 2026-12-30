@@ -100,8 +100,10 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
   const usage = useQuery(orgUsageQuery(orgId, me))
   // Templates to start from, and the template this organization has the same features as now. A failed read changes nothing else.
   const templates = useQuery({ ...orgTemplatesQuery(me.user.id), enabled: !!me.orgRead })
-  // The list as it stands: not while it is being read again, and not after that failed.
+  // The list as it stands: not while it is being read again, and not after that failed. The radios may show what was read
+  // last; only what stands can be chosen.
   const listed = templates.isSuccess && !templates.isFetching ? templates.data ?? [] : []
+  const shown = templates.data ?? []
   const [starting, setStarting] = useState(false)
   // The choice keeps the id and the version; the template is looked up in the current list, so one that is gone or
   // changed under the dialog is no longer chosen.
@@ -299,7 +301,7 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
     {leaveDialog}
     <PageHeader title={APPS_AND_FEATURES} description="What this organization can use. No role there can allow more than this."
       actions={canEdit && loaded && <div className="flex flex-wrap gap-2">
-        {listed.length > 0 && <Button variant="outline" onClick={() => { setChoice(null); setStarting(true) }}>Start from template</Button>}
+        {listed.length > 0 && <Button variant="outline" onClick={() => { setChoice(null); setStarting(true); void templates.refetch() }}>Start from template</Button>}
         <Button variant="outline" onClick={() => { setTemplateName(""); setTemplateDescription(""); setTemplateError(null); setSavingTemplate(true) }}>Save as template</Button>
       </div>} />
     {sameNow && <p className="text-sm text-muted-foreground">Same features as the template <Link to="/system/organization-templates/$id" params={{ id: sameNow.id }} className="underline underline-offset-4 hover:text-foreground">{sameNow.name}</Link>.</p>}
@@ -364,7 +366,7 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
         <DialogDescription>The template’s features are copied into this page. Nothing changes for the organization until you save.</DialogDescription></DialogHeader>
       <fieldset className="space-y-2">
         <legend className="sr-only">Templates</legend>
-        {listed.map((t) => <label key={t.id} className="flex min-h-11 cursor-pointer items-start gap-3 rounded-lg border px-3 py-2 text-sm has-checked:border-primary">
+        {shown.map((t) => <label key={t.id} className="flex min-h-11 cursor-pointer items-start gap-3 rounded-lg border px-3 py-2 text-sm has-checked:border-primary">
           <input type="radio" name="org-template" className="mt-1" checked={chosen?.id === t.id} onChange={() => setChoice({ id: t.id, version: t.version })} />
           <span className="min-w-0"><span className="font-medium [overflow-wrap:anywhere]">{t.name}</span>
             {t.description && <span className="block text-xs text-muted-foreground [overflow-wrap:anywhere]">{t.description}</span>}</span>

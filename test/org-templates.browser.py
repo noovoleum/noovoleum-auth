@@ -124,10 +124,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         return
                     if state["list_fail"]:
                         return problem(r, 503, "unavailable")
-                    if state.get("bump"):
-                        # The chosen template changed under the dialog or under the editor: another version is in the list now.
-                        changed = [dict(t, version=t["version"] + 1) if t["id"] == state["bump"] else t for t in state["templates"]]
-                        state["templates"], state["bump"] = changed, None
                     items = same_now(state["templates"], state["ceiling"]) if state["recompute"] else state["templates"]
                     r.fulfill(json={"items": deepcopy(items)})
 
@@ -197,11 +193,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 def bar():
                     return page.get_by_role("region", name="Unsaved changes", exact=True)
 
-                def reread():
-                    # React Query reads the queries again when the window comes back: hidden, then visible.
-                    page.evaluate("Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true }); window.dispatchEvent(new Event('visibilitychange'))")
-                    page.evaluate("Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true }); window.dispatchEvent(new Event('visibilitychange'))")
-
                 if phone:
                     assert page.evaluate("matchMedia('(pointer: coarse)').matches"), "phone run must emulate a coarse pointer"
 
@@ -257,7 +248,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(card).to_have_count(0)
                 # Eleven organizations: the card lists them all, in a list that scrolls; the last link is reached with Tab and by touch.
                 state["templates"] = [dict(t, organizations=list(MANY.values())) if t["id"] == PARTNER else t for t in state["templates"]]
-                reread()
+                page.reload()
                 eleven = partner.get_by_role("button", name="Organizations with exactly the features of Field partner: 11 organizations", exact=True)
                 expect(eleven).to_be_visible()
                 expect(card).to_have_count(0)
@@ -282,7 +273,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     page.keyboard.press("Escape")
                     expect(card).to_have_count(0)
                 state["templates"] = fresh_templates()
-                reread()
+                page.reload()
                 expect(partner.get_by_role("button", name="Organizations with exactly the features of Field partner: 1 organization", exact=True)).to_be_visible()
                 expect(page.get_by_text("Templates are copied when applied.", exact=False)).to_be_visible()
                 tabs = page.get_by_role("navigation", name="Organizations pages")
@@ -484,11 +475,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(dialog.get_by_text("This organization already has exactly these features.", exact=True)).to_be_visible()
                 expect(dialog.get_by_role("button", name="Load into editor", exact=True)).to_be_disabled()
                 shot("org-apps-start-same")
-                # The list changes under the dialog: the chosen template is gone as it was chosen, and Load is off until another is chosen.
-                dialog.get_by_label("Reporting only", exact=True).check()
-                expect(dialog.get_by_role("button", name="Load into editor", exact=True)).to_be_enabled()
-                state["bump"] = REPORTING
-                reread()
+                # The list is read again when the dialog opens, and it changes under the dialog: the chosen template is gone as
+                # it was chosen, and Load is off until another is chosen.
+                dialog.get_by_role("button", name="Cancel", exact=True).click()
+                state["list_hold"] = True
+                start.click()
+                dialog.get_by_label("Reporting only", exact=True).check()  # from what was read last
+                expect(dialog.get_by_text("The templates are being read again. Load is off until that is done.", exact=True)).to_be_visible()
+                expect(dialog.get_by_role("button", name="Load into editor", exact=True)).to_be_disabled()
+                state["templates"] = [dict(t, version=t["version"] + 1) if t["id"] == REPORTING else t for t in state["templates"]]
+                state["parked"].pop(0).fulfill(json={"items": state["templates"]})
                 expect(dialog.get_by_label("Reporting only", exact=True)).not_to_be_checked()
                 expect(dialog.get_by_text("That template is no longer in the list as it was chosen. Choose again.", exact=True)).to_be_visible()
                 expect(dialog.get_by_role("button", name="Load into editor", exact=True)).to_be_disabled()
