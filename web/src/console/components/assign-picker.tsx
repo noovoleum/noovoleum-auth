@@ -16,6 +16,11 @@ const Mark = ({ state }: { state: "direct" | "inherited" | "none" }) => (
   </span>
 )
 
+/** Whether a pick is still unsaved: its item is no longer in the list, or the pick differs from what that item holds now.
+ *  A pick somebody else has made true meanwhile is not unsaved. */
+export const picksDirty = (picks: ReadonlyMap<string, boolean>, present: ReadonlySet<string>, held: ReadonlySet<string>) =>
+  [...picks].some(([id, on]) => !present.has(id) || on !== held.has(id))
+
 /** `held` is what the server says now; only the differences are kept here and sent, so a refreshed list never undoes them and
  *  they never undo somebody else's change. `inherited` names where an item also comes from: it shows a muted check, and
  *  ticking it gives it directly as well. `picks` and `saving` belong to the page, which keeps the unsaved differences and

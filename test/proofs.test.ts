@@ -20963,6 +20963,9 @@ describe("Member list and pictures", () => {
       expect((await list(platform, jars.staff)).status).toBe(403)
       expect((await picture(selfOnly.id, jars.staff)).status).toBe(404)
 
+      // Back to the ceiling the neighbouring reads need.
+      await setPlatformCeiling({ "auth:org": ["read"] })
+
       // A banned person is refused as on every other engine route, the picture included, asked while banned.
       await qa(`update "user" set banned=true where id=$1`, [banned.id])
       expect((await list(org, jars.banned)).status).toBe(401)

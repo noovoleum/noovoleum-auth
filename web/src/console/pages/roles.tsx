@@ -9,7 +9,7 @@ import {
   Alert, AlertDescription, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, EmptyState, Field,
   FieldLabel, Input, Person, QueryState, Skeleton, Tabs, TabsContent, TabsList, TabsTrigger, toast,
 } from "@noovoleum/ui"
-import { AssignPicker } from "../components/assign-picker"
+import { AssignPicker, picksDirty } from "../components/assign-picker"
 import { countExtraPermissions, extraNoticeText, PermissionPicker, type PickerApp } from "../components/permission-picker"
 import { ConfirmButton } from "../confirm"
 import { allows, BUILTIN, appsAtom, ba, ceilingAtom, fromMap, toMap } from "../data"
@@ -172,8 +172,6 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
   // Kept here and not in the picker: a failed refresh takes the picker off the page, not what was picked.
   const picks = useState<ReadonlyMap<string, boolean>>(new Map())
   const saving = useState(false)
-  // Any pick is unsaved, also one whose person is no longer in the list: the picker keeps it until Undo.
-  const peopleDirty = !!role && canManagePeople && picks[0].size > 0
 
   // Initialize from a fresh copy only; detect concurrent edits without overwriting unsaved work.
   useEffect(() => {
@@ -210,7 +208,6 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
   const removed = useMemo(() => [...baseSet].filter((p) => !selected.has(p)).length, [selected, baseSet])
   const dirty = isNew ? name.trim().length > 0 || selected.size > 0 : snapshot !== null && (added > 0 || removed > 0)
 
-  const { allowLeave, dialog: leaveDialog } = useUnsavedLeaveGuard(dirty || peopleDirty)
 
   const trimmed = name.trim()
   const nameValid = !isNew || (ROLE_NAME_RE.test(trimmed) && !trimmed.startsWith("platform_"))
@@ -237,6 +234,11 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
     if (!active) return false
     return (isOwner(myRole) && canEdit) || !isOwner(m.role)
   }
+  const editableMembers = memberItems.filter(canSetMemberRole)
+  const heldIds = useMemo(() => new Set(holders.map((m) => m.id)), [holders])
+  // Unsaved: a pick whose person is missing from the list, or one that differs from what they hold now.
+  const peopleDirty = !!role && canManagePeople && picksDirty(picks[0], new Set(editableMembers.map((m) => m.id)), heldIds)
+  const { allowLeave, dialog: leaveDialog } = useUnsavedLeaveGuard(dirty || peopleDirty)
 
   const discard = () => {
     setError(null)
@@ -407,7 +409,6 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
       />
     </>
   } else {
-    const editableMembers = memberItems.filter(canSetMemberRole)
     const lockedHolders = holders.filter((m) => !canSetMemberRole(m))
     const canSeePermissions = isNew || !!snapshot?.hasPermissions || role?.permission !== undefined
 
@@ -554,7 +555,7 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
                     <>
                       <AssignPicker
                         noun={{ one: "person", many: "people" }}
-                        held={new Set(holders.map((m) => m.id))}
+                        held={heldIds}
                         disabled={stale}
                         picks={picks}
                         saving={saving}

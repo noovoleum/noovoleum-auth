@@ -980,6 +980,22 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("role-people-face")
             members_override[0] = None
 
+            # A pick somebody else has made true meanwhile is no longer unsaved: the picker says "No changes" and
+            # leaving the page does not ask.
+            page.goto(origin + "/orgs/nusantara/roles/dispatcher")
+            page.get_by_role("tab", name=re.compile(r"^People")).click()
+            page.get_by_role("option", name=re.compile("^Sari")).click()
+            expect(page.get_by_text("1 added, not saved yet", exact=True)).to_be_visible()
+            members[3]["role"] = "dispatcher"  # another administrator gives her the role
+            reconnect()
+            expect(page.get_by_text("No changes", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Save people", exact=True)).to_be_disabled()
+            expect(page.get_by_role("button", name="Undo", exact=True)).to_be_disabled()
+            page.get_by_role("main").get_by_role("link", name="Roles", exact=True).click()
+            expect(page.get_by_role("alertdialog", name="Leave without saving?")).to_have_count(0)
+            expect(page).to_have_url(origin + "/orgs/nusantara/roles")
+            members[3]["role"] = "member"
+
             # Tenant role page: /v1/apps held back -> skeleton, no "No longer registered", no checkbox, then picker arrives.
             apps_mode[0] = "hold"
             parked_apps.clear()

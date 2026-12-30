@@ -9,7 +9,7 @@ import {
   TabsList, TabsTrigger, toast,
 } from "@noovoleum/ui"
 import { platformOrgGrantable, TEMPLATE_MAX } from "../../../../shared/grants.ts"
-import { AssignPicker } from "../components/assign-picker"
+import { AssignPicker, picksDirty } from "../components/assign-picker"
 import { countExtraPermissions, extraNoticeText, PermissionPicker, type PickerApp } from "../components/permission-picker"
 import { ConfirmButton } from "../confirm"
 import { allows, appsAtom, ceilingAtom } from "../data"
@@ -134,8 +134,8 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
   // Kept here and not in the picker: a failed refresh takes the picker off the page, not what was picked.
   const picks = useState<ReadonlyMap<string, boolean>>(new Map())
   const saving = useState(false)
-  // Any pick is unsaved, also one whose person is no longer in the list: the picker keeps it until Undo.
-  const peopleDirty = !!role && picks[0].size > 0
+  // Unsaved: a pick whose person is missing from the list, or one that differs from what they hold now.
+  const peopleDirty = !!role && picksDirty(picks[0], new Set((people.data?.items ?? []).map((m) => m.id)), new Set(role.members))
 
   const stale = !isNew && roles.fetchStatus !== "idle"
   const trimmed = name.trim()
