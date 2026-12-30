@@ -1438,9 +1438,6 @@ function Permissions({ client, canEdit, patchApp }: { client: Client; canEdit: b
   </div>
 }
 
-const sameRedirects = (a: readonly string[], b: readonly string[]) =>
-  a.length === b.length && a.every((x, i) => x === b[i])
-
 function Redirects({ client, canEdit, fetching, patchApp, draft, onDraft: setDraft }: {
   client: Client
   canEdit: boolean
@@ -1462,7 +1459,7 @@ function Redirects({ client, canEdit, fetching, patchApp, draft, onDraft: setDra
   const currentSet = new Set(values)
   const addedElsewhere = baseSet === null || fetching ? [] : values.filter((uri) => !baseSet.has(uri))
   const removedElsewhere = draft === null || fetching ? [] : draft.base.filter((uri) => !currentSet.has(uri))
-  const drifted = draft !== null && !fetching && !sameRedirects(values, draft.base)
+  const drifted = addedElsewhere.length > 0 || removedElsewhere.length > 0
   const saveDisabled = saving || fetching
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()

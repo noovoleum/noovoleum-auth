@@ -938,6 +938,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert len(writes) == n_writes, writes[n_writes:]
             page.get_by_role("button", name="Cancel", exact=True).click()
             expect(page.get_by_text("https://partner.example/other-c", exact=True)).to_be_visible()
+            # Reordering alone does not trigger the drift notice.
+            edit.click()
+            tabs_nav.get_by_role("link", name="General", exact=True).click()
+            apps["partner-portal"]["redirects"] = ["https://partner.example/other-c", "https://partner.example/new/callback"]
+            tabs_nav.get_by_role("link", name="OAuth", exact=True).click()
+            expect(page.get_by_role("button", name="Save redirects", exact=True)).to_be_enabled()
+            expect(drift_notice).to_have_count(0)
+            page.get_by_role("button", name="Cancel", exact=True).click()
             apps["partner-portal"]["redirects"] = ["https://partner.example/new/callback"]
             # S5: an untouched scope tick follows external saved changes; ticks are gone when they equal what is saved
             # (by unticking or by an external change matching them); saving scopes (with step-up confirmation) clears picks;
