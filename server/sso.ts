@@ -15,7 +15,7 @@ import * as samlifyNs from "samlify"
 import { DOMParser } from "@xmldom/xmldom"
 import { allowedAddresses, localServer } from "./addresses.ts"
 import { writeAudit } from "./audit-write.ts"
-import { chains, orgAccess, platformCapability } from "./acl.ts"
+import { chains, orgAccess, platformCapability, platformOrgId } from "./acl.ts"
 import { issuer, origin } from "./keys.ts"
 import { activeUser, asActor, pool, type Reader } from "./db.ts"
 import { instanceAdminEmail } from "./instance-admin.ts"
@@ -44,7 +44,9 @@ export async function domainClaimable(c: Reader, domain: string): Promise<boolea
  *  from an ancestor with subtree scope; orgAccess applies the ceiling and the catalog membership. */
 export async function ssoCapable(c: Reader, userId: string, orgId: string, permission: string): Promise<boolean> {
   const chain = (await chains([orgId], c)).get(orgId)
-  if (!chain?.eligible) return false
+  if (!chain?.eligible || orgId === await platformOrgId(c)) return false
+  // Instance managers act on the strength of their platform role, not the tenant's ceiling.
+  if (permission === "sso:connection:manage" && await platformCapability(userId, "auth:org:manage", c)) return true
   const entries = await orgAccess(userId, null, c)
   return entries.some((e) => e.permissions.includes(permission) &&
     (e.id === orgId || (e.scope === "subtree" && chain.path.includes(e.id))))

@@ -105,19 +105,19 @@ export const directoryDetailQuery = (kind: "orgs" | "users", userId: string, id:
 })
 
 type Me = typeof MeSchema.Type
-export type OrgMember = { id: string; role: string; /** Only members of the organization see this. */ createdAt?: string; user: { id: string; name?: string; email?: string } }
+export type OrgMember = { id: string; role: string; /** Only members of the organization see this. */ createdAt?: string; /** Address of their picture, absent without one. */ image?: string; user: { id: string; name?: string; email?: string } }
 /** `permission` is absent for an operator, who sees role names only. */
 export type OrgRole = { id: string; role: string; permission?: Record<string, string[]> }
 const native = <A>(route: string, orgId: string, signal: AbortSignal) =>
   json<A>(`/api/auth/organization/${route}?${new URLSearchParams({ organizationId: orgId })}`, { signal })
 
-// One organization's members and custom roles, for its Members, Roles and Overview pages. Better Auth's own routes answer
-// members of that organization only, and list-roles also needs `ac:read`: the built-in roles hold it, custom and platform_*
-// roles do not. A platform operator outside those rules (`auth:org:read`) reads the engine's directory instead. Anyone else
-// gets no answer from either, so the query stays off and the page says so.
+// Custom roles come from Better Auth's own route for the organization's own roles, and from the engine's directory answer
+// for an operator outside them. Better Auth answers members of that organization only, and list-roles also needs `ac:read`:
+// the built-in roles hold it, custom and platform_* roles do not. A platform operator outside those rules (`auth:org:read`)
+// reads the engine's directory instead. Anyone else gets no answer from either, so the query stays off and the page says so.
 type Source = "native" | "directory" | undefined
 const directory = (me: Me): Source => me.orgRead ? "directory" : undefined
-/** The members and the roles come in one directory answer: queries asking at the same time share one request for it. */
+/** The roles come in one directory answer: queries asking at the same time share one request for it. */
 const readDirectory = (client: QueryClient, me: Me, orgId: string) => client.fetchQuery({ ...directoryDetailQuery("orgs", me.user.id, orgId), staleTime: 0 })
 /** What an instance admin can be, by the stored role. Named apart from an organization's own owner and admin; no
  *  organization page shows them. */
@@ -130,30 +130,31 @@ const isInstanceRole = (role: string) => role.startsWith("platform_") // reserve
 export const orgRole = (role: string) => role.split(",").filter((r) => r && !isInstanceRole(r)).join(", ")
 export const instanceRoles = (role: string) => role.split(",").filter(isInstanceRole).map((r) => INSTANCE_ROLE[r] ?? r)
 const roleIn = (me: Me, orgId: string) => me.orgs.find((o) => o.id === orgId)?.role
-export const membersSource = (me: Me, orgId: string): Source => {
+/** Whether this console may ask for the organization's member list: a member of an ordinary organization, and any holder of
+ *  `auth:org:read`. In the platform organization who administers Auth is for instance admins: its plain members are there for
+ *  app access only. The server decides; this only keeps the query off where it would be refused. */
+export const membersReadable = (me: Me, orgId: string) => {
   const org = me.orgs.find((o) => o.id === orgId)
-  // Who administers Auth is for instance admins: a plain member of the platform organization is there for app access only.
-  return org && (!org.pinned || org.role.split(",").some((r) => r.startsWith("platform_"))) ? "native" : directory(me)
+  return (!!org && (!org.pinned || org.role.split(",").some((r) => r.startsWith("platform_")))) || me.orgRead === true
 }
 // ponytail: goes by role name. A custom role given `ac:read` through the API (this console never grants it) is told it cannot
 // read roles; carry the real permission on /v1/me if such roles come into use.
 export const rolesSource = (me: Me, orgId: string): Source =>
   roleIn(me, orgId)?.split(",").some((r) => r === "owner" || r === "admin" || r === "member") ? "native" : directory(me)
 
+/** One organization's people: the engine's own read, up to 1,000 of them with their picture and whether there are others.
+ *  Readability is part of the key: a read switched off after a change of access must never answer from what was read
+ *  before it (the same person's name and email would stay on screen). */
 export const orgMembersQuery = (me: Me, orgId: string) => {
-  const source = membersSource(me, orgId)
+  const readable = membersReadable(me, orgId)
   return queryOptions({
-    queryKey: ["org", orgId, "members", me.user.id, source],
-    enabled: source !== undefined,
+    queryKey: ["org", orgId, "members", me.user.id, readable],
+    enabled: readable,
     retry: false,
-    /** `eligible` comes with the directory answer only; a member finds it on their own /v1/me entry. */
-    queryFn: async ({ signal, client }): Promise<{ items: OrgMember[]; more: boolean; eligible?: boolean }> => {
-      if (source === "directory") {
-        const org = await readDirectory(client, me, orgId)
-        return { items: (org.members ?? []).map((m) => ({ id: m.member_id, role: m.role, user: { id: m.id, name: m.name, email: m.email } })), more: org.more_members === true, eligible: org.eligible === true }
-      }
-      const { members } = await native<{ members: OrgMember[] }>("get-full-organization", orgId, signal)
-      return { items: members, more: members.length >= 100 } // the provider stops at 100 and does not say so
+    queryFn: async ({ signal }): Promise<{ items: OrgMember[]; more: boolean; eligible: boolean }> => {
+      const read = await json<{ items: { id: string; user_id: string; name: string; email: string; role: string; created_at: string; image?: string }[]; more: boolean; eligible: boolean }>(
+        `${path("orgs", orgId)}/members`, { signal })
+      return { items: read.items.map((m) => ({ id: m.id, role: m.role, createdAt: m.created_at, image: m.image, user: { id: m.user_id, name: m.name, email: m.email } })), more: read.more, eligible: read.eligible }
     },
   })
 }

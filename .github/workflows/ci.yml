@@ -239,7 +239,8 @@ jobs:
           docker pull -q postgres:18 &
           pid_pg=$!
           timeout 180 bun install --frozen-lockfile
-          timeout 240 node_modules/.bin/playwright install --with-deps chromium
+          # No --with-deps: the runner image has the libraries, and apt from a slow mirror ran into the limit twice (30 December 2026).
+          timeout 240 node_modules/.bin/playwright install chromium
           wait "$pid_pg"
       - name: Build full server and web
         run: timeout 180 bun run build
@@ -298,7 +299,7 @@ jobs:
         with:
           name: screenshots-${{ matrix.suite }}
           path: ${{ runner.temp }}/screenshots
-          retention-days: 14
+          retention-days: 3
   container:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: container (${{ matrix.arch }})

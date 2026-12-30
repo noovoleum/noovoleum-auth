@@ -6,7 +6,7 @@ import { AsyncResult } from "effect/reactivity"
 import { KeyRound, LayoutGrid, Mail, RefreshCw, TriangleAlert, User, type LucideIcon } from "lucide-react"
 import {
   Alert, AlertDescription, Avatar, AvatarFallback, Button, Card, CardContent, CardDescription, CardHeader,
-  DialogFooter, FieldDescription, cn,
+  DialogFooter, FieldDescription, cn, initials,
 } from "@noovoleum/ui"
 import { Logo } from "./logo"
 import { meAtom } from "./data"
@@ -37,7 +37,6 @@ type Context = {
   until?: string
 }
 const ICONS: Record<string, LucideIcon> = { profile: User, email: Mail, resource: LayoutGrid, offline_access: RefreshCw }
-const initials = (s: string) => s.split(/[\s@.]+/).filter(Boolean).slice(0, 2).map((x) => x[0]!.toUpperCase()).join("")
 /** Only the program on the person's own machine can be there; the server takes no other plain-http address. */
 const LOOPBACK = /^(127\.0\.0\.1|\[::1\])(:\d+)?$/
 /** Hosts and emails wrap at their dots and @, never mid-label (as the mockup's <wbr>s). */

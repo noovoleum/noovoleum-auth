@@ -14,6 +14,7 @@ type PersonProps = {
   className?: string
 }
 
+/** Up to two initials from a name or an address: a whole character each, so a rare first letter is never cut in half. */
 const initials = (name: string) => name.split(/[\s@.:]+/).filter(Boolean).slice(0, 2).map((part) => [...part][0]!.toUpperCase()).join("")
 
 /** A person: picture or initials, name, email below. Put it in a link carrying `group/person` to underline the name on hover. */
@@ -37,4 +38,4 @@ function Person({ name, email, picture, you, className }: PersonProps) {
   )
 }
 
-export { Person, type PersonProps }
+export { Person, initials, type PersonProps }
