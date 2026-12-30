@@ -205,8 +205,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return [{"app": "warden", "name": "Warden", "version": "v1", "choices": [R("close_ticket", False, "block")]},
                             {"app": "field", "name": "Field \u202ework", "version": "v1", "choices": []}]
 
+                def reload():
+                    """A fresh load of the page, once its own reads are answered: on a shared box a render can take seconds."""
+                    page.reload(wait_until="networkidle")
+
                 def open_app(slug="warden"):
-                    page.goto(origin + f"/approvals/settings?app={slug}")
+                    page.goto(origin + f"/approvals/settings?app={slug}", wait_until="networkidle")
 
                 # 1. The page: reads and changes apart with their numbers, the app's own order in both groups, three choices for
                 #    every action, the lock on what always asks, the group controls pressed where every action agrees.
@@ -267,7 +271,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 #    pressed; every action it changes is marked; the group still reads Mixed while the always-ask action asks, and
                 #    the Mixed text is the button group's own description.
                 state([])
-                page.reload()
+                reload()
                 warden = app()
                 group(warden, "All changes", "Always allow").click()
                 expect(warden.get_by_text("1 change not saved")).to_be_visible()
@@ -289,7 +293,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 # 5. A group to block: its rule is stored and the group says so; a stored rule shows before anything is changed.
                 state([R("", True, "ask"), R("list_tickets", True, "allow")])
-                page.reload()
+                reload()
                 warden = app()
                 expect(warden.get_by_role("region", name="Reads").get_by_text("Actions added later: Always ask")).to_be_visible()
                 expect(warden.get_by_role("region", name="Reads").get_by_text("Mixed")).to_be_visible()
@@ -307,7 +311,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 # 6. A stored block of one action: shown as Blocked, lifted only with a confirmation, and the proven body is exact.
                 state([R("close_ticket", False, "block")])
-                page.reload()
+                reload()
                 warden = app()
                 checked(warden, "Close ticket", "Blocked")
                 shot("block")
@@ -332,7 +336,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 # 7. A PIN the server will not take for this switches the confirmation to the strong form; the passkey goes through.
                 state([R("close_ticket", False, "block")])
-                page.reload()
+                reload()
                 warden = app()
                 radio(warden, "Close ticket", "Always allow").click()
                 asked7 = {"changes": [{"tool": "close_ticket", "reads": False, "from": "block", "to": "allow"}], "version": "v1"}
@@ -356,7 +360,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 # 8. A PIN that is accepted goes through with the right body.
                 state([R("close_ticket", False, "block")])
-                page.reload()
+                reload()
                 warden = app()
                 radio(warden, "Close ticket", "Always allow").click()
                 plain8 = {"changes": [{"tool": "close_ticket", "reads": False, "from": "block", "to": "allow"}], "version": "v1"}
@@ -375,7 +379,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 #     and still draws the frozen ones and sends the frozen `from` and version; the server refuses the old version,
                 #     nothing is saved and the draft goes.
                 state([R("close_ticket", False, "block")])
-                page.reload()
+                reload()
                 warden = app()
                 radio(warden, "Close ticket", "Always ask").click()
                 frozen = {"changes": [{"tool": "close_ticket", "reads": False, "from": "block", "to": "ask"}], "version": "v1"}
@@ -398,7 +402,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # 10. A block set in another tab while the confirmation is open: the page reads it, keeps drawing the frozen rows
                 #     (Rename ticket still asks there) and sends the frozen version; the server refuses it and nothing is saved.
                 state([R("close_ticket", False, "block")])
-                page.reload()
+                reload()
                 warden = app()
                 radio(warden, "Close ticket", "Always ask").click()
                 frozen = {"changes": [{"tool": "close_ticket", "reads": False, "from": "block", "to": "ask"}], "version": "v1"}
@@ -421,7 +425,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 #     showed, in both submissions, so the server refuses it rather than lifting the block in silence. The page reads
                 #     the list again, shows the new action blocked, and the next group allow, which names it, goes through.
                 state([R("", False, "block")], tools={"connected": True, "error": None, "tools": READS + [WARDEN[-2]]})
-                page.reload()
+                reload()
                 warden = app()
                 group(warden, "All changes", "Always allow").click()
                 first = {"changes": [{"tool": "", "reads": False, "from": "block", "to": "allow", "shown": ["rename_ticket"]}], "version": "v1"}
@@ -456,7 +460,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # 12. An app that did not answer after the proof: nothing saved, the draft stays, and the same batch is retried
                 #     with a PIN.
                 state([R("close_ticket", False, "block")])
-                page.reload()
+                reload()
                 warden = app()
                 radio(warden, "Close ticket", "Always allow").click()
                 retry = {"changes": [{"tool": "close_ticket", "reads": False, "from": "block", "to": "allow"}], "version": "v1"}
@@ -479,7 +483,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 # 13. A proven save carries every change, in the order they were pressed.
                 state([R("close_ticket", False, "block"), R("rename_ticket", False, "block")])
-                page.reload()
+                reload()
                 warden = app()
                 radio(warden, "Rename ticket", "Always ask").click()
                 radio(warden, "Close ticket", "Always ask").click()
@@ -499,7 +503,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # 14. A single in one group and a group in the other go out together, in the order they were pressed; a group choice
                 #     replaces the drafts of the single actions in its own group, and that group choice is what is saved.
                 state([])
-                page.reload()
+                reload()
                 warden = app()
                 radio(warden, "Rename ticket", "Always allow").click()
                 group(warden, "All reads", "Always ask").click()
@@ -526,7 +530,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # 15. A block in Reads on an action that moved to Changes is not named by a group allow to allow: it stays, and
                 #     the action still shows Blocked.
                 state([R("close_ticket", True, "block")])
-                page.reload()
+                reload()
                 warden = app()
                 checked(warden, "Close ticket", "Blocked")
                 group(warden, "All reads", "Always allow").click()
@@ -543,7 +547,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # 16. An action the app does not name now is never given a default: a stored allow shows Always allow, and after a
                 #     group allow dropped that allow it shows "Not set", not Always allow.
                 state([R("old_block", False, "allow"), R("rename_ticket", False, "ask")], tools={"connected": True, "error": None, "tools": [WARDEN[-2]]})
-                page.reload()
+                reload()
                 warden = app()
                 checked(warden, "old_block", "Always allow")
                 expect(radio(warden, "old_block", "Always allow")).to_be_disabled()
@@ -560,7 +564,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # 17. A failed read: the app's old list is not used, only stored choices are listed, and none is given a default.
                 #     The first change keeps that answer as it was: the page still says the app did not answer.
                 state([R("close_ticket", False, "block")], tools={"connected": True, "error": "app_timeout", "tools": []})
-                page.reload()
+                reload()
                 warden = app()
                 expect(warden.get_by_text("Warden didn’t answer, so some actions may be missing.")).to_be_visible()
                 checked(warden, "close_ticket", "Blocked")
@@ -577,7 +581,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # 18. A warm list read that fails after a save with HTTP 503, so the tools the page had are still in its cache: they
                 #     are not used, only stored choices are listed, Allow is off, and the save that was made stands.
                 state([R("close_ticket", False, "ask")])
-                page.reload()
+                reload()
                 warden = app()
                 expect(warden.get_by_role("region", name="Changes").get_by_role("listitem")).to_have_count(3)
                 checked(warden, "Close ticket", "Always ask")
@@ -597,7 +601,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 # 19. A disconnected app: no actions are invented, a stored choice is listed, and Allow is off.
                 state([R("close_ticket", False, "block")], tools={"connected": False, "error": None, "tools": []})
-                page.reload()
+                reload()
                 warden = app()
                 expect(warden.get_by_text("Connect an agent to Warden to see its actions. A saved choice can still be made stricter.")).to_be_visible()
                 checked(warden, "close_ticket", "Blocked")
@@ -606,7 +610,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 # 20. A stored group rule shows without a single action: the buttons mark it, and it can be replaced.
                 state([R("", False, "block")], tools={"connected": True, "error": None, "tools": []})
-                page.reload()
+                reload()
                 warden = app()
                 expect(warden.get_by_role("region", name="Changes").locator("h3 + span")).to_have_text("0")
                 pressed(warden, "All changes", "Blocked")
@@ -622,7 +626,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 # 21. The bar stays in view on a long list, also on a phone.
                 state([])
-                page.reload()
+                reload()
                 warden = app()
                 radio(warden, "Read record 12", "Blocked").click()
                 expect(save_btn(warden)).to_be_in_viewport()
@@ -797,7 +801,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # 28. A confirmation belongs to one body for good: editing closes it, going back to that body does not bring it
                 #     back, and the next Save asks the server again with no proof first.
                 state([R("close_ticket", False, "block"), R("rename_ticket", False, "block")])
-                page.reload()
+                reload()
                 warden = app()
                 radio(warden, "Close ticket", "Always ask").click()
                 frozen = {"changes": [{"tool": "close_ticket", "reads": False, "from": "block", "to": "ask"}], "version": "v1"}
@@ -824,7 +828,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # 29. A failed read of the settings after a refusal keeps the draft and says so; Try again clears it, and a
                 #     stricter choice then saves.
                 state([R("close_ticket", False, "block")])
-                page.reload()
+                reload()
                 warden = app()
                 radio(warden, "Close ticket", "Always allow").click()
                 allow29 = {"changes": [{"tool": "close_ticket", "reads": False, "from": "block", "to": "allow"}], "version": "v1"}
