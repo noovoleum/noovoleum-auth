@@ -298,7 +298,7 @@ jobs:
         with:
           name: screenshots-${{ matrix.suite }}
           path: ${{ runner.temp }}/screenshots
-          retention-days: 14
+          retention-days: 3
   container:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: container (${{ matrix.arch }})
