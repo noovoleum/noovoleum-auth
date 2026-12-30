@@ -482,8 +482,8 @@ export function UnsavedBar({
   )
 }
 
-/** Asks before leaving a role page with unsaved changes. Switching tabs on the same role is never blocked. */
-export function useUnsavedLeaveGuard(dirty: boolean) {
+/** Asks before leaving a page with unsaved changes. Switching tabs on the same path is never blocked. */
+export function useUnsavedLeaveGuard(dirty: boolean, message = "You have unsaved changes to this role. Leaving will discard them.") {
   const bypassRef = useRef(false)
   const blocker = useBlocker({
     shouldBlockFn: ({ current, next }) => dirty && !bypassRef.current && current.pathname !== next.pathname,
@@ -499,7 +499,7 @@ export function useUnsavedLeaveGuard(dirty: boolean) {
         <AlertDialogHeader>
           <AlertDialogTitle>Leave without saving?</AlertDialogTitle>
           <AlertDialogDescription>
-            You have unsaved changes to this role. Leaving will discard them.
+            {message}
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>

@@ -11,9 +11,9 @@ import { Alert, AlertDescription, Button, Card, EmptyState, Skeleton, toast } fr
 import { platformOrgGrantable } from "../../../../shared/grants.ts"
 import { APPS_AND_FEATURES, PageHeader, SectionHeader, useMe } from "../shell"
 import { allows, appDisplayNames, appsAtom, ceilingAtom, setCeiling, splitPermission, toMap } from "../data"
-import { niceLabel, PermissionPicker, resourceTitle, type PickerUsage } from "../components/permission-picker"
-import { orgUsageQuery, type OrgUsage, type OrgUsageRole } from "../directory-data"
-import { UnsavedBar } from "./role-parts"
+import { niceLabel, PermissionPicker, resourceTitle, type PickerUsage, type PickerUsageRole } from "../components/permission-picker"
+import { orgUsageQuery, type OrgUsageRole } from "../directory-data"
+import { UnsavedBar, useUnsavedLeaveGuard } from "./role-parts"
 
 const list = (names: string[]) => new Intl.ListFormat("en", { type: "conjunction" }).format(names)
 const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`
@@ -89,7 +89,7 @@ export function OrgAppsNote({ orgId, pinned }: { orgId: string; pinned: boolean 
   </p>
 }
 
-type Held = { key: string; name: string; people: number; holders: readonly string[]; link?: { orgId: string; roleId: string } }
+const EMPTY_USAGE: PickerUsage = { roles: [], people: 0 }
 
 export function OrgAppsPage({ orgId }: { orgId: string }) {
   const me = useMe()
@@ -98,7 +98,9 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
   const refreshApps = useAtomRefresh(appsAtom), refresh = useAtomRefresh(ceilingAtom(orgId))
   const save = useAtomSet(setCeiling, { mode: "promiseExit" })
   const usage = useQuery(orgUsageQuery(orgId, me))
-  const used = usage.isSuccess ? usage.data : undefined // after a failed refresh the old numbers are not claimed any more
+  // Never claim old numbers or all-clear while a refresh is running or after one fails.
+  const usageReady = usage.isSuccess && !usage.isFetching
+  const used = usageReady ? usage.data : undefined
   // As stored: with what is not shown here, and with each `*`, which also covers what an app adds later.
   // Null while clean so the very first render after load already reflects `stored` without an effect flash.
   const [draft, setDraft] = useState<string[] | null>(null)
@@ -115,6 +117,7 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
     })).filter((a) => a.permissions.length),
     [all],
   )
+  const appNames = useMemo(() => appDisplayNames(appList), [appList])
   const stored = AsyncResult.isSuccess(ceiling) ? ceiling.value.permissions : undefined
   const selected = draft ?? (stored ? [...stored] : [])
   const covers = (rows: readonly string[], p: string) => everything || allows({ everything: false, permissions: rows }, p)
@@ -146,11 +149,31 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
     || vanishedStored.some((p) => stored.includes(p) !== draft.includes(p))
   )
   const canEdit = !!me.ceilingManage && !everything
+  const { dialog: leaveDialog } = useUnsavedLeaveGuard(
+    changed && canEdit,
+    "You have unsaved changes to apps and features. Leaving will discard them.",
+  )
   // What a save takes away: features allowed now that the draft no longer allows, counted as the catalog names them.
   const taken = useMemo(
     () => draft !== null && stored ? known.filter((p) => covers(stored, p) && !covers(draft, p)) : [],
     [draft, stored, known, everything],
   )
+  const collidingFeatures = useMemo(() => {
+    const byLabel = new Map<string, Set<string>>()
+    for (const p of taken) {
+      const lbl = feature(p), app = p.split(":")[0]!
+      let appsForLabel = byLabel.get(lbl)
+      if (!appsForLabel) { appsForLabel = new Set(); byLabel.set(lbl, appsForLabel) }
+      appsForLabel.add(app)
+    }
+    return new Set([...byLabel.entries()].filter(([, s]) => s.size > 1).map(([lbl]) => lbl))
+  }, [taken])
+  const lostFeature = (p: string) => {
+    const lbl = feature(p)
+    if (!collidingFeatures.has(lbl)) return lbl
+    const app = p.split(":")[0]!
+    return `${appNames.get(app)?.text ?? app} — ${lbl}`
+  }
   const addedCount = draft !== null && stored ? known.filter((p) => !covers(stored, p) && covers(draft, p)).length : 0
   const removedCount = taken.length + (draft !== null && stored ? vanishedStored.filter((p) => stored.includes(p) && !draft.includes(p)).length : 0)
   const submit = async () => {
@@ -160,8 +183,8 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
     if (done._tag === "Success") {
       toast.success("Apps and features saved. Members get the change within 5 minutes.")
       setDraft(null)
-      // Who uses the features follows the new limit.
-      void cache.invalidateQueries({ queryKey: ["org", orgId, "usage"] })
+      // Drop every organization's cached/in-flight usage so pre-save numbers never answer for the new limit.
+      void cache.resetQueries({ predicate: (q) => q.queryKey[0] === "org" && q.queryKey[2] === "usage" })
       refresh()
       return
     }
@@ -169,56 +192,63 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
     toast.error(error?._tag === "Forbidden" ? error.message : "Could not save apps and features")
   }
 
-  // One entry per role of the organization and of those below it, named with its organization when it is another one, and
-  // linked only where a page for it exists (an app role has one in the platform organization only).
-  const held = (r: OrgUsageRole): Held => ({
+  // One entry per role (this org, below it, or subtree custom role from above), named with its organization when it is
+  // another one, and linked only where a page for it exists (an app role has one in the platform organization only).
+  const roleEntry = (r: OrgUsageRole): PickerUsageRole => ({
     key: `${r.kind}:${r.org_id}:${r.id}`,
     name: r.kind === "builtin" ? `${r.name} of ${r.org_name}` : r.org_id !== orgId ? `${r.name} (${r.org_name})` : r.name,
     people: r.holders.length,
-    holders: r.holders,
     link: r.kind === "builtin" ? undefined
       : r.kind === "custom" || me.orgs.some((o) => o.id === r.org_id && o.pinned) ? { orgId: r.org_slug, roleId: r.id } : undefined,
   })
-  const group = (roles: readonly Held[]): PickerUsage => ({ roles, people: new Set(roles.flatMap((r) => r.holders)).size })
-  // Who uses each app and each feature: the roles that grant something of it inside the limit.
-  const byApp = useMemo(() => {
-    const apps = new Map<string, Held[]>(), features = new Map<string, Held[]>()
+  // Who uses each app and each feature: built in place and people counted once per usage answer.
+  const usageIndex = useMemo(() => {
+    const appRoles = new Map<string, PickerUsageRole[]>(), appHolders = new Map<string, Set<string>>()
+    const featRoles = new Map<string, PickerUsageRole[]>(), featHolders = new Map<string, Set<string>>()
+    const add = (rolesMap: Map<string, PickerUsageRole[]>, holdersMap: Map<string, Set<string>>, k: string, entry: PickerUsageRole, holders: readonly string[]) => {
+      let roles = rolesMap.get(k)
+      if (!roles) { roles = []; rolesMap.set(k, roles) }
+      roles.push(entry)
+      let people = holdersMap.get(k)
+      if (!people) { people = new Set(); holdersMap.set(k, people) }
+      for (const h of holders) people.add(h)
+    }
     for (const r of used?.roles.items ?? []) {
-      const entry = held(r)
+      const entry = roleEntry(r)
       const seen = new Set<string>()
       for (const p of r.permissions) {
         const [full] = splitPermission(p), app = p.split(":")[0]!
         const key = `${app}:${full.startsWith(`${app}:`) ? full.slice(app.length + 1) : full}`
-        if (!seen.has(app)) { seen.add(app); apps.set(app, [...(apps.get(app) ?? []), entry]) }
-        if (!seen.has(key)) { seen.add(key); features.set(key, [...(features.get(key) ?? []), entry]) }
+        if (!seen.has(app)) { seen.add(app); add(appRoles, appHolders, app, entry, r.holders) }
+        if (!seen.has(key)) { seen.add(key); add(featRoles, featHolders, key, entry, r.holders) }
       }
     }
-    return { apps, features }
+    const finish = (rolesMap: Map<string, PickerUsageRole[]>, holdersMap: Map<string, Set<string>>) => {
+      const out = new Map<string, PickerUsage>()
+      for (const [k, roles] of rolesMap) out.set(k, { roles, people: holdersMap.get(k)!.size })
+      return out
+    }
+    return { apps: finish(appRoles, appHolders), features: finish(featRoles, featHolders) }
   }, [used, me.orgs, orgId])
-  const usageOf = (app: string, resource: string | null): PickerUsage | undefined => {
+  const usageOf = (app: string, resource: string | null): PickerUsage | undefined =>
     // An app says "0 roles" once that is known; a feature without a role says nothing.
-    const roles = resource === null ? byApp.apps.get(app) ?? (used && []) : byApp.features.get(`${app}:${resource}`)
-    return roles && group(roles)
-  }
+    resource === null ? usageIndex.apps.get(app) ?? (used ? EMPTY_USAGE : undefined) : usageIndex.features.get(`${app}:${resource}`)
   // Who loses what: the roles that grant a taken feature inside the limit, and the people holding them, counted once.
   const impact = useMemo(() => {
     if (!taken.length || !used) return undefined
     const gone = new Set(taken)
-    const affected = used.roles.items.map((r) => ({ r, lost: r.permissions.filter((p) => gone.has(p)) })).filter((x) => x.lost.length)
+    const affected = used.roles.items.map((r) => ({ r, entry: roleEntry(r), lost: r.permissions.filter((p) => gone.has(p)) })).filter((x) => x.lost.length)
     return { affected, people: new Set(affected.flatMap((x) => x.r.holders)).size }
-  }, [taken, used])
-  const nameOf = (r: OrgUsageRole) => {
-    const entry = held(r)
-    return entry.link
-      ? <Link to="/orgs/$orgId/roles/$roleId" params={entry.link} search={{ tab: "permissions" }} className="font-medium text-foreground underline underline-offset-4 hover:text-primary">{entry.name}</Link>
-      : <span className="font-medium text-foreground">{entry.name}</span>
-  }
+  }, [taken, used, me.orgs, orgId])
+  const nameOf = (entry: PickerUsageRole) => entry.link
+    ? <Link to="/orgs/$orgId/roles/$roleId" params={entry.link} search={{ tab: "permissions" }} className="inline-flex touch:min-h-11 touch:items-center font-medium text-foreground underline underline-offset-4 hover:text-primary">{entry.name}</Link>
+    : <span className="font-medium text-foreground">{entry.name}</span>
   const reach = taken.length === 0
     ? "No existing role loses access. Reaches members within 5 minutes."
-    : !usage.isSuccess
-      ? usage.isError
+    : !usageReady
+      ? usage.isError && !usage.isFetching
         ? "Could not read who uses these features, so the effect of taking features away is unknown."
-        : "Still reading who uses these features; the effect of taking features away is not known yet."
+        : "Still reading who uses these features, so the effect of taking features away is unknown."
       : impact?.affected.length
         ? "Review the roles above before saving."
         : !used?.app_roles_included
@@ -226,13 +256,14 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
           : "No existing role loses access. Reaches members within 5 minutes."
   if (!me.orgRead) return <p role="alert">You don’t have access to this directory.</p>
   return <>
+    {leaveDialog}
     <PageHeader title={APPS_AND_FEATURES} description="What this organization can use. No role there can allow more than this." />
     {everything && <Alert><AlertDescription>This organization has everything, including apps added later.</AlertDescription></Alert>}
     {!me.ceilingManage && <p className="text-sm text-muted-foreground">You can view this. Changing it needs the Instance manager or Instance owner role.</p>}
-    {usage.isError && <div role="alert" className="flex flex-wrap items-center gap-3 text-sm">
+    {usage.isError && !usage.isFetching && <div role="alert" className="flex flex-wrap items-center gap-3 text-sm">
       <span>Could not load who uses these features.</span><Button variant="outline" size="sm" onClick={() => void usage.refetch()}>Retry</Button>
     </div>}
-    {usage.isSuccess && !usage.data.app_roles_included && <p className="text-sm text-muted-foreground">App roles are not listed: your access doesn’t include them.</p>}
+    {used && !used.app_roles_included && <p className="text-sm text-muted-foreground">App roles are not listed: your access doesn’t include them.</p>}
     {AsyncResult.isFailure(apps) || AsyncResult.isFailure(ceiling) ? <Failed retry={() => { refreshApps(); refresh() }} />
       : !loaded ? <Skeleton className="h-40 w-full" aria-label="Loading apps and features" />
       : !appList.length && !vanishedStored.length ? <EmptyState icon={ShieldHalf} title="No app permissions registered yet"
@@ -267,10 +298,17 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
       note={impact && impact.affected.length > 0 && (
         <div className="rounded-lg border border-tone-warning/30 bg-tone-warning/10 px-3 py-2 text-xs">
           <p className="font-semibold text-tone-warning">
-            Taking away {count(taken.length, "feature")} affects {count(impact.affected.length, "role")} ({count(impact.people, "person", "people")}) in this organization and the organizations below:
+            Taking away {count(taken.length, "feature")} affects {count(impact.affected.length, "role")} ({count(impact.people, "person", "people")}){impact.affected.some((x) => x.r.from_above) ? ":" : " in this organization and the organizations below:"}
           </p>
-          <ul className="mt-1 grid gap-1">
-            {impact.affected.map(({ r, lost }) => <li key={`${r.kind}:${r.org_id}:${r.id}`}>{nameOf(r)} <span className="text-muted-foreground">({count(r.holders.length, "person", "people")}) {r.kind === "builtin" ? "lose" : "loses"} {lost.map(feature).join(", ")}.</span></li>)}
+          <ul className="mt-1 grid max-h-36 gap-1 overflow-y-auto pr-1">
+            {impact.affected.map(({ r, entry, lost }) => (
+              <li key={entry.key}>
+                {nameOf(entry)}{" "}
+                <span className="text-muted-foreground">
+                  ({count(r.holders.length, "person", "people")}) {r.from_above ? "loses access here to" : r.kind === "builtin" ? "lose" : "loses"} {lost.map(lostFeature).join(", ")}.
+                </span>
+              </li>
+            ))}
           </ul>
           {!used?.app_roles_included && <p className="mt-1 text-muted-foreground">App roles are not listed, so more roles may be affected.</p>}
         </div>
