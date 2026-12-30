@@ -753,12 +753,15 @@ type OrgSession = Awaited<ReturnType<typeof getSessionFromCtx>>
 /** Native reads that name an org's members and their roles. In the platform org that is who administers Auth, so they are for
  *  holders of a platform role: its plain members are there for app access only (CONTRACT §3.5). */
 const PLATFORM_ORG_ROSTER = new Set(["/organization/get-full-organization", "/organization/list-members", "/organization/get-active-member-role"])
+/** Who may read the platform organization's member roster: a holder of a platform role who is also an instance admin. */
+export const platformRosterReader = (role: string | undefined, admin: boolean) =>
+  !!role && roleTokens(role).some((r) => Object.hasOwn(PLATFORM_ROLES, r)) && admin
 async function rosterGuard(ctx: Ctx, session: OrgSession) {
   if (!session || !PLATFORM_ORG_ROSTER.has(ctx.path ?? "")) return
   const { organizationId, organizationSlug } = (ctx.query ?? {}) as Record<string, unknown>
   if (!(await Promise.all((await targetOrgs({ organizationId, organizationSlug }, session.session.activeOrganizationId, true)).map(isPlatformOrg))).some(Boolean)) return
   const member = await one<{ role: string }>(`select role from member where "organizationId"=$1 and "userId"=$2`, [await platformOrgId(), session.user.id])
-  if (!member || !roleTokens(member.role).some((r) => Object.hasOwn(PLATFORM_ROLES, r)) || !await instanceAdmin(session.user.id, pool)) throw forbidden("platform_org: its members are visible to instance admins only")
+  if (!platformRosterReader(member?.role, await instanceAdmin(session.user.id, pool))) throw forbidden("platform_org: its members are visible to instance admins only")
 }
 
 /** Native writes that change an organization, its members or its roles. Better Auth lets a custom role that holds `member:update` or
