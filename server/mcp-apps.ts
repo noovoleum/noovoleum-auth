@@ -36,7 +36,7 @@ export async function appGrants(c: Reader, permissions: readonly string[]): Prom
  *  held, in this app only. Its roles are left out: they would name more than was granted. `counted`: this request already
  *  used one of the person's calls. `tool`: the call this is for, recorded as started together with the check, so a crash on the
  *  way cannot hide it; null for a list. `change`: the person decides about this tool, so their choice is read here (rule P13). */
-export async function openApp(token: McpToken, app: string, counted: boolean, tool: string | null, change?: { asks: boolean; args: string }): Promise<{ url: string; token: string; mark?: string }> {
+export async function openApp(token: McpToken, app: string, counted: boolean, tool: string | null, change?: Parameters<typeof mayStart>[4]): Promise<{ url: string; token: string; mark?: string }> {
   // Refusals are returned, not thrown, so the count is kept.
   const found = await transaction(async (c) => {
     if (!counted && !await mcpTick(c, token)) return "rate_limited" as const
@@ -44,10 +44,10 @@ export async function openApp(token: McpToken, app: string, counted: boolean, to
     if (live?.kind !== "app") return "not_connected" as const
     const orgs = live.entries.map((e) => ({ ...e, roles: [], permissions: e.permissions.filter((p) => appOf(p) === app) })).filter((e) => e.permissions.length)
     const { rows: [at] } = await c.query<{ mcp_url: string | null }>(`select mcp_url from acl_app where app=$1`, [app])
-    if (!orgs.length || !at?.mcp_url) return "app_not_granted" as const
+    if (!orgs.length || !at?.mcp_url) return "no_permission" as const
     const start = tool !== null && change ? await mayStart(c, token, app, tool, change) : {}
     if ("no" in start) return start
-    if (tool !== null) await writeAudit(c, `user:${token.userId}`, "mcp.call", { userId: token.userId, app, operation: tool, status: "started" })
+    if (tool !== null && !change?.approved) await writeAudit(c, `user:${token.userId}`, "mcp.call", { userId: token.userId, app, operation: tool, status: "started" })
     return { url: at.mcp_url, orgs, mark: start.mark }
   })
   if (typeof found === "string") throw new ManifestError(found === "rate_limited" ? 429 : found === "not_connected" ? 401 : 403, found)

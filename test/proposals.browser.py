@@ -123,7 +123,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.route("**/v1/mcp/proposals/*", decide)
 
                 # Approval Settings: the saved choices, and what the app answers about its actions.
-                asks, saves = {"apps": [{"app": "warden", "name": "Warden", "every": False, "settings": []}], "tools": {"connected": True, "error": None, "tools": TOOLS}, "refuse": None, "down": False}, []
+                asks: dict = {"apps": [{"app": "warden", "name": "Warden", "every": False, "settings": []}], "tools": {"connected": True, "error": None, "tools": TOOLS}, "refuse": None, "down": False}
+                saves = []
 
                 def choose(r):
                     app = next(a for a in asks["apps"] if a["app"] == urlsplit(r.request.url).path.split("/")[-1])
@@ -140,7 +141,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         if c["tool"]:
                             app["settings"] = [s for s in app["settings"] if s["tool"] != c["tool"]] + [{"tool": c["tool"], "ask": c["to"]}]
                         else:
-                            app["every"] = c["to"]
+                            app["every"], app["settings"] = c["to"], []  # a group replaces its single choices, and off restores the defaults
                     r.fulfill(json={"ok": True})
 
                 page.route("**/v1/mcp/asks", lambda r: r.fulfill(status=503, json={"code": "unavailable"}) if asks["down"] else r.fulfill(json=asks["apps"]))
@@ -305,6 +306,110 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(card.get_by_role("status").first).to_have_text("Denied")
                 assert posts[-1] == ("p-rename", {"decision": "deny", "digest": "digest-p-rename"}), posts[-1]
 
+                # Critical does not mean irreversible. Only the stored images are rendered.
+                special = 'Example\n"\t\u202e'
+                state.update(recent=0, items=[{**proposals()[0], "kind": "admin", "title": "Change an app", "tool": "app_change", "app": "auth",
+                    "agent": special, "app_name": "Auth", "critical": True, "irreversible": False, "expires_at": iso(hours=12),
+                    "facts": {"org": "test", "app": {"name": special, "app": "example", "icon": "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR4nGOoML+DFTEMLQkAfQJiwSibVOQAAAAASUVORK5CYII="}},
+                    "arguments": json.dumps({"app": "example", "display_name": 'New "Example"', "icon": "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR4nGPgijqBFTEMLQkAHvtLASub/+UAAAAASUVORK5CYII="})}])
+                page.goto(origin + "/approvals?id=p-later")
+                card = page.get_by_role("article", name="Change an app")
+                expect(card).to_contain_text("12 hours left")
+                expect(card).to_contain_text("Example⟨U+000A⟩\"⟨U+0009⟩⟨U+202E⟩")
+                expect(card).not_to_contain_text("can’t be undone")
+                expect(card.get_by_role("checkbox")).to_have_count(0)
+                expect(card.get_by_role("img")).to_have_count(2)
+                assert card.get_by_role("button", name="Approve").evaluate("e => getComputedStyle(e).backgroundColor") != red
+                shot("admin-app")
+                card.get_by_text("Show PNG data").click()
+                expect(card.get_by_text('"iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR4nGPgijqBFTEMLQkAHvtLASub/+UAAAAASUVORK5CYII="', exact=True)).to_be_visible()
+                state["items"][0].update(title="Switch on", tool="app_disable", proof="window", strong=True, arguments=json.dumps({"app":"example", "disabled":False}))
+                page.reload()
+                card = page.get_by_role("article", name="Switch on")
+                card.get_by_role("button", name="Approve").click()
+                expect(card.get_by_role("button", name="Confirm with passkey")).to_be_visible()
+                expect(card.get_by_role("button", name="Use your PIN")).to_have_count(0)
+                shot("admin-confirm")
+
+                # Auth's own requests, one of each kind: what changes in words, permissions apart, every address in ASCII.
+                ORG = "noovoleum"
+                sari = {"id": "u-sari", "member": "m-sari", "name": "Sari Wijaya", "email": EMAIL, "active": True, "roles": ["ops"]}
+                devi = {"id": "u-devi", "member": "m-devi", "name": "Devi Lestari", "email": "devi@example.test", "active": True, "roles": ["reviewer"]}
+                warden = {"app": "warden", "name": "Warden", "icon_hash": None, "disabled": False}
+                review = {"uid": "r-review", "id": "reviewer", "version": 1, "name": "Reviewer", "permissions": ["warden:ticket:view", "warden:report:read"]}
+                ops = {"uid": "r-ops", "id": "ops", "version": 3, "name": "Operations", "permissions": ["warden:ticket:edit"]}
+                example = {"app": "example", "name": "Example", "original_name": "example", "display_name_override": None, "icon": None, "icon_hash": None}
+                look_alike = "https://\u0430pp.example.test"  # a Cyrillic a where a Latin one is expected
+                callbacks = ["https://example.test/sign-in", "https://example.test/\u00e2n"]
+
+                def admin(kind, title, tool, args, facts, **more):
+                    return {"id": f"a-{kind}", "app": "auth", "app_name": "Auth", "title": title, "tool": tool, "agent": "Hermes", "status": "open", "kind": "admin",
+                            "critical": True, "irreversible": False, "reads": False, "proof": "plain", "strong": False, "locked": True, "can_remember": False, "digest": f"d-{kind}",
+                            "created_at": iso(minutes=-40), "expires_at": iso(hours=20), "finished_at": None, "facts": facts, "arguments": json.dumps(args), **more}
+
+                kinds = [
+                    ("register", "Register an application", "app_register", {"app": "example", "audience": look_alike, "redirects": callbacks, "registry_url": "https://example.test/permissions.json"},
+                     {"org": ORG, "audience": look_alike, "redirects": callbacks, "registry": "https://example.test/permissions.json"}, {"proof": "window", "strong": True}),
+                    ("change", "Change an app", "app_change", {"app": "example", "display_name": "New \"Example\""}, {"org": ORG, "app": {**example, "icon_hash": "ab12"}}, {}),
+                    ("switch-on", "Switch an app on", "app_disable", {"app": "example", "disabled": False}, {"org": ORG, "app": {**example, "disabled": True}}, {"proof": "window", "strong": True}),
+                    ("member", "Add a member", "member_add", {"email": "s\u0430ri@example.test"}, {"org": ORG, "people": [{**sari, "email": "s\u0430ri@example.test", "member": None, "roles": []}], "roles": [], "apps": [], "catalog": [], "allowed": [], "everything": False}, {}),
+                    ("member-roles", "Change a member's app roles", "member_app_roles_change", {"member": "m-sari", "add": ["reviewer"], "remove": ["ops"]},
+                     {"org": ORG, "people": [sari], "roles": [ops, review], "apps": [warden], "catalog": ["warden:report:read", "warden:ticket:edit", "warden:ticket:view"], "allowed": ["warden:ticket:view"], "everything": False}, {}),
+                    ("role-replaced", "Replace an app role", "app_role_save", {"role": "reviewer", "name": "Read only", "permissions": ["warden:ticket:view", "warden:ticket:close", "warden:report:read", "warden:ticket:shred", "warden:ticket:view", "warden:ticket:close"], "version": 2},
+                     {"org": ORG, "people": [devi, sari], "roles": [{"uid": "r-review", "id": "reviewer", "version": 1, "name": "Reviewer", "permissions": ["warden:ticket:view", "warden:ticket:merge"], "members": 2}], "apps": [warden],
+                      "catalog": ["warden:report:read", "warden:ticket:close", "warden:ticket:merge", "warden:ticket:view"], "allowed": ["warden:ticket:view", "warden:ticket:merge"], "everything": False}, {}),
+                    ("allowed", "Change allowed permissions", "allowed_permissions_change", {"add": ["warden:report:read"], "remove": ["warden:ticket:merge", "warden:ticket:view"]},
+                     {"org": ORG, "people": [devi], "roles": [{**review, "permissions": ["warden:ticket:view", "warden:ticket:merge"], "members": 1}], "apps": [warden],
+                      "catalog": ["warden:report:read", "warden:ticket:merge", "warden:ticket:view"], "allowed": ["warden:ticket:view", "warden:ticket:merge"], "everything": False, "still_allowed": ["warden:ticket:view"]}, {}),
+                ]
+                for kind, title, tool, args, facts, more in kinds:
+                    state["items"] = [admin(kind, title, tool, args, facts, **more)]
+                    page.goto(origin + "/approvals?id=a-" + kind)
+                    card = page.get_by_role("article", name=title)
+                    expect(card).to_be_visible()
+                    expect(card.get_by_text("can’t be undone")).to_have_count(0)  # critical, not irreversible
+                    expect(card.get_by_role("checkbox")).to_have_count(0)  # never "don't ask again"
+                    if kind == "register":
+                        expect(card).to_contain_text("Address: https://xn--")  # the host as a browser goes there
+                        expect(card).not_to_contain_text("\u0430pp")
+                        expect(card).to_contain_text("Sign-in callbacks:")
+                        expect(card.get_by_text("https://example.test/sign-in", exact=True)).to_be_visible()
+                        expect(card.get_by_text("https://example.test/%C3%A2n", exact=True)).to_be_visible()
+                        expect(card).to_contain_text("Registry: https://example.test/permissions.json")
+                        expect(card.locator(":scope > dl dd").filter(has_text="\\u{430}")).to_have_count(1)  # the request's own address, outside ASCII by its number
+                    elif kind == "change":
+                        expect(card).to_contain_text("Change the name to \"New \\\"Example\\\"\".")
+                        expect(card).to_contain_text("Current app: \"Example\" · example · On")
+                    elif kind == "switch-on":
+                        expect(card).to_contain_text("Switch this app on.")
+                        expect(card).to_contain_text("Current app: \"Example\" · example · Off")
+                        expect(card.get_by_text("Confirm with a passkey or authenticator, not a PIN.")).to_be_visible()
+                    elif kind == "member":
+                        expect(card).to_contain_text("Person: \"Sari Wijaya\" · s\\u{430}ri@example.test · Active")
+                        expect(card.locator(":scope > dl dd")).to_have_text(["\"s\\u{430}ri@example.test\""])  # and in the exact request
+                    elif kind == "member-roles":
+                        expect(card).to_contain_text("Change the app roles for member \"Sari Wijaya\" · " + EMAIL + ":")
+                        expect(card).to_contain_text("Give role \"Reviewer\" · reviewer, which allows warden:ticket:view, warden:report:read (not allowed now)")
+                        expect(card).to_contain_text("Take away role \"Operations\" · ops, which allowed warden:ticket:edit (not allowed now)")
+                        expect(card.get_by_text("Current role:")).to_have_count(0)
+                    elif kind == "role-replaced":
+                        expect(card).to_contain_text("Replace role \"Reviewer\" · reviewer · version 2 · 2 members")
+                        expect(card).to_contain_text("Change the name to \"Read only\".")  # the role is named as it is now, its new name apart
+                        expect(card.get_by_text("Added:")).to_have_text("Added: warden:ticket:close (not allowed now), warden:report:read (not allowed now), warden:ticket:shred (not a permission of any app)")  # each once
+                        expect(card).to_contain_text("Removed: warden:ticket:merge")
+                        expect(card.get_by_text("warden:ticket:view", exact=True)).not_to_be_visible()  # folded with its number
+                        card.get_by_text("Unchanged: 1 permission").click()
+                        expect(card.get_by_text("warden:ticket:view", exact=True)).to_be_visible()
+                        card.get_by_text("Unchanged: 1 permission").click()
+                    elif kind == "allowed":
+                        expect(card).to_contain_text("Allow: warden:report:read")
+                        expect(card.get_by_text("Stop allowing:")).to_have_text("Stop allowing: warden:ticket:merge")  # only what really ends
+                        expect(card.get_by_text("Still allowed after this")).to_have_text("Still allowed after this, because a wider entry covers it: warden:ticket:view")
+                        expect(card).to_contain_text("Current role: \"Reviewer\" · reviewer · version 1 · 1 member")
+                        expect(card).to_contain_text("Named here: warden:ticket:merge")
+                        expect(card).to_contain_text("Person: \"Devi Lestari\" · devi@example.test · Active")
+                    shot("admin-" + kind)
+
                 # 7. Approval Settings: everything as it is now, and nothing to save.
                 state["items"] = rename()
                 page.goto(origin + "/approvals")
@@ -376,12 +481,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert saves[-1] == {"changes": [{"tool": "", "from": False, "to": True}]}, saves[-1]
                 shot("settings-every")
                 app.get_by_text("Ask only when it matters").click()
-                expect(switch("Rename ticket")).not_to_be_checked()
+                expect(switch("Rename ticket")).to_be_checked()  # its default, not what was chosen before
                 expect(switch("Change tag")).not_to_be_checked()
+                expect(switch("Change tag")).to_be_disabled()  # one save is for every change or for single ones, never both
                 save.click()
                 asks["refuse"] = "setting_changed"
                 app.get_by_role("button", name="Confirm with passkey", exact=True).click()
                 expect(app.get_by_role("alert")).to_have_text("This was changed somewhere else. Check it and save again.")
+                asks["refuse"] = "app_not_connected"
+                app.get_by_role("button", name="Confirm with passkey", exact=True).click()
+                expect(app.get_by_role("alert")).to_have_text("Connect an agent to this app first.")
                 asks["refuse"] = None
 
                 # Saved, but the read after it fails: the page shows what was saved, and says that it could not check.
@@ -397,13 +506,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 switch("Change status").click()
                 save.click()
                 expect(app.get_by_role("button", name="Confirm with passkey", exact=True)).to_be_visible()
-                kept, asks["apps"][0]["settings"] = asks["apps"][0]["settings"], [{"tool": "change_status", "ask": True}, {"tool": "rename_ticket", "ask": True}]
+                expect(switch("Change status")).to_be_checked()
+                asks["apps"][0]["settings"] = [{"tool": "change_status", "ask": True}, {"tool": "rename_ticket", "ask": True}]
                 asks["down"] = False
                 page.get_by_role("button", name="Try again").click()
                 expect(page.get_by_text("Could not check for newer settings.")).to_have_count(0)
                 expect(app.get_by_role("button", name="Confirm with passkey", exact=True)).to_have_count(0)
                 expect(save).to_be_visible()
-                asks["apps"][0]["settings"] = kept
+                asks["apps"][0]["settings"] = [{"tool": "change_status", "ask": True}, {"tool": "rename_ticket", "ask": False}]
 
                 # Two actions with one title: both show their own name, and so do their switches.
                 asks["tools"] = {"connected": True, "error": None, "tools": [{"tool": f"close_{x}", "title": "Close", "kind": "runs"} for x in ("ticket", "task")]}
@@ -433,7 +543,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 apps.nth(1).click()
                 expect(app.get_by_text("Connect an agent to Warden to see its actions here.")).to_be_visible()
                 expect(app.get_by_role("radio", name="Ask only when it matters")).to_be_checked()
-                asks["apps"] = []
+                asks["apps"] = [{"app": "auth", "name": "Auth", "every": False, "settings": []}]
                 page.goto(origin + "/approvals/settings")
                 expect(page.get_by_text("No apps yet")).to_be_visible()
 

@@ -42,6 +42,8 @@ ROWS: list[dict] = [
     {"at": "2026-11-23T16:05:00Z", "actor": "user:devi", "what": "app.registered", "type": "app.registered", "class": "audit", "subject": "app:nexus", "detail": {"orgId": "nusantara", "app": "nexus", "client": "nexus-web"}},
     {"at": "2026-11-23T09:30:00Z", "actor": "system:detections", "what": "security.alert", "type": "security.alert", "class": "audit", "subject": "detection:sink_lag:stdout", "detail": {"detection": "sink_lag", "detectionKey": "stdout", "sink": "stdout", "epoch": "1", "lagSeconds": 937, "firstSeq": 41812, "lastSeq": 42510}},
     {"at": "2026-11-22T10:15:00Z", "actor": "user:ratna", "what": "platform.elevation.self_approved", "type": "platform.elevation.self_approved", "class": "audit", "subject": "org:nusantara", "detail": {"orgId": "nusantara", "userId": "budi", "roles": ["platform_admin"], "previousRoles": []}},
+    *[{"at": "2026-11-22T09:00:00Z", "actor": "user:devi", "what": action, "type": action, "class": "audit", "subject": "app:nexus", "detail": {"app": "nexus"}}
+      for action in ("app.name_changed", "app.icon_changed", "app.enabled", "app.disabled")],
 ]
 BOUNDARY_ROW = {"at": "2026-11-24T16:59:59.9995Z", "actor": "user:devi", "what": "member.boundary", "type": "member.boundary", "class": "audit", "subject": "org:nusantara", "detail": {"orgId": "nusantara", "note": "last-microsecond fixture"}}
 ROWS.extend([{**ROWS[0], "what": name, "type": name, "at": "2026-11-21T10:00:00Z", "detail": {"userId": "devi"}}
@@ -188,6 +190,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(event_row("platform.elevation.self_approved")).to_contain_text("Self Approved")
             expect(event_row("mcp.refused")).to_contain_text("Blocked")
             expect(event_row("mcp.connected").locator('[data-slot="badge"]')).to_have_count(0)
+            for action, label in [("app.name_changed", "changed an app’s name"), ("app.icon_changed", "changed an app’s icon"),
+                                  ("app.enabled", "enabled an app"), ("app.disabled", "disabled an app")]:
+                expect(event_row(action)).to_contain_text(label)
             expect(event_row("member.role")).to_be_visible()
             assert "before=cursor-2" in requests[-1], requests[-1]
             shot("main")

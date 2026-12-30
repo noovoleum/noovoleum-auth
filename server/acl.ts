@@ -16,7 +16,7 @@ import { approvalOwnedWrite, platformOrgGrantable, tenantGrantable } from "../sh
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
-export const MIGRATION_VERSION = 14
+export const MIGRATION_VERSION = 15
 
 // Better Auth checks role writes against ac.statements and authorizes builtin roles via role.statements.
 // Both are plain objects held by reference, so we mutate them in place when the catalog changes (no redeploy).
@@ -137,7 +137,7 @@ export async function migrate(backfillAudit = false) {
       code_identifier text not null, permissions text[] not null, created_at timestamptz not null default clock_timestamp(), unique (session_id, client_id));
     -- Where an app client's permissions were held when they were granted: [{id, scope, permissions}] (mcp-gateway.md rule 5).
     alter table mcp_connection add column if not exists orgs jsonb not null default '[]';
-    -- An app client's connection has no session and outlives the sign-in (mcp-gateway.md rule 18); an admin client's ends with it.
+    -- New connections of both kinds are independent of the browser session (mcp-gateway.md rule 18).
     -- approved_in is where the person approved it: no foreign key, because that session can be gone.
     alter table mcp_connection alter column session_id drop not null;
     alter table mcp_connection add column if not exists approved_in text;
@@ -154,10 +154,38 @@ export async function migrate(backfillAudit = false) {
     create unique index if not exists mcp_proposal_open_call on mcp_proposal (connection_id, call_hash) where status='open';
     create index if not exists mcp_proposal_person on mcp_proposal (user_id, created_at desc);
     alter table mcp_proposal add column if not exists locked boolean not null default true; -- its tool always asks
+    alter table mcp_proposal add column if not exists reads boolean not null default false;
+    alter table mcp_proposal add column if not exists kind text not null default 'app' check (kind in ('app','admin')),
+      add column if not exists critical boolean, add column if not exists irreversible boolean,
+      add column if not exists proof text check (proof in ('plain','window')), add column if not exists facts text,
+      add column if not exists first_read_at timestamptz, add column if not exists public_key_hash text;
+    -- The previous digest did not cover the classification. Never accept it as a new approval.
+    update mcp_proposal set critical=locked, irreversible=locked, proof=case when locked then 'window' else 'plain' end,
+      arguments=case when status='open' then null else arguments end, finished_at=case when status='open' then now() else finished_at end,
+      status=case when status='open' then 'cancelled' else status end where critical is null;
+    create unique index if not exists mcp_registration_key on mcp_proposal(public_key_hash) where public_key_hash is not null;
+    create or replace function noov_forget_results() returns trigger language plpgsql
+      set search_path = pg_catalog, public, pg_temp as $$
+    begin
+      update mcp_proposal set result=null where connection_id=old.id and kind='admin' and result is not null;
+      return old;
+    end $$;
+    drop trigger if exists noov_forget_results on mcp_connection;
+    create trigger noov_forget_results after delete on mcp_connection for each row execute function noov_forget_results();
     alter table mcp_proposal alter column session_id drop not null; -- not written any more
     -- What a person chose to be asked about, for all their agents (mcp-gateway.md P12). An empty tool is "every change".
     create table if not exists mcp_ask (user_id text not null references "user"(id) on delete cascade, app text not null references acl_app(app) on delete cascade,
       tool text not null, ask boolean not null, at timestamptz not null default clock_timestamp(), primary key (user_id, app, tool), check (tool<>'' or ask));
+    do $$ begin
+      if to_regclass('public.mcp_setting') is null then
+        create table mcp_setting (user_id text not null references "user"(id) on delete cascade,
+          app text not null references acl_app(app) on delete cascade, reads boolean not null, tool text not null,
+          setting text not null check (setting in ('allow','ask','block') and (tool<>'' or setting<>'allow')),
+          at timestamptz not null default clock_timestamp(), primary key (user_id, app, reads, tool));
+        insert into mcp_setting select user_id,app,false,tool,case when ask then 'ask' else 'allow' end,at from mcp_ask a
+          where tool='' or not exists (select 1 from mcp_ask g where g.user_id=a.user_id and g.app=a.app and g.tool='');
+      end if;
+    end $$;
     -- contract/designs/mcp-gateway.md rule 1: a token for an app's MCP address must never be good for another app, so every
     -- audience and MCP address shares one primary key, which also holds between two writes at the same moment.
     alter table acl_app add column if not exists mcp_url text;
@@ -520,6 +548,27 @@ export async function migrate(backfillAudit = false) {
     await migrateIdentity(client)
     await client.query(AUDIT_TRIGGERS)
     await migrateAudit(client, backfillAudit)
+    // An old admin approval was for one session only. It cannot authorize a lasting connection.
+    await client.query(`with ended as (delete from mcp_connection m using "oauthClient" cl where m.client_id=cl."clientId"
+      and cl.metadata->>'noovMcpClient'='admin' and m.session_id is not null returning m.code_identifier)
+      delete from "oauthRefreshToken" where "authorizationCodeId" in (select code_identifier from ended)`)
+    // Revoke on the membership write itself, including the CLI, even if the role is immediately restored.
+    await client.query(`create or replace function noov_staff_agents() returns trigger language plpgsql
+      set search_path = pg_catalog, public, pg_temp as $$
+      declare retained text[] := '{}';
+      begin
+        if not exists(select 1 from noov_platform where org_id=old."organizationId") then return null; end if;
+        if tg_op='UPDATE' and old."organizationId"=new."organizationId" and old."userId"=new."userId" then retained := string_to_array(new.role,','); end if;
+        with lost as (select permission from unnest(string_to_array(old.role,',')) r,
+          lateral jsonb_array_elements_text('${JSON.stringify(PLATFORM_ROLES)}'::jsonb->r) permission where not (r=any(retained))),
+        ended as (delete from mcp_connection m using "oauthClient" cl where m.user_id=old."userId" and m.client_id=cl."clientId"
+          and cl.metadata->>'noovMcpClient'='admin' and m.permissions && array(select permission from lost) returning m.code_identifier)
+        delete from "oauthRefreshToken" where "authorizationCodeId" in (select code_identifier from ended);
+        return null;
+      end $$;
+      drop trigger if exists noov_staff_agents on member;
+      create trigger noov_staff_agents after delete or update of role,"userId","organizationId" on member for each row execute function noov_staff_agents()`)
+
   // System-owned capabilities are code-defined, never an application-supplied manifest.
     const systemOrigin = new URL(process.env.ISSUER ?? `${process.env.BETTER_AUTH_URL}/api/auth`).origin
     await client.query(`insert into acl_app(app,audience) values('auth',$1) on conflict(app) do nothing`, [systemOrigin])
@@ -569,8 +618,10 @@ const AUDIT_TRIGGERS = `
   alter table audit_event alter column xact set default pg_current_xact_id();
   -- AUTH-14 A1c (APPROVALS §8.5): ONE audit-class event_outbox row per audited write. Row triggers (noov_audit) and writeAudit
   -- STAGE entries in the transaction-local setting noov.outbox_stage; the deferred constraint trigger noov_outbox_flush writes
-  -- them once, at commit. A semantic event staged by writeAudit in the same transaction claims the write: it is the audit-class
-  -- row (plus the first audit_event id) and the trigger's rows are dropped. Without one (Better Auth's own transactions,
+  -- them once, at commit. A semantic event staged by writeAudit in the same transaction claims the raw rows staged before it,
+  -- back to the previous semantic event: it is the audit-class row, with the first of their audit_event ids, and those rows are
+  -- dropped. Raw rows staged after the last semantic event stand, so a request that writes more after its event gives both.
+  -- Without one (Better Auth's own transactions,
   -- operator SQL) each audited row change keeps its own row, derived by noov_audit into the same semantic type where the
   -- caller's writeAudit runs outside the writing transaction (member, organizationRole, invitation, session). Never zero.
   -- Contract-class rows stay a separate class (CONTRACT §9: other recipients, per-subject versions): one per (type, subject)
@@ -585,7 +636,7 @@ const AUDIT_TRIGGERS = `
   end $$;
   create or replace function noov_outbox_flush() returns trigger language plpgsql
     set search_path = pg_catalog, public, pg_temp as $$
-  declare st jsonb; entry jsonb; first_audit bigint; ver bigint; claimed boolean;
+  declare st jsonb; entry jsonb; first_audit bigint; ver bigint;
   begin
     -- Fires once per audit_event / acl_audit row inserted: the first call at commit flushes, the rest find an empty stage.
     st := coalesce(nullif(current_setting('noov.outbox_stage', true), ''), '[]')::jsonb;
@@ -604,12 +655,12 @@ const AUDIT_TRIGGERS = `
         values ('contract', entry->>'t', 1, entry->>'s', ver,
           array(select o.org from jsonb_array_elements_text(coalesce(nullif(entry->'p', 'null'::jsonb), '[]'::jsonb)) with ordinality as o(org, i) order by o.i), entry->'d');
     end loop;
-    -- Today's writers stage at most one semantic row per transaction, so the transaction-wide minimum identifies that row's write.
-    -- If a multi-semantic writer appears, attach the per-entry audit id instead of this shared first_audit.
-    -- A passkey's use counter moves before the action it confirms, and no semantic event describes a passkey row.
+    -- Each semantic entry claims the raw rows before it, back to the previous semantic entry: those are its write, and the first
+    -- of them is its audit_event_id. One that staged no raw row of its own (a write named by several events in a row) takes the
+    -- transaction's first audit id. A passkey's use counter moves before the action it confirms, and no semantic event describes
+    -- a passkey row. Raw rows after the last semantic entry stand: they belong to no event.
     select min((x.v->>'a')::bigint) into first_audit from jsonb_array_elements(st) as x(v) where x.v->>'k' = 'audit' and x.v->>'tbl' is distinct from 'passkey';
-    claimed := exists (select 1 from jsonb_array_elements(st) as x(v) where x.v->>'k' = 'semantic');
-    -- A semantic event claims the write. Otherwise a typed row noov_audit derived claims only the raw row it was derived
+    -- Otherwise a typed row noov_audit derived claims only the raw row it was derived
     -- from (same table and row id); raw rows of other rows and other audited tables in the same transaction still stand.
     -- Rows identical but for their audit_event_id are one event (a bulk statement or a catalog seed is one write per row
     -- identity, not per row). Known ceiling: acl_permission (rid falls back to app), acl_org_ceiling (org_id) and
@@ -618,17 +669,23 @@ const AUDIT_TRIGGERS = `
     insert into public.event_outbox(class,type,schema,subject,subject_version,org_path,data)
       select 'audit', w.v->>'t', 1, w.v->>'s', 1,
         array(select o.org from jsonb_array_elements_text(coalesce(nullif(w.v->'p', 'null'::jsonb), '[]'::jsonb)) with ordinality as o(org, i) order by o.i),
-        case when w.v->>'k' = 'semantic' and first_audit is not null then (w.v->'d') || jsonb_build_object('audit_event_id', first_audit) else w.v->'d' end
+        case when w.audit_id is not null then (w.v->'d') || jsonb_build_object('audit_event_id', w.audit_id) else w.v->'d' end
       from (
-        select s1.v, s1.n from jsonb_array_elements(st) with ordinality as s1(v, n) where s1.v->>'k' = 'semantic'
+        select v,n,audit_id from (
+          select v,n,coalesce(min((v->>'a')::bigint) filter (where v->>'k'='audit' and v->>'tbl' is distinct from 'passkey') over (partition by batch), first_audit) audit_id
+          from (select v,n,count(*) filter (where v->>'k'='semantic') over (order by n rows between unbounded preceding and 1 preceding) batch
+            from jsonb_array_elements(st) with ordinality as x(v,n)) staged
+        ) linked where v->>'k'='semantic'
         union all
-        select u.v, u.n from (
+        select u.v, u.n, null::bigint from (
+          with unclaimed as (
+            select v,n from jsonb_array_elements(st) with ordinality as x(v,n)
+            where v->>'k'='audit' and n > (select coalesce(max(i),0) from jsonb_array_elements(st) with ordinality as e(item,i) where item->>'k'='semantic')
+          )
           select distinct on (s2.v->>'t', s2.v->>'s', s2.v->>'rid', (s2.v->'d') - 'audit_event_id') s2.v, s2.n
-          from jsonb_array_elements(st) with ordinality as s2(v, n)
-          where s2.v->>'k' = 'audit' and not claimed and (s2.v ? 'x' or not exists (
-            select 1 from jsonb_array_elements(st) as typed_in_table(v)
-            where typed_in_table.v->>'k' = 'audit' and typed_in_table.v ? 'x' and typed_in_table.v->>'tbl' = s2.v->>'tbl'
-            and typed_in_table.v->>'rid' = s2.v->>'rid'))
+          from unclaimed s2
+          where s2.v ? 'x' or not exists (
+            select 1 from unclaimed typed where typed.v ? 'x' and typed.v->>'tbl' = s2.v->>'tbl' and typed.v->>'rid' = s2.v->>'rid')
           order by s2.v->>'t', s2.v->>'s', s2.v->>'rid', (s2.v->'d') - 'audit_event_id', s2.n) u
       ) w order by w.n;
     return null;
@@ -936,8 +993,10 @@ export async function applyRegistryCandidate(app: string, clientId: string, cand
     const previous = row.manifest ? normalizeManifest(row.manifest) : null
     const base = previous ? etag(previous) : null
     if (staged.hash !== candidateHash || (staged.base_etag ?? null) !== base || reviewedBase !== base) throw new ManifestError(409, "staged_candidate_stale")
-    const result = await storeManifest(c, app, row, staged.candidate, confirmations, actor, "registry.apply", { app, hash: candidateHash })
+    // The staged candidate is cleared with the apply, before the event that names it, so consumers get the one event and no
+    // raw row after it. A refusal below rolls the whole transaction back, this with it.
     await c.query(`update acl_registry set candidate=null,base_etag=null,error=null,error_at=null,updated_at=now() where app=$1`, [app])
+    const result = await storeManifest(c, app, row, staged.candidate, confirmations, actor, "registry.apply", { app, hash: candidateHash })
     if (!result.changed) await writeAudit(c, actor, "registry.apply", { app, hash: candidateHash, unchanged: true })
     await c.query("commit")
     if (result.changed) await loadCatalog(c)
