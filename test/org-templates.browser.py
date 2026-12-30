@@ -222,8 +222,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     expect(card).to_have_count(0)
                     partner.get_by_role("link", name="Field partner", exact=True).focus()  # the keyboard: Tab lands on the count, which opens the card
                     page.keyboard.press("Tab")
+                    expect(same).to_be_focused()
+                    expect(same).to_have_attribute("aria-expanded", "true")
                     expect(card.get_by_text("Same features as Field partner now", exact=True)).to_be_visible()
+                    same.press("Enter")  # a press pins it; it stays open
+                    expect(card.get_by_text("Same features as Field partner now", exact=True)).to_be_visible()
+                    expect(same).to_have_attribute("aria-expanded", "true")
                     page.keyboard.press("Escape")
+                    expect(same).to_have_attribute("aria-expanded", "false")
                 expect(card).to_have_count(0)
                 expect(page.get_by_text("Templates are copied when applied.", exact=False)).to_be_visible()
                 tabs = page.get_by_role("navigation", name="Organizations pages")

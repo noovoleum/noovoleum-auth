@@ -1,6 +1,6 @@
 // Organization templates (CONSOLE §2 page 3): named sets of features an instance admin copies into an organization's draft
 // on its Apps and features page. A template gives nobody access, and changing one reaches no organization: it is copied when applied.
-import { useEffect, useId, useMemo, useState, type ReactNode } from "react"
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react"
 import { Link, useNavigate } from "@tanstack/react-router"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useAtomValue } from "@effect/atom-react"
@@ -121,14 +121,19 @@ export function OrgTemplatesPage() {
   </>
 }
 
-/** The organizations that allow exactly this template's registered features now; a hover, a focus or a tap lists them, linked. */
+/** The organizations that allow exactly this template's registered features now; a hover, a focus, a tap or Enter lists them,
+ *  linked. As the picker's usage badge: a press pins the card, the next press or a close unpins it. */
 function SameFeaturesCell({ template }: { template: Pick<TemplateRow, "name" | "organizations"> }) {
+  const [open, setOpen] = useState(false)
+  const pinned = useRef(false)
   const n = template.organizations.length
   if (!n) return <span className="text-muted-foreground">None</span>
   const label = count(n, "organization")
-  return <HoverCard openDelay={200}>
+  return <HoverCard open={open} openDelay={200} onOpenChange={(next) => { if (!next) pinned.current = false; setOpen(next) }}>
     <HoverCardTrigger asChild>
-      <button type="button" aria-label={`Organizations with exactly the features of ${template.name}: ${label}`} className="touch:inline-flex touch:min-h-11 touch:items-center rounded-sm text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-ring">{label}</button>
+      <button type="button" aria-expanded={open} aria-label={`Organizations with exactly the features of ${template.name}: ${label}`}
+        onClick={() => { if (open && pinned.current) { pinned.current = false; setOpen(false) } else { pinned.current = true; setOpen(true) } }}
+        className="touch:inline-flex touch:min-h-11 touch:items-center rounded-sm text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-ring">{label}</button>
     </HoverCardTrigger>
     <HoverCardContent align="end" className="w-64 p-3 text-xs">
       <p className="mb-1.5 font-medium text-foreground">Same features as {template.name} now</p>
