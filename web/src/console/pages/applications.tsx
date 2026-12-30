@@ -872,14 +872,6 @@ function EditableScopesCard({ client, locked, save, picks, onPicks }: {
     else next[key] = on
     onPicks(Object.keys(next).length ? next : null)
   }
-  useEffect(() => {
-    if (!picks) return
-    const next: ScopePicks = { ...picks }
-    let pruned = false
-    if (next.profile !== undefined && next.profile === savedProfile) { delete next.profile; pruned = true }
-    if (next.email !== undefined && next.email === savedEmail) { delete next.email; pruned = true }
-    if (pruned) onPicks(Object.keys(next).length ? next : null)
-  }, [picks, savedProfile, savedEmail, onPicks])
   const dirty = profile !== savedProfile || email !== savedEmail
   const nextScopes = [...(profile ? ["profile"] : []), ...(email ? ["email"] : [])]
   return (
