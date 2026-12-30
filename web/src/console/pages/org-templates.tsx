@@ -108,7 +108,7 @@ export function OrgTemplatesPage() {
   return <>
     <PageHeader title="Organization templates" description="Named sets of apps and features you can copy onto any organization when setting it up." />
     <Alert><AlertDescription className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
-      <span><strong className="font-medium text-foreground">Templates are copied when used.</strong> Changing one doesn’t change organizations that already used it.</span>
+      <span><strong className="font-medium text-foreground">Templates are copied when applied.</strong> Changing one doesn’t change organizations that already used it.</span>
       {mayWrite && newButton}
     </AlertDescription></Alert>
     {AsyncResult.isFailure(apps) && <p role="alert" className="text-sm text-destructive">Could not load the apps, so each template’s features can’t be counted. Reload the page to try again.</p>}

@@ -217,7 +217,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     expect(card.get_by_text("Same features as Field partner now", exact=True)).to_be_visible()
                     page.keyboard.press("Escape")
                 expect(card).to_have_count(0)
-                expect(page.get_by_text("Templates are copied when used.", exact=False)).to_be_visible()
+                expect(page.get_by_text("Templates are copied when applied.", exact=False)).to_be_visible()
                 tabs = page.get_by_role("navigation", name="Organizations pages")
                 expect(tabs.get_by_role("link", name="Templates", exact=True)).to_have_attribute("aria-current", "page")
                 expect(tabs.get_by_role("link", name="Organizations", exact=True)).to_have_attribute("href", "/system/organizations")
