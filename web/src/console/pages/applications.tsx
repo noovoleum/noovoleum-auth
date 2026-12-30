@@ -103,13 +103,20 @@ const APP_CREATE_REFUSALS = [
   "invalid_app", "invalid_url", "invalid_audience", "invalid_redirects", "unsafe_registry", "conflict", "resource_disabled",
 ] as const
 
+type PendingBaseline = { kind: "redirects" | "scopes"; values: readonly string[]; onStale: () => void }
+type PendingStepUp = UserAction & { baseline?: PendingBaseline }
 type PatchOptions = {
   title: string
   description: string
   onSuccess?: () => void
   onError?: (error: unknown) => void
+  baseline?: PendingBaseline
 }
 type PatchApp = (body: Record<string, unknown>, options: PatchOptions) => Promise<boolean>
+const sameSet = (a: readonly string[], b: readonly string[]) => {
+  const sa = new Set(a), sb = new Set(b)
+  return sa.size === sb.size && [...sa].every((x) => sb.has(x))
+}
 type StepMeta = { title: string; description: string; onSuccess?: (result: Record<string, unknown>) => void }
 /** One engine POST that carries a step-up code: the plain call first, or the confirmation dialog when the server asks. */
 type PostApp = <A>(path: string, schema: Schema.Decoder<A>, meta: StepMeta) => Promise<{ result: A } | { stepUp: true }>
@@ -576,7 +583,9 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
   const router = useRouter()
   const rotation = useRef(false)
   const sections = useRef<HTMLElement>(null)
-  const [stepUp, setStepUp] = useState<UserAction>()
+  const [stepUp, setStepUp] = useState<PendingStepUp>()
+  const [confirmBusy, setConfirmBusy] = useState(false)
+  const confirmSent = useRef(false)
   const [iconRevision, setIconRevision] = useState(0)
   const draftKey = `${user.id}:${app}`
   const [allDrafts, setAllDrafts] = useAtom(appDraftsAtom)
@@ -585,7 +594,8 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
   const setRedirectDraft = useCallback(
     (next: RedirectDraft | null | ((prev: RedirectDraft | null) => RedirectDraft | null)) => {
       setAllDrafts((cur) => {
-        const base = cur?.key === draftKey ? cur : { key: draftKey, redirect: null, scopes: null }
+        if (cur && cur.key !== draftKey) return typeof next === "function" || next === null ? cur : { key: draftKey, redirect: next, scopes: null }
+        const base = cur ?? { key: draftKey, redirect: null, scopes: null }
         const redirect = typeof next === "function" ? next(base.redirect) : next
         return redirect === null && base.scopes === null ? null : { ...base, redirect }
       })
@@ -593,10 +603,12 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
     [draftKey, setAllDrafts],
   )
   const setScopePicks = useCallback(
-    (next: ScopePicks | null) => {
+    (next: ScopePicks | null | ((prev: ScopePicks | null) => ScopePicks | null)) => {
       setAllDrafts((cur) => {
-        const base = cur?.key === draftKey ? cur : { key: draftKey, redirect: null, scopes: null }
-        return base.redirect === null && next === null ? null : { ...base, scopes: next }
+        if (cur && cur.key !== draftKey) return typeof next === "function" || next === null ? cur : { key: draftKey, redirect: null, scopes: next }
+        const base = cur ?? { key: draftKey, redirect: null, scopes: null }
+        const scopes = typeof next === "function" ? next(base.scopes) : next
+        return base.redirect === null && scopes === null ? null : { ...base, scopes }
       })
     },
     [draftKey, setAllDrafts],
@@ -619,16 +631,46 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
     staleTime: 0,
   })
   const client = query.data
+  const savedProfile = (client?.scopes ?? []).includes("profile")
+  const savedEmail = (client?.scopes ?? []).includes("email")
+  // Reconcile scope ticks against settled reads across every tab so an external match then revert never resurrects a tick.
+  useEffect(() => {
+    if (!client || query.isFetching || !query.isSuccess || !scopePicks) return
+    const next: ScopePicks = { ...scopePicks }
+    if (next.profile === savedProfile) delete next.profile
+    if (next.email === savedEmail) delete next.email
+    if (next.profile !== scopePicks.profile || next.email !== scopePicks.email) {
+      setScopePicks(Object.keys(next).length ? next : null)
+    }
+  }, [client, query.isFetching, query.isSuccess, scopePicks, savedProfile, savedEmail, setScopePicks])
+  // Retire a waiting confirmation if a settled read reveals another editor changed the saved values before anything was sent.
+  useEffect(() => {
+    if (!stepUp?.baseline || confirmBusy || confirmSent.current || query.isFetching || !query.isSuccess || !client) return
+    const { kind, values: expected, onStale } = stepUp.baseline
+    const actual = kind === "redirects"
+      ? (client.redirects ?? [])
+      : (client.scopes ?? []).filter((s) => s === "profile" || s === "email")
+    if (!sameSet(actual, expected)) {
+      setStepUp(undefined)
+      onStale()
+    }
+  }, [stepUp, confirmBusy, query.isFetching, query.isSuccess, client])
   const refreshDetail = useCallback(
     () => Promise.all([cache.invalidateQueries({ queryKey: registryKey }), cache.invalidateQueries({ queryKey: ["app-overview"] })]),
     [cache],
   )
+  const refreshAfterConfirm = useCallback(async () => {
+    confirmSent.current = true
+    await refreshDetail()
+  }, [refreshDetail])
   const patchApp: PatchApp = useCallback(async (body, options) => {
     try {
       await request(Saved, app, { method: "PATCH", body: JSON.stringify(body) })
       return true
     } catch (e) {
       if (e instanceof AppRequestError && e.status === 403 && e.code === "step_up_required") {
+        confirmSent.current = false
+        setConfirmBusy(false)
         setStepUp({
           title: options.title,
           description: options.description,
@@ -636,6 +678,7 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
           method: "PATCH",
           fields: body,
           onSuccess: options.onSuccess,
+          baseline: options.baseline,
           back: options.onError ? (err) => {
             const code = err.code ?? ""
             if (!code || !(APP_DRAFT_REFUSALS as readonly string[]).includes(code)) return false
@@ -654,6 +697,8 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
       return { result: await request(schema, app, { method: "POST", body: "{}" }, path) }
     } catch (e) {
       if (e instanceof AppRequestError && e.status === 403 && e.code === "step_up_required") {
+        confirmSent.current = false
+        setConfirmBusy(false)
         setStepUp({ title: meta.title, description: meta.description, url: engineUrl(app) + path, method: "POST", fields: {},
           onSuccess: (result) => meta.onSuccess?.(result) })
         return { stepUp: true }
@@ -680,7 +725,7 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
     { to: agentsPath, label: "Agents", badge: agentCount, warn: false },
   ] as const
   return <div className="space-y-5">
-    {stepUp && <ConfirmUserAction action={{ ...stepUp, strong: true }} asked blocked={query.isRefetchError || query.isFetching} close={() => setStepUp(undefined)} refresh={refreshDetail} />}
+    {stepUp && <ConfirmUserAction action={{ ...stepUp, strong: true }} asked blocked={query.isRefetchError || query.isFetching} onBusyChange={setConfirmBusy} close={() => setStepUp(undefined)} refresh={refreshAfterConfirm} />}
     <div className="flex flex-wrap items-center justify-between gap-3">
       <div className="flex min-w-0 items-center gap-3">
         <AppBadgeIcon client={client} iconRevision={iconRevision} className="size-11" />
@@ -853,34 +898,32 @@ function OverviewEditForm({ client, locked, save, setError }: {
   </form>
 }
 
-function EditableScopesCard({ client, locked, save, picks, onPicks }: {
+function EditableScopesCard({ client, locked, fetching, save, picks, onPicks }: {
   client: Client
   locked: boolean
-  save: (body: Record<string, unknown>, meta: { title: string; description: string; onSuccess?: () => void }) => Promise<void>
+  fetching: boolean
+  save: (body: Record<string, unknown>, meta: { title: string; description: string; onSuccess?: () => void; baseline?: PendingBaseline }) => Promise<void>
   /** Only the ticks changed from what is saved; null while clean. Untouched ticks follow the saved value. */
   picks: ScopePicks | null
-  onPicks: (picks: ScopePicks | null) => void
+  onPicks: (picks: ScopePicks | null | ((prev: ScopePicks | null) => ScopePicks | null)) => void
 }) {
   const id = useId()
+  const [staleNote, setStaleNote] = useState("")
   const savedProfile = (client.scopes ?? []).includes("profile")
   const savedEmail = (client.scopes ?? []).includes("email")
   const profile = picks?.profile ?? savedProfile
   const email = picks?.email ?? savedEmail
   const pick = (key: "profile" | "email", on: boolean) => {
+    setStaleNote("")
     const next: ScopePicks = { ...picks }
     if (on === (key === "profile" ? savedProfile : savedEmail)) delete next[key]
     else next[key] = on
     onPicks(Object.keys(next).length ? next : null)
   }
-  useEffect(() => {
-    if (!picks) return
-    const next: ScopePicks = { ...picks }
-    if (next.profile === savedProfile) delete next.profile
-    if (next.email === savedEmail) delete next.email
-    if (next.profile !== picks.profile || next.email !== picks.email) onPicks(Object.keys(next).length ? next : null)
-  }, [picks, savedProfile, savedEmail, onPicks])
   const dirty = profile !== savedProfile || email !== savedEmail
+  const saveDisabled = locked || fetching || !dirty
   const nextScopes = [...(profile ? ["profile"] : []), ...(email ? ["email"] : [])]
+  const savedOptional = [...(savedProfile ? ["profile"] : []), ...(savedEmail ? ["email"] : [])]
   return (
     <section className="overflow-hidden rounded-lg border bg-card" aria-labelledby={`${id}-scopes`}>
       <div className="border-b px-4 py-3">
@@ -889,12 +932,20 @@ function EditableScopesCard({ client, locked, save, picks, onPicks }: {
       </div>
       <form className="space-y-3 p-4" onSubmit={(e) => {
         e.preventDefault()
+        if (saveDisabled) return
+        const submitted = picks
+        setStaleNote("")
         void save(
           { scopes: nextScopes },
           {
             title: `Update user scopes for ${client.display_name ?? client.app}`,
             description: "Changes which user scopes this client can request.",
-            onSuccess: () => onPicks(null),
+            onSuccess: () => onPicks((cur) => cur === submitted ? null : cur),
+            baseline: {
+              kind: "scopes",
+              values: savedOptional,
+              onStale: () => setStaleNote("The saved user scopes changed while you were confirming. Check them and save again."),
+            },
           },
         )
       }}>
@@ -918,9 +969,10 @@ function EditableScopesCard({ client, locked, save, picks, onPicks }: {
           <p className="rounded-md bg-muted px-3 py-2 text-xs text-muted-foreground">
             Sign-in identity (<code className="font-mono">openid</code>) and session renewal (<code className="font-mono">offline_access</code>) are always included and cannot be turned off here. Removing a scope can cause existing refresh requests to fail; issued tokens stay unchanged. New sign-ins may receive an added scope without a consent prompt.
           </p>
+          {staleNote && <p role="alert" className="text-sm text-destructive">{staleNote}</p>}
           <div className="flex flex-wrap items-center justify-end gap-2">
-            {dirty && <Button type="button" variant="outline" size="sm" disabled={locked} onClick={() => onPicks(null)}>Discard</Button>}
-            <Button size="sm" disabled={locked || !dirty}>Save scopes</Button>
+            {dirty && <Button type="button" variant="outline" size="sm" disabled={locked} onClick={() => { setStaleNote(""); onPicks(null) }}>Discard</Button>}
+            <Button size="sm" disabled={saveDisabled}>Save scopes</Button>
           </div>
         </fieldset>
       </form>
@@ -945,7 +997,7 @@ function ClientManagement({ section, client, canEdit, stale, fetching, pauseDeta
   redirectDraft: RedirectDraft | null
   setRedirectDraft: (draft: RedirectDraft | null | ((prev: RedirectDraft | null) => RedirectDraft | null)) => void
   scopePicks: ScopePicks | null
-  setScopePicks: (picks: ScopePicks | null) => void
+  setScopePicks: (picks: ScopePicks | null | ((prev: ScopePicks | null) => ScopePicks | null)) => void
 }) {
   const cache = useQueryClient()
   const id = useId()
@@ -976,7 +1028,7 @@ function ClientManagement({ section, client, canEdit, stale, fetching, pauseDeta
       void cache.invalidateQueries({ queryKey: registryKey })
     } finally { pending.current = false; setBusy(false) }
   }
-  const save = (body: Record<string, unknown>, meta: { title: string; description: string; onSuccess?: () => void }) => run(async (): Promise<RunOutcome> => {
+  const save = (body: Record<string, unknown>, meta: { title: string; description: string; onSuccess?: () => void; baseline?: PendingBaseline }) => run(async (): Promise<RunOutcome> => {
     const applied = await patchApp(body, {
       ...meta,
       onSuccess: () => { meta.onSuccess?.(); toast.success("Application updated") },
@@ -1014,7 +1066,7 @@ function ClientManagement({ section, client, canEdit, stale, fetching, pauseDeta
       <ConnectionDetailsCard client={client} />
       <Redirects key={client.app} client={client} canEdit={canEdit && !locked} fetching={fetching} patchApp={patchApp} draft={redirectDraft} onDraft={setRedirectDraft} />
       {canEdit && Array.isArray(client.scopes) && (
-        <EditableScopesCard client={client} locked={locked} save={save} picks={scopePicks} onPicks={setScopePicks} />
+        <EditableScopesCard client={client} locked={locked} fetching={fetching} save={save} picks={scopePicks} onPicks={setScopePicks} />
       )}
       <section className="overflow-hidden rounded-lg border bg-card" aria-labelledby={`${id}-behavior`}>
         <div className="border-b px-4 py-3">
@@ -1467,21 +1519,26 @@ function Redirects({ client, canEdit, fetching, patchApp, draft, onDraft: setDra
   }
   async function submit() {
     if (!canEdit || saveDisabled || draft === null) return
-    const submittedText = draft.text
-    const redirects = redirectLines(submittedText)
+    const submitted = draft
+    const redirects = redirectLines(submitted.text)
     const invalid = checkRedirects(redirects)
     if (invalid) { setError(invalid); return }
     setSaving(true)
     setError("")
     const onRedirectError = (e: unknown) => setError(detailError(e, "Could not confirm the update. Check the saved redirect URIs before trying again."))
     // ConfirmUserAction refreshes the detail before calling this: do not overwrite fresh data with the captured client.
-    const onRedirectSaved = () => setDraft((cur) => cur?.text === submittedText ? null : cur)
+    const onRedirectSaved = () => setDraft((cur) => cur === submitted ? null : cur)
     try {
       const applied = await patchApp({ redirects }, {
         title: `Update redirect URIs for ${client.display_name ?? client.app}`,
         description: redirects.length ? `Saves ${redirects.length} authorized redirect URI${redirects.length === 1 ? "" : "s"} for this client.` : "Clears all redirect URIs and disables redirect-based sign-in for this client.",
         onSuccess: onRedirectSaved,
         onError: onRedirectError,
+        baseline: {
+          kind: "redirects",
+          values,
+          onStale: () => setError("The saved redirect URIs changed while you were confirming. Check them and save again."),
+        },
       })
       if (applied) {
         // Direct success (no dialog) has no refresh: update the cache from the captured client here only.

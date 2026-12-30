@@ -243,12 +243,12 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
   const nameOf = (entry: PickerUsageRole) => entry.link
     ? <Link to="/orgs/$orgId/roles/$roleId" params={entry.link} search={{ tab: "permissions" }} className="inline-flex max-w-full touch:min-h-11 touch:items-center font-medium text-foreground underline underline-offset-4 [overflow-wrap:anywhere] hover:text-primary">{entry.name}</Link>
     : <span className="font-medium text-foreground [overflow-wrap:anywhere]">{entry.name}</span>
-  const reach = taken.length === 0
-    ? "No existing role loses access. Reaches members within 5 minutes."
-    : !usageReady
-      ? usage.isError && !usage.isFetching
-        ? "Could not read who uses these features, so the effect of taking features away is unknown."
-        : "Still reading who uses these features, so the effect of taking features away is unknown."
+  const reach = !usageReady
+    ? usage.isError && !usage.isFetching
+      ? "Could not read who uses these features, so the effect is unknown."
+      : "Still reading who uses these features, so the effect is unknown."
+    : taken.length === 0
+      ? "No existing role loses access. Reaches members within 5 minutes."
       : impact?.affected.length
         ? "Review the roles above before saving."
         : !used?.app_roles_included
@@ -278,7 +278,7 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
           selected={effectiveSelected}
           stored={vanishedStored}
           hideWildcards
-          readOnly={!canEdit || busy}
+          readOnly={!canEdit || busy || ceiling.waiting}
           onToggle={toggle}
           onToggleMany={toggleMany}
           usage={usageOf}
