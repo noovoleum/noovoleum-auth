@@ -21121,7 +21121,19 @@ describe("Member list and pictures", () => {
         await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt")
           select 'mlm-${hex}-'||g, $1, 'ml-${hex}-'||g, 'member', now() from generate_series($2::int,$3::int) g`, [org, from, to])
       }
-      await bulk(1, 996)
+      // Four members plus 96 from SQL. Invitation acceptance can add the 101st without widening the default read.
+      await bulk(1, 96)
+      const post = (jar: Jar, path: string, body: unknown) => req(host, `/api/auth/organization/${path}`, {
+        method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body),
+      })
+      const invited = await post(jars.owner, "invite-member", { organizationId: org, email: outsider.email, role: "member" })
+      expect(invited.status).toBe(200)
+      expect((await post(jars.outsider, "accept-invitation", { invitationId: (await invited.json()).id })).status).toBe(200)
+      const page = await req(host, `/api/auth/organization/list-members?organizationId=${org}`, { jar: jars.owner })
+      const { total, members } = await page.json()
+      expect([total, members.length]).toEqual([101, 100])
+      await qa(`delete from member where "organizationId"=$1 and "userId"=$2`, [org, outsider.id])
+      await bulk(97, 996)
       expect((await q<{ n: number }>(`select count(*)::int n from member where "organizationId"=$1`, [org]))[0]!.n).toBe(1000)
       const full = await (await list(org, jars.owner)).json()
       expect([full.items.length, full.more]).toEqual([1000, false])
