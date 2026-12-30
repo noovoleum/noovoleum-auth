@@ -1086,7 +1086,7 @@ async function sharesRoster(c: Reader, userId: string, person: string) {
 }
 /** One organization's member list for the console: the people with their picture, and `more` when there are others.
  *  ponytail: one read of up to 1,000 people; server search and paging come when an organization passes it. */
-export async function readMembers(c: Reader, org: string) {
+async function readMembers(c: Reader, org: string) {
   const rows = (await c.query<{ id: string; user_id: string; name: string; email: string; role: string; created_at: Date; at: Date | null }>(
     `select m.id,u.id user_id,u.name,u.email,m.role,m."createdAt" created_at,v.updated_at at from member m join "user" u on u.id=m."userId"
      left join user_avatar v on v.id=u.id where m."organizationId"=$1 order by u.name,u.id limit 1001`, [org])).rows

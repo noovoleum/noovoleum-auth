@@ -1183,7 +1183,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("more-than-100")
             page.get_by_role("button", name="Next page", exact=True).click()
             expect(page.get_by_text("11–20", exact=True)).to_be_visible()
-            page.get_by_role("searchbox", name="Search name or email", exact=True).fill("person 42")
+            page.get_by_role("searchbox", name="Search name or email", exact=True).fill("person.42@")
             expect(rows).to_have_count(1)
             expect(page.get_by_text("1–1", exact=True)).to_be_visible()
 
@@ -1206,9 +1206,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("pictures")
             # Sorting by the name column: descending first, then back to ascending.
             if not phone:
-                page.get_by_role("columnheader", name="Member", exact=True).click()
+                member_header = page.get_by_role("columnheader", name="Member", exact=True)
+                member_header.get_by_role("button").click()
+                expect(member_header).to_have_attribute("aria-sort", "descending")
                 expect(rows.first).to_contain_text("Ratna Wibowo")
-                page.get_by_role("columnheader", name="Member", exact=True).click()
+                member_header.get_by_role("button").click()
+                expect(member_header).to_have_attribute("aria-sort", "ascending")
                 expect(rows.first).to_contain_text("Person 001")
             # Search finds number 140, and the pager reaches the last page.
             page.get_by_role("searchbox", name="Search name or email", exact=True).fill("person 140")

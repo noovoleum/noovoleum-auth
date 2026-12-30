@@ -20943,6 +20943,11 @@ describe("Member list and pictures", () => {
       expect(await bytes(asPeer)).toBe(stored)
       expect((await picture(person.id, jars.owner)).status).toBe(200)
       expect((await picture(person.id, jars.admin)).status).toBe(200)
+      // The list carries the picture's address for whoever has one, and none for the rest.
+      const withPictures = await (await list(org, jars.owner)).json()
+      expect(withPictures.items.find((m: { name: string }) => m.name === "Picture Person").image)
+        .toMatch(new RegExp(`^/v1/engine/users/${person.id}/avatar\\?v=\\d+$`))
+      expect(withPictures.items.find((m: { name: string }) => m.name === "List Peer")).not.toHaveProperty("image")
       // Nobody: no picture and no right give the same answer, byte for byte, as does an account that is not there.
       const refused = await answer(person.id, jars.outsider)
       expect(refused.status).toBe(404)
