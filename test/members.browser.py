@@ -839,21 +839,22 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return refuse(r, 403, "forbidden")
                 items = []
                 for o in sorted([org] + below.get(org, []), key=NAMES.get):
-                    here = ceilings.get(o, {"everything": False, "permissions": []})
+                    # As the server: a permission counts only where every organization on the way up allows it too.
+                    allowed = lambda p, o=o: all(inside(p, ceilings.get(x, {"everything": False, "permissions": []})) for x in {o, org})
                     for word, name in (("owner", "Owners"), ("admin", "Administrators")) if o != "noovoleum" else ():  # there the words give nothing
                         holders = sorted(m["user"]["id"] for m in rosters[o] if word in m["role"].split(","))
-                        perms = sorted(p for p in catalog if not p.startswith(("auth:", "sso:")) and inside(p, here))
+                        perms = sorted(p for p in catalog if not p.startswith(("auth:", "sso:")) and allowed(p))
                         if holders and perms:  # like the read: a role that uses nothing there is not listed
                             items.append({"id": word, "name": name, "kind": "builtin", "org_id": o, "org_slug": o, "org_name": NAMES[o],
                                           "permissions": perms, "holders": holders})
                     for role_ in (custom_roles if o == "nusantara" else brantika_roles if o == "brantika" else []):
-                        granted = sorted(f"{res}:{a}" for res, acts in role_["permission"].items() for a in acts if inside(f"{res}:{a}", here))
+                        granted = sorted(f"{res}:{a}" for res, acts in role_["permission"].items() for a in acts if allowed(f"{res}:{a}"))
                         if granted:
                             items.append({"id": role_["role"], "name": role_["role"], "kind": "custom", "org_id": o, "org_slug": o, "org_name": NAMES[o],
                                           "permissions": granted, "holders": sorted(m["user"]["id"] for m in rosters[o] if role_["role"] in m["role"].split(","))})
                     if o == "noovoleum" and viewer.get("orgManage"):
                         for t in app_roles:
-                            granted = sorted(p for p in t["permissions"] if inside(p, here))
+                            granted = sorted(p for p in t["permissions"] if allowed(p))
                             if granted:
                                 items.append({"id": t["id"], "name": t["name"], "kind": "template", "org_id": o, "org_slug": o, "org_name": NAMES[o],
                                               "permissions": granted, "holders": sorted(t["members"])})
