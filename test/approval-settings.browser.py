@@ -665,7 +665,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 # 27. The actions answer is held back after a save: no change is possible while the list is read; and a save
                 #     under way blocks leaving without asking.
-                state([])
+                state([], apps=[{**two_apps()[0], "choices": []}, two_apps()[1]])  # a second app, so there is somewhere to go
                 open_app()
                 warden = app()
                 radio(warden, "Rename ticket", "Always allow").click()
