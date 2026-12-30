@@ -307,6 +307,8 @@ export function Members({ orgId }: { orgId: string }) {
   const complete = query.data?.more === false
   const items = query.data?.items
   const appRolesKnown = appRoleState === "ready"
+  // What the role list knows: a failed or unreadable definition read decides nothing about a filter that is set.
+  const rolesKnown = pinned ? appRolesKnown : !rolesReadable || roles.isSuccess
   const rows: MemberItem[] = useMemo(() => (items ?? []).map((member) => ({
     member, roles: heldOf(member, pinned, appRolesKnown ? appRoles.data : undefined),
   })), [items, pinned, appRolesKnown, appRoles.data])
@@ -427,9 +429,9 @@ export function Members({ orgId }: { orgId: string }) {
   const roleFilter = table.getColumn("role")?.getFilterValue() as string | undefined
   // A role that is gone from a complete read takes its filter with it; while a read is under way it stays.
   useEffect(() => {
-    if (roleFilter === undefined || !complete || (pinned && !appRolesKnown)) return
+    if (roleFilter === undefined || !complete || !rolesKnown) return
     if (!options.some((o) => o.id === roleFilter)) table.getColumn("role")?.setFilterValue(undefined)
-  }, [roleFilter, complete, pinned, appRolesKnown, options, table])
+  }, [roleFilter, complete, rolesKnown, options, table])
   const matched = table.getFilteredRowModel().rows.length
   const first = matched === 0 ? 0 : pagination.pageIndex * pagination.pageSize + 1
   const last = Math.min(matched, (pagination.pageIndex + 1) * pagination.pageSize)
@@ -498,11 +500,13 @@ export function Members({ orgId }: { orgId: string }) {
                 <Input ref={searchRef} type="search" aria-label="Search name or email" placeholder="Search name or email" value={typeof globalFilter === "string" ? globalFilter : ""}
                   onChange={(e) => table.setGlobalFilter(e.target.value)} className="pl-9" />
               </div>
-              {options.length > 0 && <Select value={roleFilter !== undefined && options.some((o) => o.id === roleFilter) ? roleFilter : ALL_ROLES}
+              {options.length > 0 && <Select value={roleFilter ?? ALL_ROLES}
                 onValueChange={(v) => table.getColumn("role")?.setFilterValue(v === ALL_ROLES ? undefined : v)}>
                 <SelectTrigger aria-label="Filter by role" className="w-auto"><SelectValue /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value={ALL_ROLES}>All roles</SelectItem>
+                  {/* A filter on a role the list cannot name right now still says what it filters by. */}
+                  {roleFilter !== undefined && !options.some((o) => o.id === roleFilter) && <SelectItem value={roleFilter} label={roleFilter}>{roleFilter}</SelectItem>}
                   {options.map((o) => <SelectItem key={o.id} value={o.id} label={o.label}>{o.label}</SelectItem>)}
                 </SelectContent>
               </Select>}

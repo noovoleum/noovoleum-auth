@@ -1008,25 +1008,29 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(member_header).to_have_attribute("aria-sort", "ascending")
                 expect(rows.first).to_contain_text("Budi Santoso")
                 # The full values are reachable from the keyboard, not only by hover: the card opens on focus.
-                person_link("Budi Santoso").focus()
+                page.get_by_role("columnheader", name="Joined", exact=True).get_by_role("button").focus()
+                page.keyboard.press("Tab")
+                expect(person_link("Budi Santoso")).to_be_focused()
                 card = page.locator('[data-slot="hover-card-content"]')
                 expect(card).to_contain_text("budi@nusantara.example")
                 page.keyboard.press("Escape")
                 expect(card).to_have_count(0)
-                page.get_by_role("list", name="Roles of Devi Lestari", exact=True).locator("[tabindex]").first.focus()
-                expect(card).to_contain_text("admin")
+                page.keyboard.press("Tab")  # the role badge beside the name
+                expect(card).to_contain_text("dispatcher")
                 page.keyboard.press("Escape")
             else:
                 # On a phone nothing is cut: names, addresses and role badges wrap.
                 for part in (person_link("Budi Santoso").get_by_text("Budi Santoso", exact=True),
                              person_link("Budi Santoso").get_by_text("budi@nusantara.example", exact=True),
-                             held_by("Devi Lestari").first):
+                             held_by("Devi Lestari").first.locator("[data-slot=badge] span")):
                     assert part.evaluate("e => getComputedStyle(e).whiteSpace") == "normal", part.evaluate("e => e.outerHTML")
             # Paging: ten to a page, and the pager says where it is.
             page.get_by_role("button", name="Next page", exact=True).click()
             expect(page.get_by_text("11–13 of 13", exact=True)).to_be_visible()
             expect(rows).to_have_count(3)
             expect(rows.first).to_contain_text("Person 12")
+            expect(held_by("Ratna Wibowo").locator("[data-slot=badge]")).to_have_attribute("data-tone", "warning")  # an owner is an owner
+            expect(held_by("Sari Wulandari").locator("[data-slot=badge]")).to_have_attribute("data-tone", "neutral")
             expect(page.get_by_role("button", name="Next page", exact=True)).to_be_disabled()
             page.get_by_role("button", name="Previous page", exact=True).click()
             expect(page.get_by_text("1–10 of 13", exact=True)).to_be_visible()
@@ -1061,20 +1065,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("1–10 of 10", exact=True)).to_be_visible()
             expect(table.get_by_role("row").filter(has_text="Devi Lestari")).to_have_count(0)
             # A role that is gone takes its filter with it after a complete read; a failed read leaves it alone.
+            custom_roles.append({"id": "r2", "role": "sorter", "permission": {"nexus:box": ["write"]}, "createdAt": "2026-11-22T11:30:00Z"})
+            reconnect()
             role_filter.click()
-            page.get_by_role("option", name="dispatcher", exact=True).click()
-            expect(rows).to_have_count(2)
-            custom_roles.clear()
+            page.get_by_role("option", name="sorter", exact=True).click()
+            expect(page.get_by_role("heading", name="No members match", exact=True)).to_be_visible()  # nobody holds it
+            custom_roles[:] = [{"id": "r1", "role": "dispatcher", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"}]
             down[0] = True
             reconnect()
             expect(page.get_by_role("alert").filter(has_text="Could not load this organization’s custom roles")).to_be_visible()
-            expect(page.get_by_text("1–2 of 2", exact=True)).to_be_visible()  # the filter stays while the read is not in
+            expect(role_filter).to_contain_text("sorter")  # the filter stays while the read is not in
+            expect(page.get_by_role("heading", name="No members match", exact=True)).to_be_visible()
             down[0] = False
             reconnect()
             expect(role_filter).to_contain_text("All roles")
             expect(rows).to_have_count(10)
-            custom_roles[:] = [{"id": "r1", "role": "dispatcher", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"}]
-            reconnect()
             # The row menu: opened and closed from the keyboard, its items reachable by arrow keys.
             menu_button = actions("budi@nusantara.example")
             menu_button.focus()
@@ -1154,7 +1159,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 {"id": "nexus_viewer", "name": "Nexus viewer", "permissions": ["nexus:box:read"], "version": 1, "members": ["m-ratna"]},
                 {"id": "nexus_viewer_2", "name": "Nexus viewer", "permissions": ["nexus:box:write"], "version": 1, "members": ["m-dewi"]},
                 {"id": "owner", "name": "owner", "permissions": ["nexus:box:read"], "version": 1, "members": ["m-dewi"]},
-                {"id": "star", "name": "*", "permissions": [], "version": 1, "members": []},
+                {"id": "star", "name": "*", "permissions": [], "version": 1, "members": ["m-dewi"]},
             ]
             sign_in_as("ratna", platformRead=True, orgRead=True, orgManage=True)
             page.goto(origin + "/orgs/noovoleum/members")
@@ -1168,7 +1173,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("option", name="All roles", exact=True)).to_be_visible()
             page.get_by_role("option", name="Nexus viewer (nexus_viewer_2)", exact=True).click()
             expect(page.locator("tbody tr[data-slot=table-row]")).to_have_count(1)
-            expect(page.get_by_text("1–1 of 2", exact=True)).to_be_visible()
+            expect(page.get_by_text("1–1 of 1", exact=True)).to_be_visible()
+            # A role named "*" is a role, not "All roles".
+            filter_app.click()
+            page.get_by_role("option", name="*", exact=True).click()
+            expect(page.locator("tbody tr[data-slot=table-row]")).to_have_count(1)
+            expect(page.get_by_text("1–1 of 1", exact=True)).to_be_visible()
             filter_app.click()
             page.get_by_role("option", name="All roles", exact=True).click()
             expect(page.locator("tbody tr[data-slot=table-row]")).to_have_count(2)
@@ -1176,14 +1186,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             for count in ("1 Nexus viewer (nexus_viewer)", "1 Nexus viewer (nexus_viewer_2)", "1 owner"):
                 expect(page.get_by_text(count, exact=True)).to_be_visible()
             # A role named like a built-in keeps its plain colour: no authority it does not have.
-            owner_badge = held_by("Dewi Anggraini").filter(has_text=re.compile("^owner$")).locator("xpath=..")
-            assert "warning" not in (owner_badge.get_attribute("class") or ""), "an app role called owner is not an owner"
-            assert "text-warning" not in (owner_badge.inner_html()), owner_badge.inner_html()
+            expect(held_by("Dewi Anggraini").filter(has_text=re.compile("^owner$")).locator("[data-slot=badge]")).to_have_attribute("data-tone", "neutral")
+            expect(held_by("Dewi Anggraini").filter(has_text=re.compile("^admin$")).locator("[data-slot=badge]")).to_have_count(0)
             shot("app-roles-by-id")
             # The app roles could not be read: no counts, no "No roles", and the reason above the list.
             templates_down[0] = True
             page.goto(origin + "/orgs/noovoleum/members")
-            expect(page.get_by_text("Could not load the roles people hold.", exact=True)).to_be_visible()
+            expect(page.get_by_role("alert").filter(has_text="Could not load the roles people hold.")).to_be_visible()
             expect(page.get_by_text("No roles", exact=True)).to_have_count(0)
             expect(page.get_by_role("combobox", name="Filter by role", exact=True)).to_have_count(0)
             expect(page.get_by_text("1 owner", exact=True)).to_have_count(0)  # no counts from a read that failed
@@ -1265,13 +1274,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # The list comes back without her while the DELETE is still out.
             rosters["noovoleum"].remove(next(m for m in rosters["noovoleum"] if m["id"] == "m-sari"))
             reconnect()
-            expect(confirm).to_contain_text("That membership is no longer in this list.")
+            gone = page.get_by_role("alertdialog", name="Remove member?")
+            expect(gone).to_contain_text("That membership is no longer in this list.")
             release()  # refused: the error has somewhere to show, because the question is the page's
-            expect(confirm.locator("p[role=alert]")).to_contain_text("You don’t have access to this action.")
-            expect(confirm.get_by_role("button", name="Close", exact=True)).to_be_enabled()
+            expect(gone.locator("p[role=alert]")).to_contain_text("You don’t have access to this action.")
+            expect(gone.get_by_role("button", name="Close", exact=True)).to_be_enabled()
             shot("membership-gone")
-            confirm.get_by_role("button", name="Close", exact=True).click()
-            expect(confirm).to_have_count(0)
+            gone.get_by_role("button", name="Close", exact=True).click()
+            expect(page.get_by_role("alertdialog")).to_have_count(0)
             delete_refused[0] = False
             rosters["noovoleum"][:] = [member("dewi", "platform_owner"), member("ratna", "platform_security")]
             app_roles[:] = [

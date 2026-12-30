@@ -208,11 +208,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 button("Back to list").click()
                 expect(row).to_be_focused()
 
-            # Apply reloads the list without touching the focus.
-            page.get_by_role("button", name="Apply", exact=True).focus()
-            apply()
-            expect(event_row("member.role")).to_be_visible()
-            assert page.evaluate("!document.activeElement?.matches('[data-audit-row]')"), page.evaluate("document.activeElement?.outerHTML?.slice(0, 120)")
             button("More filters").click()
             # Filters are applied as query parameters and can be cleared.
             page.get_by_label("Action prefix", exact=True).fill("member.")
@@ -220,6 +215,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             apply()
             expect(event_row("invitation.create")).to_have_count(0)
             expect(event_row("member.role")).to_be_visible()
+            # Apply reloads the list without moving the focus to a row.
+            assert page.evaluate("!document.activeElement?.matches('[data-audit-row]')"), page.evaluate("document.activeElement?.outerHTML?.slice(0, 120)")
             latest = urlsplit(requests[-1]).query
             assert "action=member." in latest and "actor=" in latest and "before=" not in latest, latest
             # Exact filters go out as typed and cut like the server: an app-subject row is not an org subject.
