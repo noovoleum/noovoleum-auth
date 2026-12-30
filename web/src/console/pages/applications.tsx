@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react"
-import { Link, useBlocker, useNavigate } from "@tanstack/react-router"
+import { Link, useBlocker, useNavigate, useRouter } from "@tanstack/react-router"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useAtom, useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { AsyncResult, Atom } from "effect/reactivity"
@@ -56,11 +56,14 @@ const AppUsage = Schema.Struct({
 type Client = typeof Client.Type
 type IssuedClient = typeof IssuedClient.Type
 type AppUsage = typeof AppUsage.Type
+type RedirectDraft = { text: string; base: readonly string[] }
+type ScopePicks = { profile?: boolean; email?: boolean }
+type AppDrafts = { key: string; redirect: RedirectDraft | null; scopes: ScopePicks | null }
 const registryKey = ["oauth-applications"] as const
-// Unsaved redirect lines and scope ticks of one application. Every tab is a route of its own, so the page is built again on a
-// tab change; an atom outlives that moment, and goes when the application is left (the registry drops an unused one after 400 ms).
-const redirectDraftAtom = Atom.family((_key: string) => Atom.make<string | null>(null))
-const scopePicksAtom = Atom.family((_key: string) => Atom.make<{ profile: boolean; email: boolean } | null>(null))
+// Unsaved redirect lines and scope ticks of the open application. Every tab is a route of its own, so the page mounts
+// again on a tab change; holding them here keeps them across tabs of one application and drops them as soon as another
+// application or no application is open.
+const appDraftsAtom = Atom.make<AppDrafts | null>(null)
 const engineUrl = (app?: string) => `/v1/engine/apps${app ? `/${encodeURIComponent(app)}` : ""}`
 const detailPath = "/applications/clients/$app" as const
 const generalPath = "/applications/clients/$app/general" as const
@@ -570,12 +573,43 @@ export function ClientPage(props: ClientPageProps) {
 function ClientDetail({ app, q, tab: current }: ClientPageProps) {
   const { user, appRead, appManage, orgRead, orgManage, userRead } = useMe()
   const cache = useQueryClient()
+  const router = useRouter()
   const rotation = useRef(false)
   const sections = useRef<HTMLElement>(null)
   const [stepUp, setStepUp] = useState<UserAction>()
   const [iconRevision, setIconRevision] = useState(0)
-  const [redirectDraft, setRedirectDraft] = useAtom(redirectDraftAtom(`${user.id}:${app}`))
-  const [scopePicks, setScopePicks] = useAtom(scopePicksAtom(`${user.id}:${app}`))
+  const draftKey = `${user.id}:${app}`
+  const [allDrafts, setAllDrafts] = useAtom(appDraftsAtom)
+  const redirectDraft = allDrafts?.key === draftKey ? allDrafts.redirect : null
+  const scopePicks = allDrafts?.key === draftKey ? allDrafts.scopes : null
+  const setRedirectDraft = useCallback(
+    (next: RedirectDraft | null | ((prev: RedirectDraft | null) => RedirectDraft | null)) => {
+      setAllDrafts((cur) => {
+        const base = cur?.key === draftKey ? cur : { key: draftKey, redirect: null, scopes: null }
+        const redirect = typeof next === "function" ? next(base.redirect) : next
+        return redirect === null && base.scopes === null ? null : { ...base, redirect }
+      })
+    },
+    [draftKey, setAllDrafts],
+  )
+  const setScopePicks = useCallback(
+    (next: ScopePicks | null) => {
+      setAllDrafts((cur) => {
+        const base = cur?.key === draftKey ? cur : { key: draftKey, redirect: null, scopes: null }
+        return base.redirect === null && next === null ? null : { ...base, scopes: next }
+      })
+    },
+    [draftKey, setAllDrafts],
+  )
+  useEffect(() => {
+    setAllDrafts((cur) => cur && cur.key !== draftKey ? null : cur)
+    return () => {
+      const path = router.state.location.pathname
+      const prefix = `/applications/clients/${encodeURIComponent(app)}`
+      const sameApp = path === prefix || path.startsWith(`${prefix}/`)
+      if (!sameApp) setAllDrafts((cur) => cur?.key === draftKey ? null : cur)
+    }
+  }, [draftKey, app, router, setAllDrafts])
   const query = useQuery({ queryKey: [...registryKey, app], queryFn: ({ signal }) => request(Client, app, { signal }), enabled: () => appRead === true && !rotation.current, retry: false, staleTime: 0 })
   const usageQuery = useQuery({
     queryKey: [...registryKey, app, "usage", orgRead === true, orgManage === true, userRead === true],
@@ -646,7 +680,7 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
     { to: agentsPath, label: "Agents", badge: agentCount, warn: false },
   ] as const
   return <div className="space-y-5">
-    {stepUp && <ConfirmUserAction action={{ ...stepUp, strong: true }} asked blocked={query.isRefetchError} close={() => setStepUp(undefined)} refresh={refreshDetail} />}
+    {stepUp && <ConfirmUserAction action={{ ...stepUp, strong: true }} asked blocked={query.isRefetchError || query.isFetching} close={() => setStepUp(undefined)} refresh={refreshDetail} />}
     <div className="flex flex-wrap items-center justify-between gap-3">
       <div className="flex min-w-0 items-center gap-3">
         <AppBadgeIcon client={client} iconRevision={iconRevision} className="size-11" />
@@ -697,7 +731,7 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
         {query.isRefetchError && <LoadFailure error={query.error} message="Could not refresh this application. Retry before making more changes." retry={() => void query.refetch()} />}
         {current === "permissions" ? <Permissions key={app} client={client} canEdit={canEdit} patchApp={patchApp} />
           : current === "agents" ? <Agents key={app} client={client} canEdit={canEdit} confirm={setStepUp} />
-          : <ClientManagement section={current} client={client} canEdit={appManage === true} stale={query.isRefetchError} pauseDetail={(paused) => { rotation.current = paused }} patchApp={patchApp} postApp={postApp} steppingUp={stepUp !== undefined} iconRevision={iconRevision} setIconRevision={setIconRevision} redirectDraft={redirectDraft} setRedirectDraft={setRedirectDraft} scopePicks={scopePicks} setScopePicks={setScopePicks} />}
+          : <ClientManagement section={current} client={client} canEdit={appManage === true} stale={query.isRefetchError} fetching={query.isFetching} pauseDetail={(paused) => { rotation.current = paused }} patchApp={patchApp} postApp={postApp} steppingUp={stepUp !== undefined} iconRevision={iconRevision} setIconRevision={setIconRevision} redirectDraft={redirectDraft} setRedirectDraft={setRedirectDraft} scopePicks={scopePicks} setScopePicks={setScopePicks} />}
       </div>
       <WhereUsedCard
         appName={appName}
@@ -822,18 +856,30 @@ function OverviewEditForm({ client, locked, save, setError }: {
 function EditableScopesCard({ client, locked, save, picks, onPicks }: {
   client: Client
   locked: boolean
-  save: (body: Record<string, unknown>, meta: { title: string; description: string }) => Promise<void>
-  /** The ticks not saved yet; null while they are the saved ones. Held above, so a tab change keeps them. */
-  picks: { profile: boolean; email: boolean } | null
-  onPicks: (picks: { profile: boolean; email: boolean } | null) => void
+  save: (body: Record<string, unknown>, meta: { title: string; description: string; onSuccess?: () => void }) => Promise<void>
+  /** Only the ticks changed from what is saved; null while clean. Untouched ticks follow the saved value. */
+  picks: ScopePicks | null
+  onPicks: (picks: ScopePicks | null) => void
 }) {
   const id = useId()
   const savedProfile = (client.scopes ?? []).includes("profile")
   const savedEmail = (client.scopes ?? []).includes("email")
   const profile = picks?.profile ?? savedProfile
   const email = picks?.email ?? savedEmail
-  const setProfile = (on: boolean) => onPicks({ profile: on, email })
-  const setEmail = (on: boolean) => onPicks({ profile, email: on })
+  const pick = (key: "profile" | "email", on: boolean) => {
+    const next: ScopePicks = { ...picks }
+    if (on === (key === "profile" ? savedProfile : savedEmail)) delete next[key]
+    else next[key] = on
+    onPicks(Object.keys(next).length ? next : null)
+  }
+  useEffect(() => {
+    if (!picks) return
+    const next: ScopePicks = { ...picks }
+    let pruned = false
+    if (next.profile !== undefined && next.profile === savedProfile) { delete next.profile; pruned = true }
+    if (next.email !== undefined && next.email === savedEmail) { delete next.email; pruned = true }
+    if (pruned) onPicks(Object.keys(next).length ? next : null)
+  }, [picks, savedProfile, savedEmail, onPicks])
   const dirty = profile !== savedProfile || email !== savedEmail
   const nextScopes = [...(profile ? ["profile"] : []), ...(email ? ["email"] : [])]
   return (
@@ -844,19 +890,26 @@ function EditableScopesCard({ client, locked, save, picks, onPicks }: {
       </div>
       <form className="space-y-3 p-4" onSubmit={(e) => {
         e.preventDefault()
-        void save({ scopes: nextScopes }, { title: `Update user scopes for ${client.display_name ?? client.app}`, description: "Changes which user scopes this client can request." })
+        void save(
+          { scopes: nextScopes },
+          {
+            title: `Update user scopes for ${client.display_name ?? client.app}`,
+            description: "Changes which user scopes this client can request.",
+            onSuccess: () => onPicks(null),
+          },
+        )
       }}>
         <fieldset disabled={locked} className="space-y-3">
           <div className="grid gap-3 sm:grid-cols-2">
             <label htmlFor={`${id}-profile`} className="flex cursor-pointer items-start gap-2.5 rounded-lg border bg-background p-3 transition-colors hover:bg-accent">
-              <Checkbox id={`${id}-profile`} checked={profile} onCheckedChange={(v) => setProfile(v === true)} disabled={locked} aria-label="Name and picture (profile)" className="mt-0.5" />
+              <Checkbox id={`${id}-profile`} checked={profile} onCheckedChange={(v) => pick("profile", v === true)} disabled={locked} aria-label="Name and picture (profile)" className="mt-0.5" />
               <span className="min-w-0">
                 <span className="flex flex-wrap items-center gap-1.5 text-sm font-medium">Name and picture <TechChip>profile</TechChip></span>
                 <span className="mt-0.5 block text-xs text-muted-foreground">Shares the person’s display name and avatar.</span>
               </span>
             </label>
             <label htmlFor={`${id}-email`} className="flex cursor-pointer items-start gap-2.5 rounded-lg border bg-background p-3 transition-colors hover:bg-accent">
-              <Checkbox id={`${id}-email`} checked={email} onCheckedChange={(v) => setEmail(v === true)} disabled={locked} aria-label="Email address (email)" className="mt-0.5" />
+              <Checkbox id={`${id}-email`} checked={email} onCheckedChange={(v) => pick("email", v === true)} disabled={locked} aria-label="Email address (email)" className="mt-0.5" />
               <span className="min-w-0">
                 <span className="flex flex-wrap items-center gap-1.5 text-sm font-medium">Email address <TechChip>email</TechChip></span>
                 <span className="mt-0.5 block text-xs text-muted-foreground">Shares the verified email address on the account.</span>
@@ -878,21 +931,22 @@ function EditableScopesCard({ client, locked, save, picks, onPicks }: {
 
 type RunOutcome = void | typeof Rotation.Type | "step_up"
 
-function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchApp, postApp, steppingUp, iconRevision, setIconRevision, redirectDraft, setRedirectDraft, scopePicks, setScopePicks }: {
+function ClientManagement({ section, client, canEdit, stale, fetching, pauseDetail, patchApp, postApp, steppingUp, iconRevision, setIconRevision, redirectDraft, setRedirectDraft, scopePicks, setScopePicks }: {
   section: "oauth" | "general"
   client: Client
   canEdit: boolean
   stale: boolean
+  fetching: boolean
   pauseDetail: (paused: boolean) => void
   patchApp: PatchApp
   postApp: PostApp
   steppingUp: boolean
   iconRevision: number
   setIconRevision: (n: number) => void
-  redirectDraft: string | null
-  setRedirectDraft: (draft: string | null) => void
-  scopePicks: { profile: boolean; email: boolean } | null
-  setScopePicks: (picks: { profile: boolean; email: boolean } | null) => void
+  redirectDraft: RedirectDraft | null
+  setRedirectDraft: (draft: RedirectDraft | null | ((prev: RedirectDraft | null) => RedirectDraft | null)) => void
+  scopePicks: ScopePicks | null
+  setScopePicks: (picks: ScopePicks | null) => void
 }) {
   const cache = useQueryClient()
   const id = useId()
@@ -923,13 +977,14 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchA
       void cache.invalidateQueries({ queryKey: registryKey })
     } finally { pending.current = false; setBusy(false) }
   }
-  const save = (body: Record<string, unknown>, meta: { title: string; description: string }) => run(async (): Promise<RunOutcome> => {
+  const save = (body: Record<string, unknown>, meta: { title: string; description: string; onSuccess?: () => void }) => run(async (): Promise<RunOutcome> => {
     const applied = await patchApp(body, {
       ...meta,
-      onSuccess: () => toast.success("Application updated"),
+      onSuccess: () => { meta.onSuccess?.(); toast.success("Application updated") },
       onError: (e) => setError(detailError(e, "Could not confirm the change. Check the current client details before trying again.")),
     })
     if (!applied) return "step_up"
+    meta.onSuccess?.()
     toast.success("Application updated")
   })
   const rotate = () => run(async () => {
@@ -958,7 +1013,7 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchA
   return <div className="space-y-5">
     {section === "oauth" && <>
       <ConnectionDetailsCard client={client} />
-      <Redirects key={client.app} client={client} canEdit={canEdit && !locked} patchApp={patchApp} draft={redirectDraft} onDraft={setRedirectDraft} />
+      <Redirects key={client.app} client={client} canEdit={canEdit && !locked} fetching={fetching} patchApp={patchApp} draft={redirectDraft} onDraft={setRedirectDraft} />
       {canEdit && Array.isArray(client.scopes) && (
         <EditableScopesCard client={client} locked={locked} save={save} picks={scopePicks} onPicks={setScopePicks} />
       )}
@@ -1384,31 +1439,43 @@ function Permissions({ client, canEdit, patchApp }: { client: Client; canEdit: b
   </div>
 }
 
-function Redirects({ client, canEdit, patchApp, draft, onDraft }: { client: Client; canEdit: boolean; patchApp: PatchApp; draft: string | null; onDraft: (draft: string | null) => void }) {
+const sameRedirects = (a: readonly string[], b: readonly string[]) =>
+  a.length === b.length && a.every((x, i) => x === b[i])
+
+function Redirects({ client, canEdit, fetching, patchApp, draft, onDraft: setDraft }: {
+  client: Client
+  canEdit: boolean
+  fetching: boolean
+  patchApp: PatchApp
+  draft: RedirectDraft | null
+  onDraft: (draft: RedirectDraft | null | ((prev: RedirectDraft | null) => RedirectDraft | null)) => void
+}) {
   const cache = useQueryClient()
-  const setDraft = onDraft
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState("")
   const id = useId()
   const values = client.redirects ?? []
   // The old /redirects address arrives here as #redirects, before this section exists for the router to scroll to.
   useEffect(() => { if (window.location.hash === "#redirects") document.getElementById("redirects")?.scrollIntoView() }, [])
-  const kept = draft === null ? null : new Set(redirectLines(draft))
+  const kept = draft === null ? null : new Set(redirectLines(draft.text))
   const removing = kept === null ? [] : values.filter((uri) => !kept.has(uri))
+  const drifted = draft !== null && !fetching && !sameRedirects(values, draft.base)
+  const saveDisabled = saving || fetching
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!removing.length) return submit() // removals go through the hold button only
+    if (!removing.length && !saveDisabled) return submit() // removals go through the hold button only
   }
   async function submit() {
-    if (!canEdit || saving || draft === null) return
-    const redirects = redirectLines(draft)
+    if (!canEdit || saveDisabled || draft === null) return
+    const submittedText = draft.text
+    const redirects = redirectLines(submittedText)
     const invalid = checkRedirects(redirects)
     if (invalid) { setError(invalid); return }
     setSaving(true)
     setError("")
     const onRedirectError = (e: unknown) => setError(detailError(e, "Could not confirm the update. Check the saved redirect URIs before trying again."))
     // ConfirmUserAction refreshes the detail before calling this: do not overwrite fresh data with the captured client.
-    const onRedirectSaved = () => setDraft(null)
+    const onRedirectSaved = () => setDraft((cur) => cur?.text === submittedText ? null : cur)
     try {
       const applied = await patchApp({ redirects }, {
         title: `Update redirect URIs for ${client.display_name ?? client.app}`,
@@ -1434,18 +1501,19 @@ function Redirects({ client, canEdit, patchApp, draft, onDraft }: { client: Clie
         </div>
         <p className="mt-0.5 text-xs text-muted-foreground">Exact HTTPS callback addresses allowed after sign-in.</p>
       </div>
-      {canEdit && draft === null && <Button type="button" variant="outline" size="sm" onClick={() => { setError(""); setDraft(values.join("\n")) }}>Edit redirect URIs</Button>}
+      {canEdit && draft === null && <Button type="button" variant="outline" size="sm" onClick={() => { setError(""); setDraft({ text: values.join("\n"), base: values }) }}>Edit redirect URIs</Button>}
     </div>
     <div className="p-4">
       {canEdit && draft !== null ? <form onSubmit={save} className="space-y-3">
+        {drifted && <p role="status" className="rounded-md border border-tone-warning/30 bg-tone-warning/10 px-3 py-2 text-xs text-foreground">The saved redirect URIs changed while you were editing. Review the current list before saving.</p>}
         <Label htmlFor={id}>Allowed callback URLs (one per line)</Label>
-        <Textarea id={id} className="min-h-24 font-mono text-xs" value={draft} disabled={saving} onChange={(event) => { setDraft(event.target.value); setError("") }} aria-invalid={!!error} aria-describedby={`${id}-help${error ? ` ${id}-error` : ""}`} />
+        <Textarea id={id} className="min-h-24 font-mono text-xs" value={draft.text} disabled={saving} onChange={(event) => { setDraft({ text: event.target.value, base: draft.base }); setError("") }} aria-invalid={!!error} aria-describedby={`${id}-help${error ? ` ${id}-error` : ""}`} />
         <p id={`${id}-help`} className="text-xs text-muted-foreground">One exact HTTPS URL per line. Removing an address stops sign-ins that use it immediately. An empty list turns off redirect-based sign-in for this client.</p>
         {error && <p id={`${id}-error`} role="alert" className="text-sm text-destructive">{error}</p>}
         <div className="flex flex-wrap justify-end gap-2"><Button type="button" variant="outline" size="sm" disabled={saving} onClick={() => { setDraft(null); void cache.invalidateQueries({ queryKey: [...registryKey, client.app] }) }}>Cancel</Button>{removing.length
-          ? <ConfirmButton key={JSON.stringify([removing, redirectLines(draft)])} mode="hold" destructive size="sm" disabled={saving} label="Save redirects"
+          ? <ConfirmButton key={JSON.stringify([removing, redirectLines(draft.text)])} mode="hold" destructive size="sm" disabled={saveDisabled} label="Save redirects"
               description={`Removes ${removing.length} redirect URI${removing.length > 1 ? "s" : ""}. Sign-ins to ${removing.length > 1 ? "them" : "it"} stop working.`} onConfirm={submit} />
-          : <Button size="sm" disabled={saving}>{saving ? "Saving…" : "Save redirects"}</Button>}</div>
+          : <Button size="sm" disabled={saveDisabled}>{saving ? "Saving…" : "Save redirects"}</Button>}</div>
       </form> : values.length ? <ul aria-label="Redirect URIs" className="divide-y rounded-md border">{values.map((uri) =>
           <li key={uri} className="flex min-h-10 items-center justify-between gap-2 px-3 py-2 font-mono text-xs [overflow-wrap:anywhere]">
             <span className="min-w-0">{uri}</span>
