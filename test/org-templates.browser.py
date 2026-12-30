@@ -212,8 +212,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     expect(card.get_by_role("link", name="Nusantara Energi", exact=True)).to_have_attribute("href", "/system/organizations/nusantara/apps")
                     page.mouse.move(0, 0)
                     expect(card).to_have_count(0)
-                    same.focus()
-                    same.press("Enter")
+                    same.focus()  # focus opens it too; Enter would click it shut
                     expect(card.get_by_text("Same features as Field partner now", exact=True)).to_be_visible()
                     page.keyboard.press("Escape")
                 expect(card).to_have_count(0)

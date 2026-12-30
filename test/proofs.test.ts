@@ -21246,7 +21246,7 @@ describe("Organization templates", () => {
   }, 120_000)
 
   test("rights: instance owners and managers write, support and auditors read only, an organization's owner gets 403 on all three", async () => {
-    await setPlatformCeiling({ "auth:org": ["read", "ceiling:manage"], "auth:user": ["read"] })
+    await setPlatformCeiling({ "auth:org": ["read"], "auth:org.ceiling": ["manage"], "auth:user": ["read"] })
     const manager = await signIn(host, people.manager!.email), support = await signIn(host, people.support!.email), auditor = await signIn(host, people.auditor!.email)
     const founder = await signIn(host, people.founder!.email), owner = await signIn(host, "admin@noov.test") // the installation's own owner
     const id = randomUUID()
@@ -21273,7 +21273,7 @@ describe("Organization templates", () => {
   }, 120_000)
 
   test("each refusal writes nothing; names are trimmed, permissions sorted and unique; the version, the name and the limit hold", async () => {
-    await setPlatformCeiling({ "auth:org": ["read", "ceiling:manage"], "auth:user": ["read"] })
+    await setPlatformCeiling({ "auth:org": ["read"], "auth:org.ceiling": ["manage"], "auth:user": ["read"] })
     await qa(`delete from org_template`)
     const manager = await signIn(host, people.manager!.email)
     const id = randomUUID(), before = await q(`select id from org_template order by id`)
@@ -21370,7 +21370,7 @@ describe("Organization templates", () => {
   }, 120_000)
 
   test("the same features now: exact rows, a `*` row, one more, one less, a deleted organization and one with everything", async () => {
-    await setPlatformCeiling({ "auth:org": ["read", "ceiling:manage"], "auth:user": ["read"] })
+    await setPlatformCeiling({ "auth:org": ["read"], "auth:org.ceiling": ["manage"], "auth:user": ["read"] })
     const manager = await signIn(host, people.manager!.email)
     await ceiling(slugs.exact, { [`${app}:box`]: ["read", "write"] })
     await ceiling(slugs.star, { [`${app}:box`]: ["*"] })
@@ -21417,7 +21417,7 @@ describe("Organization templates", () => {
   }, 120_000)
 
   test("a template write moves no access revision and leaves exactly one audit event", async () => {
-    await setPlatformCeiling({ "auth:org": ["read", "ceiling:manage"], "auth:user": ["read"] })
+    await setPlatformCeiling({ "auth:org": ["read"], "auth:org.ceiling": ["manage"], "auth:user": ["read"] })
     await qa(`delete from org_template`)
     const manager = await signIn(host, people.manager!.email)
     const id = randomUUID()
