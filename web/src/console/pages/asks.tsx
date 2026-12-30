@@ -1,13 +1,16 @@
 // Approval Settings (contract/designs/mcp-gateway.md, P11 to P16): for one app at a time, what this person's agents may do there —
-// reads and changes apart, each action and each group with always allow, always ask or blocked. The editor freezes what the person
-// started from (the rows, their version, the app's list) at the first change, so a refresh cannot move the ground under a draft.
-// What every control shows is `decide(applyChanges(rows, changes))` for actions the app named now, and the stored setting
-// otherwise. Titles and names come from the app, so they are shown as plain text. The server decides again on every call.
+// reads and changes apart, each action and each group with always allow, always ask or blocked. The address says which app is open:
+// without ?app= a wide screen goes to the first app's address, a phone with several apps shows the list. The editor is keyed by the
+// app, so a draft, its confirmation and its message go with it; it freezes what the person started from (the rows, their version,
+// the app's list) at the first change, so a refresh cannot move the ground under a draft. What every control shows is
+// `decide(applyChanges(rows, changes))` for actions the app named now, and the stored setting otherwise. Titles and names come
+// from the app, so they are shown as plain text. The server decides again on every call.
 import { useCallback, useEffect, useId, useRef, useState } from "react"
 import { queryOptions, useQuery, useQueryClient } from "@tanstack/react-query"
-import { Link, useBlocker } from "@tanstack/react-router"
+import { Link, Navigate, useBlocker } from "@tanstack/react-router"
 import { Ban, ChevronLeft, CircleCheck, Hand, Lock, ShieldCheck } from "lucide-react"
 import { Button, EmptyState, Input, QueryState, RadioGroup, RadioOption, cn } from "@noovoleum/ui"
+import { useIsMobile } from "@/hooks/use-mobile"
 import { applyChanges, decide, type Asks, type Choice, type ChoiceChange, type SavedChoice, type SettingChange } from "../../../../shared/approval-setting.ts"
 import { idUnlessSame } from "../components/grant-picker"
 import { ApiError, json } from "../directory-data"
@@ -24,12 +27,12 @@ type Actions = { connected: boolean; error: string | null; tools: Action[] }
 type Draft = ChoiceChange
 /** What the person started from, taken at the first change: the rows and their version, the app's list (and whether it answered),
  *  and the choices so far. */
-type Edit = { app: string; name: string; rows: Stored[]; version: string; tools: Action[]; answered: boolean; listError: boolean; changes: Draft[] }
+type Edit = { name: string; rows: Stored[]; version: string; tools: Action[]; answered: boolean; listError: boolean; changes: Draft[] }
 /** What the editor draws: the frozen edit while there is one, the queries otherwise. */
 type View = { app: string; name: string; rows: Stored[]; version: string; tools: Action[]; answered: boolean; reading: boolean; listError: boolean; changes: Draft[] }
 
 const choicesQuery = (user: string) => queryOptions({ queryKey: ["mcp-asks", user], retry: false, queryFn: ({ signal }) => json<AppRow[]>("/v1/mcp/asks", { signal }) })
-// Every read asks the app itself and is recorded, so only when the page opens, after a save that allowed something, or when the person asks again.
+// Every read asks the app itself and is recorded, so only when the page opens, after a save, or when the person asks again.
 const actionsQuery = (user: string, app: string) => queryOptions({ queryKey: ["mcp-asks", user, "actions", app], retry: false, staleTime: 60_000, refetchOnWindowFocus: false, refetchOnReconnect: false,
   queryFn: ({ signal }) => json<Actions>(`/v1/mcp/asks/${encodeURIComponent(app)}`, { method: "POST", signal }) })
 
@@ -84,17 +87,27 @@ function ChoiceButtons({ label, value, onValue, disabled, why, describedBy }: { 
   </div>
 }
 
-function Editor({ view, onChanges, onDiscard, leaveBlocked, retryActions }: { view: View; onChanges: (next: Draft[]) => void; onDiscard: () => void; leaveBlocked: boolean; retryActions: () => void }) {
+/** One app: the edit lives here, and the editor is keyed by the app in the address, so a draft, its confirmation and its message
+ *  go with the app. It draws the frozen edit while there is one, and the queries otherwise. */
+function Editor({ app, live, retryActions, onEditing }: { app: string; live: Omit<View, "changes"> | null; retryActions: () => void; onEditing: (app: string | null) => void }) {
   const me = useMe(), cache = useQueryClient(), ids = useId()
+  const [edit, setEdit] = useState<Edit | null>(null)
   // The body the confirmation was opened for: it closes for good as soon as the body differs, and comes back only if the server asks again.
   const [confirming, setConfirming] = useState(""), [strong, setStrong] = useState(false)
   const [busy, setBusy] = useState(false), [error, setError] = useState(""), [attempt, setAttempt] = useState(0), [q, setQ] = useState("")
-  // While a save is under way, navigation waits (the same pattern as applications.tsx).
+  // While a save is under way, navigation waits (the same pattern as applications.tsx) and leaving is no question but a wait.
   const pending = useRef(false), block = useCallback(() => pending.current, [])
   useBlocker({ shouldBlockFn: block, enableBeforeUnload: block })
+  const view: View | null = edit ? { app, ...edit, reading: false } : live && { ...live, changes: [] }
+  const name = plain(view?.name ?? ""), dirty = !!edit
+  // Leaving is any change of path or of ?app=; the editor goes with its key, and the draft with it.
+  const leave = useUnsavedLeaveGuard(dirty && !busy, `You have unsaved changes to the approval settings for ${name}. Leaving will discard them.`, { search: true })
+  // The page keeps this app on screen while the edit is here, also after the app has left the list.
+  useEffect(() => { onEditing(dirty ? app : null) }, [app, dirty, onEditing])
+  useEffect(() => () => onEditing(null), [onEditing])
+  if (!view) return null
 
-  const { app, rows, version, tools, answered, reading, listError, changes: draft } = view
-  const name = plain(view.name)
+  const { rows, version, tools, answered, reading, listError, changes: draft } = view
   const preview = applyChanges(rows, draft)
   const named = new Set(tools.map((t) => t.tool))
   // What the app names, then a saved choice for an action it did not name, under its own name.
@@ -114,14 +127,19 @@ function Editor({ view, onChanges, onDiscard, leaveBlocked, retryActions }: { vi
 
   // What Save sends: the rows of the frozen edit give `from`, and `version` says which rows the person chose on.
   const changes: SettingChange[] = draft.map(({ tool, reads, to, shown }) => ({ tool, reads, from: rows.find((r) => r.reads === reads && r.tool === tool)?.setting ?? null, to, ...(shown && { shown }) }))
-  const body = JSON.stringify({ changes, version }), dirty = draft.length > 0
-  const asking = confirming !== "" && confirming === body && !leaveBlocked
+  const body = JSON.stringify({ changes, version })
+  const asking = confirming !== "" && confirming === body && !leave.blocked
   useEffect(() => {
     if (confirming && confirming !== body) { setConfirming(""); setStrong(false) }
   }, [body, confirming])
 
   const reset = () => { setConfirming(""); setStrong(false); setError("") }
-  const keep = (next: Draft[]) => onChanges(sameRows(applyChanges(rows, next), rows) ? [] : next)
+  const change = (next: Draft[]) => {
+    if (!next.length) { setEdit(null); return }
+    setEdit((old) => old ? { ...old, changes: next }
+      : view && { name: view.name, rows: view.rows, version: view.version, tools: view.tools, answered: view.answered, listError: view.listError, changes: next })
+  }
+  const keep = (next: Draft[]) => change(sameRows(applyChanges(rows, next), rows) ? [] : next)
   const setGroup = (reads: boolean, to: Choice) => {
     reset()
     const shown = to === "allow" ? tools.filter((t) => (t.kind === "reads") === reads && t.kind !== "always").map((t) => t.tool) : undefined
@@ -134,7 +152,7 @@ function Editor({ view, onChanges, onDiscard, leaveBlocked, retryActions }: { vi
     // A choice that is what the action would do anyway (with the other drafts applied, without this one) is no change at all.
     keep(to === valueIn(applyChanges(rows, rest), reads, actionFor(tool, reads)) ? rest : [...rest, { tool, reads, to }])
   }
-  const discard = () => { reset(); onDiscard() }
+  const discard = () => { reset(); setEdit(null) }
 
   // The save goes out first with no proof (CONSOLE §3): a confirmation from the last ten minutes is enough, and the confirmation
   // shows only if the server asks. Asking more never asks.
@@ -147,17 +165,16 @@ function Editor({ view, onChanges, onDiscard, leaveBlocked, retryActions }: { vi
       const res = await json<{ ok: boolean; choices: Stored[]; version: string }>(`/v1/mcp/asks/${encodeURIComponent(app)}`, { method: "PUT", body: JSON.stringify({ changes: sent, version, ...proof }) })
       // The rows the server stored are what the page shows next; the read after it only confirms them.
       cache.setQueryData<AppRow[]>(choicesQuery(me.user.id).queryKey, (old) => old?.map((a) => a.app === app ? { ...a, choices: res.choices, version: res.version } : a))
-      setConfirming(""); setStrong(false); onDiscard()
-      // Allowing something can change what the app offers; the list is read again then, never under a draft.
-      if (sent.some((c) => c.to === "allow")) retryActions()
-      await reread()
+      setConfirming(""); setStrong(false); setEdit(null)
+      // Every save can change what the app offers, so the list is read again after each of them.
+      retryActions(); await reread()
     } catch (e) {
       const code = e instanceof ApiError ? e.code : undefined
       if (code === "step_up_required" && !asking) { setConfirming(submitted); await reread() }
       else if (code === "step_up_strong_required") { setStrong(true); setError(e instanceof Error ? e.message : "This needs a passkey or an authenticator.") }
       else if (code === "setting_changed") {
         // Nothing was saved: the rows or the app's list changed meanwhile. Read both again and let the person choose again.
-        onDiscard(); setConfirming(""); setStrong(false)
+        setEdit(null); setConfirming(""); setStrong(false)
         setError("These settings or the app’s actions changed meanwhile. Nothing was saved: check them and choose again.")
         retryActions(); await reread()
       } else {
@@ -259,52 +276,45 @@ function Editor({ view, onChanges, onDiscard, leaveBlocked, retryActions }: { vi
         </div>}
       </div>
     </div>}
+    {leave.dialog}
   </article>
 }
 
 export function AsksPage({ app }: { app?: string }) {
   const me = useMe(), query = useQuery(choicesQuery(me.user.id)), all = query.data ?? []
-  // One edit at a time: the app, its rows and their version, its list, and the choices, frozen at the first change.
-  const [edit, setEdit] = useState<Edit | null>(null)
-  const chosen = all.find((a) => a.app === app), open = edit?.app ?? chosen?.app ?? all[0]?.app
-  const actions = useQuery({ ...actionsQuery(me.user.id, open ?? ""), enabled: !!open })
+  const narrow = useIsMobile(), several = all.length > 1, first = all[0]?.app
+  const chosen = all.find((a) => a.app === app)
+  // An edit keeps its app on screen, also after the app has left the list.
+  const [editing, setEditing] = useState<string | null>(null)
+  const onEditing = useCallback((who: string | null) => setEditing(who), [])
+  const held = !!app && editing === app
+  const actions = useQuery({ ...actionsQuery(me.user.id, app ?? ""), enabled: !!app })
   const answered = !actions.isPending && !actions.isError && !!actions.data?.connected && !actions.data.error
-  const row = all.find((a) => a.app === open)
-  const view: View | null = edit
-    ? { app: edit.app, name: edit.name, rows: edit.rows, version: edit.version, tools: edit.tools, answered: edit.answered, reading: false, listError: edit.listError, changes: edit.changes }
-    : row ? { app: row.app, name: row.name, rows: row.choices, version: row.version, tools: answered ? actions.data?.tools ?? [] : [], answered,
-      reading: actions.isFetching, listError: !!actions.error || !!actions.data?.error, changes: [] } : null
-  const name = plain(view?.name ?? "")
-  // The app the page opens for an address: going to the address of the app that is open anyway is no leaving.
-  const openApp = (search: Record<string, unknown>) => typeof search.app === "string" ? search.app : all[0]?.app
-  const leave = useUnsavedLeaveGuard(!!edit, `You have unsaved changes to the approval settings for ${name}. Leaving will discard them.`,
-    { search: (current, next) => openApp(next) !== openApp(current), onDiscard: () => setEdit(null) })
-  const change = (next: Draft[]) => {
-    if (!next.length) { setEdit(null); return }
-    setEdit((old) => old ? { ...old, changes: next }
-      : view && { app: view.app, name: view.name, rows: view.rows, version: view.version, tools: view.tools, answered: view.answered, listError: view.listError, changes: next })
-  }
-  const several = all.length > 1
+  const live: Omit<View, "changes"> | null = chosen ? { app: chosen.app, name: chosen.name, rows: chosen.choices, version: chosen.version, tools: answered ? actions.data?.tools ?? [] : [], answered,
+    reading: actions.isFetching, listError: !!actions.error || !!actions.data?.error } : null
+  // The address is the only source: without ?app= (or with one not in the list) a wide screen goes to the first app's address, and a
+  // phone with several apps shows the list.
+  const listed = narrow && several && !chosen && !held
+  if (query.data && !chosen && !held && !listed && first) return <Navigate to="/approvals/settings" search={{ app: first }} replace />
   return <>
     <ApprovalsHeader />
     <QueryState pending={query.isPending} pendingLabel="Loading the approval settings" error={query.data ? null : query.error} errorTitle="Could not load the approval settings" onRetry={() => void query.refetch()} retrying={query.isRefetching}>
       {query.data && query.error && <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-sm text-muted-foreground"><p role="status">Could not check for newer settings.</p>
         <Button size="sm" variant="outline" className="touch:h-11" disabled={query.isRefetching} onClick={() => void query.refetch()}>Try again</Button></div>}
-      {!view ? <EmptyState icon={ShieldCheck} title="No apps yet" description="Here you choose what agents ask you before they change something in your apps." />
+      {!all.length && !held ? <EmptyState icon={ShieldCheck} title="No apps yet" description="Here you choose what agents ask you before they change something in your apps." />
         : <div className="grid items-start gap-6 md:grid-cols-[13rem_minmax(0,1fr)]">
-          <nav aria-label="Apps" className={cn((!several || chosen) && "max-md:hidden")}>
+          <nav aria-label="Apps" className={cn((!several || chosen || held) && "max-md:hidden")}>
             <h2 className="mb-2 text-xs font-medium text-muted-foreground">Apps</h2>
             <ul className="grid gap-0.5">{all.map((a) => <li key={a.app}><Link to="/approvals/settings" search={{ app: a.app }}
-              className={cn("flex min-h-10 items-center gap-2 rounded-lg px-2.5 py-2 text-sm font-medium outline-none [overflow-wrap:anywhere] hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset touch:min-h-11", a.app === view.app && "md:bg-foreground/10 md:hover:bg-foreground/10")}>
+              className={cn("flex min-h-10 items-center gap-2 rounded-lg px-2.5 py-2 text-sm font-medium outline-none [overflow-wrap:anywhere] hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset touch:min-h-11", a.app === app && "md:bg-foreground/10 md:hover:bg-foreground/10")}>
               <AccessIcon app={iconOf(a.app)} className="size-6" />{plain(a.name)}
             </Link></li>)}</ul>
           </nav>
-          <div className={cn(several && !chosen && "max-md:hidden")}>
+          <div className={cn(several && !chosen && !held && "max-md:hidden")}>
             {several && <Link to="/approvals/settings" search={{ app: undefined }} className="mb-2 inline-flex min-h-11 items-center gap-1 text-sm text-muted-foreground md:hidden"><ChevronLeft aria-hidden className="size-4" />Apps</Link>}
-            <Editor key={view.app} view={view} onChanges={change} onDiscard={() => setEdit(null)} leaveBlocked={leave.blocked} retryActions={() => void actions.refetch()} />
+            {app && (chosen || held) && <Editor key={app} app={app} live={live} retryActions={() => void actions.refetch()} onEditing={onEditing} />}
           </div>
         </div>}
     </QueryState>
-    {leave.dialog}
   </>
 }

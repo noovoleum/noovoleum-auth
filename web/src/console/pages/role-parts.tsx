@@ -486,13 +486,12 @@ export function UnsavedBar({
 }
 
 /** Asks before leaving a page with unsaved changes. Switching tabs on the same path is never blocked, unless `search` says a change
- *  of the address is a different page (`search(current, next)`); `onDiscard` runs before the confirmed leave goes on. */
-export function useUnsavedLeaveGuard(dirty: boolean, message = "You have unsaved changes to this role. Leaving will discard them.",
-  options?: { search?: (current: Record<string, unknown>, next: Record<string, unknown>) => boolean; onDiscard?: () => void }) {
+ *  of the address is a different page too. */
+export function useUnsavedLeaveGuard(dirty: boolean, message = "You have unsaved changes to this role. Leaving will discard them.", options?: { search?: boolean }) {
   const bypassRef = useRef(false)
   const blocker = useBlocker({
     shouldBlockFn: ({ current, next }) => dirty && !bypassRef.current
-      && (current.pathname !== next.pathname || !!options?.search?.(current.search as Record<string, unknown>, next.search as Record<string, unknown>)),
+      && (current.pathname !== next.pathname || (!!options?.search && JSON.stringify(current.search) !== JSON.stringify(next.search))),
     withResolver: true,
     enableBeforeUnload: () => dirty && !bypassRef.current,
   })
@@ -510,7 +509,7 @@ export function useUnsavedLeaveGuard(dirty: boolean, message = "You have unsaved
         </AlertDialogHeader>
         <AlertDialogFooter>
           <Button type="button" variant="outline" onClick={() => blocker.reset()}>Stay</Button>
-          <Button type="button" variant="destructive" onClick={() => { options?.onDiscard?.(); blocker.proceed() }}>Discard and leave</Button>
+          <Button type="button" variant="destructive" onClick={() => blocker.proceed()}>Discard and leave</Button>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
