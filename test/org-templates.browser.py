@@ -39,6 +39,7 @@ PARTNER = "11111111-1111-4111-8111-111111111111"
 REPORTING = "22222222-2222-4222-8222-222222222222"
 EXACT = "33333333-3333-4333-8333-333333333333"
 FULL_BOX = "44444444-4444-4444-8444-444444444444"
+WARDEN_ONLY = "66666666-6666-4666-8666-666666666666"
 NUSANTARA = {"id": "nusantara", "name": "Nusantara Energi", "slug": "nusantara"}
 BRANTIKA = {"id": "brantika", "name": "Brantika Refinery", "slug": "brantika"}
 APPS = [
@@ -83,6 +84,8 @@ def same_now(templates, ceiling):
 
 WARDEN_OPS = usage([{"id": "warden_ops", "name": "warden_ops", "kind": "custom", "org_id": "nusantara", "org_slug": "nusantara", "org_name": "Nusantara Energi",
                      "permissions": ["warden:device:commissioning", "warden:device:decommission"], "holders": ["sari"]}])
+BOX_READER = usage([{"id": "box_reader", "name": "box_reader", "kind": "custom", "org_id": "nusantara", "org_slug": "nusantara", "org_name": "Nusantara Energi",
+                     "permissions": ["nexus:box:read"], "holders": ["sari"]}])
 
 with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) as server:
     Thread(target=server.serve_forever, daemon=True).start()
@@ -362,7 +365,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 state["recompute"] = True
                 state["ceiling"] = {"everything": False, "permissions": ["nexus:box:read", "warden:device:commissioning", "warden:device:decommission"]}
                 state["templates"] = fresh_templates() + [template(EXACT, "Exact now", ["nexus:box:read", "warden:device:commissioning", "warden:device:decommission"]),
-                                                          template(FULL_BOX, "Full box", ["nexus:box:read", "nexus:box:write"])]
+                                                          template(FULL_BOX, "Full box", ["nexus:box:read", "nexus:box:write"]),
+                                                          template(WARDEN_ONLY, "Warden only", ["warden:device:commissioning"])]
                 apps_page = origin + "/system/organizations/nusantara/apps"
                 start = page.get_by_role("button", name="Start from template", exact=True)
                 save_as = page.get_by_role("button", name="Save as template", exact=True)
@@ -407,23 +411,25 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(bar()).to_have_count(0)
                 assert ceiling_saves[-1] == {"permissions": {"nexus:box": ["read"]}}, ceiling_saves[-1]
                 page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
-                # A `*:read` limit with hidden Auth rows: the load expands the `*` to the registered features it covers and keeps
-                # what administers Auth, and the save sends exactly that.
-                state["ceiling"] = {"everything": False, "permissions": ["*:read", "auth:org:read"]}
+                # A limit of one `*` row, with what administers Auth hidden under it: the load replaces the `*` by the feature it
+                # covered that administers Auth, and the save sends exactly that, never the `*` itself.
+                state["ceiling"] = {"everything": False, "permissions": ["*:read"]}
+                state["usage"] = BOX_READER
                 page.goto(apps_page)
                 # What `*:read` covers here is one Nexus feature: that is "Reporting only", and nothing else.
                 expect(same_line.get_by_role("link", name="Reporting only", exact=True)).to_have_attribute("href", f"/system/organization-templates/{REPORTING}")
                 start.click()
-                dialog.get_by_label("Full box", exact=True).check()
-                expect(dialog.get_by_text("+1 added, −2 removed", exact=True)).to_be_visible()
+                dialog.get_by_label("Warden only", exact=True).check()
+                expect(dialog.get_by_text("+1 added, −1 removed", exact=True)).to_be_visible()
                 if phone:
                     assert dialog.get_by_role("button", name="Load into editor", exact=True).bounding_box()["height"] >= 44
                 dialog.get_by_role("button", name="Load into editor", exact=True).click()
-                expect(bar()).to_contain_text("1 added, 2 removed")
-                expect(bar()).to_contain_text("Taking away 2 features affects 1 role (1 person)")
+                expect(bar()).to_contain_text("1 added, 1 removed")
+                expect(bar()).to_contain_text("Taking away 1 feature affects 1 role (1 person)")
+                expect(bar()).to_contain_text("box_reader (1 person) loses Box: read")
                 bar().get_by_role("button", name="Save", exact=True).click()
                 expect(bar()).to_have_count(0)
-                assert ceiling_saves[-1] == {"permissions": {"auth:org": ["read"], "nexus:box": ["write", "read"]}}, ceiling_saves[-1]
+                assert ceiling_saves[-1] == {"permissions": {"auth:org": ["read"], "warden:device": ["commissioning"]}}, ceiling_saves[-1]
                 page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
                 # Save as template: the registered features on screen, with a name and a description.
                 state["ceiling"] = {"everything": False, "permissions": ["nexus:box:read", "auth:org:read", "legacy:old:thing"]}
