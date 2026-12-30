@@ -256,12 +256,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert posts == ["warden"], posts
 
                 # 3. A reversed choice is no change at all, and nothing is sent.
-                sent = len(saves)
+                before = len(saves)
                 radio(warden, "Rename ticket", "Always allow").click()
                 expect(warden.get_by_text("1 change not saved")).to_be_visible()
                 radio(warden, "Rename ticket", "Always ask").click()
                 expect(save_btn(warden)).to_have_count(0)
-                assert len(saves) == sent
+                assert len(saves) == before
 
                 # 4. A group set to allow names the actions it covers, without the one that always asks. `shown` is fixed when it is
                 #    pressed; every action it changes is marked; the group still reads Mixed while the always-ask action asks, and
