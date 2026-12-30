@@ -184,6 +184,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=design)
                 member.get_by_role("button").click()
                 expect(member).to_have_attribute("aria-sort", "descending")
 
+            # Person (@noovoleum/ui): picture or initials, name, email below; without a name the email stands in with
+            # "No name set"; "(you)" marks the signed-in person; a picture address replaces the initials once it loads.
+            section("person")
+            expect(page.get_by_text("BH", exact=True)).to_be_visible()
+            expect(page.get_by_text("Budi Halim", exact=True)).to_be_visible()
+            expect(page.get_by_text("budi.halim@example.com", exact=True)).to_be_visible()
+            expect(page.get_by_text("indah.kusuma@example.com", exact=True)).to_be_visible()
+            expect(page.locator('[data-slot="person"]').get_by_text("No name set", exact=True)).to_be_visible()
+            expect(page.get_by_text("Ratna Wibowo (you)")).to_be_visible()
+            pictured = page.locator('[data-slot="person"] img')
+            expect(pictured).to_have_count(1)
+            assert (pictured.get_attribute("src") or "").startswith("data:image/svg+xml"), pictured.get_attribute("src")
+            expect(pictured).to_be_visible()
+            shot("person")
+
             # Rows that open in place: sorted by a column, opened under itself, the row menu, Load more, the phone form,
             # and every state a list needs: loading, failed, nothing yet, no result, and one this person may only see.
             section("rows-open")

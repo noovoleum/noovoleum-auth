@@ -107,7 +107,8 @@ for (const person of [PEOPLE.devi, PEOPLE.ratna]) {
 
     // Two roles for one person, found by searching.
     const roles = page.getByRole("list", { name: `Roles of ${PEOPLE.putri.name}`, exact: true })
-    await page.getByRole("link", { name: `Edit roles of ${PEOPLE.putri.name}`, exact: true }).click()
+    await page.getByRole("button", { name: `Actions for ${PEOPLE.putri.email}`, exact: true }).click()
+    await page.getByRole("menuitem", { name: "Edit roles", exact: true }).click()
     await expect(heading(page, PEOPLE.putri.name)).toBeVisible()
     await page.getByRole("combobox", { name: "Search roles", exact: true }).fill("dispatch")
     await page.getByRole("option", { name: /^dispatcher/ }).click()
@@ -120,7 +121,11 @@ for (const person of [PEOPLE.devi, PEOPLE.ratna]) {
     await page.getByRole("link", { name: "All members", exact: true }).click()
     await expect(roles.getByRole("listitem")).toHaveText(["admin", "dispatcher"])
 
-    await hold(page, button(page, `Remove ${PEOPLE.putri.name}`))
+    await page.getByRole("button", { name: `Actions for ${PEOPLE.putri.email}`, exact: true }).click()
+    await page.getByRole("menuitem", { name: "Remove", exact: true }).click()
+    await hold(page, page.getByRole("alertdialog", { name: `Remove ${PEOPLE.putri.name}?` }).getByRole("button", { name: `Remove ${PEOPLE.putri.name}`, exact: true }))
+    await expect(page.getByText(PEOPLE.sari.email, { exact: true })).toBeVisible() // a surviving row: the list is there
+    await expect(page.getByText(PEOPLE.putri.email, { exact: true })).toBeHidden() // the list itself has let her go
     await page.reload()
     await expect(page.getByText(PEOPLE.sari.email, { exact: true })).toBeVisible()
     await expect(page.getByText(PEOPLE.putri.email, { exact: true })).toBeHidden()
@@ -192,7 +197,8 @@ test("give staff access to an app in the Noovoleum organization", async ({ page,
 
   // The same role, taken away from the person's side.
   await page.getByRole("link", { name: "Members", exact: true }).click()
-  await page.getByRole("link", { name: `Edit roles of ${PEOPLE.putri.name}`, exact: true }).click()
+  await page.getByRole("button", { name: `Actions for ${PEOPLE.putri.email}`, exact: true }).click()
+  await page.getByRole("menuitem", { name: "Edit roles", exact: true }).click()
   const option = page.getByRole("option", { name: /^Nexus reader/ })
   await expect(option).toHaveAttribute("aria-checked", "true")
   await option.click()
@@ -205,10 +211,15 @@ test("give staff access to an app in the Noovoleum organization", async ({ page,
   await expect(page.getByRole("heading", { name: "No roles yet", exact: true })).toBeVisible()
 
   await page.getByRole("link", { name: "Members", exact: true }).click()
-  await expect(button(page, `Remove ${PEOPLE.putri.name}`)).toBeVisible() // the list is in
-  await expect(button(page, `Remove ${PEOPLE.dewi.name}`)).toHaveCount(0) // instance admins are managed on their own page
-  await hold(page, button(page, `Remove ${PEOPLE.putri.name}`))
+  await page.getByRole("button", { name: `Actions for ${PEOPLE.putri.email}`, exact: true }).click()
+  await expect(page.getByRole("menuitem", { name: "Remove", exact: true })).toBeVisible() // the list is in
+  await page.getByRole("menuitem", { name: "Remove", exact: true }).click()
+  await hold(page, page.getByRole("alertdialog", { name: `Remove ${PEOPLE.putri.name}?` }).getByRole("button", { name: `Remove ${PEOPLE.putri.name}`, exact: true }))
   await expect(page.getByText(PEOPLE.putri.email, { exact: true })).toBeHidden()
+  await page.getByRole("button", { name: `Actions for ${PEOPLE.dewi.email}`, exact: true }).click()
+  await expect(page.getByRole("menuitem", { name: "Edit roles", exact: true })).toBeVisible() // the menu is open, then what it holds
+  await expect(page.getByRole("menuitem", { name: "Remove", exact: true })).toHaveCount(0) // instance admins are managed on their own page
+  await page.keyboard.press("Escape")
   await context.close()
 })
 

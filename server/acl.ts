@@ -33,6 +33,21 @@ const builtin = new Set(Object.keys(defaultStatements))
 /** Canonical stored member roles: comma-separated exact tokens. Input validation rejects whitespace before storage. */
 // Stored roles use exact comma splitting: admission never repairs whitespace or case, and readers never trim tokens.
 export const roleTokens = (role: string) => role.split(",").filter(Boolean)
+/** The permissions a custom role's stored JSON grants, as `resource:action`. An unreadable or wrong-shaped entry grants
+ *  nothing. Shared by the two usage reads (`readAppUsage` and `readOrgUsage`), which never fail a page over one bad row. */
+export const rolePermissions = (raw: string | null | undefined): string[] => {
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return []
+    const out: string[] = []
+    for (const [resource, actions] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!Array.isArray(actions)) continue
+      for (const action of actions) if (typeof action === "string") out.push(`${resource}:${action}`)
+    }
+    return out
+  } catch { return [] }
+}
 
 // ---- platform org + platform roles (CONSOLE §0, M7/B1) -------------------------------------------------------------
 /** Platform roles are code constants: their exact permission strings, never organizationRole rows. */

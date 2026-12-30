@@ -15,10 +15,9 @@ export function tagFor(row: Event) {
     (what === "member.role" && before >= 0 && after > before) ||
     (what === "member.app_roles" && added(d.added)) ||
     (what === "role.create" && d.permission && typeof d.permission === "object" && Object.values(d.permission).some(added)) ||
-    (what === "role.update" && added(d.added)) ||
     (["staff.roles", "platform.elevation.approved", "platform.elevation.self_approved"].includes(what) &&
       Array.isArray(d.previousRoles) && Array.isArray(d.roles) && added(d.roles.filter((r) => !(d.previousRoles as unknown[]).includes(r))))) return "Gives access"
-  if (what === "mcp.refused" || (what === "mcp.call" && d.status === "blocked")) return "Blocked"
+  if (what === "mcp.refused") return "Blocked"
   if (["mcp.call", "mcp.proposed", "mcp.approved", "mcp.outcome", "mcp.actions_read"].includes(what) || d.mcpTool) return "Agent"
 }
 
@@ -70,7 +69,6 @@ export function describeEvent(row: Event) {
     : ["member.add", "member.remove", "member.role", "member.app_roles", "staff.roles", "member.invited", "invitation.create"].includes(what) ? person || "someone"
     : text(d.operation) || text(d.app)
   const role = what === "member.role" && text(d.role) ? ` to ${d.role}` : ""
-  const org = text(d.orgName) || text(d.organizationName)
   const via = text(d.mcpClientName) || text(d.mcpClient)
-  return { actor: row.actorName || row.actor, action, target, suffix: role + (org ? ` · ${org}` : "") + (via ? ` via ${via}` : "") }
+  return { actor: row.actorName || row.actor, action, target, suffix: role + (via ? ` via ${via}` : "") }
 }

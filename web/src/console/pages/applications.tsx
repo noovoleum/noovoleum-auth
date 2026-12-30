@@ -15,6 +15,7 @@ import { ConfirmButton } from "../confirm"
 import { appsAtom, metaAtom, myAppsAtom } from "../data"
 import { ApiError } from "../directory-data"
 import { ConfirmUserAction, type UserAction } from "./access"
+import { useUnsavedLeaveGuard } from "./role-parts"
 
 const PermissionSpec = Schema.Struct({ actions: Schema.Array(Schema.String), description: Schema.optional(Schema.String) })
 const PermissionMap = Schema.Record(Schema.String, PermissionSpec)
@@ -813,10 +814,11 @@ function OverviewEditForm({ client, locked, save, setError }: {
   </form>
 }
 
-function EditableScopesCard({ client, locked, save }: {
+function EditableScopesCard({ client, locked, save, onDirty }: {
   client: Client
   locked: boolean
   save: (body: Record<string, unknown>, meta: { title: string; description: string }) => Promise<void>
+  onDirty: (dirty: boolean) => void
 }) {
   const id = useId()
   const savedProfile = (client.scopes ?? []).includes("profile")
@@ -824,6 +826,7 @@ function EditableScopesCard({ client, locked, save }: {
   const [profile, setProfile] = useState(savedProfile)
   const [email, setEmail] = useState(savedEmail)
   const dirty = profile !== savedProfile || email !== savedEmail
+  useEffect(() => { onDirty(dirty); return () => onDirty(false) }, [dirty, onDirty])
   const nextScopes = [...(profile ? ["profile"] : []), ...(email ? ["email"] : [])]
   return (
     <section className="overflow-hidden rounded-lg border bg-card" aria-labelledby={`${id}-scopes`}>
@@ -890,6 +893,9 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchA
   // secret is stored (cancel releases it), so navigation can never unmount the one-time handoff target.
   const block = useCallback(() => pending.current || steppingUp || secret !== null, [steppingUp, secret])
   useBlocker({ shouldBlockFn: block, enableBeforeUnload: block })
+  // Every tab is a page of its own: a change of tab drops what is not saved, so it asks first.
+  const [redirectsDirty, setRedirectsDirty] = useState(false), [scopesDirty, setScopesDirty] = useState(false)
+  const { dialog: leaveDialog } = useUnsavedLeaveGuard(redirectsDirty || scopesDirty, "You have unsaved changes to this application. Leaving will discard them.")
   const locked = busy || stale || secret !== null
   async function run(work?: () => Promise<RunOutcome>) {
     if (!canEdit || pending.current || (work ? locked : secret === null)) return
@@ -917,6 +923,12 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchA
     if (!applied) return "step_up"
     toast.success("Application updated")
   })
+  // Redirects keeps its form open while it saves, so it does not go through run(): the guard still has to hold, or the leave
+  // question opens first and the confirmation on top of it.
+  const patchRedirects: PatchApp = async (body, options) => {
+    pending.current = true
+    try { return await patchApp(body, options) } finally { pending.current = false }
+  }
   const rotate = () => run(async () => {
     // Pause synchronously before cancelling so an online event cannot start another read.
     pauseDetail(true)
@@ -941,11 +953,12 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchA
   const scopes = client.scopes ?? []
   const appName = client.display_name ?? client.app
   return <div className="space-y-5">
+    {leaveDialog}
     {section === "oauth" && <>
       <ConnectionDetailsCard client={client} />
-      <Redirects key={client.app} client={client} canEdit={canEdit && !locked} patchApp={patchApp} />
+      <Redirects key={client.app} client={client} canEdit={canEdit && !locked} patchApp={patchRedirects} onDirty={setRedirectsDirty} />
       {canEdit && Array.isArray(client.scopes) && (
-        <EditableScopesCard key={scopes.join(" ")} client={client} locked={locked} save={save} />
+        <EditableScopesCard key={scopes.join(" ")} client={client} locked={locked} save={save} onDirty={setScopesDirty} />
       )}
       <section className="overflow-hidden rounded-lg border bg-card" aria-labelledby={`${id}-behavior`}>
         <div className="border-b px-4 py-3">
@@ -1369,7 +1382,7 @@ function Permissions({ client, canEdit, patchApp }: { client: Client; canEdit: b
   </div>
 }
 
-function Redirects({ client, canEdit, patchApp }: { client: Client; canEdit: boolean; patchApp: PatchApp }) {
+function Redirects({ client, canEdit, patchApp, onDirty }: { client: Client; canEdit: boolean; patchApp: PatchApp; onDirty: (dirty: boolean) => void }) {
   const cache = useQueryClient()
   const [draft, setDraft] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
@@ -1378,6 +1391,8 @@ function Redirects({ client, canEdit, patchApp }: { client: Client; canEdit: boo
   const values = client.redirects ?? []
   // The old /redirects address arrives here as #redirects, before this section exists for the router to scroll to.
   useEffect(() => { if (window.location.hash === "#redirects") document.getElementById("redirects")?.scrollIntoView() }, [])
+  const dirty = draft !== null && draft !== values.join("\n")
+  useEffect(() => { onDirty(dirty); return () => onDirty(false) }, [dirty, onDirty])
   const kept = draft === null ? null : new Set(redirectLines(draft))
   const removing = kept === null ? [] : values.filter((uri) => !kept.has(uri))
   function save(event: FormEvent<HTMLFormElement>) {
