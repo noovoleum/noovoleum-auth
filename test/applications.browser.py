@@ -70,7 +70,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             writes = []
             pending_registration = []
             register_probes = []
-            flags = {"load_error": False, "uncertain": False, "rotation_refresh_status": 0, "disable_replies": [503, 409], "agent_replies": [409, 503]}
+            flags = {"load_error": False, "uncertain": False, "rotation_refresh_status": 0, "disable_replies": [503, 409], "agent_replies": [409, 503], "hold_detail": False}
+            parked_detail = []
             rotation_refreshes = []
             registry_pulls = []
             rotation_failure = {(1440, "light"): 503, (1440, "dark"): 401, (390, "light"): 403, (390, "dark"): 404}[width, theme]
@@ -255,6 +256,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                             {"id": "actor", "name": "Ayu Nara", "email": "ayu@cedar.example", "org_name": "Cedar Logistics", "org_count": 1},
                         ]}
                     return r.fulfill(json=body)
+                if app == "partner-portal" and flags["hold_detail"]:
+                    flags["hold_detail"] = False
+                    parked_detail.append((r, dict(apps[app])))
+                    return
                 return r.fulfill(json=apps[app]) if app in apps else r.fulfill(status=404, json={"error": "not_found"})
 
             def permission_catalog(r):
@@ -903,6 +908,76 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("button", name="Discard", exact=True).click()
             expect(email_tick).not_to_be_checked()
             expect(page.get_by_role("button", name="Save scopes", exact=True)).to_be_disabled()
+            # B3: a delayed detail read after a tab change disables Save redirects until the latest saved list lands;
+            # if someone else added an address meanwhile, the page warns above the field and saving needs the hold.
+            edit.click()
+            redirect_box.fill("https://partner.example/new/callback\nhttps://partner.example/draft-b")
+            tabs_nav.get_by_role("link", name="General", exact=True).click()
+            expect(page).to_have_url(origin + "/applications/clients/partner-portal/general?q=54f636a2")
+            apps["partner-portal"]["redirects"] = ["https://partner.example/new/callback", "https://partner.example/other-c"]
+            flags["hold_detail"] = True
+            tabs_nav.get_by_role("link", name="OAuth", exact=True).click()
+            for _ in range(100):
+                if parked_detail:
+                    break
+                page.wait_for_timeout(50)
+            assert parked_detail, "delayed detail GET was never asked for"
+            save_redirects_btn = page.get_by_role("button", name="Save redirects", exact=True)
+            expect(save_redirects_btn).to_be_disabled()
+            req_d, body_d = parked_detail.pop(0)
+            req_d.fulfill(json=body_d)
+            expect(page.get_by_text("The saved redirect URIs changed while you were editing. Review the current list before saving.", exact=True)).to_be_visible()
+            expect(save_redirects_btn).to_be_enabled()
+            n_writes = len(writes)
+            save_redirects_btn.click()  # plain click must not remove other-c without the hold
+            page.wait_for_timeout(1400)
+            assert len(writes) == n_writes, writes[n_writes:]
+            page.get_by_role("button", name="Cancel", exact=True).click()
+            expect(page.get_by_text("https://partner.example/other-c", exact=True)).to_be_visible()
+            apps["partner-portal"]["redirects"] = ["https://partner.example/new/callback"]
+            # S5: an untouched scope tick follows external saved changes; returning a tick to saved clears it;
+            # saving scopes (with step-up confirmation) clears picks; leaving or switching apps drops both drafts.
+            profile_tick = page.get_by_role("checkbox", name="Name and picture (profile)", exact=True)
+            save_scopes_btn = page.get_by_role("button", name="Save scopes", exact=True)
+            email_tick.check()
+            apps["partner-portal"]["scopes"] = ["openid", "offline_access"]  # external editor removed profile
+            tabs_nav.get_by_role("link", name="General", exact=True).click()
+            tabs_nav.get_by_role("link", name="OAuth", exact=True).click()
+            expect(profile_tick).not_to_be_checked()  # untouched tick followed saved value
+            expect(email_tick).to_be_checked()  # touched tick kept its draft
+            email_tick.uncheck()  # back to saved -> clears picks
+            expect(save_scopes_btn).to_be_disabled()
+            apps["partner-portal"]["scopes"] = ["openid", "offline_access", "email"]  # external editor turned on email
+            tabs_nav.get_by_role("link", name="General", exact=True).click()
+            tabs_nav.get_by_role("link", name="OAuth", exact=True).click()
+            expect(email_tick).to_be_checked()  # followed saved because cleared picks were gone
+            email_tick.uncheck()
+            save_scopes_btn.click()
+            scope_step_up = page.get_by_role("dialog", name="Update user scopes for Partner Portal")
+            expect(scope_step_up).to_be_visible()
+            scope_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
+            expect(scope_step_up).to_have_count(0)
+            dismiss_toasts()
+            apps["partner-portal"]["scopes"] = ["openid", "offline_access", "profile", "email"]  # external change after save
+            tabs_nav.get_by_role("link", name="General", exact=True).click()
+            tabs_nav.get_by_role("link", name="OAuth", exact=True).click()
+            expect(email_tick).to_be_checked()  # saved picks were cleared, so they do not override later changes
+            expect(save_scopes_btn).to_be_disabled()
+            # Leaving the app or opening another app drops both drafts immediately.
+            edit.click()
+            redirect_box.fill("https://partner.example/new/callback\nhttps://partner.example/should-clear")
+            email_tick.uncheck()
+            expect(save_scopes_btn).to_be_enabled()
+            page.get_by_role("navigation", name="Breadcrumb").get_by_role("link", name="Applications", exact=True).click()
+            expect(page).to_have_url(re.compile(r"/applications(\?|$)"))
+            page.get_by_role("link", name=re.compile("^Partner Portal")).click()
+            expect(edit).to_be_visible()  # redirect draft gone
+            expect(email_tick).to_be_checked()  # scope draft gone
+            expect(save_scopes_btn).to_be_disabled()
+            apps["partner-portal"]["scopes"] = ["openid", "offline_access", "profile"]
+            tabs_nav.get_by_role("link", name="General", exact=True).click()
+            tabs_nav.get_by_role("link", name="OAuth", exact=True).click()
+            expect(email_tick).not_to_be_checked()
             page.get_by_role("navigation", name="Application sections").get_by_role("link", name="Permissions", exact=True).click()
             expect(page.get_by_role("heading", name="Permission source", exact=True)).to_be_visible()
             check_facts_and_tabs("https://api.partner-portal.noovoleum.example", "portal.partner.example")
@@ -1278,7 +1353,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(board.get_by_role("heading", name="Colors", exact=True)).to_be_visible()
             page.goto(origin + "/applications/clients/partner-portal")
             expect(page.get_by_text("You don’t have permission to view applications.")).to_be_visible()
-            assert len(writes) == (37 if theme == "light" else 36), writes  # +7: agent client confirmations; +6: step-up preflight+confirm on audience, launch URL, scopes, add-only redirects, replace redirects; +4: preflight on rotate/register, preflight+confirm on revoke-old
+            assert len(writes) == (39 if theme == "light" else 38), writes  # +7: agent client confirmations; +8: step-up preflight+confirm on audience, launch URL, scopes (x2), add-only redirects, replace redirects; +4: preflight on rotate/register, preflight+confirm on revoke-old
             assert not errors, errors
             page.close()
             print(f"PASS console {width}px {theme}: My apps, directories, scopes, registration and rotation clipboard, redirects and read-only access")

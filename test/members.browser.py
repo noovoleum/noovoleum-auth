@@ -99,6 +99,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             rosters = {"nusantara": deepcopy(NUSANTARA), "brantika": [member("somchai", "owner")],
                        "noovoleum": [member("dewi", "platform_owner"), member("ratna", "platform_security")]}
             custom_roles = [{"id": "r1", "role": "dispatcher", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"}]
+            brantika_roles = []
             app_roles = [{"id": "nexus_viewer", "name": "Nexus viewer", "permissions": ["nexus:box:read"], "version": 1, "members": []},
                          {"id": "warden_user", "name": "Warden user", "permissions": ["warden:app:open"], "version": 1, "members": []}]
             closed, viewer = set(), {"id": "ratna"}
@@ -164,7 +165,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return refuse(r, 403, "YOU_ARE_NOT_ALLOWED_TO_LIST_A_ROLE")
                 if down[0]:
                     return r.fulfill(status=503, json={"message": "unavailable"})
-                answer(r, "roles", custom_roles if org == "nusantara" else [])
+                answer(r, "roles", custom_roles if org == "nusantara" else brantika_roles if org == "brantika" else [])
 
             def engine(r):
                 method, parts = r.request.method, [unquote(p) for p in urlsplit(r.request.url).path.split("/")[4:]]
@@ -182,7 +183,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     if down[0]:
                         return r.fulfill(status=503, content_type="application/problem+json", body=json.dumps({"code": "unavailable"}))
                     return answer(r, len(reads), {"id": org, "name": NAMES[org], "slug": org, "kind": "partner", "status": "suspended" if org in closed else "active", "pinned": org == "noovoleum",
-                        "eligible": org not in closed, "more_members": False, "roles": [c["role"] for c in custom_roles] if org == "nusantara" else [],
+                        "eligible": org not in closed, "more_members": False, "roles": [c["role"] for c in (custom_roles if org == "nusantara" else brantika_roles if org == "brantika" else [])],
                         "members": [{**m["user"], "member_id": m["id"], "role": m["role"]} for m in rosters[org]]})
                 writes.append((method, "/".join(parts), body))
                 operator, tenant = viewer.get("orgManage"), bool({"owner", "admin"} & set((role_in(org) or "").split(","))) and org not in closed and org != "noovoleum"
@@ -803,28 +804,31 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             refusal = []
 
             def ceiling(r):
+                org = urlsplit(r.request.url).path.split("/")[3]
                 if r.request.method == "PUT" and refusal:
                     return r.fulfill(status=403, json={"_tag": "Forbidden", "message": refusal.pop()})
                 if r.request.method == "PUT":
                     saved.append(r.request.post_data_json)
-                    ceilings["nusantara"] = {"everything": False, "permissions": sorted(f"{res}:{a}" for res, acts in saved[-1]["permissions"].items() for a in acts)}
-                r.fulfill(json=ceilings["nusantara"])
+                    ceilings[org] = {"everything": False, "permissions": sorted(f"{res}:{a}" for res, acts in saved[-1]["permissions"].items() for a in acts)}
+                r.fulfill(json=ceilings.get(org, {"everything": False, "permissions": []}))
             page.route("**/v1/orgs/*/ceiling", ceiling)
 
-            # Who uses what, answered from the same rows as everything else here: the roles of the organization and of the
-            # one below it (Brantika), the people holding them, the owners and administrators, who hold everything allowed
-            # there, and the app roles of the platform organization, for those who may list them.
+            # Who uses what, answered from the same rows as everything else here: the roles of the organization, of the
+            # one below it (Brantika), and any subtree custom role from an ancestor above, the people holding them, the
+            # owners and administrators, and the app roles of the platform organization for those who may list them.
             catalog = []
             below = {"nusantara": ["brantika"]}
+            above = {"brantika": ["nusantara"]}
             ceilings["brantika"] = {"everything": False, "permissions": ["nexus:box:read"]}
             custom_roles[:] = [
                 {"id": "r1", "role": "dispatcher", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"},
                 {"id": "r2", "role": "box_operator", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"},
                 {"id": "r4", "role": "warden_ops", "permission": {"warden:device": ["decommission"]}, "createdAt": "2026-11-22T11:30:00Z"},
             ]
-            brantika_roles = [{"id": "b1", "role": "partner_view", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"}]
+            brantika_roles[:] = [{"id": "b1", "role": "partner_view", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"}]
             rosters["nusantara"][:] = [member("ratna", "owner"), member("devi", "member,dispatcher,box_operator"), member("budi", "member,box_operator"), member("sari", "member,warden_ops")]
             rosters["brantika"].append(member("tono", "member,partner_view"))
+            hold_usage, parked_usage, usage_fail = [False], [], [False]
 
             def inside(perm, ceiling_):
                 res, _, act = perm.rpartition(":")
@@ -835,14 +839,32 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
                 expect(page.locator("[data-slot=toast]")).to_have_count(0)
 
+            def wait_parked_usage():
+                for _ in range(100):
+                    if parked_usage:
+                        return
+                    page.wait_for_timeout(50)
+                raise AssertionError("usage read was never asked for")
+
+            def release_usage():
+                req_u, body = parked_usage.pop(0)
+                try:
+                    req_u.fulfill(json=body)
+                except Exception:
+                    pass
+
             def usage(r):
                 org = urlsplit(r.request.url).path.split("/")[4]
                 if not viewer.get("orgRead"):
                     return refuse(r, 403, "forbidden")
+                if usage_fail[0]:
+                    return r.fulfill(status=500, json={"code": "unavailable"})
                 items = []
+                ancestors = above.get(org, [])
                 for o in sorted([org] + below.get(org, []), key=NAMES.get):
                     # As the server: a permission counts only where every organization on the way up allows it too.
-                    allowed = lambda p, o=o: all(inside(p, ceilings.get(x, {"everything": False, "permissions": []})) for x in {o, org})
+                    path_orgs = {o, org, *ancestors}
+                    allowed = lambda p, path_orgs=path_orgs: all(inside(p, ceilings.get(x, {"everything": False, "permissions": []})) for x in path_orgs)
                     for word, name in (("owner", "Owners"), ("admin", "Administrators")) if o != "noovoleum" else ():  # there the words give nothing
                         holders = sorted(m["user"]["id"] for m in rosters[o] if word in m["role"].split(","))
                         perms = sorted(p for p in catalog if not p.startswith(("auth:", "sso:")) and allowed(p))
@@ -860,7 +882,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                             if granted:
                                 items.append({"id": t["id"], "name": t["name"], "kind": "template", "org_id": o, "org_slug": o, "org_name": NAMES[o],
                                               "permissions": granted, "holders": sorted(t["members"])})
-                r.fulfill(json={"app_roles_included": bool(viewer.get("orgManage")), "roles": {"total": len(items), "items": items}})
+                root_allowed = lambda p: all(inside(p, ceilings.get(x, {"everything": False, "permissions": []})) for x in {org, *ancestors})
+                for anc in ancestors:
+                    for role_ in (custom_roles if anc == "nusantara" else []):
+                        if not role_.get("appliesToDescendants"):
+                            continue
+                        granted = sorted(f"{res}:{a}" for res, acts in role_["permission"].items() for a in acts if root_allowed(f"{res}:{a}"))
+                        if granted:
+                            items.append({"id": role_["role"], "name": role_["role"], "kind": "custom", "org_id": anc, "org_slug": anc, "org_name": NAMES[anc],
+                                          "from_above": True, "permissions": granted, "holders": sorted(m["user"]["id"] for m in rosters[anc] if role_["role"] in m["role"].split(","))})
+                body = {"app_roles_included": bool(viewer.get("orgManage")), "roles": {"total": len(items), "items": items}}
+                if hold_usage[0]:
+                    hold_usage[0] = False
+                    parked_usage.append((r, deepcopy(body)))
+                    return
+                r.fulfill(json=body)
             page.route("**/v1/engine/orgs/*/usage", usage)
 
             sign_in_as("dewi", **operator)
@@ -877,18 +913,33 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("checkbox", name="nexus:box:read", exact=True)).to_be_disabled()
             expect(page.get_by_role("button", name="Save", exact=True)).to_have_count(0)
             # Who uses what is read with the page, for a viewer too: per app the roles and the people (each counted once), per
-            # feature the roles; the roles stand behind the badge and open their page.
+            # feature the roles; the roles stand behind the badge (accessible name names app/feature) and open on hover, tap, and Enter.
             nexus = page.get_by_role("region", name="Nexus", exact=True)
             expect(nexus.get_by_text("0 roles", exact=True)).to_be_visible()  # Nexus is not included
-            expect(page.get_by_role("button", name="2 roles · 2 people", exact=True)).to_have_count(2)  # Warden and its Device feature
-            warden_use = page.get_by_role("button", name="2 roles · 2 people", exact=True).first
-            if not phone:
+            warden_use = page.get_by_role("button", name="Warden: 2 roles, 2 people", exact=True)
+            warden_dev_use = page.get_by_role("button", name="Warden, Device: 2 roles, 2 people", exact=True)
+            expect(warden_use).to_be_visible()
+            expect(warden_dev_use).to_be_visible()
+            card = page.locator('[data-slot="hover-card-content"]')
+            if phone:
+                assert warden_use.bounding_box()["height"] >= 44
+                warden_use.tap()
+                expect(card.get_by_role("link", name="warden_ops", exact=True)).to_have_attribute("href", "/orgs/nusantara/roles/warden_ops?tab=permissions")
+                assert card.get_by_role("link", name="warden_ops", exact=True).bounding_box()["height"] >= 44
+                expect(card.get_by_text("Owners of Nusantara Energi", exact=True)).to_be_visible()
+                warden_use.tap()
+                expect(card).to_have_count(0)
+            else:
                 warden_use.hover()
-                card = page.locator('[data-slot="hover-card-content"]')
                 expect(card.get_by_role("link", name="warden_ops", exact=True)).to_have_attribute("href", "/orgs/nusantara/roles/warden_ops?tab=permissions")
                 expect(card.get_by_text("Owners of Nusantara Energi", exact=True)).to_be_visible()
                 expect(card.get_by_role("link", name="Owners of Nusantara Energi", exact=True)).to_have_count(0)  # no page for a built-in role
                 page.mouse.move(0, 0)
+                expect(card).to_have_count(0)
+                warden_use.focus()
+                warden_use.press("Enter")
+                expect(card.get_by_role("link", name="warden_ops", exact=True)).to_be_visible()
+                page.keyboard.press("Escape")
                 expect(card).to_have_count(0)
             shot("org-apps-read")
             # App roles are counted only by those who may list them, and the page says when they are left out.
@@ -902,15 +953,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             change = page.get_by_role("link", name="Change", exact=True)
             if phone:
                 assert change.bounding_box()["height"] >= 44
+            # B2: hold the FIRST usage answer (Nexus excluded), add Nexus, save, release the old answer -> it is never used!
+            hold_usage[0] = True
             change.click()
+            wait_parked_usage()
             save = page.get_by_role("button", name="Save", exact=True)  # the bar's: the page has no other while nothing changed
             expect(page.get_by_role("checkbox", name="warden:device:decommission", exact=True)).to_be_checked()  # by the stored wildcard
             expect(page.get_by_role("checkbox", name=re.compile("^auth:"))).to_have_count(0)
             expect(save).to_have_count(0)  # nothing changed yet, so nothing to save
+            if phone:
+                assert page.get_by_role("button", name="Warden: 2 of 2 allowed. Select several", exact=True).bounding_box()["height"] >= 44
             page.get_by_role("checkbox", name="nexus:box:read", exact=True).click()
             shot("org-apps")
             save.click()
             expect(save).to_have_count(0)  # saved: nothing left to save
+            release_usage()  # pre-save response arrives late: must be ignored in favour of the post-save reset read
             # A wildcard nobody touched stays one: it also covers what the app adds later.
             assert saved == [{"permissions": {"auth:org": ["read"], "nexus:box": ["read"], "warden:device": ["*"]}}], saved
             saved.clear()
@@ -921,8 +978,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             commissioning = page.get_by_role("checkbox", name="warden:device:commissioning", exact=True)
             decommission = page.get_by_role("checkbox", name="warden:device:decommission", exact=True)
             nexus_read = page.get_by_role("checkbox", name="nexus:box:read", exact=True)
-            expect(page.get_by_role("button", name="5 roles · 5 people", exact=True)).to_have_count(2)  # Nexus and its Box: read
-            expect(page.get_by_role("button", name="2 roles · 2 people", exact=True)).to_have_count(2)  # Warden and its Device feature
+            expect(page.get_by_role("button", name="Nexus: 5 roles, 5 people", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Nexus, Box: 5 roles, 5 people", exact=True)).to_be_visible()
+            expect(warden_use).to_be_visible()
+            expect(warden_dev_use).to_be_visible()
             shot("org-apps-usage")
             # Taking away a feature only the owners have: one role, one person, named as owners and without a link.
             commissioning.click()
@@ -938,9 +997,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(commissioning).to_be_checked()
             expect(save).to_have_count(0)  # saved: nothing left to save
             # Two roles lose the other feature: the owners and one custom role, whose name opens the role.
-            page.get_by_role("checkbox", name="warden:device:decommission", exact=True).click()
+            decommission.click()
             expect(bar).to_contain_text("Taking away 1 feature affects 2 roles (2 people)")
             expect(bar.get_by_role("link", name="warden_ops", exact=True)).to_have_attribute("href", "/orgs/nusantara/roles/warden_ops?tab=permissions")
+            if phone:
+                assert bar.get_by_role("link", name="warden_ops", exact=True).bounding_box()["height"] >= 44
             expect(bar).to_contain_text("warden_ops (1 person) loses Device: decommission")
             expect(bar).to_contain_text("Owners of Nusantara Energi (1 person) lose Device: decommission")
             shot("org-apps-warning")
@@ -951,35 +1012,113 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_label("Notifications").get_by_text("Apps and features saved.", exact=False)).to_be_visible()
             dismiss_toasts()
             # A limit counts for the organizations below too: the role in Brantika is named with its organization.
+            # S2 + M3: leaving with an unsaved draft asks first; staying keeps the draft; discarding follows the child role link.
             nexus_read.click()
             expect(bar).to_contain_text("Taking away 1 feature affects 5 roles (5 people)")
-            expect(bar.get_by_role("link", name="partner_view (Brantika Refinery)", exact=True)).to_have_attribute("href", "/orgs/brantika/roles/partner_view?tab=permissions")
+            child_link = bar.get_by_role("link", name="partner_view (Brantika Refinery)", exact=True)
+            expect(child_link).to_have_attribute("href", "/orgs/brantika/roles/partner_view?tab=permissions")
             expect(bar).to_contain_text("partner_view (Brantika Refinery) (1 person) loses Box: read")
             expect(bar).to_contain_text("box_operator (2 people) loses Box: read")  # two people, each with two roles, each counted once
             shot("org-apps-warning-below")
+            child_link.click()
+            leave = page.get_by_role("alertdialog", name="Leave without saving?")
+            expect(leave).to_be_visible()
+            expect(leave).to_contain_text("You have unsaved changes to apps and features.")
+            leave.get_by_role("button", name="Stay", exact=True).click()
+            expect(leave).to_have_count(0)
+            expect(nexus_read).not_to_be_checked()
+            child_link.click()
+            expect(leave).to_be_visible()
+            leave.get_by_role("button", name="Discard and leave", exact=True).click()
+            expect(page).to_have_url(origin + "/orgs/brantika/roles/partner_view?tab=permissions")
+            expect(page.get_by_role("heading", name="partner_view", exact=True)).to_be_visible()
+            page.goto(origin + "/system/organizations/nusantara/apps")
+            expect(page.get_by_role("button", name="Nexus: 5 roles, 5 people", exact=True)).to_be_visible()
+            # B2: holding a reconnect refresh (without any clock hack) makes the effect unknown, never "No existing role loses access".
+            hold_usage[0] = True
+            context.set_offline(True)
+            context.set_offline(False)
+            wait_parked_usage()
+            commissioning.click()
+            expect(bar).to_contain_text("unknown")
+            expect(bar.get_by_text("No existing role loses access", exact=False)).to_have_count(0)
+            expect(page.get_by_role("button", name=re.compile(r": \d+ roles?, \d+ (?:person|people)$"))).to_have_count(0)
+            release_usage()
+            expect(bar).to_contain_text("Taking away 1 feature affects 1 role (1 person)")
             bar.get_by_role("button", name="Discard", exact=True).click()
             expect(bar).to_have_count(0)
-            expect(nexus_read).to_be_checked()
             # When who uses the features could not be read, the bar says the effect is unknown; it never says nobody.
-            page.unroute("**/v1/engine/orgs/*/usage")
-            page.route("**/v1/engine/orgs/*/usage", lambda r: r.fulfill(status=500, json={"code": "unavailable"}))
-            page.evaluate("() => { const now = Date.now; Date.now = () => now() + 60000 }")  # past the 30 s staleTime; reconnecting refetches stale reads
+            usage_fail[0] = True
             context.set_offline(True)
             context.set_offline(False)
             expect(page.get_by_text("Could not load who uses these features.", exact=True)).to_be_visible()
             commissioning.click()
             expect(bar).to_contain_text("Could not read who uses these features, so the effect of taking features away is unknown.")
             expect(bar.get_by_text("Taking away", exact=False)).to_have_count(0)
-            expect(page.get_by_role("button", name=re.compile(r"^\d+ roles? ·"))).to_have_count(0)  # no number while unknown
+            expect(page.get_by_role("button", name=re.compile(r": \d+ roles?, \d+ (?:person|people)$"))).to_have_count(0)  # no number while unknown
             expect(page.get_by_text("0 roles", exact=True)).to_have_count(0)
             shot("org-apps-unknown")
             bar.get_by_role("button", name="Discard", exact=True).click()
             expect(bar).to_have_count(0)
-            page.unroute("**/v1/engine/orgs/*/usage")
-            page.route("**/v1/engine/orgs/*/usage", usage)
+            usage_fail[0] = False
             page.get_by_role("button", name="Retry", exact=True).click()
-            expect(page.get_by_role("button", name="5 roles · 5 people", exact=True)).to_have_count(2)
+            expect(page.get_by_role("button", name="Nexus: 5 roles, 5 people", exact=True)).to_be_visible()
             expect(page.get_by_text("Could not load who uses these features.", exact=True)).to_have_count(0)
+            # B1 UI: a subtree custom role on the parent above appears on the child's page as losing access here (not ending).
+            custom_roles.append({"id": "r_sub", "role": "regional_ops", "appliesToDescendants": True, "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"})
+            rosters["nusantara"][3]["role"] = "member,warden_ops,regional_ops"
+            page.goto(origin + "/system/organizations/brantika/apps")
+            page.get_by_role("checkbox", name="nexus:box:read", exact=True).click()
+            expect(bar).to_contain_text("regional_ops (Nusantara Energi) (1 person) loses access here to Box: read.")
+            bar.get_by_role("button", name="Discard", exact=True).click()
+            custom_roles.pop()
+            rosters["nusantara"][3]["role"] = "member,warden_ops"
+            # M1 + S3 + S6: disambiguated same-name features across two apps, long role name wrapping in card, and scrollable warning list.
+            long_role = "very_long_custom_role_name_for_wrapping_check_inside_the_card"
+            saved_catalog = list(catalog)
+            saved_ceiling_n = deepcopy(ceilings["nusantara"])
+            saved_roles_n = deepcopy(custom_roles)
+            catalog[:] = ["auth:org:read", "nexus:box:read", "warden:box:read", "warden:device:commissioning", "warden:device:decommission"]
+            fixture("**/v1/apps", [{"app": app, "audience": f"https://{app}.example", "updatedAt": "2026-11-20T00:00:00Z", "permissions": permissions} for app, permissions in
+                                   (("auth", ["auth:org:read"]), ("nexus", ["nexus:box:read"]), ("warden", ["warden:box:read", "warden:device:commissioning", "warden:device:decommission"]))])
+            ceilings["nusantara"]["permissions"] = sorted(set(ceilings["nusantara"]["permissions"]) | {"warden:box:read"})
+            custom_roles.append({"id": "r_long", "role": long_role, "permission": {"warden:box": ["read"], "warden:device": ["commissioning"]}, "createdAt": "2026-11-22T11:30:00Z"})
+            for idx in range(12):
+                custom_roles.append({"id": f"r_many_{idx}", "role": f"ops_team_{idx:02d}", "permission": {"warden:device": ["commissioning"]}, "createdAt": "2026-11-22T11:30:00Z"})
+            page.goto(origin + "/system/organizations/nusantara/apps")
+            warden_box_btn = page.get_by_role("button", name="Warden, Box: 2 roles, 1 person", exact=True)
+            expect(warden_box_btn).to_be_visible()
+            if phone:
+                warden_box_btn.tap()
+            else:
+                warden_box_btn.focus()
+                warden_box_btn.press("Enter")
+            long_link = card.get_by_role("link", name=long_role, exact=True)
+            expect(long_link).to_be_visible()
+            card_box, link_box = card.bounding_box(), long_link.bounding_box()
+            assert link_box["x"] + link_box["width"] <= card_box["x"] + card_box["width"] + 2, (link_box, card_box)
+            if phone:
+                warden_box_btn.tap()
+            else:
+                page.keyboard.press("Escape")
+            expect(card).to_have_count(0)
+            page.get_by_role("checkbox", name="nexus:box:read", exact=True).click()
+            page.get_by_role("checkbox", name="warden:box:read", exact=True).click()
+            expect(bar).to_contain_text("Nexus — Box: read")
+            expect(bar).to_contain_text("Warden — Box: read")
+            page.get_by_role("checkbox", name="warden:device:commissioning", exact=True).click()
+            warn_list = bar.locator("ul")
+            assert warn_list.evaluate("el => el.scrollHeight > el.clientHeight"), "long affected-roles list must scroll inside the bar"
+            expect(bar.get_by_role("button", name="Discard", exact=True)).to_be_in_viewport()
+            expect(bar.get_by_role("button", name="Save", exact=True)).to_be_in_viewport()
+            bar.get_by_role("button", name="Discard", exact=True).click()
+            catalog[:] = saved_catalog
+            ceilings["nusantara"] = saved_ceiling_n
+            custom_roles[:] = saved_roles_n
+            fixture("**/v1/apps", [{"app": app, "audience": f"https://{app}.example", "updatedAt": "2026-11-20T00:00:00Z", "permissions": permissions} for app, permissions in
+                                   (("auth", ["auth:org:read"]), ("nexus", ["nexus:box:read"]), ("warden", ["warden:device:commissioning", "warden:device:decommission"]))])
+            page.goto(origin + "/system/organizations/nusantara/apps")
+            expect(page.get_by_role("button", name="Nexus: 5 roles, 5 people", exact=True)).to_be_visible()
             # A refusal says why, and keeps the choice.
             refusal.append("This would remove access from the people who run Auth")
             nexus_read.click()

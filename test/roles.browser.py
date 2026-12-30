@@ -613,7 +613,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # to the page that allows it for those who may open that page.
             nexus_section = page.locator('section[aria-label="Nexus"]')
             expect(nexus_section.get_by_text("Noovoleum may not use this.", exact=True)).to_be_visible()
-            expect(nexus_section.get_by_role("link", name="Allow in Apps and features →", exact=True)).to_have_attribute("href", "/system/organizations/noovoleum/apps")
+            allow_link = nexus_section.get_by_role("link", name="Allow in Apps and features →", exact=True)
+            expect(allow_link).to_have_attribute("href", "/system/organizations/noovoleum/apps")
+            if width < 768:
+                assert allow_link.bounding_box()["height"] >= 44
+                assert why_btn.bounding_box()["height"] >= 44
             shot("platform-role-locked-feature")
 
             shot("platform-role-detail")
