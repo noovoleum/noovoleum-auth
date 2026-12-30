@@ -4,6 +4,7 @@ import { createHmac, randomUUID } from "node:crypto"
 import { isIP } from "node:net"
 import { z } from "zod"
 import { adminTool, TOOLS } from "./admin-tools.ts"
+import { decide, type Choice } from "../shared/approval-setting.ts"
 import { ManifestError } from "./acl.ts"
 import { writeAudit } from "./audit-write.ts"
 import { asActor, pool, readSnapshot, type Reader } from "./db.ts"
@@ -23,19 +24,10 @@ const inOrder = (args: string) => JSON.stringify(JSON.parse(args), (_, v) => v &
 export const callHash = (connection: string, app: string, tool: string, args: string) =>
   createHmac("sha256", derivedKey("mcp-proposals")).update(JSON.stringify([connection, app, tool, inOrder(args)])).digest("hex")
 
-export type Choice = "allow" | "ask" | "block"
+export { decide, type Choice }
 type Saved = { tool: string; reads: boolean; setting: Choice; at: string }
 export const settings = async (c: Reader, userId: string, app: string) =>
   (await c.query<Saved>(`select tool,reads,setting,at::text at from mcp_setting where user_id=$1 and app=$2`, [userId, app])).rows
-/** P12. A tool that changed groups keeps earlier restrictions but never earlier consent. */
-export function decide(rows: Saved[], tool: string, kind: Asks): Choice {
-  const reads = kind === "reads"
-  const own = rows.find((r) => r.reads === reads && r.tool === tool) ?? rows.find((r) => r.reads === reads && !r.tool)
-  const prior = rows.find((r) => r.reads !== reads && r.tool === tool)?.setting
-  const choice = own?.setting ?? (kind === "asks" ? "ask" : "allow")
-  if (prior === "block" || choice === "block") return "block"
-  return kind === "always" || prior === "ask" ? "ask" : choice
-}
 /** A destructive call that runs by choice leaves this before it is sent, and takes it away when the app gave a clear answer. What
  *  stays may have happened: a lost answer, or a server that stopped on the way. */
 export const sentMark = (hash: string) => `noov:mcp-sent:${hash}`

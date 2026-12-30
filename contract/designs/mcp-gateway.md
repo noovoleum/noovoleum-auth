@@ -128,7 +128,7 @@ Owner's decision, 25 December 2026: an agent may propose a destructive change, a
 - **P17. The agent** gets no tool, address or hint for this. `describe` says `needs_approval` with the choice in it, and a call that has to ask answers as in P1. P2 still holds: with "every change", the sixth waiting call of one agent is refused.
 - **P18. Auth's own tools** use the same rules. Every new action is critical unless explicitly classified as a read. The approval page separates current account and app details from the requested data. The page never offers to remember a critical action.
 
-The existing settings page at `/approvals/settings` edits change choices. The read and block controls are separate console work.
+The settings page at `/approvals/settings` shows each app's reads and changes, every action and every group with allow, ask or block (P11, P14, P16).
 
 ## Order
 

@@ -8,6 +8,7 @@ import { z } from "zod"
 import { callTool, listTools, moved, type AppAddress, type AppResult } from "./app-client.ts"
 import { ManifestError } from "./manifest-error.ts"
 import type { Choice } from "./mcp-ask.ts"
+import type { Asks } from "../shared/approval-setting.ts"
 import type { Runner } from "./proposals.ts"
 
 export type GatewayApp = { app: string; name: string }
@@ -128,8 +129,7 @@ function usable(raw: unknown[]): Listed[] {
     return [{ name, title: cut(title), description: cut(description), schema, undoable: _meta?.["com.noovoleum/undoable"], hints: annotations }]
   })
 }
-/** Rule 9, the strictest first: always asks; the person decides, and it asks or runs unless they say otherwise; only reads. */
-export type Asks = "always" | "asks" | "runs" | "reads"
+export type { Asks }
 /** Rule P16, for a tool that two connections see differently: never more asking than there is, and never without a choice. */
 export const joined = (a: Asks, b: Asks): Asks => a === b ? a : [a, b].some((k) => k === "runs" || k === "reads") ? "runs" : "asks"
 /** A missing hint is not a promise: a tool that does not say enough always asks. Never kept, but worked out from the list each time. */
