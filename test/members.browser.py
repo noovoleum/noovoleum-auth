@@ -925,6 +925,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert warden_use.bounding_box()["height"] >= 44
                 warden_use.tap()
                 expect(card.get_by_role("link", name="warden_ops", exact=True)).to_have_attribute("href", "/orgs/nusantara/roles/warden_ops?tab=permissions")
+                card.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
                 assert card.get_by_role("link", name="warden_ops", exact=True).bounding_box()["height"] >= 44
                 expect(card.get_by_text("Owners of Nusantara Energi", exact=True)).to_be_visible()
                 warden_use.tap()
@@ -1095,6 +1096,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 warden_box_btn.press("Enter")
             long_link = card.get_by_role("link", name=long_role, exact=True)
             expect(long_link).to_be_visible()
+            card.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
             card_box, link_box = card.bounding_box(), long_link.bounding_box()
             assert link_box["x"] + link_box["width"] <= card_box["x"] + card_box["width"] + 2, (link_box, card_box)
             if phone:
