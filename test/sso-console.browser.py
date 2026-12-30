@@ -48,7 +48,7 @@ def problem(status, code, **extra):
     return {"status": status, "content_type": "application/problem+json", "body": json.dumps({"code": code, "detail": code, **extra})}
 
 
-def me(role, permissions):
+def me(role, permissions) -> dict:
     org = {"id": "nusantara", "slug": "nusantara", "name": ORG_NAME, "role": role, "permissions": permissions, "pinned": False}
     return {"user": {"id": "ayu", "name": "Ayu Nara", "email": "ayu@nusantara.example", "platformAdmin": False}, "orgs": [org], **ME_FLAGS}
 
@@ -66,7 +66,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             errors = []
             page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
             # What the server would answer now: who is asking, what is stored, and which refusal the next write meets.
-            state = {"me": me("owner", MANAGE), "claimable": False, "dns": False, "identity_conflict": True, "stranded": ["devi@nusantara.example", "budi@nusantara.example"]}
+            state: dict = {"me": me("owner", MANAGE), "claimable": False, "dns": False, "identity_conflict": True, "stranded": ["devi@nusantara.example", "budi@nusantara.example"]}
             conns, posts, unproven = [], [], []  # writes with a proof, and the same writes as they went out first, with none
 
             def fixture(pattern, body, status=200):
@@ -79,16 +79,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             fixture("**/v1/setup", {"code": "not_found"}, 404)
             fixture("**/api/auth/**", {})
 
+            fixture("**/v1/engine/orgs/nusantara", {"id": "nusantara", "slug": "nusantara", "name": ORG_NAME, "pinned": False, "eligible": True})
+
             def connections(r):
                 req = r.request
                 tail = urlsplit(req.url).path.split("/v1/engine/sso/connections", 1)[1].strip("/")
                 if req.method == "GET":
+                    if state.get("platform"):
+                        assert tail == "" and parse_qs(urlsplit(req.url).query) == {"orgId": ["central"]}, req.url
+                        return r.fulfill(json={"items": []})
                     assert tail == "" and parse_qs(urlsplit(req.url).query) == {"orgId": ["nusantara"]}, req.url
-                    if not state["me"]["orgs"][0]["permissions"]:
+                    if not state["me"]["orgRead"] and not state["me"]["orgs"][0]["permissions"]:
                         return r.fulfill(**problem(403, "forbidden"))
                     return r.fulfill(json={"items": conns})
                 body = req.post_data_json
-                assert "manage" in "".join(state["me"]["orgs"][0]["permissions"]), "a reader's page dispatched a write"
+                assert not state.get("platform") and (state["me"]["orgManage"] or MANAGE[1] in state["me"]["orgs"][0]["permissions"]), "a reader's page dispatched a write"
                 if "code" not in body:
                     # The confirm gesture's request goes out first with no proof (CONSOLE §3); with no confirmation from the last ten
                     # minutes the server asks before it looks at the change itself.
@@ -163,6 +168,48 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         h = scope.get_by_role("button", name=name, exact=True).bounding_box()["height"]
                         assert h >= 44, f"{name}: {h}px"
 
+            def fill_create(form):
+                form.get_by_label("Provider ID", exact=True).fill("acme-sso")
+                form.get_by_label("Email domain", exact=True).fill("nusantara.example")
+                form.get_by_label("Discovery URL", exact=True).fill(DISCOVERY)
+                form.get_by_label("Client ID", exact=True).fill("noovoleum-auth")
+                form.get_by_label("Client secret", exact=True).fill("DEMO ONLY — NOT A CREDENTIAL")
+
+            # Instance admin: the only membership is the platform organization. The tenant name for deletion
+            # comes from the directory, not a made-up membership.
+            staff = me("platform_admin", ["auth:org:read", "auth:org:manage"])
+            staff["orgs"][0].update(id="central", slug="central", name="Central", pinned=True, eligible=True)
+            staff.update(orgRead=True, orgManage=True)
+            state.update(me=staff, platform=True)
+            page.goto(origin + "/orgs/central/sso")
+            expect(page.get_by_text("No single sign-on connection yet", exact=True)).to_be_visible()
+            add = page.get_by_role("button", name="Add connection", exact=True)
+            expect(add).to_have_count(0)
+            expect(page.get_by_text("Staff sign-in is set up on the server, not here.", exact=True)).to_be_visible()
+            shot("platform")
+            state.update(platform=False, claimable=True)
+            page.goto(origin + "/orgs/nusantara/sso")
+            expect(add).to_be_visible()
+            add.click()
+            form = page.get_by_role("dialog", name="Add connection", exact=True)
+            fill_create(form)
+            hold(form.get_by_role("button", name="Create connection", exact=True))
+            enter_code("Create connection")
+            card = page.get_by_role("listitem", name="acme-sso", exact=True)
+            for action in ("Challenge domain for", "Edit", "Delete"):
+                expect(card.get_by_role("button", name=f"{action} acme-sso", exact=True)).to_be_visible()
+            assert posts[-1][0] == "" and posts[-1][1]["organizationId"] == "nusantara" and posts[-1][1]["confirm"] is True
+            shot("instance-admin")
+            card.get_by_role("button", name="Delete acme-sso", exact=True).click()
+            gate = page.get_by_role("alertdialog", name="Delete acme-sso", exact=True)
+            gate.get_by_role("textbox").fill(ORG_NAME)
+            expect(gate.get_by_role("button", name="Confirm", exact=True)).to_be_enabled()
+            state["stranded"] = []
+            gate.get_by_role("button", name="Confirm", exact=True).click()
+            enter_code("Delete acme-sso")
+            expect(add).to_be_visible()
+            assert posts[-1][0] == "acme-sso/delete" and posts[-1][1]["confirm"] == ORG_NAME
+            state.update(me=me("owner", MANAGE), claimable=False, stranded=["devi@nusantara.example", "budi@nusantara.example"])
             page.goto(origin + "/orgs/nusantara/sso")
 
             # 1. Manage holder, nothing registered yet: the empty state offers the create dialog.
@@ -221,11 +268,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.goto(origin + "/orgs/nusantara/sso")
             item = page.get_by_role("listitem", name="acme-sso", exact=True)
             expect(item).to_contain_text("Domain not verified")
-            expect(page.get_by_text("You can view this organization’s connection. Changing it needs the", exact=False)).to_be_visible()
+            expect(page.get_by_text("Instance owners and admins, and members allowed to manage single sign-on, can change this connection.", exact=True)).to_be_visible()
+            expect(page.get_by_text(MANAGE[1], exact=False)).to_have_count(0)
             expect(page.get_by_role("button", name="Add connection", exact=True)).to_have_count(0)
             for gone in ("Challenge domain for acme-sso", "Verify domain for acme-sso", "Edit acme-sso", "Delete acme-sso"):
                 expect(page.get_by_role("button", name=gone, exact=True)).to_have_count(0)
             shot("reader")
+            for role in ("owner", "admin"):
+                state["me"] = me(role, [])
+                page.goto(origin + "/orgs/nusantara/sso")
+                expect(page.get_by_text("Single sign-on isn’t included in this organization’s apps and features. An instance admin can add it.", exact=True)).to_be_visible()
+                expect(add).to_have_count(0)
+                expect(item).to_have_count(0)
+                if not phone:
+                    expect(page.get_by_role("link", name="Single sign-on", exact=True).first).to_be_visible()
+                shot(f"limited-{role}")
             state["me"] = me("member", [])
             page.goto(origin + "/orgs/nusantara/sso")
             expect(page.get_by_text("You don’t have permission to view this organization’s single sign-on connections.", exact=True)).to_be_visible()
@@ -315,12 +372,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 "invalid_client_secret": "never shown again", "provider_id_reserved": "reserved for another sign-in method",
                 "confirm_required": "press-and-hold button", "no_challenge": "Challenge the domain first",
                 "challenge_changed": "challenge changed while verifying"}
-            def fill_create(form):
-                form.get_by_label("Provider ID", exact=True).fill("acme-sso")
-                form.get_by_label("Email domain", exact=True).fill("nusantara.example")
-                form.get_by_label("Discovery URL", exact=True).fill(DISCOVERY)
-                form.get_by_label("Client ID", exact=True).fill("noovoleum-auth")
-                form.get_by_label("Client secret", exact=True).fill("DEMO ONLY — NOT A CREDENTIAL")
             for code, fragment in REFUSAL_TEXT.items():
                 state["refusal"] = code
                 page.get_by_role("button", name="Add connection", exact=True).click()

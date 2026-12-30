@@ -78,10 +78,10 @@ export function Shell() {
  *  Entries with the same `section` are one sidebar item, named after the first one shown, and tabs on the page. */
 type Entry = { section?: string; title: string; icon: LucideIcon; at: string; link: LinkProps; show: boolean; exact?: boolean; keywords?: string[]; settings?: boolean }
 
-// Single sign-on: a member holding a connection capability, or an instance admin who can read organizations (SSO §5).
+// Organization admins can also see why single sign-on isn't included (SSO §5).
 // ponytail: visibility, like the page's own gating, reads this member's own org entry only — an ancestor's
 // subtree grant is invisible in the shell though the server allows it (review F4). Surface through /v1/me if used.
-const canSeeSso = (me: Me, org: Org) => !!me.orgRead || org.permissions.some((p) => p === "sso:connection:read" || p === "sso:connection:manage")
+const canSeeSso = (me: Me, org: Org) => !!me.orgRead || !!me.orgManage || (!org.pinned && isOrgAdmin(org.role)) || org.permissions.some((p) => p === "sso:connection:read" || p === "sso:connection:manage")
 
 function orgEntries(me: Me, org: Org): Entry[] {
   const page = (id: string, title: string, icon: LucideIcon, show = true): Entry =>

@@ -154,6 +154,15 @@ const stopServer = async (child: Child | undefined) => {
 let server: ReturnType<typeof Bun.spawn> | undefined
 let db: pg.Pool
 const q = async <T = any>(sql: string, v: unknown[] = []) => (await db.query(sql, v)).rows as T[]
+/** Wait until a backend is blocked by `pid` inside a statement that looks like `statement` (default: any). */
+const blockedBy = async (pid: number, statement = "%") => {
+  for (let n = 0; ; n++) {
+    const waiting = await q(`select 1 from pg_stat_activity where datname=current_database() and $1=any(pg_blocking_pids(pid)) and query like $2`, [pid, statement])
+    if (waiting.length) return
+    if (n > 2000) throw new Error("the request never waited for the test's lock")
+    await Bun.sleep(5)
+  }
+}
 /** Fixture writes follow the same attribution rule as everything else (privileged tables refuse anonymous writes). */
 const qa = async <T = any>(sql: string, v: unknown[] = []) => {
   const c = await db.connect()
@@ -4317,15 +4326,6 @@ describe("P25 step-up v2: a critical action takes a passkey, an authenticator co
     const who = await signIn(A_HOST, email)
     await qa(`delete from account where "userId"=$1 and "providerId"='credential'`, [id])
     return { who, id, email }
-  }
-  /** Wait until a backend is blocked by `pid` inside a statement that looks like `statement` (default: any). */
-  const blockedBy = async (pid: number, statement = "%") => {
-    for (let n = 0; ; n++) {
-      const waiting = await q(`select 1 from pg_stat_activity where datname=current_database() and $1=any(pg_blocking_pids(pid)) and query like $2`, [pid, statement])
-      if (waiting.length) return
-      if (n > 2000) throw new Error("the request never waited for the test's lock")
-      await Bun.sleep(5)
-    }
   }
   /** Sleep past the `left` seconds a row still has, then wait (bounded) until no row answers `live`: under load the
    *  database container's clock can trail the host's by more than the margin. */
@@ -15532,20 +15532,7 @@ void (await import("node:dns/promises")).lookup("control.invalid", { all: true }
     expect(await attemptRows(plain.uid)).toEqual([])
   })
 
-  test("f sso domain challenge and verify: TXT host and token issue, an unproved domain is refused, a re-issued token refuses verify, and a proved domain verifies", async () => {
-    const txtFile = `${REG_DIR}/sso-txt-${hex()}.json`
-    await Bun.write(txtFile, "{}")
-    let hookAction: (() => Promise<void>) | undefined
-    const hookLog: string[] = []
-    const hook = Bun.serve({
-      hostname: "127.0.0.1", port: 0,
-      fetch: async (r: Request) => {
-        const b = await r.json().catch(() => ({})) as { host?: string }
-        hookLog.push(String(b.host ?? ""))
-        if (hookAction) await hookAction()
-        return new Response("ok")
-      },
-    })
+  const dnsServer = async (txtFile: string, hookUrl = "") => {
     const jwksUrl = pathToFileURL(`${REG_DIR}/jwks-transport.mjs`).href
     await Bun.write(`${REG_DIR}/sso-dns-transport.mjs`, `import ${JSON.stringify(jwksUrl)};
 import { createRequire, syncBuiltinESMExports } from "node:module";
@@ -15561,6 +15548,113 @@ dns.resolveTxt = async (name) => {
   return [];
 };
 syncBuiltinESMExports();`)
+    const port = await freePort()
+    const srv = spawnServer([NODE, "--import", `${REG_DIR}/sso-dns-transport.mjs`, "dist/server/server/main.js"],
+      { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port), SSO_TXT_FILE: txtFile, SSO_TXT_HOOK: hookUrl })
+    return { port, srv }
+  }
+
+  test("f sso instance access: only owners and admins manage active tenant connections, regardless of the tenant ceiling", async () => {
+    const pin = await ORG("noovoleum"), org = await mkOrg("instance"), limited = await mkOrg("limited")
+    await qa(`delete from acl_org_ceiling where org_id=$1`, [limited.id])
+    const tenant = await mkMember(limited, "limited")
+    await qa(`update member set role='admin' where "userId"=$1`, [tenant.uid])
+    const staff = await mkUser("staff", `sso-${hex()}@noov.test`, true)
+    const member = randomUUID()
+    await ensureUsableOwner(pin)
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'member',now())`, [member, pin, staff.uid])
+    const role = (name: string) => qa(`update member set role=$2 where id=$1`, [member, name])
+    const added = await qa(`insert into acl_org_ceiling values($1,'*','*') on conflict do nothing returning org_id`, [pin])
+    const idp = await stubIdp(), txtFile = `${REG_DIR}/sso-txt-${hex()}.json`
+    const { port, srv } = await dnsServer(txtFile)
+    const config = { discoveryUrl: idp.docUrl, clientId: idp.clientId, clientSecret: idp.clientSecret, confirm: true }
+    const create = (organizationId: string) => ({ ...config, organizationId, providerId: `sso-${hex()}`, domain: `org-${hex()}.example` })
+    const post = (path: string, body: unknown) => engineCall(staff.jar, "POST", `sso/connections${path}`, body)
+    const refused = async (label: string, id: string, jar = staff.jar) => {
+      const body = create(id)
+      const r = await engineCall(jar, "POST", "sso/connections", body)
+      expect([label, r.status, r.body.code]).toEqual([label, 403, "forbidden"])
+      expect(await q(`select 1 from "ssoProvider" where "providerId"=$1`, [body.providerId])).toEqual([])
+    }
+    try {
+      await waitHealthy(`http://127.0.0.1:${port}`, "server", srv)
+      reqBase = `http://127.0.0.1:${port}`
+      await refused("tenant admin outside ceiling", limited.id, tenant.jar)
+      for (const name of ["platform_owner", "platform_admin"]) {
+        await role(name)
+        const me = await (await req(host, "/v1/me", { jar: staff.jar })).json() as { orgs: Org[]; orgManage: boolean }
+        expect(me.orgs.map((o) => o.id)).toEqual([pin])
+        expect(me.orgManage).toBe(true)
+        await refused("platform organization", pin)
+        for (const target of [org, limited]) {
+          const body = create(target.id), { providerId, domain } = body, path = `/${providerId}`
+          const bare = { ...staff.jar }
+          delete bare["__Host-noov.confirm.strong"]
+          const missing = await engineCall(bare, "POST", "sso/connections", body)
+          expect([name, target.slug, missing.status, missing.body.code]).toEqual([name, target.slug, 403, "step_up_required"])
+          expect((await post("", { ...body, ...await proofOf(staff.uid) })).status).toBe(201)
+          expect((await post(path, { ...config, clientId: "changed" })).status).toBe(200)
+          const challenge = await post(`${path}/challenge`, { confirm: true })
+          expect(challenge.status).toBe(200)
+          await Bun.write(txtFile, JSON.stringify({ [`_noovoleum-auth.${domain}`]: [challenge.body.token] }))
+          expect((await post(`${path}/verify`, {})).status).toBe(200)
+          const saved = await engineCall(staff.jar, "GET", `sso/connections${path}`)
+          expect(saved.body).toMatchObject({ organizationId: target.id, domainVerified: true, oidcConfig: { clientId: "changed" } })
+          expect((await post(`${path}/delete`, { confirm: target.name })).status).toBe(200)
+          expect(await q(`select 1 from "ssoProvider" where "providerId"=$1`, [providerId])).toEqual([])
+          expect(await q(`select what, actor from acl_audit where detail->>'providerId'=$1 and what like 'sso.connection.%' order by id`, [providerId]))
+            .toEqual(["created", "updated", "challenge", "verified", "deleted"].map((op) => ({ what: `sso.connection.${op}`, actor: `user:${staff.uid}` })))
+        }
+      }
+      // The same session still has a recent strong confirmation. Neither it nor the page grants authority.
+      const child = await mkOrg("child")
+      await qa(`update organization set "parentId"=$1 where id=$2`, [org.id, child.id])
+      await qa(`update organization set status='suspended' where id=$1`, [org.id])
+      await refused("inactive", org.id)
+      await refused("inactive ancestor", child.id)
+      expect((await engineCall(staff.jar, "GET", `sso/connections?orgId=${limited.id}`)).status).toBe(200)
+      // Take the role away while a confirmed save waits for the access lock. Then retry from the stale page.
+      const fence = await db.connect(), draft = create(limited.id)
+      try {
+        await fence.query("begin")
+        await fence.query("select set_config('noov.actor','test:fixture',true)")
+        const { rows: [{ pid }] } = await fence.query("select pg_backend_pid() pid from acl_revision where one for update")
+        const saving = post("", draft)
+        await blockedBy(pid, "select revision from acl_revision%")
+        await fence.query(`update member set role='member' where id=$1`, [member])
+        await fence.query("commit")
+        const r = await saving
+        expect([r.status, r.body.code]).toEqual([403, "step_up_required"])
+        expect(await q(`select 1 from "ssoProvider" where "providerId"=$1`, [draft.providerId])).toEqual([])
+      } finally { await fence.query("rollback"); fence.release() }
+      await refused("role removed", limited.id)
+      for (const name of ["platform_support", "platform_auditor", "platform_security", "platform_developer"]) {
+        await role(name)
+        await refused(name, limited.id)
+      }
+    } finally {
+      reqBase = BASE
+      await stopServer(srv)
+      idp.close()
+      await qa(`delete from member where id=$1`, [member])
+      if (added.length) await qa(`delete from acl_org_ceiling where org_id=$1 and resource='*' and action='*'`, [pin])
+    }
+  })
+
+  test("f sso domain challenge and verify: TXT host and token issue, an unproved domain is refused, a re-issued token refuses verify, and a proved domain verifies", async () => {
+    const txtFile = `${REG_DIR}/sso-txt-${hex()}.json`
+    await Bun.write(txtFile, "{}")
+    let hookAction: (() => Promise<void>) | undefined
+    const hookLog: string[] = []
+    const hook = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      fetch: async (r: Request) => {
+        const b = await r.json().catch(() => ({})) as { host?: string }
+        hookLog.push(String(b.host ?? ""))
+        if (hookAction) await hookAction()
+        return new Response("ok")
+      },
+    })
     const org = await mkOrg("verify")
     const mgr = await mkManager(org, "verify")
     const c1 = await seedConnection(org.id, { domain: `ver-${hex()}.example`, domainVerified: false })
@@ -15570,9 +15664,7 @@ syncBuiltinESMExports();`)
     const oldToken = `noovoleum-auth=old-${hex()}`
     const newToken = `noovoleum-auth=new-${hex()}`
     await setVerificationToken(c2.providerId, oldToken)
-    const port = await freePort()
-    const srv = spawnServer([NODE, "--import", `${REG_DIR}/sso-dns-transport.mjs`, "dist/server/server/main.js"],
-      { ...env, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0", PORT: String(port), SSO_TXT_FILE: txtFile, SSO_TXT_HOOK: `http://127.0.0.1:${hook.port}/hook` })
+    const { port, srv } = await dnsServer(txtFile, `http://127.0.0.1:${hook.port}/hook`)
     try {
       await waitHealthy(`http://127.0.0.1:${port}`, "server", srv)
       reqBase = `http://127.0.0.1:${port}`

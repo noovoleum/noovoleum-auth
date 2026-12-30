@@ -6,13 +6,13 @@ import {
   DialogTitle, EmptyState, Field, FieldLabel, Input, Label, RadioGroup, RadioGroupItem, Skeleton, Switch, Textarea,
   toast,
 } from "@noovoleum/ui"
-import { PageHeader, useMe } from "../shell"
+import { isOrgAdmin, PageHeader, useMe } from "../shell"
 import { ConfirmButton } from "../confirm"
-import { ApiError, json } from "../directory-data"
+import { ApiError, directoryDetailQuery, json } from "../directory-data"
 import { ConfirmUserAction, type UserAction } from "./access"
 
-// Organization single sign-on (design/sso-self-serve.md §5): one OIDC or SAML connection per organization. Reads need
-// sso:connection:read (or a platform role); every write needs sso:connection:manage and the confirm gesture, then goes out
+// Organization single sign-on (design/sso-self-serve.md §5): one OIDC or SAML connection per organization. Every write
+// needs management access and the confirm gesture, then goes out
 // with no proof: a confirmation from the last ten minutes is enough, and the shared dialog asks only if the server does.
 const MANAGE = "sso:connection:manage"
 const CONNECTION_ID = /^[a-z0-9][a-z0-9-]{0,62}$/
@@ -235,10 +235,13 @@ function TxtPanel({ c }: { c: Connection }) {
 export function SsoPage({ orgId }: { orgId: string }) {
   const me = useMe()
   const cache = useQueryClient()
-  const org = me.orgs.find((o) => o.id === orgId)
+  const membership = me.orgs.find((o) => o.id === orgId)
+  // Outside their memberships, instance admins need the directory name for the delete confirmation.
+  const detail = useQuery({ ...directoryDetailQuery("orgs", me.user.id, orgId), enabled: !membership && !!me.orgRead })
+  const org = membership ?? (me.orgRead && detail.isSuccess ? detail.data : undefined)
   // ponytail: the capability is read from this member's own org entry; an ancestor's subtree grant is not shown here
   // (the server still allows it). Surface it through /v1/me if that case matters.
-  const canManage = !!org?.permissions.includes(MANAGE)
+  const canManage = org && !org.pinned && org.eligible !== false && (me.orgManage || membership?.permissions.includes(MANAGE))
   const [dialog, setDialog] = useState<"create" | Connection>()
   const [step, setStep] = useState<UserAction>()
   const [notice, setNotice] = useState("")
@@ -256,12 +259,17 @@ export function SsoPage({ orgId }: { orgId: string }) {
   // no add action that could only ever end in a conflict refusal (review F2).
   const add = <Button onClick={() => { setNotice(""); setDialog("create") }}><Plus aria-hidden />Add connection</Button>
   const denied = query.error instanceof ApiError && (query.error.status === 401 || query.error.status === 403)
+  const explanation = org?.pinned ? "Staff sign-in is set up on the server, not here."
+    : org?.eligible === false ? "Single sign-on can’t be changed while this organization or a parent organization is inactive."
+    : !canManage && membership && isOrgAdmin(membership.role) ? "Single sign-on isn’t included in this organization’s apps and features. An instance admin can add it."
+    : denied ? "You don’t have permission to view this organization’s single sign-on connections."
+    : "Instance owners and admins, and members allowed to manage single sign-on, can change this connection."
   return <>
     <PageHeader title="Single sign-on" description="Let people at your email domain sign in with your own identity provider (OpenID Connect or SAML)." />
-    {!canManage && !query.isError && <Alert><AlertDescription><p>You can view this organization’s connection. Changing it needs the <code className="font-mono text-xs">{MANAGE}</code> permission.</p></AlertDescription></Alert>}
+    {!canManage && query.isSuccess && <Alert><AlertDescription><p>{explanation}</p></AlertDescription></Alert>}
     {notice && <Alert variant="destructive"><AlertDescription>{notice}</AlertDescription></Alert>}
     {query.isPending ? <Skeleton className="h-36 w-full" aria-label="Loading connections" />
-      : denied ? <p role="alert" className="text-sm">You don’t have permission to view this organization’s single sign-on connections.</p>
+      : denied ? <p role="alert" className="text-sm">{explanation}</p>
       : query.isError ? <div role="alert" className="flex items-center gap-3 text-sm"><span>Could not load connections.</span>
         <Button variant="outline" size="sm" onClick={() => void query.refetch()}>Retry</Button></div>
       : items.length === 0 ? <EmptyState icon={Fingerprint} title="No single sign-on connection yet"
