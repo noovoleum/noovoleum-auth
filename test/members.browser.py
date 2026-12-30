@@ -121,7 +121,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             closed, viewer = set(), {"id": "ratna"}
             writes, reads, refused = [], [], []
             # `hold` names what to keep waiting ("me", or the nth directory read); `parked` keeps the answer as it was when asked.
-            hold_next, parked, down, members_down, templates_down, delete_refused = [None], [], [False], [False], [False], [False]
+            hold_next, parked, down, members_down, templates_down, delete_refused, delete_offline = [None], [], [False], [False], [False], [False], [False]
 
             def answer(r, name, body, after=None, status=200):
                 if hold_next[0] == name:
@@ -253,6 +253,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return r.fulfill(json={"ok": True})
                 if "owner" in held and sum("owner" in m["role"].split(",") for m in rosters[org]) <= 1:
                     return refuse(r, 409, "last_owner")
+                if delete_offline[0]:
+                    return r.abort("internetdisconnected")  # the connection drops before the server answers
                 if delete_refused[0]:
                     return answer(r, "delete", {"code": "forbidden"}, None, 403)
                 return answer(r, "delete", {"ok": True}, lambda: rosters[org].remove(target))
@@ -1408,6 +1410,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             menu_remove("sari@nusantara.example").click()
             confirm = page.get_by_role("alertdialog", name="Remove Sari Wulandari?")
             expect(confirm).to_be_visible()
+            delete_offline[0] = True
             context.set_offline(True)
             hold(confirm.get_by_role("button", name="Remove Sari Wulandari", exact=True))
             expect(confirm.locator("p[role=alert]")).to_be_visible()
@@ -1416,6 +1419,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.wait_for_timeout(1000)  # still offline: no hold may start on the old list
             expect(confirm.get_by_role("button", name="Remove Sari Wulandari", exact=True)).to_have_count(0)
             shot("offline")
+            delete_offline[0] = False
             context.set_offline(False)
             expect(confirm.get_by_role("button", name="Remove Sari Wulandari", exact=True)).to_be_enabled()
             expect(confirm).to_contain_text("Remove Sari Wulandari (sari@nusantara.example) from this organization.")
