@@ -296,6 +296,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             reject_vanished_on_put = [True]
             tenant_update_error = [None]
             fail_templates_get = [False]
+            fail_members_get = [False]
             fail_tenant_roles_get = [False]
             templates_get_count = [0]
             members_override = [None]
@@ -361,6 +362,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 org = parts[0]
                 body = r.request.post_data_json if r.request.post_data else None
                 if parts[1:] == ["members"] and method == "GET":
+                    if fail_members_get[0]:
+                        return r.fulfill(status=503, json={"code": "unavailable"})
                     cur_members = members_override[0] if members_override[0] is not None else members
                     return r.fulfill(json={"eligible": True, "more": len(cur_members) > 1000, "items": [
                         {"id": m["id"], "user_id": m["user"]["id"], "name": m["user"]["name"], "email": m["user"]["email"],
@@ -738,6 +741,25 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if item["id"] == "nexus_ops":
                     item["members"] = ["m-ratna", "m-devi"]
             page.reload()
+            expect(page.get_by_role("heading", name="Nexus operations", exact=True)).to_be_visible()
+
+            # The people cannot be read, so the picker is off the page; meanwhile another administrator gives Budi the role.
+            # The pick is true now and nothing is unsaved: leaving does not ask.
+            nexus_ops = next(x for x in app_roles if x["id"] == "nexus_ops")
+            page.get_by_role("tab", name=re.compile(r"^People")).click()
+            budi_opt.click()
+            expect(page.get_by_text("1 added, not saved yet", exact=True)).to_be_visible()
+            fail_members_get[0] = True
+            nexus_ops["members"] = ["m-ratna", "m-devi", "m-budi"]
+            reconnect()
+            expect(page.get_by_text("Could not load people", exact=True)).to_be_visible()
+            expect(page.get_by_role("tab", name=re.compile(r"^People\s*3$"))).to_be_visible()  # the role was read again
+            page.get_by_role("main").get_by_role("link", name="Roles", exact=True).click()
+            expect(page).to_have_url(origin + "/orgs/noovoleum/roles")
+            expect(leave).to_have_count(0)
+            fail_members_get[0] = False
+            nexus_ops["members"] = ["m-ratna", "m-devi"]
+            page.goto(origin + "/orgs/noovoleum/roles/nexus_ops")
             expect(page.get_by_role("heading", name="Nexus operations", exact=True)).to_be_visible()
 
             # Vanished/extra permissions are NEVER silently dropped on save: saving while still checked sends them!

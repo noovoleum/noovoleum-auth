@@ -229,8 +229,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     if down[0]:
                         return r.fulfill(status=503, content_type="application/problem+json", body=json.dumps({"code": "unavailable"}))
                     return answer(r, len(reads), {"id": org, "name": NAMES[org], "slug": org, "kind": "partner", "status": "suspended" if org in closed else "active", "pinned": org == "noovoleum",
-                        "eligible": org not in closed, "more_members": False, "roles": [c["role"] for c in (custom_roles if org == "nusantara" else brantika_roles if org == "brantika" else [])],
-                        "members": [{**m["user"], "member_id": m["id"], "role": m["role"]} for m in rosters[org]]})
+                        "eligible": org not in closed, "more_members": len(rosters[org]) > 100, "roles": [c["role"] for c in (custom_roles if org == "nusantara" else brantika_roles if org == "brantika" else [])],
+                        "members": [{**m["user"], "member_id": m["id"], "role": m["role"]} for m in rosters[org][:100]]})  # this answer stops at 100
                 writes.append((method, "/".join(parts), body))
                 operator, tenant = viewer.get("orgManage"), bool({"owner", "admin"} & set((role_in(org) or "").split(","))) and org not in closed and org != "noovoleum"
                 if len(parts) == 1:  # the organization itself: its status
@@ -1598,6 +1598,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("141–150 of 150", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Next page", exact=True)).to_be_disabled()
             shot("last-page")
+            # An instance admin outside the organization reads the same number on its Overview, not where the directory stops.
+            owner = rosters["nusantara"].pop(0)
+            sign_in_as("ratna", platformRead=True, orgRead=True)
+            page.goto(origin + "/orgs/nusantara/overview")
+            expect(page.get_by_text("Viewing as an instance admin. You are not a member of this organization.", exact=True)).to_be_visible()
+            expect(page.locator("[data-slot=card]", has_text="Members").get_by_text("149", exact=True)).to_be_visible()
+            rosters["nusantara"].insert(0, owner)
             rosters["nusantara"][:] = deepcopy(NUSANTARA)
 
             # While a save runs the picker stays locked, also when the page's read fails and is retried meanwhile: the save

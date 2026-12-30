@@ -134,8 +134,8 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
   // Kept here and not in the picker: a failed refresh takes the picker off the page, not what was picked.
   const picks = useState<ReadonlyMap<string, boolean>>(new Map())
   const saving = useState(false)
-  // A pick that matches what its person holds now is no pick (AssignPicker drops those), so any pick left is unsaved.
-  const peopleDirty = !!role && picks[0].size > 0
+  // Compared with the role itself: the picker drops picks that are already true, but it is off the page while the people cannot be read.
+  const peopleDirty = !!role && [...picks[0]].some(([id, on]) => role.members.includes(id) !== on)
 
   const stale = !isNew && roles.fetchStatus !== "idle"
   const trimmed = name.trim()

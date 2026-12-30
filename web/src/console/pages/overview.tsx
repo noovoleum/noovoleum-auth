@@ -15,11 +15,12 @@ export function Overview({ orgId }: { orgId: string }) {
   const me = useMe()
   const org = me.orgs.find((o) => o.id === orgId)
   const source = rolesSource(me, orgId)
-  const canReadMembers = !org || membersReadable(me, orgId)
-  const members = useQuery({ ...orgMembersQuery(me, orgId), enabled: !!org && canReadMembers })
   const roles = useQuery({ ...orgRolesQuery(me, orgId), enabled: !!org && source !== undefined })
-  // An instance admin outside this organization sees its counts, all from this one answer, without the parts about their own access.
+  // An instance admin outside this organization sees its name and roles from this answer, without the parts about their own access.
   const detail = useQuery({ ...directoryDetailQuery("orgs", me.user.id, orgId), enabled: !org && !!me.orgRead })
+  // The members are counted from the member list for everybody: the answer above stops at 100 people.
+  const canReadMembers = membersReadable(me, orgId)
+  const members = useQuery({ ...orgMembersQuery(me, orgId), enabled: canReadMembers && (!!org || detail.isSuccess) })
   const apps = useAtomValue(appsAtom)
   const appList = AsyncResult.isSuccess(apps) ? apps.value : []
   const mine = new Set(org?.permissions)
@@ -30,7 +31,7 @@ export function Overview({ orgId }: { orgId: string }) {
     onRetry={() => void detail.refetch()} retrying={detail.isFetching}>{null}</QueryState>
   const count = (n: number | undefined, more: boolean | undefined) => n === undefined ? "–" : `${n}${more ? "+" : ""}`
   // Beside a refusal there is no count: a switched-off read never answers from an earlier one.
-  const memberCount = org ? (canReadMembers && members.isSuccess ? count(members.data?.items.length, members.data?.more) : "–") : count(detail.data?.members?.length, detail.data?.more_members)
+  const memberCount = canReadMembers && members.isSuccess ? count(members.data.items.length, members.data.more) : "–"
   const roleTotal = org ? roles.data?.length : detail.data?.roles?.length
   const roleCount = count(roleTotal, source === "directory" && (roleTotal ?? 0) >= 100) // the directory stops at 100 and does not say so
   return (
