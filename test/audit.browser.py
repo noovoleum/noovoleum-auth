@@ -162,6 +162,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(button("Agents")).to_be_visible()
             expect(page.get_by_role("button", name="Export CSV", exact=True)).to_be_visible()
             assert "limit=50" in requests[-1]
+            # Nothing is marked chosen until a row is tapped: the detail beside the list does not mark the first row.
+            expect(page.locator('[data-audit-row][aria-current="true"]')).to_have_count(0)
+            if phone:
+                # Apply stands with More filters, never alone on a line of its own.
+                apply_box, more_box = button("Apply").bounding_box(), button("More filters").bounding_box()
+                assert abs((apply_box["y"] + apply_box["height"] / 2) - (more_box["y"] + more_box["height"] / 2)) <= 2, f"Apply stands alone on its line: {apply_box} vs {more_box}"
 
             # A failed keyset page keeps already-loaded rows visible and offers inline retry.
             state["fail"] = True
@@ -184,6 +190,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             panel = page.get_by_role("complementary", name="Event")
             row = event_row("member.role")
             row.click()
+            if not phone:  # a phone swaps the list for the detail, so the row is out of sight until Back
+                expect(row).to_have_attribute("aria-current", "true")
             expect(panel.get_by_text("org.member.role_changed", exact=True)).to_be_visible()
             expect(panel.locator("pre")).to_be_hidden()
             panel.locator("summary").click()
@@ -361,6 +369,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(event_row("invitation.create")).to_contain_text("Someone outside this organization invited guest@example.test")
             button("Load more").click()
             expect(event_row("member.add")).to_be_visible()
+            # The last page takes the Load more button with it: the focus moves to the first row that came in, not to the document.
+            expect(event_row("role.create")).to_be_focused()
+            assert page.evaluate("document.activeElement && document.activeElement !== document.body"), "Load more left the focus on the document"
             events = page.get_by_role("region", name="Audit events")
             assert events.get_by_role("heading").all_text_contents() == ["24 November 2026", "23 November 2026", "22 November 2026"]
             assert "/v1/orgs/nusantara/audit" in requests[-1] and "before=cursor-2" in requests[-1]

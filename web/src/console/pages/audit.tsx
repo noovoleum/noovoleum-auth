@@ -1,7 +1,7 @@
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query"
 import { Link, useLocation, useNavigate } from "@tanstack/react-router"
 import { ArrowLeft, ArrowRight, Download, FileClock, Lock, Search, SearchX } from "lucide-react"
-import { Fragment, useRef, useState, type ChangeEvent } from "react"
+import { Fragment, useEffect, useRef, useState, type ChangeEvent } from "react"
 import {
   Avatar, AvatarFallback, Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
   EmptyState, Field, FieldLabel, HoverCard, HoverCardContent, HoverCardTrigger, Input, ListToolbar, QueryState,
@@ -123,8 +123,11 @@ function Toolbar({ orgId, filters, rows, apply }: { orgId?: string; filters: Fil
       <ToggleGroup type="single" value={draft.group || "all"} aria-label="Event group" className="flex-wrap gap-1" onValueChange={(v) => choose({ group: v === "all" ? "" : v })}>
         {["all", ...groups].filter((v) => !orgId || v !== "agents").map((v) => <ToggleGroupItem key={v} value={v} className="flex-none rounded-md px-2 text-[13px] text-muted-foreground data-pressed:bg-tone-info/10 data-pressed:text-tone-info">{cap(v)}</ToggleGroupItem>)}
       </ToggleGroup>
-      <Button type="button" variant="ghost" aria-expanded={more} onClick={() => setMore(!more)}>More filters</Button>
-      <Button type="submit" variant="outline">Apply</Button>
+      {/* The two go together, so Apply never stands alone on a line of its own on a phone. */}
+      <div className="flex gap-2">
+        <Button type="button" variant="ghost" aria-expanded={more} onClick={() => setMore(!more)}>More filters</Button>
+        <Button type="submit" variant="outline">Apply</Button>
+      </div>
     </ListToolbar>
     {draft.period === "custom" && <div className="flex flex-wrap gap-3">
       <Field className="w-auto"><FieldLabel htmlFor="audit-from">From</FieldLabel><Input id="audit-from" type="date" max={draft.to} value={draft.from} onChange={set("from")} /></Field>
@@ -250,6 +253,16 @@ function AuditLog({ orgId }: { orgId?: string }) {
   })
   const rows = query.data?.pages.flatMap((p) => p.items) ?? []
   const selected = selection && rows.includes(selection) ? selection : undefined, shown = selected ?? rows[0]
+  // Nothing is marked chosen until a row is: the first row only fills the detail beside the list.
+  const list = useRef<HTMLElement>(null), loaded = useRef(-1)
+  useEffect(() => {
+    const before = loaded.current
+    loaded.current = rows.length
+    // Load more replaces its button on the last page: the focus lands on the first row that came in, never on the document.
+    if (before >= 0 && rows.length > before && (!document.activeElement || document.activeElement === document.body)) {
+      list.current?.querySelectorAll<HTMLElement>("button[data-audit-row]")[before]?.focus()
+    }
+  }, [rows.length])
   const denied = query.error instanceof ApiError && query.error.status === 403
   const apply = (f: Filters) => {
     setSelection(undefined)
@@ -278,12 +291,12 @@ function AuditLog({ orgId }: { orgId?: string }) {
           : <EmptyState icon={FileClock} title="No audit events yet" description="Events will appear here as changes are made."
             action={<Button variant="outline" disabled={query.isFetching} onClick={() => void query.refetch()}>Refresh</Button>} />}>
         {shown && <div className="grid min-w-0 items-start gap-6 lg:grid-cols-[minmax(0,1.55fr)_minmax(300px,1fr)]">
-          <section aria-label="Audit events" className={cn("min-w-0", selected && "max-lg:hidden")}>
+          <section ref={list} aria-label="Audit events" className={cn("min-w-0", selected && "max-lg:hidden")}>
             {rows.map((row, index) => {
               const date = day.format(new Date(row.at))
               return <Fragment key={`${row.at}:${index}`}>
                 {(!index || date !== day.format(new Date(rows[index - 1]!.at))) && <h2 className="px-2.5 pt-3 pb-1.5 text-xs font-semibold text-muted-foreground">{date}</h2>}
-                <EventRow row={row} current={shown === row} choose={(button) => {
+                <EventRow row={row} current={selected === row} choose={(button) => {
                   previous.current = button
                   setSelection(row)
                   requestAnimationFrame(() => back.current?.focus())
