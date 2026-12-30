@@ -450,6 +450,35 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.route("**/v1/orgs/*/ceiling", handle_ceiling)
             page.route("**/v1/engine/orgs/**", handle_engine)
 
+            def handle_usage(r):
+                # Who uses what, from the same rows: owners and administrators hold everything allowed there, roles what the
+                # limit leaves of their permissions, app roles only for those who may list them (always this reader).
+                org = urlsplit(r.request.url).path.split("/")[4]
+                here = ceilings.get(org, {"everything": False, "permissions": []})
+
+                def inside(p):
+                    return here["everything"] or p in here["permissions"] or f"{p.rpartition(':')[0]}:*" in here["permissions"]
+
+                name = "Noovoleum" if org == "noovoleum" else "Nusantara Energi"
+                items = []
+                for word, label in (("owner", "Owners"), ("admin", "Administrators")) if org != "noovoleum" else ():  # there the words give nothing
+                    holders = sorted(m["id"] for m in members if word in m["role"].split(","))
+                    perms = sorted(p for a in APPS for p in a["permissions"] if inside(p) and not p.startswith(("auth:", "sso:")))
+                    if holders and perms:  # like the read: a role that uses nothing there is not listed
+                        items.append({"id": word, "name": label, "kind": "builtin", "org_id": org, "org_slug": org, "org_name": name,
+                                      "permissions": perms, "holders": holders})
+                for t in (app_roles if org == "noovoleum" else []):
+                    granted = sorted(p for p in t["permissions"] if inside(p))
+                    if granted:
+                        items.append({"id": t["id"], "name": t["name"], "kind": "template", "org_id": org, "org_slug": org, "org_name": name, "permissions": granted, "holders": sorted(t["members"])})
+                for role_ in (tenant_roles if org == "nusantara" else []):
+                    granted = sorted(f"{res}:{a}" for res, acts in role_["permission"].items() for a in acts if inside(f"{res}:{a}"))
+                    if granted:
+                        items.append({"id": role_["role"], "name": role_["role"], "kind": "custom", "org_id": org, "org_slug": org, "org_name": name,
+                                      "permissions": granted, "holders": sorted(m["id"] for m in members if role_["role"] in m["role"].split(","))})
+                r.fulfill(json={"app_roles_included": True, "roles": {"total": len(items), "items": items}})
+            page.route("**/v1/engine/orgs/*/usage", handle_usage)
+
             # 1. Platform Roles list: shared DataTable, display names, dynamic 2-line chips vs "23 of 24" HoverCard, no Built-in roles card.
             page.goto(origin + "/orgs/noovoleum/roles")
             expect(page.get_by_role("heading", name="Roles", exact=True)).to_be_visible()
@@ -581,6 +610,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("link", name="Apps and features", exact=True)).to_have_attribute("href", "/system/organizations/noovoleum/apps")
             page.keyboard.press("Escape")
             expect(reason).to_be_hidden()
+            # A feature the organization may not use at all says so in a row of its own, readable without a hover, with the way
+            # to the page that allows it for those who may open that page.
+            nexus_section = page.locator('section[aria-label="Nexus"]')
+            expect(nexus_section.get_by_text("Noovoleum may not use this.", exact=True)).to_be_visible()
+            allow_link = nexus_section.get_by_role("link", name="Allow in Apps and features →", exact=True)
+            expect(allow_link).to_have_attribute("href", "/system/organizations/noovoleum/apps")
+            if width < 768:
+                assert allow_link.bounding_box()["height"] >= 44
+                assert why_btn.bounding_box()["height"] >= 44
+            shot("platform-role-locked-feature")
 
             shot("platform-role-detail")
 
@@ -956,9 +995,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.reload()
             expect(page.get_by_role("checkbox", name="nexus:firmware:deploy", exact=True)).to_be_disabled()
             page.get_by_role("button", name="Why nexus:firmware:deploy is unavailable", exact=True).click()
-            expect(page.get_by_text("To add it, contact Noovoleum.", exact=True)).to_be_visible()
+            popover = page.locator('[data-slot="popover-content"]')
+            expect(popover.get_by_text("To add it, contact Noovoleum.", exact=True)).to_be_visible()
             expect(page.get_by_role("link", name="Apps and features", exact=True)).to_have_count(0)
             page.keyboard.press("Escape")
+            expect(popover).to_have_count(0)
+            # The row under the feature names this organization and, for somebody who may not open the page, only the way to ask.
+            tenant_nexus = page.locator('section[aria-label="Nexus"]')
+            expect(tenant_nexus.get_by_text("Nusantara Energi may not use this.", exact=True)).to_be_visible()
+            expect(tenant_nexus.get_by_role("link", name="Allow in Apps and features →", exact=True)).to_have_count(0)
+            expect(tenant_nexus.get_by_text("To add it, contact Noovoleum.", exact=True)).to_be_visible()
             me_state["orgRead"] = True
 
             # Tenant People tab unsaved picks survive switching to Permissions and back, and trigger the leave guard!
@@ -1045,9 +1091,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("button", name=re.compile(r"^Wellspring: 1 of 2 allowed\. Select several$")).click()
             page.get_by_role("menuitem", name="Select everything", exact=True).click()
             ceiling_puts.clear()
+            ceiling_bar = page.get_by_role("region", name="Unsaved changes", exact=True)
             save_ceiling = page.get_by_role("button", name="Save", exact=True)
             save_ceiling.click()
-            expect(save_ceiling).to_be_disabled()
+            expect(ceiling_bar).to_have_count(0)  # saved: bar is gone
             assert len(ceiling_puts) == 1
             assert ceiling_puts[0][1]["permissions"]["nexus:box"] == ["*"], ceiling_puts
             assert ceiling_puts[0][1]["permissions"]["auth:org"] == ["read"], ceiling_puts
@@ -1057,7 +1104,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("checkbox", name="nexus:box:command", exact=True).click()
             ceiling_puts.clear()
             save_ceiling.click()
-            expect(save_ceiling).to_be_disabled()
+            expect(ceiling_bar).to_have_count(0)  # saved: bar is gone
             assert len(ceiling_puts) == 1
             assert sorted(ceiling_puts[0][1]["permissions"]["nexus:box"]) == ["edit", "read"], ceiling_puts
 
@@ -1068,7 +1115,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("menuitem", name="Clear selection", exact=True).click()
             ceiling_puts.clear()
             save_ceiling.click()
-            expect(save_ceiling).to_be_disabled()
+            expect(ceiling_bar).to_have_count(0)  # saved: bar is gone
             assert len(ceiling_puts) == 1
             assert not any(k.startswith("nexus:") for k in ceiling_puts[0][1]["permissions"]), ceiling_puts
             assert ceiling_puts[0][1]["permissions"]["auth:org"] == ["read"], ceiling_puts

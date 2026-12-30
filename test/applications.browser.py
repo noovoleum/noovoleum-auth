@@ -885,6 +885,58 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page).to_have_url(origin + "/applications/clients/partner-portal?q=54f636a2#redirects")
             expect(page.get_by_role("heading", name="Redirect URIs", exact=True)).to_be_in_viewport()
             expect(page.get_by_text("https://partner.example/new/callback", exact=True)).to_be_visible()
+            # Every tab is a page of its own: unsaved redirect lines, or an unsaved tick alone, ask before a change of tab.
+            # Stay keeps them, leaving drops them, and nothing is sent.
+            app_tabs = page.get_by_role("navigation", name="Application sections")
+            redirect_box = page.get_by_label("Allowed callback URLs (one per line)", exact=True)
+            email_tick = page.get_by_role("checkbox", name="Email address (email)", exact=True)
+            leave = page.get_by_role("alertdialog", name="Leave without saving?")
+            had_email, n = email_tick.is_checked(), len(writes)
+            dismiss_toasts()
+            edit.click()
+            for what in ("redirects", "tick"):
+                if what == "redirects":
+                    redirect_box.fill("https://partner.example/new/callback\nhttps://partner.example/unsaved")
+                else:
+                    email_tick.click()
+                app_tabs.get_by_role("link", name="General", exact=True).click()
+                expect(leave).to_contain_text("You have unsaved changes to this application.")
+                shot(f"application-leave-{what}")
+                leave.get_by_role("button", name="Stay", exact=True).click()
+                expect(leave).to_have_count(0)
+                if what == "redirects":
+                    expect(redirect_box).to_have_value("https://partner.example/new/callback\nhttps://partner.example/unsaved")
+                else:
+                    expect(email_tick).to_be_checked(checked=not had_email)
+                app_tabs.get_by_role("link", name="General", exact=True).click()
+                leave.get_by_role("button", name="Discard and leave", exact=True).click()
+                expect(page.get_by_role("heading", name="Branding and addresses", exact=True)).to_be_visible()
+                app_tabs.get_by_role("link", name="OAuth", exact=True).click()  # nothing unsaved: no question
+                expect(edit).to_be_visible()
+                expect(email_tick).to_be_checked(checked=had_email)
+            # While redirect lines are being saved a change of tab waits: never the question and the confirmation together.
+            held = []
+            hold_patch = lambda r: held.append(r) if r.request.method == "PATCH" else r.fallback()
+            page.route("**/v1/engine/apps/partner-portal", hold_patch)
+            edit.click()
+            redirect_box.fill("https://partner.example/new/callback\nhttps://partner.example/unsaved")
+            page.get_by_role("button", name="Save redirects", exact=True).click()
+            expect(redirect_box).to_be_disabled()
+            app_tabs.get_by_role("link", name="General", exact=True).click()
+            page.wait_for_timeout(300)
+            expect(leave).to_have_count(0)
+            expect(redirect_box).to_be_visible()
+            assert len(held) == 1, held
+            held[0].fulfill(status=403, json={"code": "step_up_required"})
+            expect(redir_step_up).to_be_visible()
+            page.unroute("**/v1/engine/apps/partner-portal", hold_patch)
+            redir_step_up.get_by_role("button", name="Cancel", exact=True).click()
+            expect(redir_step_up).to_have_count(0)
+            expect(redirect_box).to_have_value("https://partner.example/new/callback\nhttps://partner.example/unsaved")
+            app_tabs.get_by_role("link", name="General", exact=True).click()
+            leave.get_by_role("button", name="Discard and leave", exact=True).click()
+            expect(page.get_by_role("heading", name="Branding and addresses", exact=True)).to_be_visible()
+            assert len(writes) == n, writes[n:]
             page.get_by_role("navigation", name="Application sections").get_by_role("link", name="Permissions", exact=True).click()
             expect(page.get_by_role("heading", name="Permission source", exact=True)).to_be_visible()
             check_facts_and_tabs("https://api.partner-portal.noovoleum.example", "portal.partner.example")

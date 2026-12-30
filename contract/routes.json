@@ -1131,6 +1131,11 @@
   },
   {
     "method": "GET",
+    "path": "/v1/engine/orgs/:org/usage",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
     "path": "/v1/engine/sessions",
     "class": "public-v1"
   },

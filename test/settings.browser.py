@@ -99,6 +99,7 @@ def run(browser, origin, width, theme):
     fixture("**/v1/me/apps", [])
     fixture("**/v1/apps", [])
     fixture("**/v1/orgs/*/ceiling", {"everything": False, "permissions": []})
+    fixture("**/v1/engine/orgs/*/usage", {"app_roles_included": False, "roles": {"total": 0, "items": []}})
     fixture("**/v1/meta", {"issuer": origin + "/api/auth", "sso": False, "ssoProvider": "authentik", "emailCode": True, "social": [], "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000})
     fixture("**/v1/engine/orgs/*/members", {"eligible": True, "more": False, "items": []})
     fixture("**/api/auth/organization/list-roles?*", [])
