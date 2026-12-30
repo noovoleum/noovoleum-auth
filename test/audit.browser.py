@@ -164,14 +164,25 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(button("Agents")).to_be_visible()
             expect(page.get_by_role("button", name="Export CSV", exact=True)).to_be_visible()
             assert "limit=50" in requests[-1]
+            # A first load moves no focus: the page opens where the browser left it.
+            assert page.evaluate("!document.activeElement || document.activeElement === document.body"), page.evaluate("document.activeElement?.outerHTML?.slice(0, 120)")
+            # Nothing is marked chosen until a row is tapped: the detail beside the list does not mark the first row.
+            expect(page.locator('[data-audit-row][aria-current="true"]')).to_have_count(0)
+            if phone:
+                # Apply stands with More filters, never alone on a line of its own.
+                apply_box, more_box = button("Apply").bounding_box(), button("More filters").bounding_box()
+                assert abs((apply_box["y"] + apply_box["height"] / 2) - (more_box["y"] + more_box["height"] / 2)) <= 2, f"Apply stands alone on its line: {apply_box} vs {more_box}"
 
             # A failed keyset page keeps already-loaded rows visible and offers inline retry.
             state["fail"] = True
             page.get_by_role("button", name="Load more", exact=True).click()
-            expect(page.get_by_role("alert").filter(has_text="Couldn’t load more audit activity")).to_be_visible()
+            failed = page.get_by_role("alert").filter(has_text="Couldn’t load more audit activity")
+            expect(failed).to_be_visible()
             expect(event_row("member.role")).to_be_visible()
+            # The button that was pressed is gone with its page: the focus lands on Retry, never on the document.
+            expect(failed.get_by_role("button", name="Retry", exact=True)).to_be_focused()
             state["fail"] = False
-            page.get_by_role("alert").filter(has_text="Couldn’t load more audit activity").get_by_role("button", name="Retry", exact=True).click()
+            failed.get_by_role("button", name="Retry", exact=True).click()
 
             # Keyset load-more appends the cursor page instead of replacing the table.
             expect(event_row("app.registered")).to_be_visible()
@@ -186,9 +197,52 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert "before=cursor-2" in requests[-1], requests[-1]
             shot("main")
 
+            # A Load more still out when Apply is pressed belongs to the list that is being replaced: when its page lands
+            # the focus stays where it is, never on a row. Apply with unchanged defaults remounts the toolbar and keeps
+            # the query, so this is the one path where an old answer could pull the focus.
+            page.goto(origin + "/audit")
+            expect(event_row("member.role")).to_be_visible()
+            state["hold"] = True
+            page.get_by_role("button", name="Load more", exact=True).click()
+            for _ in range(100):
+                if held:
+                    break
+                page.wait_for_timeout(50)
+            assert held, "the next page was never asked for"
+            button("More filters").click()
+            button("Apply").click()
+            state["hold"] = False
+            for waiting in held:
+                waiting.fulfill(json={"items": ROWS[2:], "next": "cursor-3"})
+            held.clear()
+            expect(page.get_by_role("button", name="Loading…", exact=True)).to_have_count(0)  # the page has drawn
+            expect(event_row("app.registered")).to_be_visible()  # the page did land
+            assert page.evaluate("!document.activeElement?.matches('[data-audit-row]')"), page.evaluate("document.activeElement?.outerHTML?.slice(0, 120)")
+            # A control the person has focused is left alone too.
+            if not page.get_by_label("Action prefix", exact=True).is_visible():
+                button("More filters").click()
+            state["hold"] = True
+            page.get_by_role("button", name="Load more", exact=True).click()
+            for _ in range(100):
+                if held:
+                    break
+                page.wait_for_timeout(50)
+            assert held, "the next page was never asked for"
+            page.get_by_label("Action prefix", exact=True).focus()
+            state["hold"] = False
+            for waiting in held:
+                waiting.fulfill(json={"items": [], "next": None})
+            held.clear()
+            expect(page.get_by_role("button", name="Loading…", exact=True)).to_have_count(0)  # the page has drawn
+            expect(page.get_by_label("Action prefix", exact=True)).to_be_focused()
+            page.goto(origin + "/audit")
+            expect(event_row("member.role")).to_be_visible()
+
             panel = page.get_by_role("complementary", name="Event")
             row = event_row("member.role")
             row.click()
+            if not phone:  # a phone swaps the list for the detail, so the row is out of sight until Back
+                expect(row).to_have_attribute("aria-current", "true")
             expect(panel.get_by_text("org.member.role_changed", exact=True)).to_be_visible()
             expect(panel.locator("pre")).to_be_hidden()
             panel.locator("summary").click()
@@ -207,6 +261,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             apply()
             expect(event_row("invitation.create")).to_have_count(0)
             expect(event_row("member.role")).to_be_visible()
+            # Apply reloads the list without moving the focus to a row.
+            assert page.evaluate("!document.activeElement?.matches('[data-audit-row]')"), page.evaluate("document.activeElement?.outerHTML?.slice(0, 120)")
             latest = urlsplit(requests[-1]).query
             assert "action=member." in latest and "actor=" in latest and "before=" not in latest, latest
             # Exact filters go out as typed and cut like the server: an app-subject row is not an org subject.
@@ -366,6 +422,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(event_row("invitation.create")).to_contain_text("Someone outside this organization invited guest@example.test")
             button("Load more").click()
             expect(event_row("member.add")).to_be_visible()
+            # The last page takes the Load more button with it: the focus moves to the first row that came in, not to the document.
+            expect(event_row("role.create")).to_be_focused()
+            assert page.evaluate("document.activeElement && document.activeElement !== document.body"), "Load more left the focus on the document"
             events = page.get_by_role("region", name="Audit events")
             assert events.get_by_role("heading").all_text_contents() == ["24 November 2026", "23 November 2026", "22 November 2026"]
             assert "/v1/orgs/nusantara/audit" in requests[-1] and "before=cursor-2" in requests[-1]

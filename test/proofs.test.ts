@@ -20925,3 +20925,234 @@ describe("Application usage read", () => {
     }
   }, 120_000)
 })
+
+describe("Organization usage read", () => {
+  type Row = { id: string; name: string; kind: string; org_id: string; org_slug: string; from_above?: boolean; permissions: string[]; holders: string[] }
+  const hex = randomBytes(4).toString("hex")
+  const app = `uorg${hex}`, aud = `https://${app}.test`
+  const host = new URL(ORIGIN).host
+  const pSlug = `uorg-p-${hex}`, cSlug = `uorg-c-${hex}`, sSlug = `uorg-s-${hex}`, scSlug = `uorg-sc-${hex}`, uSlug = `uorg-u-${hex}`, eSlug = `uorg-e-${hex}`
+  const people: Record<string, { id: string; email: string }> = {}
+  const orgs: Record<string, string> = {}
+  const memberOf: Record<string, string> = {}
+  let platform = "", savedCeiling: { resource: string; action: string }[] = []
+  const mk = async (tag: string, name: string) => { const email = `orgusage-${tag}-${hex}@noov.test`; people[tag] = { id: await cli("user", email, name), email }; return people[tag]! }
+  const join = async (tag: string, slug: string, role = "member") => {
+    const id = await cli("member", slug, people[tag]!.email, "member")
+    memberOf[`${tag}:${slug}`] = id
+    if (role !== "member") await qa(`update member set role=$3 where id=$1 and "organizationId"=$2`, [id, orgs[slug]!, role])
+  }
+  const role = (slug: string, name: string, permission: Record<string, string[]>, appliesToDescendants = false) =>
+    qa(`insert into "organizationRole"(id, "organizationId", role, permission, "appliesToDescendants", "createdAt") values ($1, $2, $3, $4, $5, now())`, [randomUUID(), orgs[slug]!, name, JSON.stringify(permission), appliesToDescendants])
+  const setPlatformCeiling = (perms: Record<string, string[]>) => cli("ceiling", "noovoleum", JSON.stringify(perms))
+  const usage = (ref: string, jar?: Jar) => req(host, `/v1/engine/orgs/${ref}/usage`, { jar })
+  const row = (r: Row, id: string, kind: string, slug: string, holders: string[], permissions: string[]) =>
+    expect([r.id, r.kind, r.org_slug, [...r.holders].sort(), r.permissions]).toEqual([id, kind, slug, [...holders].sort(), permissions])
+  const ids = (tags: string[]) => tags.map((t) => people[t]!.id)
+
+  beforeAll(async () => {
+    platform = await ORG("noovoleum")
+    savedCeiling = await q(`select resource, action from acl_org_ceiling where org_id=$1`, [platform])
+    for (const [tag, name] of [["caller", "Usage Caller"], ["narrow", "Narrow Reader"], ["noread", "No Org Reader"], ["ownerp", "Owner Parent"], ["adminp", "Admin Parent"],
+      ["alice", "Alice Two"], ["bob", "Bob One"], ["sub", "Subtree Only"], ["wide", "Wide Role"], ["none", "None Role"], ["banned", "Banned Holder"], ["banover", "Ban Over"],
+      ["deleted", "Deleted Holder"], ["erin", "Template Holder"], ["ownerc", "Owner Child"], ["carol", "Carol Child"], ["dave", "Dave Template"],
+      ["owners", "Owner Suspended"], ["sam", "Suspended Org Holder"], ["ownere", "Owner Empty"], ["eve", "Empty Org Holder"], ["owneru", "Owner Unrelated"]]) await mk(tag!, name!)
+    await cli("app", "create", app, "--audience", aud, "--redirect", `${aud}/cb`)
+    await qa(`insert into acl_permission(app, resource, action) values ($1, $2, 'read'), ($1, $2, 'write'), ($1, $3, 'read'), ($1, $3, 'write')`, [app, `${app}:box`, `${app}:telemetry`])
+    // A parent whose limit stores `*` for one feature, a child below it with a narrower limit and one with an empty limit, a
+    // suspended organization with a child of its own, and one that is not related.
+    orgs[pSlug] = await cli("org", pSlug, "Usage Parent", people.ownerp!.email)
+    orgs[cSlug] = await cli("org", cSlug, "Usage Child", people.ownerc!.email, "--parent", pSlug, "--kind", "unit")
+    orgs[eSlug] = await cli("org", eSlug, "Usage Empty", people.ownere!.email, "--parent", pSlug, "--kind", "unit")
+    orgs[sSlug] = await cli("org", sSlug, "Usage Suspended", people.owners!.email)
+    orgs[scSlug] = await cli("org", scSlug, "Usage Suspended Child", people.owners!.email, "--parent", sSlug, "--kind", "unit")
+    orgs[uSlug] = await cli("org", uSlug, "Usage Unrelated", people.owneru!.email)
+    await cli("ceiling", pSlug, JSON.stringify({ [`${app}:box`]: ["*"], [`${app}:telemetry`]: ["read"] }))
+    await cli("ceiling", cSlug, JSON.stringify({ [`${app}:box`]: ["read"], [`${app}:telemetry`]: ["read"] }))
+    await cli("ceiling", scSlug, JSON.stringify({ [`${app}:box`]: ["read"] }))
+    await cli("ceiling", uSlug, JSON.stringify({ [`${app}:box`]: ["read"] }))
+    await qa(`update organization set status='suspended' where id=$1`, [orgs[sSlug]!])
+    await role(pSlug, "p_ops", { [`${app}:box`]: ["read", "write"] })
+    await role(pSlug, "p_sub", { [`${app}:box`]: ["read", "write"] }, true) // applies to descendants too
+    await role(pSlug, "p_view", { [`${app}:box`]: ["read"] })
+    await role(pSlug, "p_wide", { [`${app}:box`]: ["read"], [`${app}:telemetry`]: ["write"] }) // one permission outside the limit
+    await role(pSlug, "p_none", { [`${app}:telemetry`]: ["write"] }) // nothing inside the limit
+    await role(cSlug, "c_view", { [`${app}:box`]: ["read", "write"] }) // the child allows read only
+    await role(scSlug, "s_role", { [`${app}:box`]: ["read"] })
+    await role(eSlug, "e_role", { [`${app}:box`]: ["read"] })
+    await join("adminp", pSlug, "admin")
+    await join("alice", pSlug, "member,p_ops,p_view") // two roles
+    await join("bob", pSlug, "member,p_ops")
+    await join("sub", pSlug, "member,p_sub") // member of the parent only, via a subtree role
+    await join("wide", pSlug, "member,p_wide")
+    await join("none", pSlug, "member,p_none")
+    await join("banned", pSlug, "member,p_ops")
+    await join("banover", pSlug, "member,p_ops")
+    await join("deleted", pSlug, "member,p_ops")
+    await join("erin", pSlug)
+    await join("carol", cSlug, "member,c_view")
+    await join("dave", cSlug)
+    await join("sam", scSlug, "member,s_role")
+    await join("eve", eSlug, "member,e_role")
+    await qa(`update "user" set banned = true where id = $1`, [people.banned!.id])
+    await qa(`update "user" set banned = true, "banExpires" = now() - interval '1 minute' where id = $1`, [people.banover!.id])
+    await qa(`update "user" set deleted_at = now() where id = $1`, [people.deleted!.id])
+    // App roles: one in the parent, one in an ordinary child organization.
+    await qa(`insert into acl_template(org_id, id, name, permissions, version) values ($1, 'tpl_p', 'Parent app role', $2::jsonb, 1), ($3, 'tpl_c', 'Child app role', $4::jsonb, 1)`,
+      [orgs[pSlug]!, JSON.stringify([`${app}:box:read`]), orgs[cSlug]!, JSON.stringify([`${app}:box:read`])])
+    await qa(`insert into acl_attachment(org_id, template_id, member_id) values ($1, 'tpl_p', $2), ($3, 'tpl_c', $4)`, [orgs[pSlug]!, memberOf[`erin:${pSlug}`], orgs[cSlug]!, memberOf[`dave:${cSlug}`]])
+    await qa(`insert into member(id, "organizationId", "userId", role, "createdAt") values ($1, $2, $3, 'platform_admin', now()), ($4, $2, $5, 'platform_auditor', now()), ($6, $2, $7, 'platform_developer', now())`,
+      [randomUUID(), platform, people.caller!.id, randomUUID(), people.narrow!.id, randomUUID(), people.noread!.id])
+  }, 180_000)
+
+  afterAll(async () => {
+    await qa(`delete from member where "organizationId"=$1 and "userId"=any($2::text[])`, [platform, Object.values(people).map((p) => p.id)])
+    await qa(`delete from acl_template where org_id=$1 and id='tpl_plat'`, [platform])
+    await qa(`delete from acl_template where org_id=$1 and id='tpl_p'`, [orgs[pSlug]!])
+    await qa(`delete from acl_template where org_id=$1 and id='tpl_c'`, [orgs[cSlug]!])
+    for (const org of [orgs[scSlug]!, orgs[cSlug]!, orgs[eSlug]!, orgs[sSlug]!, orgs[pSlug]!, orgs[uSlug]!]) {
+      await qa(`delete from acl_org_ceiling where org_id=$1`, [org])
+      await qa(`delete from organization where id=$1`, [org])
+    }
+    const [appRow] = await q<{ client_id: string | null }>(`select client_id from acl_app where app=$1`, [app])
+    await qa(`delete from acl_app where app=$1`, [app])
+    if (appRow?.client_id) await qa(`delete from "oauthClient" where "clientId"=$1`, [appRow.client_id])
+    await qa(`delete from "oauthResource" where identifier=$1`, [aud])
+    await qa(`delete from "user" where id=any($1::text[])`, [Object.values(people).map((p) => p.id)])
+    await setPlatformCeiling(Object.fromEntries(Object.entries(Object.groupBy(savedCeiling, (r) => r.resource)).map(([k, rows]) => [k, rows!.map((r) => r.action)])))
+  }, 120_000)
+
+  test("names the roles of an organization and of those below it with who holds them, by read right, and refuses as the organization's own read does", async () => {
+    const read = `${app}:box:read`, write = `${app}:box:write`, telemetry = `${app}:telemetry:read`
+    await setPlatformCeiling({ "auth:app": ["read"], "auth:org": ["read", "manage"], "auth:user": ["read"] })
+    const callerJar = await signIn(host, people.caller!.email)
+    const res = await usage(pSlug, callerJar)
+    expect(res.status).toBe(200)
+    expect(res.headers.get("cache-control")).toBe("no-store")
+    const full = await res.json()
+    expect([full.app_roles_included, full.roles.total, full.roles.items.length]).toEqual([true, 10, 10])
+    const items = full.roles.items as Row[]
+    // In each organization the owners and administrators hold everything that is allowed there.
+    const at = (slug: string, id: string) => items.find((r) => r.org_slug === slug && r.id === id)!
+    row(at(cSlug, "owner"), "owner", "builtin", cSlug, ids(["ownerc"]), [read, telemetry])
+    row(at(cSlug, "c_view"), "c_view", "custom", cSlug, ids(["carol"]), [read]) // write is outside the child's limit
+    row(at(cSlug, "tpl_c"), "tpl_c", "template", cSlug, ids(["dave"]), [read]) // an app role in an ordinary organization
+    row(at(pSlug, "owner"), "owner", "builtin", pSlug, ids(["ownerp"]), [read, write, telemetry])
+    row(at(pSlug, "admin"), "admin", "builtin", pSlug, ids(["adminp"]), [read, write, telemetry])
+    row(at(pSlug, "p_ops"), "p_ops", "custom", pSlug, ids(["alice", "banover", "bob"]), [read, write]) // a ban that is over still holds; a suspension and a deletion do not
+    row(at(pSlug, "p_sub"), "p_sub", "custom", pSlug, ids(["sub"]), [read, write])
+    expect(at(pSlug, "p_sub").from_above).toBeUndefined()
+    row(at(pSlug, "p_view"), "p_view", "custom", pSlug, ids(["alice"]), [read]) // the person with two roles
+    row(at(pSlug, "p_wide"), "p_wide", "custom", pSlug, ids(["wide"]), [read]) // only what is inside today's limit
+    row(at(pSlug, "tpl_p"), "tpl_p", "template", pSlug, ids(["erin"]), [read])
+    // No name or address of a person; nothing of a role with nothing inside the limit, of the suspended organization or its
+    // child, of the organization with an empty limit, or of the unrelated organization.
+    expect(JSON.stringify(full)).not.toMatch(/@noov\.test|Usage Caller|Alice/)
+    for (const id of ids(["none", "sam", "eve", "owneru", "banned", "deleted", "owners"])) expect(JSON.stringify(full)).not.toContain(id)
+
+    // B1: a custom role of a strict ancestor with appliesToDescendants counts in the child too, even for a member of the parent only.
+    const prevIssuer = process.env.ISSUER
+    process.env.ISSUER = ISSUER
+    const evaluate = await (async () => {
+      try { return (await import("../server/guards.ts")).evaluate }
+      finally { if (prevIssuer === undefined) delete process.env.ISSUER; else process.env.ISSUER = prevIssuer }
+    })()
+    expect(await evaluate(people.sub!.id, aud, orgs[cSlug]!, read, db)).toBe(true)
+    expect(await evaluate(people.sub!.id, aud, orgs[cSlug]!, write, db)).toBe(false) // outside the child's limit
+    const childRes = await usage(cSlug, callerJar)
+    expect(childRes.status).toBe(200)
+    const childItems = (await childRes.json()).roles.items as Row[]
+    const fromAbove = childItems.find((r) => r.org_slug === pSlug && r.id === "p_sub")!
+    expect(fromAbove).toBeDefined()
+    row(fromAbove, "p_sub", "custom", pSlug, ids(["sub"]), [read])
+    expect(fromAbove.from_above).toBe(true)
+    expect(childItems.some((r) => r.id === "p_ops")).toBe(false) // non-subtree parent role does not apply below
+    await cli("ceiling", cSlug, JSON.stringify({ [`${app}:telemetry`]: ["read"] }))
+    try {
+      expect(await evaluate(people.sub!.id, aud, orgs[cSlug]!, read, db)).toBe(false)
+      const afterChild = (await (await usage(cSlug, callerJar)).json()).roles.items as Row[]
+      expect(afterChild.some((r) => r.id === "p_sub")).toBe(false)
+    } finally {
+      await cli("ceiling", cSlug, JSON.stringify({ [`${app}:box`]: ["read"], [`${app}:telemetry`]: ["read"] }))
+    }
+
+    // Without auth:org:manage the app roles are left out and the answer says so: the app-role list refuses that caller.
+    const narrowJar = await signIn(host, people.narrow!.email)
+    const narrowRes = await usage(pSlug, narrowJar)
+    expect(narrowRes.status).toBe(200)
+    const narrow = await narrowRes.json()
+    expect([narrow.app_roles_included, narrow.roles.total]).toEqual([false, 8])
+    expect(narrow.roles.items).toEqual(items.filter((r) => r.kind !== "template"))
+    expect((await req(host, `/v1/engine/orgs/${orgs[pSlug]!}/templates`, { jar: narrowJar })).status).toBe(403)
+
+    // An organization with an empty limit and a suspended one use nothing: empty, with the flag still saying what is listed.
+    for (const [slug, jar, listed] of [[eSlug, callerJar, true], [sSlug, callerJar, true], [eSlug, narrowJar, false]] as const) {
+      const r = await usage(slug, jar)
+      expect(r.status).toBe(200)
+      expect(await r.json()).toEqual({ app_roles_included: listed, roles: { total: 0, items: [] } })
+    }
+    const other = await usage(uSlug, callerJar)
+    expect(other.status).toBe(200)
+    expect((await other.json()).roles).toEqual({ total: 1, items: [{ id: "owner", name: "Owners", kind: "builtin", org_id: orgs[uSlug]!, org_slug: uSlug, org_name: "Usage Unrelated", permissions: [read], holders: ids(["owneru"]) }] })
+
+    // In the platform organization the words owner and admin give nothing (orgAccess), even when a real app is allowed there
+    // and a linked app role uses it: only the app role is listed, never a built-in role.
+    const platMember = randomUUID()
+    await setPlatformCeiling({ "auth:app": ["read"], "auth:org": ["read", "manage"], "auth:user": ["read"], [`${app}:box`]: ["read"] })
+    await qa(`insert into member(id, "organizationId", "userId", role, "createdAt") values ($1, $2, $3, 'admin', now())`, [platMember, platform, people.none!.id])
+    await qa(`insert into acl_template(org_id, id, name, permissions, version) values ($1, 'tpl_plat', 'Platform app role', $2::jsonb, 1)`, [platform, JSON.stringify([read])])
+    await qa(`insert into acl_attachment(org_id, template_id, member_id) values ($1, 'tpl_plat', $2)`, [platform, platMember])
+    try {
+      const own = await usage(platform, callerJar)
+      expect(own.status).toBe(200)
+      const ownItems = (await own.json()).roles.items as Row[]
+      const platTpl = ownItems.find((r) => r.org_id === platform && r.id === "tpl_plat")!
+      expect(platTpl).toBeDefined()
+      row(platTpl, "tpl_plat", "template", "noovoleum", ids(["none"]), [read])
+      expect(ownItems.filter((r) => r.org_id === platform && r.kind === "builtin")).toEqual([])
+    } finally {
+      await qa(`delete from acl_template where org_id=$1 and id='tpl_plat'`, [platform])
+      await qa(`delete from member where id=$1`, [platMember])
+      await setPlatformCeiling({ "auth:app": ["read"], "auth:org": ["read", "manage"], "auth:user": ["read"] })
+    }
+
+    // Refused callers get what the organization's own read gives: signed out, without the read, a malformed id, unknown.
+    const same = async (ref: string, jar?: Jar) => {
+      const [u, o] = [await usage(ref, jar), await req(host, `/v1/engine/orgs/${ref}`, { jar })]
+      expect([u.status, await u.json()]).toEqual([o.status, await o.json()])
+      return u.status
+    }
+    expect(await same(pSlug)).toBe(401)
+    expect(await same(pSlug, await signIn(host, people.ownerp!.email))).toBe(403)
+    expect(await same(pSlug, await signIn(host, people.noread!.email))).toBe(403)
+    expect(await same("Bad!", callerJar)).toBe(400)
+    expect(await same(`missing-${hex}`, callerJar)).toBe(404)
+    // The id works as the address does, and only GET is this read.
+    expect((await usage(orgs[pSlug]!, callerJar)).status).toBe(200)
+    expect((await req(host, `/v1/engine/orgs/${pSlug}/usage`, { method: "POST", jar: callerJar, headers: { ...json(0), origin: ORIGIN }, body: "{}" })).status).toBe(404)
+  }, 120_000)
+
+  test("the people of the application usage read are exactly the people orgAccess gives the application", async () => {
+    const { orgAccess } = await import("../server/acl.ts")
+    const { activeUser } = await import("../server/db.ts")
+    await setPlatformCeiling({ "auth:app": ["read"], "auth:org": ["read", "manage"], "auth:user": ["read"] })
+    const jar = await signIn(host, people.caller!.email)
+    const res = await req(host, `/v1/engine/apps/${app}/usage`, { jar })
+    expect(res.status).toBe(200)
+    const answer = await res.json()
+    const expected: { id: string; key: string }[] = []
+    for (const { id, name, email } of await q<{ id: string; name: string | null; email: string }>(`select id, name, email from "user" where id = any($1::text[])`, [Object.values(people).map((p) => p.id)])) {
+      if ((await orgAccess(id, [aud], db)).some((e) => e.permissions.length) && await activeUser(id, db)) expected.push({ id, key: name || email })
+    }
+    expected.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    const expectedIds = new Set(expected.map((x) => x.id))
+    expect(answer.people.total).toBe(expected.length)
+    expect(answer.people.items.map((p: { id: string }) => p.id)).toEqual(expected.slice(0, 10).map((x) => x.id))
+    // `*` as a limit, a child below it, a subtree parent role, a ban that is over, and an app role in an ordinary organization
+    // all count; an empty limit, a suspended parent, a current suspension and a deleted person do not.
+    for (const tag of ["ownerp", "adminp", "alice", "bob", "sub", "wide", "banover", "erin", "ownerc", "carol", "dave", "owneru"]) expect(expectedIds.has(people[tag]!.id)).toBe(true)
+    for (const tag of ["none", "banned", "deleted", "owners", "sam", "ownere", "eve", "caller", "narrow"]) expect(expectedIds.has(people[tag]!.id)).toBe(false)
+    expect(answer.roles.items.map((r: { id: string; org_slug: string }) => [r.id, r.org_slug])).toEqual([["tpl_c", cSlug], ["c_view", cSlug], ["tpl_p", pSlug], ["p_ops", pSlug], ["p_sub", pSlug], ["p_view", pSlug], ["p_wide", pSlug]]) // by name
+    expect(answer.organizations.items.map((o: { id: string; allowed: number }) => `${o.id}:${o.allowed}`).sort()).toEqual([`${orgs[cSlug]!}:2`, `${orgs[pSlug]!}:3`, `${orgs[uSlug]!}:1`].sort())
+  }, 120_000)
+})
