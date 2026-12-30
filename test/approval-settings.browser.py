@@ -102,8 +102,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                             return r.fulfill(status=400, json={"code": "invalid_request"})
                         if next((x["setting"] for x in row["choices"] if x["reads"] == c["reads"] and x["tool"] == c["tool"]), None) != c["from"]:
                             return r.fulfill(status=409, json={"code": "setting_changed"})
-                    if "body" in step:
-                        assert body == step["body"], (body, step["body"])
+                    if "body" in step and body != step["body"]:
+                        print("BODY MISMATCH", json.dumps(body), "!=", json.dumps(step["body"]), flush=True)
+                        return r.fulfill(status=400, json={"code": "invalid_request"})
                     if "then" in step:
                         row["choices"] = [dict(x) for x in step["then"]]  # another person's save lands while this one is answered
                     if step.get("status", 200) != 200:
