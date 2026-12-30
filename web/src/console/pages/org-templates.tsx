@@ -1,5 +1,5 @@
 // Organization templates (CONSOLE §2 page 3): named sets of features an instance admin copies into an organization's draft
-// on its Apps and features page. A template gives nobody access, and changing one reaches no organization: it is copied when used.
+// on its Apps and features page. A template gives nobody access, and changing one reaches no organization: it is copied when applied.
 import { useEffect, useId, useMemo, useState, type ReactNode } from "react"
 import { Link, useNavigate } from "@tanstack/react-router"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
@@ -75,7 +75,7 @@ export function OrgTemplatesPage() {
     }),
     col.display({
       id: "apps",
-      header: "Apps and features",
+      header: "Included apps & features",
       meta: { className: "whitespace-normal" },
       cell: ({ row }) => {
         const mine = perApp.get(row.original.id)
@@ -215,11 +215,11 @@ export function OrgTemplatePage({ id }: { id: string | null }) {
     else if (snapshot) { setName(snapshot.name); setDescription(snapshot.description); setSelected(new Set(snapshot.permissions)) }
   }
   const reload = async () => {
-    setError(null); setConflict(null); setDeletedElsewhere(false)
+    setError(null); setDeletedElsewhere(false)
+    // Without a copy, the effect below takes the fresh one whenever it arrives, so a stale closure cannot re-raise the conflict.
+    setSnapshot(null)
     const res = await templates.refetch()
-    const fresh = res.data?.find((t) => t.id === id)
-    if (fresh && ready) take(fresh)
-    else if (res.isSuccess) { setDeletedElsewhere(true); setConflict("This template was deleted elsewhere.") }
+    if (res.isSuccess && !res.data?.some((t: OrgTemplate) => t.id === id)) { setDeletedElsewhere(true); setConflict("This template was deleted elsewhere.") }
   }
   const save = async () => {
     if (busy || !canSave) return
