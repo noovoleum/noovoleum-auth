@@ -1023,6 +1023,37 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page).to_have_url(origin + "/orgs/nusantara/roles")
             members[3]["role"] = "member"
 
+            # Losing membership and directory access also hides the role itself. Hold the member refresh so we can
+            # tell whether the page actually left the old member query, not just whether the controls disappeared.
+            page.goto(origin + "/orgs/nusantara/roles/dispatcher?tab=people")
+            expect(page.get_by_role("tab", name="People 2", exact=True)).to_be_visible()
+            delete = page.get_by_role("button", name="Delete dispatcher", exact=True)
+            expect(delete).to_have_accessible_description(re.compile("People with this role now: 2"))
+            page.get_by_role("option", name=re.compile("^Sari")).click()
+            held_me, held_members = [], []
+            page.route("**/v1/me", lambda r: held_me.append(r), times=1)
+            page.route("**/v1/engine/orgs/nusantara/members", lambda r: held_members.append(r), times=1)
+            page.evaluate("""() => {
+                const send = window.fetch
+                window.fetch = (url, init) => {
+                    if (url === '/v1/engine/orgs/nusantara/members') window.memberRead = init.signal
+                    return send(url, init)
+                }
+            }""")
+            page.get_by_role("button", name="Save people", exact=True).click()
+            for _ in range(100):
+                if held_me and held_members:
+                    break
+                page.wait_for_timeout(50)
+            assert held_me and held_members and not page.evaluate("window.memberRead.aborted")
+            held_me.pop().fulfill(json={**me_state, "orgRead": False, "orgManage": False, "orgs": []})
+            expect(page.get_by_text("You can’t see custom roles here", exact=True)).to_be_visible()
+            expect(page.get_by_role("tab", name=re.compile(r"^People"))).to_have_count(0)
+            expect(delete).to_have_count(0)
+            expect(page.get_by_text("People with this role now:", exact=False)).to_have_count(0)
+            assert page.evaluate("window.memberRead.aborted"), "the role kept the member read after access was lost"
+            members[3]["role"] = "member"
+
             # A save that half succeeded leaves no pick behind: once the refresh shows A held, A's pick is gone for
             # good, so a later grant to C sends C alone.
             page.goto(origin + "/orgs/nusantara/roles/full_ops")
