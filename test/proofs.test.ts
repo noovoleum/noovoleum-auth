@@ -20833,3 +20833,158 @@ describe("Application usage read", () => {
     }
   }, 120_000)
 })
+// The console's member list: one read past 100 people, with pictures. The picture route answers its readers and nobody else,
+// and says the same thing for a missing picture as for a missing right.
+describe("Member list and pictures", () => {
+  test("the list answers its readers and stops at 1,000 with more; a picture answers only its readers", async () => {
+    const host = new URL(ORIGIN).host
+    const hex = randomBytes(4).toString("hex")
+    const platform = await ORG("noovoleum")
+    const savedCeiling = await q<{ resource: string; action: string }>(`select resource, action from acl_org_ceiling where org_id=$1`, [platform])
+    const setPlatformCeiling = (perms: Record<string, string[]>) => cli("ceiling", "noovoleum", JSON.stringify(perms))
+    const mk = async (tag: string, name: string, domain = "cendana.test") => {
+      const email = `members-${tag}-${hex}@${domain}`
+      return { id: await cli("user", email, name), email, name }
+    }
+    const owner = await mk("owner", "List Owner")
+    const peer = await mk("peer", "List Peer")
+    const person = await mk("person", "Picture Person")
+    const selfOnly = await mk("self", "Platform Plain Member", "noov.test")
+    const outsider = await mk("outsider", "List Outsider")
+    const admin = await mk("admin", "Platform Auditor", "noov.test")
+    const staff = await mk("staff", "Platform Role Only")
+    const banned = await mk("banned", "Banned Member")
+    const created = [owner, peer, person, selfOnly, outsider, admin, staff, banned]
+    const orgSlug = `members-${hex}`
+    let org = ""
+    try {
+      org = await cli("org", orgSlug, `Members ${hex}`, owner.email)
+      await cli("member", orgSlug, peer.email, "member")
+      await cli("member", orgSlug, person.email, "member")
+      await cli("member", orgSlug, banned.email, "member")
+      await cli("member", "noovoleum", selfOnly.email, "member")
+      await cli("member", "noovoleum", admin.email, "platform_auditor")
+      // A platform role on an address that is no longer on the instance-admin list: the role stands, the other half does not.
+      await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_security',now())`, [randomUUID(), platform, staff.id])
+      const jars = {
+        owner: await signIn(host, owner.email), peer: await signIn(host, peer.email), person: await signIn(host, person.email),
+        selfOnly: await signIn(host, selfOnly.email), outsider: await signIn(host, outsider.email),
+        admin: await signIn(host, admin.email), staff: await signIn(host, staff.email), banned: await signIn(host, banned.email),
+      }
+      const list = (ref: string, jar: Jar) => req(host, `/v1/engine/orgs/${ref}/members`, { jar })
+
+      // A holder of auth:org:read and nothing else: the platform ceiling carries only that capability.
+      await setPlatformCeiling({ "auth:org": ["read"] })
+
+      // The list: its own members and a holder of auth:org:read, never an outsider or a plain platform member.
+      const asOwner = await list(org, jars.owner)
+      expect(asOwner.status).toBe(200)
+      const read = await asOwner.json()
+      expect(read.eligible).toBe(true)
+      expect(read.more).toBe(false)
+      expect(read.items.map((m: { name: string; role: string }) => [m.name, m.role])).toEqual([
+        ["Banned Member", "member"], ["List Owner", "owner"], ["List Peer", "member"], ["Picture Person", "member"],
+      ])
+      expect(read.items.find((m: { name: string }) => m.name === "Picture Person")).toEqual({
+        id: expect.any(String), user_id: person.id, name: person.name, email: person.email, role: "member", created_at: expect.any(String),
+      })
+      expect((await list(org, jars.peer)).status).toBe(200) // a plain member of the organization
+      expect((await list(org, jars.admin)).status).toBe(200) // auth:org:read, not a member
+      expect((await list(orgSlug, jars.admin)).status).toBe(200) // by its address name
+      expect((await list(org, jars.outsider)).status).toBe(403)
+      expect((await list(org, jars.selfOnly)).status).toBe(403)
+      expect((await list(org, jars.staff)).status).toBe(403)
+      // A banned person is refused as on every other engine route.
+      await qa(`update "user" set banned=true where id=$1`, [banned.id])
+      expect((await list(org, jars.banned)).status).toBe(401)
+      expect((await req(host, `/v1/engine/orgs/${org}`, { jar: jars.banned })).status).toBe(401)
+      await qa(`update "user" set banned=false where id=$1`, [banned.id])
+
+      // The platform organization: an instance admin holding a platform role, never its plain members or a role without the list.
+      expect((await list(platform, jars.admin)).status).toBe(200)
+      expect((await list(platform, jars.selfOnly)).status).toBe(403)
+      expect((await list(platform, jars.staff)).status).toBe(403)
+      expect((await list(platform, jars.peer)).status).toBe(403)
+      expect((await list(platform, jars.outsider)).status).toBe(403)
+
+      // An inactive organization answers as the neighbouring reads do: the list, marked not eligible.
+      const native = (jar: Jar) => req(host, `/api/auth/organization/get-full-organization?organizationId=${org}`, { jar })
+      expect((await native(jars.owner)).status).toBe(200)
+      expect((await req(host, `/v1/engine/orgs/${org}`, { jar: jars.admin })).status).toBe(200)
+      await qa(`update organization set status='suspended' where id=$1`, [org])
+      const suspended = await list(org, jars.owner)
+      expect([suspended.status, (await suspended.json()).eligible]).toEqual([200, false])
+      expect((await native(jars.owner)).status).toBe(200)
+      const neighbour = await req(host, `/v1/engine/orgs/${org}`, { jar: jars.admin })
+      expect([neighbour.status, (await neighbour.json()).eligible]).toEqual([200, false])
+      const suspendedReader = await list(org, jars.admin)
+      expect([suspendedReader.status, (await suspendedReader.json()).eligible]).toEqual([200, false])
+      await qa(`update organization set status='active' where id=$1`, [org])
+
+      // Pictures: the person, a holder of auth:user:read, and a reader of the member list of an organization the person is in.
+      const png = PNG.sync.write(new PNG({ width: 8, height: 8 }))
+      const put = (jar: Jar, body: Buffer) => req(host, "/v1/engine/me/avatar", { jar, method: "PUT", headers: { origin: ORIGIN, "content-type": "image/png" }, body: body as never })
+      expect([(await put(jars.person, png)).status, (await put(jars.selfOnly, png)).status, (await put(jars.outsider, png)).status]).toEqual([200, 200, 200])
+      const stored = (await q<{ png: Buffer }>(`select png from user_avatar where id=$1`, [person.id]))[0]!.png
+      const picture = (who: string, jar: Jar) => req(host, `/v1/engine/users/${who}/avatar`, { jar })
+      const answer = async (who: string, jar: Jar) => {
+        const r = await picture(who, jar)
+        return { status: r.status, headers: [...r.headers.entries()].filter(([k]) => k !== "date").sort(), body: await r.text() }
+      }
+      // The person themselves: a plain member of the platform organization reads nobody else's picture, their own included.
+      const own = await picture(selfOnly.id, jars.selfOnly)
+      expect([own.status, own.headers.get("content-type"), own.headers.get("cache-control"), own.headers.get("x-content-type-options")]).toEqual([200, "image/png", "private, no-store", "nosniff"])
+      expect(Buffer.from(await own.arrayBuffer())).toEqual((await q<{ png: Buffer }>(`select png from user_avatar where id=$1`, [selfOnly.id]))[0]!.png)
+      expect((await picture(person.id, jars.selfOnly)).status).toBe(404)
+      // A reader of the member list of the person's organization: a plain member, and a holder of auth:org:read.
+      const asPeer = await picture(person.id, jars.peer)
+      expect([asPeer.status, asPeer.headers.get("content-type")]).toEqual([200, "image/png"])
+      expect(Buffer.from(await asPeer.arrayBuffer())).toEqual(stored)
+      expect((await picture(person.id, jars.owner)).status).toBe(200)
+      expect((await picture(person.id, jars.admin)).status).toBe(200)
+      // Nobody: no picture and no right give the same answer, byte for byte, as does an account that is not there.
+      const refused = await answer(person.id, jars.outsider)
+      expect(refused.status).toBe(404)
+      expect(await answer(owner.id, jars.peer)).toEqual(refused) // a right, but no picture
+      expect(await answer(owner.id, jars.outsider)).toEqual(refused)
+      expect(await answer(randomUUID(), jars.peer)).toEqual(refused) // no such account
+      expect(await answer(outsider.id, jars.admin)).toEqual(refused) // auth:org:read reaches nobody outside every organization
+      // Nobody changes another person's picture.
+      expect((await req(host, `/v1/engine/users/${person.id}/avatar`, { jar: jars.peer, method: "PUT", headers: { origin: ORIGIN, "content-type": "image/png" }, body: png as never })).status).toBe(404)
+      const after = await picture(person.id, jars.peer)
+      expect([after.status, Buffer.from(await after.arrayBuffer())]).toEqual([200, stored])
+
+      // A holder of auth:user:read, and nothing else, reads any picture and no member list.
+      await setPlatformCeiling({ "auth:user": ["read"] })
+      expect((await list(org, jars.admin)).status).toBe(403)
+      expect((await picture(person.id, jars.admin)).status).toBe(200)
+      expect((await picture(outsider.id, jars.admin)).status).toBe(200)
+
+      // The read past 100: 1,000 people given, and `more` once there are others. Four people are in the organization already.
+      const bulk = async (from: number, to: number) => {
+        await qa(`insert into "user"(id,name,email,"emailVerified","createdAt","updatedAt")
+          select 'ml-${hex}-'||g, 'Zbulk '||lpad(g::text,4,'0'), 'ml-${hex}-'||g||'@cendana.test', false, now(), now() from generate_series($1::int,$2::int) g`, [from, to])
+        await qa(`insert into member(id,"organizationId","userId",role,"createdAt")
+          select 'mlm-${hex}-'||g, $1, 'ml-${hex}-'||g, 'member', now() from generate_series($2::int,$3::int) g`, [org, from, to])
+      }
+      await bulk(1, 996)
+      expect((await q<{ n: number }>(`select count(*)::int n from member where "organizationId"=$1`, [org]))[0]!.n).toBe(1000)
+      const full = await (await list(org, jars.owner)).json()
+      expect([full.items.length, full.more]).toEqual([1000, false])
+      expect([full.items[0].name, full.items[4].name, full.items[999].name]).toEqual(["Banned Member", "Zbulk 0001", "Zbulk 0996"])
+      await bulk(997, 1000)
+      const over = await (await list(org, jars.owner)).json()
+      expect([over.items.length, over.more]).toEqual([1000, true])
+      expect([over.items[0].name, over.items[999].name]).toEqual(["Banned Member", "Zbulk 0996"])
+      expect(new Set(over.items.map((m: { id: string }) => m.id)).size).toBe(1000)
+    } finally {
+      await qa(`delete from member where id like 'mlm-${hex}-%'`)
+      await qa(`delete from "user" where id like 'ml-${hex}-%'`)
+      await qa(`delete from member where "organizationId"=$1 or ("organizationId"=$2 and "userId"=any($3::text[]))`, [org || "-", platform, [selfOnly.id, admin.id, staff.id]])
+      if (org) await qa(`delete from organization where id=$1`, [org])
+      await qa(`delete from "user" where id=any($1::text[])`, [created.map((u) => u.id)])
+      const restored = Object.fromEntries(Object.entries(Object.groupBy(savedCeiling, (r) => r.resource)).map(([k, rows]) => [k, rows!.map((r) => r.action)]))
+      await setPlatformCeiling(restored)
+    }
+  }, 180_000)
+})

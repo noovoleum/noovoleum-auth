@@ -100,7 +100,7 @@ def run(browser, origin, width, theme):
     fixture("**/v1/apps", [])
     fixture("**/v1/orgs/*/ceiling", {"everything": False, "permissions": []})
     fixture("**/v1/meta", {"issuer": origin + "/api/auth", "sso": False, "ssoProvider": "authentik", "emailCode": True, "social": [], "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000})
-    fixture("**/api/auth/organization/get-full-organization?*", lambda: {**me["orgs"][0], "members": []})
+    fixture("**/v1/engine/orgs/*/members", {"eligible": True, "more": False, "items": []})
     fixture("**/api/auth/organization/list-roles?*", [])
     fixture("**/api/auth/list-sessions", [{"id": "s1", "token": "a", "createdAt": "2026-12-24T01:00:00Z", "expiresAt": "2027-01-23T01:00:00Z", "userAgent": "Mozilla/5.0 (X11; Linux x86_64) Chrome/143.0 Safari/537.36"}])
     fixture("**/api/auth/get-session", {"session": {"id": "s1"}})

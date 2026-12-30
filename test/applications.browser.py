@@ -63,7 +63,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 route.fulfill(json={"ok": True})
 
             page.route("**/v1/step-up/email-code", send_enrol_code)
-            page.route("**/api/auth/organization/get-full-organization?*", lambda r: r.fulfill(json={**org, "members": []}))
+            page.route("**/v1/engine/orgs/*/members", lambda r: r.fulfill(json={"eligible": True, "more": False, "items": []}))
             page.route("**/api/auth/organization/list-roles?*", lambda r: r.fulfill(json=[]))
             apps = {name: {"app": name, "client_id": f"54f636a{i}-a98d-4255-93e6-b46fe36cb892", "audience": f"https://api.{name}.example", "disabled": name == "reporting-export", "scopes": ["openid", "offline_access", "profile", "email"], "machine_scopes": ["apps:register", "decisions"], "grant_types": ["authorization_code", "refresh_token", "client_credentials"], "token_auth_method": "client_secret_basic", "require_pkce": True, "skip_consent": True, "redirects": ["https://partner.example/auth/callback", "https://partner.example/integrations/identity/oidc/callback/long-path"]}
                     for i, name in enumerate(("dispatch-console", "inventory-sync", "partner-portal", "reporting-export"))}

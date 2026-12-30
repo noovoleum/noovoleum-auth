@@ -8,6 +8,7 @@ organization, role descriptions, 50-member long-name/long-role layout at desktop
 themes, phone touch targets, and who may read what (custom roles, the platform organization, an operator outside the
 organization). Screenshots are synthetic-fixture renders.
 """
+import base64
 import json
 import os
 import re
@@ -37,6 +38,7 @@ AUTH_THEME = os.environ.get("AUTH_THEME")
 assert AUTH_THEME in (None, "", "1440-light", "1440-dark", "390-light", "390-dark"), f"AUTH_THEME names no combination: {AUTH_THEME}"
 if screenshots:
     Path(screenshots).mkdir(parents=True, exist_ok=True)
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
 
 NAMES = {"nusantara": "Nusantara Energi", "brantika": "Brantika Refinery", "noovoleum": "Noovoleum"}
 CAPS = {"platformOwner": False, "appRead": False, "appManage": False, "settingsRead": False, "auditRead": False, "orgRead": False,
@@ -119,7 +121,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             app_roles = [{"id": "nexus_viewer", "name": "Nexus viewer", "permissions": ["nexus:box:read"], "version": 1, "members": []},
                          {"id": "warden_user", "name": "Warden user", "permissions": ["warden:app:open"], "version": 1, "members": []}]
             closed, viewer = set(), {"id": "ratna"}
-            writes, reads, refused = [], [], []
+            writes, reads, member_reads, refused = [], [], [], []
             # `hold` names what to keep waiting ("me", or the nth directory read); `parked` keeps the answer as it was when asked.
             hold_next, parked, down, members_down, templates_down, delete_refused, delete_offline = [None], [], [False], [False], [False], [False], [False]
 
@@ -177,10 +179,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 role = role_in(org)
                 if role is None:
                     return refuse(r, 403, "USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION")
-                if route == "get-full-organization":
-                    if members_down[0]:
-                        return r.fulfill(status=503, json={"message": "unavailable"})
-                    return answer(r, "members", {"id": org, "slug": org, "name": NAMES[org], "members": rosters[org]})
                 assert route == "list-roles", route
                 # Needs ac:read, which platform_* and custom roles never hold.
                 if not {"owner", "admin", "member"} & set(role.split(",")):
@@ -192,6 +190,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             def engine(r):
                 method, parts = r.request.method, [unquote(p) for p in urlsplit(r.request.url).path.split("/")[4:]]
                 org, body = parts[0], r.request.post_data_json if r.request.post_data else None
+                if method == "GET" and parts[1:] == ["members"]:
+                    member_reads.append(org)
+                    role = role_in(org)
+                    allowed = viewer.get("orgRead") or (role is not None and (org != "noovoleum" or any(t.startswith("platform_") for t in role.split(","))))
+                    if not allowed:
+                        return refuse(r, 403, "forbidden")
+                    if org not in rosters:
+                        return r.fulfill(status=404, content_type="application/problem+json", body=json.dumps({"code": "not_found"}))
+                    if members_down[0]:
+                        return r.fulfill(status=503, json={"code": "unavailable"})
+                    roster = rosters[org]
+                    return answer(r, f"list-{len(member_reads)}", {"eligible": org not in closed, "more": len(roster) > 1000,
+                        "items": [{"id": m["id"], "user_id": m["user"]["id"], "name": m["user"]["name"], "email": m["user"]["email"],
+                                   "role": m["role"], "created_at": m["createdAt"], **({"image": m["image"]} if m.get("image") else {})}
+                                  for m in roster[:1000]]})
                 if method == "GET" and parts[1:] == ["templates"]:
                     assert org == "noovoleum", parts
                     if not viewer.get("orgManage"):
@@ -270,6 +283,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.route("**/v1/me", me)
             page.route("**/api/auth/organization/*?organizationId=*", native)
             page.route("**/v1/engine/orgs/**", engine)
+
+            def avatar(r):
+                if "/u8/" in r.request.url:
+                    return r.fulfill(status=404, content_type="application/problem+json", body=json.dumps({"code": "not_found"}))
+                return r.fulfill(body=PNG, content_type="image/png")
+
+            page.route("**/v1/engine/users/*/avatar*", avatar)
 
             def actions(email):
                 """The row's one menu button, named by the person's address."""
@@ -739,7 +759,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("columnheader", name="Joined")).to_have_count(0)
             expect(actions("ratna@noovoleum.example")).to_have_count(0)
             shot("operator")
-            before = len(reads)
+            before = len(member_reads)
             edit_roles("sari@nusantara.example").click()
             expect(page.get_by_role("option", name=re.compile("^admin"))).to_be_visible()
             expect(page.get_by_role("option", name=re.compile("^owner"))).to_have_count(0)
@@ -747,7 +767,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("button", name="Save roles", exact=True).click()
             expect(page.get_by_text("No changes", exact=True)).to_be_visible()
             assert writes == [("PATCH", "nusantara/members/m-sari/roles", {"add": ["dispatcher"], "remove": []})], writes
-            assert len(reads) > before, "the list is read again after a change"
+            assert len(member_reads) > before, "the list is read again after a change"
             # Its Overview names the organization and leaves out the operator's own access.
             visit("/orgs/nusantara/overview")
             expect(page.get_by_role("heading", name="Nusantara Energi", exact=True)).to_be_visible()
@@ -784,7 +804,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # here, this page's own fresh answer would stand in for it.
             visit("/system/organizations")
             expect(page.get_by_role("heading", name="Organizations", exact=True)).to_be_visible()
-            hold_next[0] = len(reads) + 1
+            hold_next[0] = f"list-{len(member_reads) + 1}"
             visit("/orgs/nusantara/members")
             wait_parked("the member list")
             expect(page.get_by_role("heading", name="Members", exact=True)).to_be_visible()
@@ -810,13 +830,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 wait_parked("the save")
                 visit("/orgs/nusantara/members")
                 expect(page.get_by_role("button", name="Add member", exact=True)).to_be_enabled()
-                down[0], hold_next[0] = failing, None if failing else len(reads) + 1
+                members_down[0], hold_next[0] = failing, None if failing else f"list-{len(member_reads) + 1}"
                 with page.expect_response("**/v1/me"):
                     release()
                 if failing:
                     expect(page.get_by_text("Could not load members", exact=True)).to_be_visible()
                     expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
-                    down[0] = False
+                    members_down[0] = False
                     page.get_by_role("button", name="Retry", exact=True).click()
                 else:
                     wait_parked("the member list")
@@ -1150,13 +1170,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.keyboard.press("Enter")
             expect(page.get_by_role("heading", name="Budi Santoso", exact=True)).to_be_visible()
             page.get_by_role("link", name="All members", exact=True).click()
-            # More than 100 members: no exact total, no counts, and the page says what it shows and searches.
+            # More than 1,000 members: no exact total, no counts, and the page says what it shows and searches.
             rosters["nusantara"][:] = [{"id": "x0", "role": "owner", "createdAt": "2026-10-01T03:00:00Z",
                                         "user": {"id": "ratna", "name": "Ratna Wibowo", "email": "ratna@noovoleum.example"}}] + [
                 {"id": f"x{i}", "role": "member", "createdAt": "2026-10-02T03:00:00Z",
-                 "user": {"id": f"x{i}", "name": f"Person {i:02d}", "email": f"person.{i:02d}@nusantara.example"}} for i in range(1, 100)]
+                 "user": {"id": f"x{i}", "name": f"Person {i:02d}", "email": f"person.{i:02d}@nusantara.example"}} for i in range(1, 1001)]
             page.goto(origin + "/orgs/nusantara/members")
-            expect(page.get_by_text("Only the first 100 members are shown and searched.", exact=True)).to_be_visible()
+            expect(page.get_by_text("Only the first 1,000 members are shown and searched.", exact=True)).to_be_visible()
             expect(page.get_by_text("1 owner", exact=True)).to_have_count(0)
             expect(page.get_by_text("1–10", exact=True)).to_be_visible()
             expect(rows).to_have_count(10)
@@ -1166,6 +1186,41 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("searchbox", name="Search name or email", exact=True).fill("person 42")
             expect(rows).to_have_count(1)
             expect(page.get_by_text("1–1", exact=True)).to_be_visible()
+
+            # 150 people: search finds number 140, the last page, sorting, a picture that loads and one that does not.
+            rosters["nusantara"][:] = [{"id": "p0", "role": "owner", "createdAt": "2026-10-01T03:00:00Z",
+                                        "user": {"id": "ratna", "name": "Ratna Wibowo", "email": "ratna@noovoleum.example"}}] + [
+                {"id": f"p{i}", "role": "member", "createdAt": "2026-10-02T03:00:00Z",
+                 "user": {"id": f"u{i}", "name": f"Person {i:03d}", "email": f"person.{i:03d}@nusantara.example"},
+                 **({"image": f"/v1/engine/users/u{i}/avatar?v=1"} if i in (7, 8) else {})} for i in range(1, 150)]
+            page.goto(origin + "/orgs/nusantara/members")
+            expect(page.get_by_text("1–10 of 150", exact=True)).to_be_visible()
+            expect(page.get_by_text("Only the first 1,000 members are shown and searched.", exact=True)).to_have_count(0)
+            # A picture that loads shows in place of the initials; one that does not leaves them.
+            pictured = page.get_by_role("row").filter(has_text="person.007@nusantara.example")
+            broken = page.get_by_role("row").filter(has_text="person.008@nusantara.example")
+            expect(pictured.locator('img[src="/v1/engine/users/u7/avatar?v=1"]')).to_be_visible()
+            expect(pictured.get_by_text("P0", exact=True)).to_have_count(0)
+            expect(broken.get_by_text("P0", exact=True)).to_be_visible()
+            expect(broken.locator("img")).to_have_attribute("data-loading-status", "error")
+            shot("pictures")
+            # Sorting by the name column: descending first, then back to ascending.
+            if not phone:
+                page.get_by_role("columnheader", name="Member", exact=True).click()
+                expect(rows.first).to_contain_text("Ratna Wibowo")
+                page.get_by_role("columnheader", name="Member", exact=True).click()
+                expect(rows.first).to_contain_text("Person 001")
+            # Search finds number 140, and the pager reaches the last page.
+            page.get_by_role("searchbox", name="Search name or email", exact=True).fill("person 140")
+            expect(rows).to_have_count(1)
+            expect(page.get_by_text("1–1 of 150", exact=True)).to_be_visible()
+            page.get_by_role("searchbox", name="Search name or email", exact=True).fill("")
+            expect(page.get_by_text("1–10 of 150", exact=True)).to_be_visible()
+            for _ in range(14):
+                page.get_by_role("button", name="Next page", exact=True).click()
+            expect(page.get_by_text("141–150 of 150", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Next page", exact=True)).to_be_disabled()
+            shot("last-page")
             rosters["nusantara"][:] = deepcopy(NUSANTARA)
 
             # While a save runs the picker stays locked, also when the page's read fails and is retried meanwhile: the save
@@ -1257,9 +1312,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # A successful app-role read that no longer has the role clears the filter, even on a roster the page calls partial.
             rosters["noovoleum"][:] = [member("dewi", "platform_owner"), member("ratna", "platform_owner"), *[
                 {"id": f"m-f{i}", "role": "member", "createdAt": "2026-10-02T03:00:00Z",
-                 "user": {"id": f"f{i}", "name": f"Filler {i:02d}", "email": f"filler.{i:02d}@noovoleum.example"}} for i in range(1, 99)]]
+                 "user": {"id": f"f{i}", "name": f"Filler {i:02d}", "email": f"filler.{i:02d}@noovoleum.example"}} for i in range(1, 1001)]]
             reconnect()
-            expect(page.get_by_text("Only the first 100 members are shown and searched.", exact=True)).to_be_visible()
+            expect(page.get_by_text("Only the first 1,000 members are shown and searched.", exact=True)).to_be_visible()
             expect(page.locator("tbody tr[data-slot=table-row]")).to_have_count(1)
             app_roles[:] = [r for r in app_roles if r["id"] != "nexus_viewer_2"]
             reconnect()
@@ -1530,7 +1585,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             lfixture("**/v1/me/apps/overview", [])
             lfixture("**/v1/meta", {"issuer": "https://auth.noovoleum.example/api/auth", "sso": False, "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000})
             lfixture("**/v1/setup", {"code": "not_found"}, 404)
-            lfixture("**/api/auth/organization/get-full-organization?*", {**ME["orgs"][0], "members": LARGE_MEMBERS})
+            lfixture("**/v1/engine/orgs/*/members", {"eligible": True, "more": False, "items": [
+                {"id": m["id"], "user_id": m["user"]["id"], "name": m["user"]["name"], "email": m["user"]["email"],
+                 "role": m["role"], "created_at": m["createdAt"]} for m in LARGE_MEMBERS]})
             lfixture("**/api/auth/organization/list-roles?*", LARGE_ROLES)
 
             page.goto(origin + "/orgs/nusantara/members")

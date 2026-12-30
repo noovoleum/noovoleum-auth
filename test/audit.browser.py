@@ -132,7 +132,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                                  headers={"content-disposition": 'attachment; filename="system-audit.csv"'},
                                  body='id,at,actor,what,detail\n"3","2026-11-24T09:12:00Z","r***@noovoleum.example","member.role","{}"\n')
 
-            page.route("**/api/auth/organization/get-full-organization?*", lambda r: r.fulfill(json={**ORG, "members": [{"user": {"name": "Devi Example", "id": "devi"}}, {"user": {"name": "Rina Example", "id": "rina"}}]}))
+            page.route("**/v1/engine/orgs/*/members", lambda r: r.fulfill(json={"eligible": True, "more": False, "items": [
+                {"id": "m-devi", "user_id": "devi", "name": "Devi Example", "email": "devi@example.test", "role": "member", "created_at": "2026-10-01T03:00:00Z"},
+                {"id": "m-rina", "user_id": "rina", "name": "Rina Example", "email": "rina@example.test", "role": "member", "created_at": "2026-10-01T03:00:00Z"}]}))
             page.route("**/api/auth/organization/list-roles?*", lambda r: r.fulfill(json=[]))
             page.route("**/v1/orgs/*/audit**", audit)
             page.route("**/v1/audit**", lambda r: export_csv(r) if urlsplit(r.request.url).path.endswith("/audit/export") else audit(r))

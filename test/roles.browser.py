@@ -23,7 +23,7 @@ from copy import deepcopy
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import unquote, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -355,6 +355,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 parts = [unquote(p) for p in urlsplit(r.request.url).path.split("/")[4:]]
                 org = parts[0]
                 body = r.request.post_data_json if r.request.post_data else None
+                if parts[1:] == ["members"] and method == "GET":
+                    cur_members = members_override[0] if members_override[0] is not None else members
+                    return r.fulfill(json={"eligible": True, "more": len(cur_members) > 1000, "items": [
+                        {"id": m["id"], "user_id": m["user"]["id"], "name": m["user"]["name"], "email": m["user"]["email"],
+                         "role": m["role"], "created_at": m["createdAt"]} for m in cur_members[:1000]]})
                 if parts[1:] == ["templates"] and method == "GET":
                     templates_get_count[0] += 1
                     if fail_templates_get[0]:
@@ -410,10 +415,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             def handle_auth(r):
                 url = urlsplit(r.request.url)
-                if url.path.endswith("/organization/get-full-organization"):
-                    org = parse_qs(url.query)["organizationId"][0]
-                    cur_members = members_override[0] if members_override[0] is not None else members
-                    return r.fulfill(json={"id": org, "slug": org, "name": "Nusantara Energi", "members": cur_members})
                 if url.path.endswith("/organization/list-roles"):
                     if fail_tenant_roles_get[0]:
                         return r.fulfill(status=500, json={"message": "unavailable"})
@@ -875,11 +876,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page).to_have_url(origin + "/orgs/nusantara/roles")
             expect(page.get_by_role("link", name="new", exact=True)).to_have_count(0)
 
-            # Truncated tenant members (100+): 0 holders -> "—" (not "Nobody"), N holders -> "N+ people",
+            # Truncated tenant members (more than 1,000): 0 holders -> "—" (not "Nobody"), N holders -> "N+ people",
             # People tab shows "N+" (never exact 0), UnsavedBar omits count, delete text names no number.
             members_override[0] = list(members) + [
                 {"id": f"m-extra-{i}", "role": "member", "createdAt": "2026-10-05T00:00:00Z", "user": {"id": f"extra-{i}", "name": f"Member {i}", "email": f"m{i}@nusantara.example"}}
-                for i in range(100 - len(members))
+                for i in range(1001 - len(members))
             ]
             page.reload()
             full_ops_row = page.locator("tbody tr", has_text="full_ops")
