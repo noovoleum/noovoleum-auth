@@ -255,7 +255,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 checked(warden, "Delete ticket", "Always ask")
                 expect(radio(warden, "Rename ticket", "Blocked")).to_be_disabled()  # the group choice holds the singles of its group
                 shot("group")
-                asks["plan"] = [{"body": {"changes": [{"tool": "", "reads": False, "from": None, "to": "allow", "shown": ["close_ticket", "rename_ticket"]}], "version": "v1"},
+                asks["plan"] = [{"body": {"changes": [{"tool": "", "reads": False, "from": None, "to": "allow", "shown": ["close_ticket", "rename_ticket", "delete_ticket"]}], "version": "v1"},
                                  "choices": [R("close_ticket", False, "allow"), R("rename_ticket", False, "allow")], "version": "v2"}]
                 save_btn(warden).click()
                 clean(warden)

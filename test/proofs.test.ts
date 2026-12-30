@@ -20516,13 +20516,14 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       const fixed = await put([{ tool: "ticket_close", reads: false, from: "block", to: "ask" }], { proof: staleProof })
       expect([fixed.status, fixed.body.code ?? "ok"]).toEqual([200, "ok"])
       expect(await stored()).toEqual(sorted([{ tool: "ticket_close", reads: false, setting: "ask" }, { tool: "ticket_rename", reads: false, setting: "block" }]))
-      // A group allow that leaves out an action the app could allow (Changes: Close and Rename; Delete always asks).
+      // A group allow that leaves out actions the page did not show, here the two that always ask: the group's block over them
+      // would go unseen. Named, they are taken, and never stored as an allow.
       await seed([{ tool: "", reads: false, setting: "block" }])
       const shortProof = await steps.next(), triedShort = await attempts()
-      const short = await put([{ tool: "", reads: false, from: "block", to: "allow", shown: ["ticket_close"] }])
+      const short = await put([{ tool: "", reads: false, from: "block", to: "allow", shown: ["ticket_close", "ticket_rename"] }])
       expect([short.status, short.body.code]).toEqual([409, "setting_changed"])
       expect([await stored(), await attempts()]).toEqual([sorted([{ tool: "", reads: false, setting: "block" }]), triedShort])
-      const complete = await put([{ tool: "", reads: false, from: "block", to: "allow", shown: ["ticket_close", "ticket_rename"] }], { proof: shortProof })
+      const complete = await put([{ tool: "", reads: false, from: "block", to: "allow", shown: ["ticket_close", "ticket_rename", "ticket_delete", "ticket_unclear"] }], { proof: shortProof })
       expect([complete.status, complete.body.code ?? "ok"]).toEqual([200, "ok"])
       expect(await stored()).toEqual(sorted([{ tool: "ticket_close", reads: false, setting: "allow" }, { tool: "ticket_rename", reads: false, setting: "allow" }]))
       // The version again under the lock: the app's list is read after the first check and before the proof, and a row that

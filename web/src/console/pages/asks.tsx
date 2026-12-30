@@ -9,7 +9,7 @@ import { useCallback, useEffect, useId, useRef, useState } from "react"
 import { queryOptions, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, Navigate, useBlocker } from "@tanstack/react-router"
 import { Ban, ChevronLeft, CircleCheck, Hand, Lock, ShieldCheck } from "lucide-react"
-import { Button, EmptyState, Input, QueryState, RadioGroup, RadioOption, cn } from "@noovoleum/ui"
+import { Button, EmptyState, Input, QueryState, RadioGroup, RadioOption, cn, toast } from "@noovoleum/ui"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { applyChanges, decide, type Asks, type Choice, type ChoiceChange, type SavedChoice, type SettingChange } from "../../../../shared/approval-setting.ts"
 import { idUnlessSame } from "../components/grant-picker"
@@ -125,8 +125,9 @@ function Editor({ app, live, retryActions, onEditing }: { app: string; live: Omi
   const labelOf = (t: Action) => `${plain(t.title)}${twin(t) ? ` (${plain(t.tool)})` : ""}`
   const actionFor = (tool: string, reads: boolean): Action => everyRow.find((t) => t.tool === tool) ?? { tool, title: tool, kind: reads ? "reads" : "runs" }
 
-  // What Save sends: the rows of the frozen edit give `from`, and `version` says which rows the person chose on.
-  const changes: SettingChange[] = draft.map(({ tool, reads, to, shown }) => ({ tool, reads, from: rows.find((r) => r.reads === reads && r.tool === tool)?.setting ?? null, to, ...(shown && { shown }) }))
+  // What Save sends: the rows of the frozen edit give `from`, and `version` says which rows the person chose on. A group allow names
+  // every action the page showed in that group, also those that always ask: the server refuses it when the app has another one.
+  const changes: SettingChange[] = draft.map(({ tool, reads, to, shown }) => ({ tool, reads, from: rows.find((r) => r.reads === reads && r.tool === tool)?.setting ?? null, to, ...(shown && { shown: tools.filter((t) => (t.kind === "reads") === reads).map((t) => t.tool) }) }))
   const body = JSON.stringify({ changes, version })
   const asking = confirming !== "" && confirming === body && !leave.blocked
 
@@ -174,6 +175,8 @@ function Editor({ app, live, retryActions, onEditing }: { app: string; live: Omi
         setEdit(null); setConfirming(""); setStrong(false)
         setError("These settings or the app’s actions changed meanwhile. Nothing was saved: check them and choose again.")
         retryActions(); await reread()
+        // The editor, and its message with it, is gone when the app has left the list.
+        if (!cache.getQueryData<AppRow[]>(choicesQuery(me.user.id).queryKey)?.some((a) => a.app === app)) toast.error(`${name} is no longer in your list. Nothing was saved.`)
       } else {
         setError(code === "app_not_connected" ? `Allowing can’t be saved: no agent is connected to ${name}. Asking and blocking can be saved.`
           : e instanceof Error ? e.message : "Could not save. Try again.")

@@ -155,12 +155,13 @@ export async function changeAsk(s: Session, r: Request, app: string) {
         // the page reads again and drops a draft that can never be saved. Without one, 400 as before.
         const gone = () => version === undefined ? refuse(400, "invalid_request") : refuse(409, "setting_changed")
         if (x.tool && !allowed(x.tool)) return gone()
+        const named = x.shown ?? []
         if (x.shown) {
           x.shown = [...new Set(x.shown.filter(allowed))]
           if (!x.shown.length) return gone()
         } else if (!x.tool && !tools.length) return refuse(400, "invalid_request")
-        // A group allow must name every action of its group the app can allow: an unnamed one would be allowed in silence, and a block over it would go with the group's rule.
-        if (version !== undefined && !x.tool && tools.some((t) => t.kind !== "always" && (t.kind === "reads") === x.reads && !(x.shown ?? []).includes(t.tool)))
+        // A group allow must name every action of its group, also one that always asks and is not stored as an allow: a block over an unnamed one would go with the group's rule, unseen.
+        if (version !== undefined && !x.tool && tools.some((t) => (t.kind === "reads") === x.reads && !named.includes(t.tool)))
           return refuse(409, "setting_changed")
       }
     }
