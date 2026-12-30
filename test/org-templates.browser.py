@@ -337,6 +337,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if phone:
                     assert delete.bounding_box()["height"] >= 44
                 shot("org-template-delete")
+                # Our own delete is never reported as somebody else's, not even for a moment.
+                page.evaluate("""() => { window.__elsewhere = false; new MutationObserver(() => {
+                    if (document.body.innerText.includes("deleted elsewhere")) window.__elsewhere = true
+                }).observe(document.body, { subtree: true, childList: true, characterData: true }) }""")
                 delete.hover()  # waits until the button stands still
                 page.mouse.down()
                 expect(delete.locator("span[aria-hidden].w-full")).to_have_count(0)  # the fill goes when the hold fires
@@ -345,6 +349,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_role("heading", name="No templates yet", exact=True)).to_have_count(0)
                 expect(rows).to_have_count(2)
                 assert PARTNER in state["deleted"], state["deleted"]
+                assert page.evaluate("window.__elsewhere") is False, "own delete reported as deleted elsewhere"
                 expect(page.get_by_label("Notifications").get_by_text("Field partner deleted", exact=False)).to_be_visible()
                 page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
                 # Not found.
@@ -431,11 +436,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 dialog.get_by_label("Name", exact=True).fill("  Box reader  ")
                 dialog.get_by_label("Description", exact=True).fill("Nexus boxes, read and written")
                 shot("org-apps-save-as")
-                dialog.get_by_role("button", name="Save template", exact=True).click()
+                sent = len(saves)
+                dialog.get_by_role("button", name="Save template", exact=True).dblclick()  # two presses, one request
                 expect(dialog).to_have_count(0)
+                assert len(saves) == sent + 1, saves[sent:]
                 id_, body = saves[-1]
                 assert body == {"name": "Box reader", "description": "Nexus boxes, read and written", "permissions": ["nexus:box:read", "nexus:box:write"], "version": 1}, body
-                assert re.fullmatch(r"[0-9a-f]{-36}", id_), id_
+                assert re.fullmatch(r"[0-9a-f-]{36}", id_), id_
                 expect(page.get_by_label("Notifications").get_by_text("Box reader saved as a template", exact=False)).to_be_visible()
                 page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
                 # A refusal keeps the dialog and its draft.
