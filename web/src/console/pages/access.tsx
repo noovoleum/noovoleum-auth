@@ -458,13 +458,13 @@ export function ConfirmIdentity({ busy, blocked = false, error, setError, attemp
  *  shows only if the server asks. Unless the action is `atOnce`, its button sends it. `asked`: the page already sent it and the
  *  server asked, so the confirmation opens at once. `blocked`: the caller's data is refreshing, so its authority is unknown;
  *  nothing can be sent until it settles. */
-export function ConfirmUserAction({ action, close, refresh, refreshConflict, blocked = false, asked = false, onBusyChange }: { action: UserAction; close: () => void; refresh: () => Promise<unknown>; refreshConflict?: () => Promise<unknown>; blocked?: boolean; asked?: boolean; onBusyChange?: (busy: boolean) => void }) {
+export function ConfirmUserAction({ action, close, refresh, refreshConflict, blocked = false, asked = false }: { action: UserAction; close: () => void; refresh: () => Promise<unknown>; refreshConflict?: () => Promise<unknown>; blocked?: boolean; asked?: boolean }) {
   const [attempt, setAttempt] = useState(0)
   const [confirming, setConfirming] = useState(asked)
   const [busy, setBusy] = useState(false), [error, setError] = useState("")
   const run = async (fallback: string, f: () => Promise<void>) => {
     if (busy) return
-    setBusy(true); onBusyChange?.(true); setError("")
+    setBusy(true); setError("")
     try { await f() } catch (e) {
       if (!confirming && e instanceof ApiError && e.code === "step_up_required") { setConfirming(true); return }
       if (action.session && e instanceof ApiError) {
@@ -487,7 +487,7 @@ export function ConfirmUserAction({ action, close, refresh, refreshConflict, blo
       }
       setError(e instanceof Error ? e.message : fallback); setAttempt((n) => n + 1)
     }
-    finally { setBusy(false); onBusyChange?.(false) }
+    finally { setBusy(false) }
   }
   const send = (proof?: Proof) => blocked ? undefined : run("Could not complete the action.", async () => {
     const result = await json<{ok: boolean; failed?: number; id?: string}>(action.url,{method:action.method,body:JSON.stringify({ ...action.fields, ...proof })})
