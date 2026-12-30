@@ -339,8 +339,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 # The list outgrows its first 200 while the picker is open, and a reread of users fails: nobody can be
                 # picked, and Retry reads the users again although some are shown.
+                # A change of roles drops the picker's cached users, so the picker reads them again while they answer,
+                # and the failure below lands on a list already on screen.
                 page.clock.fast_forward(31_000)
-                state.update(more=True, users_down=True)
+                state.update(more=True)
+                open_picker.click()
+                expect(picker.get_by_role("button", name="Add Devi Anggraini")).to_be_visible()
+                page.keyboard.press("Escape")
+                expect(picker).to_have_count(0)
+                page.clock.fast_forward(31_000)
+                state["users_down"] = True
                 open_picker.click()
                 expect(page.get_by_text("Showing the first 200.")).to_be_visible()
                 expect(picker.get_by_role("alert")).to_be_visible()
