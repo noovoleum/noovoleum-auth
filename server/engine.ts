@@ -1258,7 +1258,7 @@ export const listOrgTemplates = async (c: Reader) => {
     select array_agg(p.resource||':'||p.action order by p.resource,p.action) from acl_permission p
     where p.resource not in ('auth','platform','system') and exists(select 1 from acl_org_ceiling x where x.org_id=o.id
       and (x.resource='*' or x.resource=p.resource) and (x.action='*' or x.action=p.action))) features
-    from organization o where o.deleted_at is null and not exists(select 1 from acl_org_ceiling x where x.org_id=o.id and x.resource='*' and x.action='*')`)
+    from organization o where o.deleted_at is null and not exists(select 1 from acl_org_ceiling x where x.org_id=o.id and x.resource='*' and x.action='*') order by o.name,o.id`)
   return { items: rows.map(({ updated_at, ...t }) => ({ ...t,
     organizations: orgs.filter((o) => o.features && featureKey(o.features) === featureKey(t.permissions.filter((p) => registered.has(p)))).map(({ id, name, slug }) => ({ id, name, slug })) })) }
 }
