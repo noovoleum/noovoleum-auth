@@ -21386,7 +21386,7 @@ describe("Organization templates", () => {
       await qa(`delete from org_template`)
       const two = randomUUID(), three = randomUUID(), readsOnly = randomUUID()
       // A `*:read` row covers every read feature every app registers, so the template that matches it names them all.
-      const everyRead = (await q<{ p: string }>(`select resource||':'||action p from acl_permission where action='read' and resource not in ('auth','platform','system')`)).rows.map((r) => r.p).sort()
+      const everyRead = (await q<{ p: string }>(`select resource||':'||action p from acl_permission where action='read' and resource not in ('auth','platform','system')`)).map((r) => r.p).sort()
       expect((await api(manager, `/${two}`, template("Template two", [write, read]))).status).toBe(200)
       expect((await api(manager, `/${three}`, template("Template three", [read, write, telemetry]))).status).toBe(200)
       expect((await api(manager, `/${readsOnly}`, template("Template reads", everyRead))).status).toBe(200)
