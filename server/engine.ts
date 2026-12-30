@@ -1259,7 +1259,7 @@ export const listOrgTemplates = async (c: Reader) => {
     where p.resource||':'||p.action !~ '^(auth|platform|system):' and exists(select 1 from acl_org_ceiling x where x.org_id=o.id
       and (x.resource='*' or x.resource=p.resource) and (x.action='*' or x.action=p.action))) features
     from organization o where o.deleted_at is null and not exists(select 1 from acl_org_ceiling x where x.org_id=o.id and x.resource='*' and x.action='*') order by o.name,o.id`)
-  return { items: rows.map(({ updated_at, ...t }) => ({ ...t,
+  return { items: rows.map((t) => ({ ...t, updated_at: t.updated_at.toISOString(),
     organizations: orgs.filter((o) => o.features && featureKey(o.features) === featureKey(t.permissions.filter((p) => registered.has(p)))).map(({ id, name, slug }) => ({ id, name, slug })) })) }
 }
 const templateNameTaken = (e: unknown) => { if ((e as { code?: string }).code === "23505") return err(409, "org_template_name"); throw e }
