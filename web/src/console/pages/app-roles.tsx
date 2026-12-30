@@ -390,6 +390,7 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
             stored={snapshot?.permissions}
             allowed={(p) => allows(ceiling.value, p)}
             orgId={orgId}
+            orgName={me.orgs.find((o) => o.id === orgId)?.name}
             canOpenAppsAndFeatures={!!me.orgRead}
             readOnly={busy || !!conflict}
             onToggle={toggle}
