@@ -332,6 +332,8 @@ export const auth = betterAuth({
     openAPI({ disableDefaultReference: true }),
     organization({
       allowUserToCreateOrganization: (u) => providerCapability(u.id,"auth:org:manage"), ac: ac as never, roles: roles as never, dynamicAccessControl: { enabled: true },
+      // Let invitations and the CLI add up to 1,000 members. A number would also raise Better Auth’s default reads from 100.
+      membershipLimit: async () => 1000,
       disableOrganizationDeletion: true, // soft delete via the platform path only (CONSOLE §3)
       organizationHooks: organizationHooks as never,
       // §3.2 / §4.4: tree + scope columns, written only by the platform path (input: false; guards also refuse them).

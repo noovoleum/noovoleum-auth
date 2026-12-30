@@ -202,27 +202,32 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert "before=cursor-2" in requests[-1], requests[-1]
             shot("main")
 
-            # A Load more still out when Apply is pressed belongs to the list that is being replaced: when its page lands
-            # the focus stays where it is, never on a row. Apply with unchanged defaults remounts the toolbar and keeps
-            # the query, so this is the one path where an old answer could pull the focus.
-            page.goto(origin + "/audit")
-            expect(event_row("member.role")).to_be_visible()
-            state["hold"] = True
-            page.get_by_role("button", name="Load more", exact=True).click()
-            for _ in range(100):
-                if held:
-                    break
-                page.wait_for_timeout(50)
-            assert held, "the next page was never asked for"
-            button("More filters").click()
-            button("Apply").click()
-            state["hold"] = False
-            for waiting in held:
-                waiting.fulfill(json={"items": ROWS[2:], "next": "cursor-3"})
-            held.clear()
-            expect(page.get_by_role("button", name="Loading…", exact=True)).to_have_count(0)  # the page has drawn
-            expect(event_row("app.registered")).to_be_visible()  # the page did land
-            assert page.evaluate("!document.activeElement?.matches('[data-audit-row]')"), page.evaluate("document.activeElement?.outerHTML?.slice(0, 120)")
+            # Apply with unchanged defaults remounts the toolbar but keeps the query. The old Load more must not
+            # take focus back, whether its answer adds rows or offers Retry.
+            for fails in (True, False):
+                page.goto(origin + "/audit")
+                expect(event_row("member.role")).to_be_visible()
+                state["hold"] = True
+                button("Load more").click()
+                for _ in range(100):
+                    if held:
+                        break
+                    page.wait_for_timeout(50)
+                assert held, "the next page was never asked for"
+                button("More filters").click()
+                button("Apply").click()
+                expect(button("More filters")).to_have_attribute("aria-expanded", "false")
+                assert page.evaluate("document.activeElement === document.body")
+                state["hold"] = False
+                for waiting in held:
+                    if fails:
+                        waiting.fulfill(status=503, json={"code": "unavailable"})
+                    else:
+                        waiting.fulfill(json={"items": ROWS[2:], "next": "cursor-3"})
+                held.clear()
+                expect(button("Loading…")).to_have_count(0)
+                expect(failed.get_by_role("button", name="Retry", exact=True) if fails else event_row("app.registered")).to_be_visible()
+                assert page.evaluate("document.activeElement === document.body"), page.evaluate("document.activeElement?.outerHTML?.slice(0, 120)")
             # A control the person has focused is left alone too.
             if not page.get_by_label("Action prefix", exact=True).is_visible():
                 button("More filters").click()
