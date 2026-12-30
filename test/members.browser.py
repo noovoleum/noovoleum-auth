@@ -750,13 +750,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.unroute("**/api/auth/organization/update-role", handle_update_role)
             rosters["brantika"].pop()
 
-            # A platform operator who is not a member works through the engine: names only, and never on owners.
+            # A platform operator who is not a member works through the engine: the same list, and never on owners.
             operator = {"platformOwner": True, "platformRead": True, "orgRead": True, "orgManage": True}
             sign_in_as("dewi", **operator)
             page.goto(origin + "/orgs/nusantara/members")
             expect(page.get_by_text("Sari Wulandari", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Add member", exact=True)).to_be_visible()
-            expect(page.get_by_role("columnheader", name="Joined")).to_have_count(0)
+            expect(page.get_by_role("columnheader", name="Joined", exact=True)).to_be_visible()
             expect(actions("ratna@noovoleum.example")).to_have_count(0)
             shot("operator")
             before = len(member_reads)

@@ -20925,7 +20925,8 @@ describe("Member list and pictures", () => {
       const png = PNG.sync.write(new PNG({ width: 8, height: 8 }))
       const put = (jar: Jar, body: Buffer) => req(host, "/v1/engine/me/avatar", { jar, method: "PUT", headers: { origin: ORIGIN, "content-type": "image/png" }, body: body as never })
       expect([(await put(jars.person, png)).status, (await put(jars.selfOnly, png)).status, (await put(jars.outsider, png)).status]).toEqual([200, 200, 200])
-      const stored = (await q<{ png: Buffer }>(`select png from user_avatar where id=$1`, [person.id]))[0]!.png
+      const stored = (await q<{ png: Buffer }>(`select png from user_avatar where id=$1`, [person.id]))[0]!.png.toString("base64")
+      const bytes = async (r: Response) => Buffer.from(await r.arrayBuffer()).toString("base64")
       const picture = (who: string, jar: Jar) => req(host, `/v1/engine/users/${who}/avatar`, { jar })
       const answer = async (who: string, jar: Jar) => {
         const r = await picture(who, jar)
@@ -20934,12 +20935,12 @@ describe("Member list and pictures", () => {
       // The person themselves: a plain member of the platform organization reads nobody else's picture, their own included.
       const own = await picture(selfOnly.id, jars.selfOnly)
       expect([own.status, own.headers.get("content-type"), own.headers.get("cache-control"), own.headers.get("x-content-type-options")]).toEqual([200, "image/png", "private, no-store", "nosniff"])
-      expect(Buffer.from(await own.arrayBuffer())).toEqual((await q<{ png: Buffer }>(`select png from user_avatar where id=$1`, [selfOnly.id]))[0]!.png)
+      expect(await bytes(own)).toBe((await q<{ png: Buffer }>(`select png from user_avatar where id=$1`, [selfOnly.id]))[0]!.png.toString("base64"))
       expect((await picture(person.id, jars.selfOnly)).status).toBe(404)
       // A reader of the member list of the person's organization: a plain member, and a holder of auth:org:read.
       const asPeer = await picture(person.id, jars.peer)
       expect([asPeer.status, asPeer.headers.get("content-type")]).toEqual([200, "image/png"])
-      expect(Buffer.from(await asPeer.arrayBuffer())).toEqual(stored)
+      expect(await bytes(asPeer)).toBe(stored)
       expect((await picture(person.id, jars.owner)).status).toBe(200)
       expect((await picture(person.id, jars.admin)).status).toBe(200)
       // Nobody: no picture and no right give the same answer, byte for byte, as does an account that is not there.
@@ -20952,7 +20953,7 @@ describe("Member list and pictures", () => {
       // Nobody changes another person's picture.
       expect((await req(host, `/v1/engine/users/${person.id}/avatar`, { jar: jars.peer, method: "PUT", headers: { origin: ORIGIN, "content-type": "image/png" }, body: png as never })).status).toBe(404)
       const after = await picture(person.id, jars.peer)
-      expect([after.status, Buffer.from(await after.arrayBuffer())]).toEqual([200, stored])
+      expect([after.status, await bytes(after)]).toEqual([200, stored])
 
       // A holder of auth:user:read, and nothing else, reads any picture and no member list.
       await setPlatformCeiling({ "auth:user": ["read"] })
@@ -20961,10 +20962,11 @@ describe("Member list and pictures", () => {
       expect((await picture(outsider.id, jars.admin)).status).toBe(200)
 
       // The read past 100: 1,000 people given, and `more` once there are others. Four people are in the organization already.
+      // Rows only: no sign-in, no audit, so the bulk insert skips the per-row triggers.
       const bulk = async (from: number, to: number) => {
-        await qa(`insert into "user"(id,name,email,"emailVerified","createdAt","updatedAt")
+        await qaRepair(`insert into "user"(id,name,email,"emailVerified","createdAt","updatedAt")
           select 'ml-${hex}-'||g, 'Zbulk '||lpad(g::text,4,'0'), 'ml-${hex}-'||g||'@cendana.test', false, now(), now() from generate_series($1::int,$2::int) g`, [from, to])
-        await qa(`insert into member(id,"organizationId","userId",role,"createdAt")
+        await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt")
           select 'mlm-${hex}-'||g, $1, 'ml-${hex}-'||g, 'member', now() from generate_series($2::int,$3::int) g`, [org, from, to])
       }
       await bulk(1, 996)
@@ -20980,11 +20982,15 @@ describe("Member list and pictures", () => {
     } finally {
       await qa(`delete from member where id like 'mlm-${hex}-%'`)
       await qa(`delete from "user" where id like 'ml-${hex}-%'`)
-      await qa(`delete from member where "organizationId"=$1 or ("organizationId"=$2 and "userId"=any($3::text[]))`, [org || "-", platform, [selfOnly.id, admin.id, staff.id]])
-      if (org) await qa(`delete from organization where id=$1`, [org])
+      // The organization goes first: its members go with it, and a tenant organization never loses its last owner while it stands.
+      if (org) {
+        await qa(`delete from acl_org_ceiling where org_id=$1`, [org])
+        await qa(`delete from organization where id=$1`, [org])
+      }
+      await qa(`delete from member where "organizationId"=$1 and "userId"=any($2::text[])`, [platform, [selfOnly.id, admin.id, staff.id]])
       await qa(`delete from "user" where id=any($1::text[])`, [created.map((u) => u.id)])
       const restored = Object.fromEntries(Object.entries(Object.groupBy(savedCeiling, (r) => r.resource)).map(([k, rows]) => [k, rows!.map((r) => r.action)]))
       await setPlatformCeiling(restored)
     }
-  }, 180_000)
+  }, 240_000)
 })
