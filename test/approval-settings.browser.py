@@ -482,6 +482,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(radio(warden, "close_ticket", "Always allow")).to_be_disabled()
                 expect(warden.get_by_role("button", name="Try again")).to_be_enabled()
                 shot("no-answer")
+                # The first change keeps the list's answer as it was: the page still says the app did not answer, never that no agent
+                # is connected, and Try again is off while a draft waits.
+                radio(warden, "close_ticket", "Always ask").click()
+                expect(warden.get_by_text("1 change not saved")).to_be_visible()
+                expect(warden.get_by_text("Warden didn’t answer, so some actions may be missing.")).to_be_visible()
+                expect(warden.get_by_text("Connect an agent to Warden to see its actions. A saved choice can still be made stricter.")).to_have_count(0)
+                expect(warden.get_by_role("button", name="Try again")).to_be_disabled()
 
                 # 18. A stored group rule shows without a single action: the buttons mark it, and it can be replaced.
                 state([R("", False, "block")], tools={"connected": True, "error": None, "tools": []})

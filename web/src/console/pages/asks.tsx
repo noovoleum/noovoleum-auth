@@ -22,8 +22,9 @@ type Action = { tool: string; title: string; kind: Asks }
 type Actions = { connected: boolean; error: string | null; tools: Action[] }
 /** One choice waiting to be saved: `from` is worked out when Save is pressed, `shown` is fixed when a group is set to allow. */
 type Draft = ChoiceChange
-/** What the person started from, taken at the first change: the rows and their version, the app's list, and the choices so far. */
-type Edit = { app: string; name: string; rows: Stored[]; version: string; tools: Action[]; answered: boolean; changes: Draft[] }
+/** What the person started from, taken at the first change: the rows and their version, the app's list (and whether it answered),
+ *  and the choices so far. */
+type Edit = { app: string; name: string; rows: Stored[]; version: string; tools: Action[]; answered: boolean; listError: boolean; changes: Draft[] }
 /** What the editor draws: the frozen edit while there is one, the queries otherwise. */
 type View = { app: string; name: string; rows: Stored[]; version: string; tools: Action[]; answered: boolean; reading: boolean; listError: boolean; changes: Draft[] }
 
@@ -270,7 +271,7 @@ export function AsksPage({ app }: { app?: string }) {
   const answered = !actions.isPending && !actions.isError && !!actions.data?.connected && !actions.data.error
   const row = all.find((a) => a.app === open)
   const view: View | null = edit
-    ? { app: edit.app, name: edit.name, rows: edit.rows, version: edit.version, tools: edit.tools, answered: edit.answered, reading: false, listError: false, changes: edit.changes }
+    ? { app: edit.app, name: edit.name, rows: edit.rows, version: edit.version, tools: edit.tools, answered: edit.answered, reading: false, listError: edit.listError, changes: edit.changes }
     : row ? { app: row.app, name: row.name, rows: row.choices, version: row.version, tools: answered ? actions.data?.tools ?? [] : [], answered,
       reading: actions.isFetching, listError: !!actions.error || !!actions.data?.error, changes: [] } : null
   const name = plain(view?.name ?? "")
@@ -281,7 +282,7 @@ export function AsksPage({ app }: { app?: string }) {
   const change = (next: Draft[]) => {
     if (!next.length) { setEdit(null); return }
     setEdit((old) => old ? { ...old, changes: next }
-      : view && { app: view.app, name: view.name, rows: view.rows, version: view.version, tools: view.tools, answered: view.answered, changes: next })
+      : view && { app: view.app, name: view.name, rows: view.rows, version: view.version, tools: view.tools, answered: view.answered, listError: view.listError, changes: next })
   }
   const several = all.length > 1
   return <>

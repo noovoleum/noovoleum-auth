@@ -146,10 +146,13 @@ export async function changeAsk(s: Session, r: Request, app: string) {
       // Never trust a browser's classification of a tool.
       for (const x of changes) if (x.to === "allow") {
         const allowed = (name: string) => tools.some((t) => t.tool === name && t.kind !== "always" && (t.kind === "reads") === x.reads)
-        if (x.tool && !allowed(x.tool)) return refuse(400, "invalid_request")
+        // With a version, an action the app no longer lets the person allow is a change of the rows, not a malformed request:
+        // the page reads again and drops a draft that can never be saved. Without one, 400 as before.
+        const gone = () => version === undefined ? refuse(400, "invalid_request") : refuse(409, "setting_changed")
+        if (x.tool && !allowed(x.tool)) return gone()
         if (x.shown) {
           x.shown = [...new Set(x.shown.filter(allowed))]
-          if (!x.shown.length) return refuse(400, "invalid_request")
+          if (!x.shown.length) return gone()
         } else if (!x.tool && !tools.length) return refuse(400, "invalid_request")
         // A group allow must name every action of its group the app can allow: an unnamed one would be allowed in silence, and a block over it would go with the group's rule.
         if (version !== undefined && !x.tool && tools.some((t) => t.kind !== "always" && (t.kind === "reads") === x.reads && !(x.shown ?? []).includes(t.tool)))

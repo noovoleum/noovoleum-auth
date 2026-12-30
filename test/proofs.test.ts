@@ -20513,6 +20513,20 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       const late = await put([{ tool: "ticket_close", reads: false, from: "block", to: "allow" }], { version: at, proof: await steps.next() })
       expect([late.status, late.body.code]).toEqual([409, "setting_changed"])
       expect(await stored()).toEqual(sorted([{ tool: "ticket_close", reads: false, setting: "block" }, { tool: "ticket_rename", reads: false, setting: "block" }]))
+      // With a version, an action the app no longer lets the person allow (a single one, or a shown list empty after the filter)
+      // is a change of the rows: 409, nothing stored, no attempt recorded. Without a version the answer is 400, as before.
+      const attempts = async () => (await q(`select value from verification where identifier=$1`, [`noov:step-up-attempt:${me}`])).length
+      await seed([])
+      const empty = await version()
+      const tried = await attempts()
+      const gone = await put([{ tool: "ticket_gone", reads: false, from: null, to: "allow" }], { version: empty, proof: await steps.next() })
+      expect([gone.status, gone.body.code]).toEqual([409, "setting_changed"])
+      expect([await stored(), await attempts()]).toEqual([[], tried])
+      const noneLeft = await put([{ tool: "", reads: false, from: null, to: "allow", shown: ["ticket_gone"] }], { version: empty, proof: await steps.next() })
+      expect([noneLeft.status, noneLeft.body.code]).toEqual([409, "setting_changed"])
+      expect([await stored(), await attempts()]).toEqual([[], tried])
+      const malformed = await put([{ tool: "ticket_gone", reads: false, from: null, to: "allow" }], { version: null, proof: await steps.next() })
+      expect([malformed.status, malformed.body.code]).toEqual([400, "invalid_request"])
       // A console that sends no version is answered as before.
       await seed([{ tool: "ticket_close", reads: false, setting: "block" }])
       const old = await put([{ tool: "ticket_close", reads: false, from: "block", to: "ask" }], { version: null, proof: await steps.next() })
