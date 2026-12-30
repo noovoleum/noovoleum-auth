@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState, type FormEvent } from "react"
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react"
 import { Link, useNavigate } from "@tanstack/react-router"
 import { useQuery } from "@tanstack/react-query"
 import { useAtomValue } from "@effect/atom-react"
@@ -11,8 +11,8 @@ import { ChevronLeft, ChevronRight, KeyRound, Plus, Search, SearchX, Users } fro
 import {
   AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
   Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DropdownMenuItem,
-  EmptyState, Field, FieldLabel, Input, Person, QueryState, Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
-  toast, type Tone,
+  EmptyState, Field, FieldLabel, HoverCard, HoverCardContent, HoverCardTrigger, Input, Person, QueryState, Select, SelectContent,
+  SelectItem, SelectTrigger, SelectValue, toast, type Tone,
 } from "@noovoleum/ui"
 import { DataTable, RowMenu, type ColumnMeta } from "@noovoleum/ui/table"
 import { BUILTIN, fromMap, meAtom } from "../data"
@@ -33,6 +33,20 @@ const BUILTIN_ROLE_DESCRIPTIONS: Record<string, string> = {
   admin: "Manages members, roles and invitations, and can use every app it has",
   member: "Organization member; no app permissions on its own",
 }
+
+/** A tenant role as the list shows it: `member` is membership itself, so it is named only when nothing else is held. */
+const tenantRoles = (role: string): string[] => {
+  const held = [...new Set(tokens(role).filter((r) => r && !r.toLowerCase().startsWith("platform_")))]
+  const real = held.filter((r) => r !== "member")
+  return real.length ? real : held
+}
+
+/** A role a person holds: `id` is what the server stores, `name` is only the text shown. */
+type Held = { id: string; name: string }
+type RoleOption = { id: string; label: string }
+/** No role ID can hold it, so "All roles" never collides with one. */
+const ALL_ROLES = "\u0000all"
+type AppRoleState = "ready" | "loading" | "failed" | "not-allowed"
 
 function customRoleCounts(roles: OrgRole[]) {
   const counts = new Map<string, number>()
@@ -79,7 +93,8 @@ function AddMemberDialog({ orgId, roles, roleCounts, checking, close, added }: {
   const [role, setRole] = useState("member")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const choices = [...new Set(["member", "admin", ...(roles ?? []).filter((r) => r !== "owner" && !r.startsWith("platform_"))])]
+  // Owner is never offered here, and neither is any platform role.
+  const choices = [...new Set(["member", ...(roles ?? [])])].filter((r) => r !== "owner" && !r.startsWith("platform_"))
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (busy) return
@@ -126,66 +141,48 @@ function AddMemberDialog({ orgId, roles, roleCounts, checking, close, added }: {
   </DialogContent>
 }
 
+const roleTone = (id: string, pinned: boolean): Tone => pinned ? "neutral" : id === "owner" ? "warning" : id === "admin" ? "info" : "neutral"
+
 /** A person's roles in the list: what the organization gives them, never what they administer in Auth. In the platform
- *  organization those are app roles, and `member` is membership itself, named only when there is nothing else. */
-const heldRoles = (m: OrgMember, pinned: boolean, appRoles: readonly AppRole[] | undefined) => pinned
-  ? (appRoles ?? []).filter((r) => r.members.includes(m.id)).map((r) => r.name)
-  : tokens(m.role).filter((r) => r && !r.toLowerCase().startsWith("platform_"))
-
-const roleTone = (role: string): Tone => role === "owner" ? "warning" : role === "admin" ? "info" : "neutral"
-
-function RoleBadges({ member, roles, pinned }: { member: OrgMember; roles: readonly string[]; pinned: boolean }) {
+ *  organization those are app roles, named only from a successful read of them. */
+function RoleBadges({ member, roles, pinned, state }: { member: OrgMember; roles: readonly Held[]; pinned: boolean; state: AppRoleState }) {
+  if (pinned && state !== "ready") {
+    return state === "loading" ? <span aria-hidden className="text-sm text-muted-foreground">…</span> : null
+  }
   if (!roles.length) return <span className="text-sm text-muted-foreground">{pinned ? "No roles" : "member"}</span>
-  return <ul aria-label={`Roles of ${memberName(member)}`} className="flex flex-wrap gap-1 max-lg:max-w-[38vw] max-lg:justify-end">
-    {roles.map((r) => <li key={r} className="min-w-0"><Badge tone={roleTone(r)} className="max-w-full" title={r}><span className="truncate">{r}</span></Badge></li>)}
+  return <ul aria-label={`Roles of ${memberName(member)}`} className="flex flex-wrap gap-1 max-lg:justify-end">
+    {roles.map((r) => <li key={r.id} className="min-w-0">
+      <HoverCard openDelay={250}>
+        <HoverCardTrigger asChild>
+          <span tabIndex={0} className="inline-flex max-w-full rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring">
+            <Badge tone={roleTone(r.id, pinned)} className="max-w-full">
+              <span className="truncate max-lg:whitespace-normal max-lg:[overflow-wrap:anywhere]">{r.name}</span>
+            </Badge>
+          </span>
+        </HoverCardTrigger>
+        <HoverCardContent align="start" className="w-auto max-w-xs space-y-1 text-xs">
+          <p className="font-medium [overflow-wrap:anywhere]">{r.name}</p>
+          {r.id !== r.name && <p className="text-muted-foreground [overflow-wrap:anywhere]">Role ID: {r.id}</p>}
+        </HoverCardContent>
+      </HoverCard>
+    </li>)}
   </ul>
 }
 
-/** The row's actions behind one button. Remove asks first, in a dialog of its own, so closing the menu keeps the question. */
-function RowActions({ orgId, ref, member, canSetRole, canRemove, checking, refresh }: {
-  orgId: string; ref: string; member: OrgMember; canSetRole: boolean; canRemove: boolean; checking: boolean; refresh: () => Promise<unknown>
+/** The row's actions behind one button. A row with no right at all has no menu, also while access is being checked. */
+function RowActions({ id, org, member, canSetRole, canRemove, checking, onRemove }: {
+  id: string; org: string; member: OrgMember; canSetRole: boolean; canRemove: boolean; checking: boolean; onRemove: (m: OrgMember) => void
 }) {
   const navigate = useNavigate()
-  const [confirming, setConfirming] = useState(false)
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const name = memberName(member)
-  const remove = async () => {
-    setError(null); setBusy(true)
-    try {
-      await json(membersPath(orgId, member.id), { method: "DELETE" })
-      toast.success(`${name} removed`)
-      setConfirming(false)
-      await refresh()
-    } catch (e) {
-      setError(e instanceof ApiError && e.status === 404 ? "That membership no longer exists." : e instanceof Error ? e.message : "Could not remove the member.")
-    } finally { setBusy(false) }
-  }
-  if (!canSetRole && !canRemove && !checking) return null
-  return <>
-    <RowMenu label={`Actions for ${member.user.email ?? name}`} disabled={checking}>
-      {canSetRole && <DropdownMenuItem onSelect={() => void navigate({ to: "/orgs/$orgId/members/$memberId", params: { orgId: ref, memberId: member.id } })}>Edit roles</DropdownMenuItem>}
-      {canRemove && <DropdownMenuItem variant="destructive" onSelect={() => { setError(null); setConfirming(true) }}>Remove</DropdownMenuItem>}
-    </RowMenu>
-    <AlertDialog open={confirming} onOpenChange={(open) => { if (!open && !busy) { setConfirming(false); setError(null) } }}>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>Remove {name}?</AlertDialogTitle>
-          <AlertDialogDescription>Remove {name} from this organization. This does not delete their account.</AlertDialogDescription>
-        </AlertDialogHeader>
-        {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-        <AlertDialogFooter>
-          <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
-          <ConfirmButton mode="hold" label="Remove" destructive disabled={busy} aria-label={`Remove ${name}`}
-            description={`Remove ${name} from this organization. This does not delete their account.`} onConfirm={remove} />
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
-  </>
+  if (!canSetRole && !canRemove) return null
+  return <RowMenu id={id} label={`Actions for ${member.user.email || memberName(member)}`} disabled={checking}>
+    {canSetRole && <DropdownMenuItem onSelect={() => void navigate({ to: "/orgs/$orgId/members/$memberId", params: { orgId: org, memberId: member.id } })}>Edit roles</DropdownMenuItem>}
+    {canRemove && <DropdownMenuItem variant="destructive" disabled={checking} onSelect={() => onRemove(member)}>Remove</DropdownMenuItem>}
+  </RowMenu>
 }
 
 /** One row of the list: the person, every role they hold, and the date they joined. */
-type MemberItem = { member: OrgMember; roles: string[] }
+type MemberItem = { member: OrgMember; roles: Held[] }
 
 const ROLE_ORDER = ["owner", "admin", "member"]
 const roleRank = (role: string) => { const i = ROLE_ORDER.indexOf(role); return i < 0 ? 2 : i === 2 ? 3 : i }
@@ -218,7 +215,11 @@ function useMembers(orgId: string) {
   const canEdit = mayEdit && (active === true || unknown)
   const members = query.data?.items ?? []
   const soleOwner = query.data?.more === false && members.filter((m) => isOwner(m.role)).length === 1
-  const appRoles = useQuery({ ...appRolesQuery(orgId, me.user.id), enabled: pinned && canEdit && me.orgManage === true })
+  // App roles are for holders of auth:org:manage only. Who may not read them gets no names and no counts from them.
+  const mayReadAppRoles = pinned && me.orgManage === true
+  const appRoles = useQuery({ ...appRolesQuery(orgId, me.user.id), enabled: mayReadAppRoles })
+  const appRoleState: AppRoleState = !pinned ? "ready" : !mayReadAppRoles ? "not-allowed"
+    : appRoles.isSuccess ? "ready" : appRoles.isError ? "failed" : "loading"
   const rights = (m: OrgMember) => {
     const other = canEdit && m.user.id !== me.user.id
     return {
@@ -226,8 +227,13 @@ function useMembers(orgId: string) {
       canRemove: other && !isStaff(m.role) && (!isOwner(m.role) || (admin && isOwner(myRole) && !soleOwner)),
     }
   }
-  return { me, org, myRole, pinned, query, members, mayEdit, active, canEdit, checking: meWaiting || unknown, appRoles, rights }
+  return { me, org, myRole, pinned, query, members, mayEdit, active, canEdit, checking: meWaiting || unknown, appRoles, appRoleState, rights }
 }
+
+const heldOf = (m: OrgMember, pinned: boolean, appRoles: readonly AppRole[] | undefined): Held[] => pinned
+  ? (appRoles ?? []).filter((r) => r.members.includes(m.id)).map((r) => ({ id: r.id, name: r.name }))
+      .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
+  : tenantRoles(m.role).map((id) => ({ id, name: id }))
 
 const appsOf = (permissions: readonly string[]) => [...new Set(permissions.map((p) => p.split(":")[0]!))]
 const roleGroup = (permissions: readonly string[]) => { const apps = appsOf(permissions); return apps.length === 1 ? apps[0]!.charAt(0).toUpperCase() + apps[0]!.slice(1) : apps.length ? "Several apps" : "Other roles" }
@@ -243,12 +249,12 @@ export function MemberRoles({ orgId, memberId }: { orgId: string; memberId: stri
   const member = members.find((m) => m.id === memberId)
   const back = <Button asChild variant="outline"><Link to="/orgs/$orgId/members" params={{ orgId: orgRef(me, orgId) }}>All members</Link></Button>
   const held = new Set(!member ? [] : pinned ? (appRoles.data ?? []).filter((r) => r.members.includes(memberId)).map((r) => r.id) : tokens(member.role).filter((r) => r !== "member"))
-  const counts = customRoleCounts(custom.data ?? [])
+  const counts = customRoleCounts(custom.isSuccess ? custom.data : [])
   const items: PickItem[] = pinned
     ? (appRoles.data ?? []).map((r) => ({ id: r.id, name: r.name, group: roleGroup(r.permissions), detail: r.permissions.join(", ") }))
     : [
         ...(isOwner(myRole) ? ["owner"] : []).concat("admin").map((r) => ({ id: r, name: r, group: "This organization", detail: BUILTIN_ROLE_DESCRIPTIONS[r] })),
-        ...(custom.data ?? []).map((r) => {
+        ...(custom.isSuccess ? custom.data : []).map((r) => {
           const permissions = fromMap(r.permission ?? {}).filter((p) => !BUILTIN.has(p.split(":")[0]!))
           return { id: r.role, name: r.role, group: r.permission ? roleGroup(permissions) : "Custom roles", detail: permissions.join(", ") || describeRole(r.role, counts) }
         }),
@@ -285,49 +291,112 @@ export function MemberRoles({ orgId, memberId }: { orgId: string; memberId: stri
 export function Members({ orgId }: { orgId: string }) {
   const refresh = useRefreshAccess()
   const [addOpen, setAddOpen] = useState(false)
-  const { me, myRole, pinned, query, members, mayEdit, active, canEdit, checking, appRoles, rights } = useMembers(orgId)
+  const { me, myRole, pinned, query, members, mayEdit, active, canEdit, checking, appRoles, appRoleState, rights } = useMembers(orgId)
   const readable = membersSource(me, orgId) !== undefined
   // The server takes an add from an operator who may not read the list, so that person still gets the button.
   const canAdd = canEdit || (mayEdit && !readable)
   // Only editors pick roles, and not every editor may list them: the member list never waits on this read.
   const rolesReadable = rolesSource(me, orgId) !== undefined
   const roles = useQuery({ ...orgRolesQuery(me, orgId), enabled: canEdit && rolesReadable && !pinned })
-  const roleCounts = customRoleCounts(roles.data ?? [])
-  const roleNames = [...new Set([...(isOwner(myRole) ? ["owner"] : []), "admin", "member", ...(roles.data ?? []).map((r) => r.role)])]
+  // Custom definitions count only from a successful read: a failed one offers built-ins alone.
+  const custom = roles.isSuccess ? roles.data : undefined
+  const roleCounts = customRoleCounts(custom ?? [])
+  const roleNames = [...new Set(["admin", "member", ...(custom ?? []).map((r) => r.role)])]
   const showSince = members.some((m) => m.createdAt)
   // The whole list is known only when the server says there is no more: counts and an exact total wait for that.
   const complete = query.data?.more === false
   const items = query.data?.items
-  const rows: MemberItem[] = useMemo(() => (items ?? []).map((member) => ({ member, roles: heldRoles(member, pinned, appRoles.data) })), [items, pinned, appRoles.data])
-  const options = useMemo(() => [...new Set([
-    ...(pinned ? [] : ["owner", "admin", "member"]),
-    ...(pinned ? (appRoles.data ?? []).map((r) => r.name) : (roles.data ?? []).map((r) => r.role)),
-    ...rows.flatMap((r) => r.roles),
-  ])].sort(byRole), [pinned, appRoles.data, roles.data, rows])
-  const counts = complete ? options.map((role) => [role, rows.filter((r) => r.roles.includes(role)).length] as const).filter(([, n]) => n > 0) : []
+  const appRolesKnown = appRoleState === "ready"
+  const rows: MemberItem[] = useMemo(() => (items ?? []).map((member) => ({
+    member, roles: heldOf(member, pinned, appRolesKnown ? appRoles.data : undefined),
+  })), [items, pinned, appRolesKnown, appRoles.data])
+  const options: RoleOption[] = useMemo(() => {
+    if (pinned) {
+      if (!appRolesKnown) return []
+      const apps = appRoles.data ?? []
+      const named = new Map<string, number>()
+      for (const r of apps) named.set(r.name, (named.get(r.name) ?? 0) + 1)
+      const known = apps.map((r) => ({ id: r.id, label: (named.get(r.name) ?? 0) > 1 ? `${r.name} (${r.id})` : r.name }))
+      const extra = rows.flatMap((r) => r.roles).filter((h) => !apps.some((a) => a.id === h.id)).map((h) => ({ id: h.id, label: h.name }))
+      return [...new Map([...known, ...extra].map((o) => [o.id, o])).values()].sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id))
+    }
+    const ids = [...new Set(["owner", "admin", "member", ...(custom ?? []).map((r) => r.role), ...rows.flatMap((r) => r.roles.map((h) => h.id))])]
+    return ids.map((id) => ({ id, label: id })).sort((a, b) => byRole(a.id, b.id))
+  }, [pinned, appRolesKnown, appRoles.data, custom, rows])
+  const counts = complete && appRolesKnown
+    ? options.map((o) => [o, rows.filter((r) => r.roles.some((h) => h.id === o.id)).length] as const).filter(([, n]) => n > 0)
+    : []
   const ref = orgRef(me, orgId)
+
+  // One removal question for the page: the row it started from may be paged, filtered, refreshed away or unmounted, and
+  // the question, its pending state and its error stay here, resolved against the full loaded list at every render.
+  const [removing, setRemoving] = useState<{ id: string; name: string; email: string } | null>(null)
+  const [removingBusy, setRemovingBusy] = useState(false)
+  const [removingError, setRemovingError] = useState<string | null>(null)
+  const searchRef = useRef<HTMLInputElement>(null)
+  const target = removing ? members.find((m) => m.id === removing.id) : undefined
+  const targetRight = target ? rights(target).canRemove : false
+  const removalGone = removing !== null && !target
+  const removalDenied = removing !== null && !!target && !targetRight
+  const removalAllowed = !!target && targetRight && !checking
+  const askRemove = (m: OrgMember) => { setRemovingError(null); setRemoving({ id: m.id, name: memberName(m), email: m.user.email ?? "" }) }
+  const closeRemove = (focus: "menu" | "search") => {
+    const id = removing?.id
+    setRemoving(null); setRemovingError(null)
+    requestAnimationFrame(() => {
+      if (focus === "search") searchRef.current?.focus()
+      else if (id) document.getElementById(`member-menu-${id}`)?.focus()
+    })
+  }
+  const live = useRef({ members, rights, checking, removing })
+  live.current = { members, rights, checking, removing }
+  const removeMember = async () => {
+    // The right is checked again just before sending: it may have gone while the question was open.
+    const now = live.current, m = now.removing && now.members.find((x) => x.id === now.removing!.id)
+    if (!m || now.checking || !now.rights(m).canRemove) return
+    setRemovingBusy(true); setRemovingError(null)
+    try {
+      await json(membersPath(orgId, m.id), { method: "DELETE" })
+      toast.success(`${memberName(m)} removed`)
+      setRemoving(null)
+      await refresh()
+      requestAnimationFrame(() => searchRef.current?.focus())
+    } catch (e) {
+      setRemovingError(e instanceof ApiError && e.status === 404 ? "That membership no longer exists." : e instanceof Error ? e.message : "Could not remove the member.")
+    } finally { setRemovingBusy(false) }
+  }
+
   // The cells close over what may change between renders; the columns themselves stay put (TanStack Table v9 wants stable inputs).
-  const latest = useRef({ checking, rights, refresh, orgId })
-  latest.current = { checking, rights, refresh, orgId }
+  const latest = useRef({ checking, rights, askRemove })
+  latest.current = { checking, rights, askRemove }
 
   const columns = useMemo(() => col.columns([
     // Name and email carry the search; the roles have their own filter.
     col.accessor((r) => `${r.member.user.name ?? ""} ${r.member.user.email ?? ""}`.trim(), {
       id: "member", header: "Member", sortFn: "text", meta: { phone: "primary" },
       cell: ({ row: { original: { member } } }) => (
-        <Link to="/orgs/$orgId/members/$memberId" params={{ orgId: ref, memberId: member.id }}
-          className="group/person flex min-h-11 min-w-0 items-center gap-2 rounded-md">
-          <Person name={member.user.name} email={member.user.email} you={member.user.id === me.user.id} className="min-w-0 flex-1" />
-          {/* A phone has no hover: the arrow says the row opens. */}
-          <ChevronRight aria-hidden className="size-4 shrink-0 text-muted-foreground lg:hidden" />
-        </Link>
+        <HoverCard openDelay={250}>
+          <HoverCardTrigger asChild>
+            <Link to="/orgs/$orgId/members/$memberId" params={{ orgId: ref, memberId: member.id }}
+              className="group/person flex min-h-11 min-w-0 items-center gap-2 rounded-md">
+              <Person name={member.user.name} email={member.user.email} you={member.user.id === me.user.id} className="min-w-0 flex-1" />
+              {/* A phone has no hover: the arrow says the row opens. */}
+              <ChevronRight aria-hidden className="size-4 shrink-0 text-muted-foreground lg:hidden" />
+            </Link>
+          </HoverCardTrigger>
+          <HoverCardContent align="start" className="w-auto max-w-sm space-y-1 text-xs">
+            <p className="font-medium [overflow-wrap:anywhere]">{memberName(member)}{member.user.id === me.user.id && " (you)"}</p>
+            {member.user.email && member.user.email !== memberName(member) && <p className="text-muted-foreground [overflow-wrap:anywhere]">{member.user.email}</p>}
+            {!member.user.name && <p className="text-muted-foreground">No name set</p>}
+          </HoverCardContent>
+        </HoverCard>
       ),
     }),
-    col.accessor((r) => r.roles.join(", "), {
+    col.accessor((r) => r.roles.map((h) => h.name).join(", "), {
       id: "role", header: pinned ? "Roles" : "Organization role", sortFn: "text", enableGlobalFilter: false,
-      filterFn: (row, _columnId, value) => row.original.roles.includes(String(value)),
+      filterFn: (row, _columnId, value) => row.original.roles.some((h) => h.id === String(value)),
       meta: { className: "w-[24%]", phone: "badge" },
-      cell: ({ row: { original: { member, roles: held } } }) => <RoleBadges member={member} roles={held} pinned={pinned} />,
+      cell: ({ row: { original: { member, roles: held } } }) => <RoleBadges member={member} roles={held} pinned={pinned} state={appRoleState} />,
     }),
     ...(showSince ? [col.accessor((r) => r.member.createdAt ?? "", {
       id: "joined", header: "Joined", sortFn: "text", enableGlobalFilter: false,
@@ -338,10 +407,11 @@ export function Members({ orgId }: { orgId: string }) {
       id: "actions", header: () => <span className="sr-only">Actions</span>, meta: { className: "w-14 text-right", phone: "menu" },
       cell: ({ row: { original: { member } } }) => {
         const now = latest.current, { canSetRole, canRemove } = now.rights(member)
-        return <RowActions orgId={now.orgId} ref={ref} member={member} canSetRole={canSetRole} canRemove={canRemove} checking={now.checking} refresh={now.refresh} />
+        return <RowActions id={`member-menu-${member.id}`} org={ref} member={member} canSetRole={canSetRole} canRemove={canRemove}
+          checking={now.checking} onRemove={now.askRemove} />
       },
     }),
-  ]), [ref, me.user.id, pinned, showSince])
+  ]), [ref, me.user.id, pinned, showSince, appRoleState])
 
   const table = useTable({
     features, columns, data: rows, getRowId: (r) => r.member.id,
@@ -354,12 +424,18 @@ export function Members({ orgId }: { orgId: string }) {
     },
   })
   const { globalFilter, pagination } = table.state
-  const roleFilter = table.getColumn("role")?.getFilterValue()
+  const roleFilter = table.getColumn("role")?.getFilterValue() as string | undefined
+  // A role that is gone from a complete read takes its filter with it; while a read is under way it stays.
+  useEffect(() => {
+    if (roleFilter === undefined || !complete || (pinned && !appRolesKnown)) return
+    if (!options.some((o) => o.id === roleFilter)) table.getColumn("role")?.setFilterValue(undefined)
+  }, [roleFilter, complete, pinned, appRolesKnown, options, table])
   const matched = table.getFilteredRowModel().rows.length
   const first = matched === 0 ? 0 : pagination.pageIndex * pagination.pageSize + 1
   const last = Math.min(matched, (pagination.pageIndex + 1) * pagination.pageSize)
-  const filtered = (typeof globalFilter === "string" && globalFilter.trim() !== "") || roleFilter !== undefined
   const addButton = <Button disabled={checking} onClick={() => setAddOpen(true)}><Plus aria-hidden />Add member</Button>
+  const removedName = removing?.name ?? "this person"
+  const plural = (label: string, n: number) => n > 1 && !pinned && ["owner", "admin", "member"].includes(label) ? "s" : ""
 
   return (
     <>
@@ -370,6 +446,27 @@ export function Members({ orgId }: { orgId: string }) {
           <AddMemberDialog orgId={orgId} roles={pinned ? null : roleNames} roleCounts={roleCounts} checking={checking} close={() => setAddOpen(false)} added={refresh} />
         </Dialog>
       )}
+      {removing && (
+        <AlertDialog open onOpenChange={(open) => { if (!open && !removingBusy) closeRemove("menu") }}>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>{removalGone ? "Remove member?" : `Remove ${removing.name}?`}</AlertDialogTitle>
+              <AlertDialogDescription>
+                {removalGone ? "That membership is no longer in this list."
+                  : removalDenied ? `You can no longer remove ${removedName} from this organization.`
+                    : `Remove ${removing.name}${removing.email && removing.email !== removing.name ? ` (${removing.email})` : ""} from this organization. This does not delete their account.`}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            {removingError && <p role="alert" className="text-sm text-destructive">{removingError}</p>}
+            <AlertDialogFooter>
+              <AlertDialogCancel disabled={removingBusy}>{removalAllowed ? "Cancel" : "Close"}</AlertDialogCancel>
+              {!removalGone && !removalDenied && <ConfirmButton mode="hold" label="Remove" destructive disabled={removingBusy || !removalAllowed}
+                aria-label={`Remove ${removing.name}`} description={`Remove ${removing.name} from this organization. This does not delete their account.`}
+                onConfirm={removeMember} />}
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      )}
       {myRole && !pinned && <p className="text-sm text-muted-foreground">Your organization role: <span className="capitalize">{myRole.split(",").map((role) => role.replaceAll("_", " ")).map((role) => role.charAt(0).toUpperCase() + role.slice(1)).join(", ")}</span></p>}
       {pinned && canEdit && <p className="text-sm text-muted-foreground">Add people here, then give them roles with Edit roles. Who runs Auth is set under <Link className="underline underline-offset-4" to="/system/staff">Instance admins</Link>.</p>}
       {mayEdit && active === false && <p role="status" className="text-sm text-muted-foreground">This organization is not active, so its members can’t be changed.</p>}
@@ -379,8 +476,9 @@ export function Members({ orgId }: { orgId: string }) {
         : pinned ? "In this organization the member list is for instance admins." : "The member list is for the organization’s members and for instance admins who can read organizations."} />
       : <QueryState pending={query.isPending} pendingLabel="Loading members" error={query.error} errorTitle="Could not load members"
         onRetry={() => void query.refetch()} retrying={query.isFetching}>
-        {roles.isError && <p role="alert" className="text-sm text-destructive">Could not load this organization’s custom roles, so only built-in roles are offered. {roles.error.message}</p>}
-        {appRoles.isError && <p role="alert" className="text-sm text-destructive">Could not load the roles people hold. {appRoles.error.message}</p>}
+        {roles.isError && !pinned && <p role="alert" className="text-sm text-destructive">Could not load this organization’s custom roles, so only built-in roles are offered. {roles.error.message}</p>}
+        {appRoleState === "failed" && <p role="alert" className="text-sm text-destructive">Could not load the roles people hold. {appRoles.error?.message}</p>}
+        {appRoleState === "not-allowed" && <p className="text-sm text-muted-foreground">Your access doesn’t include the roles people hold here.</p>}
         {members.length === 0 ? (
           <EmptyState
             icon={Users}
@@ -397,21 +495,22 @@ export function Members({ orgId }: { orgId: string }) {
             <div className="flex flex-wrap items-center gap-3">
               <div className="relative min-w-0 flex-1 basis-48 sm:max-w-[345px]">
                 <Search aria-hidden className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
-                <Input type="search" aria-label="Search name or email" placeholder="Search name or email" value={typeof globalFilter === "string" ? globalFilter : ""}
+                <Input ref={searchRef} type="search" aria-label="Search name or email" placeholder="Search name or email" value={typeof globalFilter === "string" ? globalFilter : ""}
                   onChange={(e) => table.setGlobalFilter(e.target.value)} className="pl-9" />
               </div>
-              <Select value={typeof roleFilter === "string" ? roleFilter : "*"} onValueChange={(v) => table.getColumn("role")?.setFilterValue(v === "*" ? undefined : v)}>
+              {options.length > 0 && <Select value={roleFilter !== undefined && options.some((o) => o.id === roleFilter) ? roleFilter : ALL_ROLES}
+                onValueChange={(v) => table.getColumn("role")?.setFilterValue(v === ALL_ROLES ? undefined : v)}>
                 <SelectTrigger aria-label="Filter by role" className="w-auto"><SelectValue /></SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="*">All roles</SelectItem>
-                  {options.map((role) => <SelectItem key={role} value={role}>{role}</SelectItem>)}
+                  <SelectItem value={ALL_ROLES}>All roles</SelectItem>
+                  {options.map((o) => <SelectItem key={o.id} value={o.id} label={o.label}>{o.label}</SelectItem>)}
                 </SelectContent>
-              </Select>
+              </Select>}
             </div>
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[13px] text-muted-foreground">
-              {complete
-                ? counts.map(([role, n]) => <span key={role}><strong className="font-semibold text-foreground tabular-nums">{n}</strong> {role}{n === 1 ? "" : "s"}</span>)
-                : <span>Only the first 100 members are shown and searched.</span>}
+              {complete && appRolesKnown
+                ? counts.map(([o, n]) => <span key={o.id}><strong className="font-semibold text-foreground tabular-nums">{n}</strong> {o.label}{plural(o.label, n)}</span>)
+                : !complete ? <span>Only the first 100 members are shown and searched.</span> : null}
               <div className="ml-auto flex items-center gap-1">
                 <Button type="button" variant="ghost" size="icon-sm" aria-label="Previous page" disabled={!table.getCanPreviousPage()} onClick={() => table.previousPage()}><ChevronLeft /></Button>
                 <span className="tabular-nums">{matched === 0 ? "0" : `${first}–${last}`}{complete && ` of ${matched}`}</span>
