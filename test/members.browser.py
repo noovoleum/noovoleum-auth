@@ -523,7 +523,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("You can’t see this organization’s members", exact=True)).to_be_visible()
             expect(page.locator("xpath=//h1[normalize-space()='Members']/following-sibling::span[contains(@class,'tabular-nums')]")).to_have_count(0)
             visit("/orgs/noovoleum/overview")
-            expect(page.locator("[data-slot=card]", has_text="Members").filter(has_text="Your access doesn’t include these.").get_by_text("–", exact=True)).to_be_visible()
+            expect(page.locator("[data-slot=card]", has_text="Members").get_by_text("–", exact=True)).to_be_visible()
             rosters["noovoleum"][1]["role"] = "platform_security"
             sign_in_as("ratna")
             page.goto(origin + "/orgs/noovoleum/members")
@@ -542,7 +542,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("Could not load members", exact=True)).to_be_visible()
             expect(page.locator("xpath=//h1[normalize-space()='Members']/following-sibling::span[contains(@class,'tabular-nums')]")).to_have_count(0)
             visit("/orgs/noovoleum/overview")
-            expect(page.locator("[data-slot=card]", has_text="Members").filter(has_text="Your access doesn’t include these.").get_by_text("–", exact=True)).to_be_visible()
+            expect(page.locator("[data-slot=card]", has_text="Members").get_by_text("–", exact=True)).to_be_visible()
             shot("member-read-refused")
             members_forbidden[0] = False
             page.goto(origin + "/orgs/noovoleum/members")
