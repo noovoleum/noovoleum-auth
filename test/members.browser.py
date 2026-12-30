@@ -1216,7 +1216,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # Search finds number 140, and the pager reaches the last page.
             page.get_by_role("searchbox", name="Search name or email", exact=True).fill("person 140")
             expect(rows).to_have_count(1)
-            expect(page.get_by_text("1–1 of 150", exact=True)).to_be_visible()
+            expect(page.get_by_text("1–1 of 1", exact=True)).to_be_visible()
             page.get_by_role("searchbox", name="Search name or email", exact=True).fill("")
             expect(page.get_by_text("1–10 of 150", exact=True)).to_be_visible()
             for _ in range(14):
