@@ -71,9 +71,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             writes = []
             pending_registration = []
             register_probes = []
-            flags = {"load_error": False, "uncertain": False, "rotation_refresh_status": 0, "disable_replies": [503, 409], "agent_replies": [409, 503], "hold_detail": False, "after_scope_save": None, "skip_step_up": False, "hold_patch": False}
+            flags = {"load_error": False, "uncertain": False, "rotation_refresh_status": 0, "disable_replies": [503, 409], "agent_replies": [409, 503], "hold_detail": False, "after_scope_save": None, "skip_step_up": False, "hold_patch": False, "hold_usage": False}
             parked_detail = []
             parked_patch = []
+            parked_usage = []
             rotation_refreshes = []
             registry_pulls = []
             rotation_failure = {(1440, "light"): 503, (1440, "dark"): 401, (390, "light"): 403, (390, "dark"): 404}[width, theme]
@@ -264,6 +265,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                             {"id": "user-1", "name": "Nara Putri", "email": "nara@willow.example", "org_name": "Willow Services", "org_count": 2},
                             {"id": "actor", "name": "Ayu Nara", "email": "ayu@cedar.example", "org_name": "Cedar Logistics", "org_count": 1},
                         ]}
+                    if flags["hold_usage"]:
+                        flags["hold_usage"] = False
+                        parked_usage.append((r, body))
+                        return
                     return r.fulfill(json=body)
                 if app == "partner-portal" and flags["hold_detail"]:
                     flags["hold_detail"] = False
@@ -972,8 +977,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert parked_detail, "delayed detail GET for scopes was never asked for"
             expect(save_scopes_btn).to_be_disabled()
             n_writes = len(writes)
-            email_tick.focus()
-            page.keyboard.press("Enter")
+            email_tick.evaluate("el => el.closest('form').requestSubmit()")  # as Enter does, past the button
             page.wait_for_timeout(200)
             assert len(writes) == n_writes, writes[n_writes:]
             req_d, body_d = parked_detail.pop(0)
@@ -1005,14 +1009,27 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             tabs_nav.get_by_role("link", name="OAuth", exact=True).click()
             expect(profile_tick).not_to_be_checked()
             expect(save_scopes_btn).to_be_disabled()
-            # Saving scopes with step-up confirmation clears picks even if the post-save refresh already differs.
+            # Saving scopes with step-up confirmation clears picks even if the post-save refresh already differs, and
+            # even if the details are in long before the rest of that refresh: no part of what was sent stays behind.
+            profile_tick.check()
             email_tick.uncheck()
             flags["after_scope_save"] = ["openid", "offline_access", "profile", "email"]
             save_scopes_btn.click()
             expect(scope_step_up).to_be_visible()
-            scope_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
+            flags["hold_usage"] = True
+            with page.expect_response(lambda r: r.request.method == "GET" and urlsplit(r.url).path == "/v1/engine/apps/partner-portal"):
+                scope_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
+            for _ in range(100):
+                if parked_usage:
+                    break
+                page.wait_for_timeout(50)
+            assert parked_usage, "usage was not read again after the save"
+            page.wait_for_timeout(300)  # the new details are drawn while the usage is still out
+            req_u, body_u = parked_usage.pop(0)
+            req_u.fulfill(json=body_u)
             expect(scope_step_up).to_have_count(0)
             dismiss_toasts()
+            expect(profile_tick).to_be_checked()
             expect(email_tick).to_be_checked()  # saved picks were cleared on save, so they do not override the refreshed value
             expect(save_scopes_btn).to_be_disabled()
             # Waiting confirmation retires if saved redirects change on reconnect: old action is not sent, draft stays, hold needed.
@@ -1021,9 +1038,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             save_redirects_btn.click()
             expect(redir_step_up).to_be_visible()
             apps["partner-portal"]["redirects"] = ["https://partner.example/new/callback", "https://partner.example/other-c"]
+            # A proof that arrives in the very moment the changed list is drawn: the form is sent as soon as it is enabled again.
+            redir_step_up.get_by_role("button", name="Update", exact=True).evaluate("""el => {
+                window.enabledAgain = 0
+                new MutationObserver(() => {
+                    if (el.disabled || !el.isConnected) return
+                    window.enabledAgain++
+                    el.form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+                }).observe(el, { attributes: true, attributeFilter: ["disabled"] })
+            }""")
+            n_writes = len(writes)
             page.context.set_offline(True)
             page.context.set_offline(False)
             expect(redir_step_up).to_have_count(0)
+            assert page.evaluate("window.enabledAgain") == 0, "the confirmation could be sent again after the list had changed"
+            assert len(writes) == n_writes, writes[n_writes:]
             expect(page.get_by_text("The saved redirect URIs changed while you were confirming. Check them and save again.", exact=True)).to_be_visible()
             expect(redirect_box).to_have_value("https://partner.example/new/callback\nhttps://partner.example/my-b")
             n_writes = len(writes)

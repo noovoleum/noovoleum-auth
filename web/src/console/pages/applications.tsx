@@ -634,27 +634,26 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
   const savedProfile = (client?.scopes ?? []).includes("profile")
   const savedEmail = (client?.scopes ?? []).includes("email")
   // Reconcile scope ticks against settled reads across every tab so an external match then revert never resurrects a tick.
+  // Not while a confirmed save runs: it clears the very ticks it sent, and only knows them unchanged.
   useEffect(() => {
-    if (!client || query.isFetching || !query.isSuccess || !scopePicks) return
+    if (!client || confirmBusy || query.isFetching || !query.isSuccess || !scopePicks) return
     const next: ScopePicks = { ...scopePicks }
     if (next.profile === savedProfile) delete next.profile
     if (next.email === savedEmail) delete next.email
     if (next.profile !== scopePicks.profile || next.email !== scopePicks.email) {
       setScopePicks(Object.keys(next).length ? next : null)
     }
-  }, [client, query.isFetching, query.isSuccess, scopePicks, savedProfile, savedEmail, setScopePicks])
-  // Retire a waiting confirmation if a settled read reveals another editor changed the saved values before anything was sent.
+  }, [client, confirmBusy, query.isFetching, query.isSuccess, scopePicks, savedProfile, savedEmail, setScopePicks])
+  // A settled read shows that another editor changed the saved values before anything was sent. Known in the same render
+  // that shows them, so the waiting confirmation is blocked at once; the effect then retires it.
+  const baseline = stepUp?.baseline
+  const confirmStale = !!baseline && !!client && !confirmBusy && !confirmSent.current && !query.isFetching && query.isSuccess
+    && !sameSet(baseline.kind === "redirects" ? client.redirects ?? [] : (client.scopes ?? []).filter((s) => s === "profile" || s === "email"), baseline.values)
   useEffect(() => {
-    if (!stepUp?.baseline || confirmBusy || confirmSent.current || query.isFetching || !query.isSuccess || !client) return
-    const { kind, values: expected, onStale } = stepUp.baseline
-    const actual = kind === "redirects"
-      ? (client.redirects ?? [])
-      : (client.scopes ?? []).filter((s) => s === "profile" || s === "email")
-    if (!sameSet(actual, expected)) {
-      setStepUp(undefined)
-      onStale()
-    }
-  }, [stepUp, confirmBusy, query.isFetching, query.isSuccess, client])
+    if (!confirmStale) return
+    setStepUp(undefined)
+    baseline?.onStale()
+  }, [confirmStale, baseline])
   const refreshDetail = useCallback(
     () => Promise.all([cache.invalidateQueries({ queryKey: registryKey }), cache.invalidateQueries({ queryKey: ["app-overview"] })]),
     [cache],
@@ -725,7 +724,7 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
     { to: agentsPath, label: "Agents", badge: agentCount, warn: false },
   ] as const
   return <div className="space-y-5">
-    {stepUp && <ConfirmUserAction action={{ ...stepUp, strong: true }} asked blocked={query.isRefetchError || query.isFetching} onBusyChange={setConfirmBusy} close={() => setStepUp(undefined)} refresh={refreshAfterConfirm} />}
+    {stepUp && <ConfirmUserAction action={{ ...stepUp, strong: true }} asked blocked={query.isRefetchError || query.isFetching || confirmStale} onBusyChange={setConfirmBusy} close={() => setStepUp(undefined)} refresh={refreshAfterConfirm} />}
     <div className="flex flex-wrap items-center justify-between gap-3">
       <div className="flex min-w-0 items-center gap-3">
         <AppBadgeIcon client={client} iconRevision={iconRevision} className="size-11" />
