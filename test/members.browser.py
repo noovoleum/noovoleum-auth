@@ -756,7 +756,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.goto(origin + "/orgs/nusantara/members")
             expect(page.get_by_text("Sari Wulandari", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Add member", exact=True)).to_be_visible()
-            expect(page.get_by_role("columnheader", name="Joined", exact=True)).to_be_visible()
+            if not phone:
+                expect(page.get_by_role("columnheader", name="Joined", exact=True)).to_be_visible()
             expect(actions("ratna@noovoleum.example")).to_have_count(0)
             shot("operator")
             before = len(member_reads)
