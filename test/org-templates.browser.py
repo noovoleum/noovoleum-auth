@@ -149,6 +149,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     if r.request.method == "PUT":
                         ceiling_saves.append(r.request.post_data_json)
                         state["ceiling"] = {"everything": False, "permissions": sorted(f"{res}:{a}" for res, acts in ceiling_saves[-1]["permissions"].items() for a in acts)}
+                        return r.fulfill(json=state["ceiling"])
                     if state.get("ceiling_hold"):
                         state["ceiling_hold"] = False
                         state["parked_ceiling"].append(r)
