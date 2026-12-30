@@ -1090,9 +1090,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("button", name=re.compile(r"^Wellspring: 1 of 2 allowed\. Select several$")).click()
             page.get_by_role("menuitem", name="Select everything", exact=True).click()
             ceiling_puts.clear()
+            ceiling_bar = page.get_by_role("region", name="Unsaved changes", exact=True)
             save_ceiling = page.get_by_role("button", name="Save", exact=True)
             save_ceiling.click()
-            expect(save_ceiling).to_have_count(0)  # nothing left to save: the Save stands in the bar only while something changed
+            expect(ceiling_bar).to_have_count(0)  # saved: bar is gone
             assert len(ceiling_puts) == 1
             assert ceiling_puts[0][1]["permissions"]["nexus:box"] == ["*"], ceiling_puts
             assert ceiling_puts[0][1]["permissions"]["auth:org"] == ["read"], ceiling_puts
@@ -1102,7 +1103,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("checkbox", name="nexus:box:command", exact=True).click()
             ceiling_puts.clear()
             save_ceiling.click()
-            expect(save_ceiling).to_have_count(0)  # nothing left to save: the Save stands in the bar only while something changed
+            expect(ceiling_bar).to_have_count(0)  # saved: bar is gone
             assert len(ceiling_puts) == 1
             assert sorted(ceiling_puts[0][1]["permissions"]["nexus:box"]) == ["edit", "read"], ceiling_puts
 
@@ -1113,7 +1114,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("menuitem", name="Clear selection", exact=True).click()
             ceiling_puts.clear()
             save_ceiling.click()
-            expect(save_ceiling).to_have_count(0)  # nothing left to save: the Save stands in the bar only while something changed
+            expect(ceiling_bar).to_have_count(0)  # saved: bar is gone
             assert len(ceiling_puts) == 1
             assert not any(k.startswith("nexus:") for k in ceiling_puts[0][1]["permissions"]), ceiling_puts
             assert ceiling_puts[0][1]["permissions"]["auth:org"] == ["read"], ceiling_puts

@@ -803,6 +803,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             ceilings, saved = {"nusantara": {"everything": False, "permissions": ["auth:org:read", "warden:device:*"]}}, []
             refusal = []
 
+            hold_ceiling_get, parked_ceiling = [False], []
+
             def ceiling(r):
                 org = urlsplit(r.request.url).path.split("/")[3]
                 if r.request.method == "PUT" and refusal:
@@ -810,6 +812,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if r.request.method == "PUT":
                     saved.append(r.request.post_data_json)
                     ceilings[org] = {"everything": False, "permissions": sorted(f"{res}:{a}" for res, acts in saved[-1]["permissions"].items() for a in acts)}
+                elif hold_ceiling_get[0]:
+                    hold_ceiling_get[0] = False
+                    parked_ceiling.append((r, deepcopy(ceilings.get(org, {"everything": False, "permissions": []}))))
+                    return
                 r.fulfill(json=ceilings.get(org, {"everything": False, "permissions": []}))
             page.route("**/v1/orgs/*/ceiling", ceiling)
 
@@ -839,19 +845,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
                 expect(page.locator("[data-slot=toast]")).to_have_count(0)
 
-            def wait_parked_usage():
+            def wait_parked_usage(count=1):
                 for _ in range(100):
-                    if parked_usage:
+                    if len(parked_usage) >= count:
                         return
                     page.wait_for_timeout(50)
-                raise AssertionError("usage read was never asked for")
+                raise AssertionError(f"usage read ({count}) was never asked for")
 
             def release_usage():
                 req_u, body = parked_usage.pop(0)
                 try:
                     req_u.fulfill(json=body)
-                except Exception:
-                    pass
+                except Exception as err:
+                    msg = str(err).lower()
+                    if not any(w in msg for w in ("already handled", "aborted", "route", "target", "request")):
+                        raise
 
             def usage(r):
                 org = urlsplit(r.request.url).path.split("/")[4]
@@ -954,31 +962,50 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             change = page.get_by_role("link", name="Change", exact=True)
             if phone:
                 assert change.bounding_box()["height"] >= 44
-            # B2: hold the FIRST usage answer (Nexus excluded), add Nexus, save, release the old answer -> it is never used!
+            # B2 + round 3: hold the FIRST usage answer (Nexus excluded), add Nexus (pure addition still says unknown
+            # while usage is reading), hold both the post-save ceiling GET (picker read-only) and post-save usage read
+            # (old pre-save response never flashes stale numbers while the new answer is held).
             hold_usage[0] = True
             change.click()
             wait_parked_usage()
+            bar = page.get_by_role("region", name="Unsaved changes", exact=True)
             save = page.get_by_role("button", name="Save", exact=True)  # the bar's: the page has no other while nothing changed
-            expect(page.get_by_role("checkbox", name="warden:device:decommission", exact=True)).to_be_checked()  # by the stored wildcard
+            commissioning = page.get_by_role("checkbox", name="warden:device:commissioning", exact=True)
+            decommission = page.get_by_role("checkbox", name="warden:device:decommission", exact=True)
+            nexus_read = page.get_by_role("checkbox", name="nexus:box:read", exact=True)
+            expect(decommission).to_be_checked()  # by the stored wildcard
             expect(page.get_by_role("checkbox", name=re.compile("^auth:"))).to_have_count(0)
             expect(save).to_have_count(0)  # nothing changed yet, so nothing to save
             if phone:
                 assert page.get_by_role("button", name="Warden: 2 of 2 allowed. Select several", exact=True).bounding_box()["height"] >= 44
-            page.get_by_role("checkbox", name="nexus:box:read", exact=True).click()
+            nexus_read.click()
+            expect(bar).to_contain_text("Still reading who uses these features, so the effect is unknown.")
+            expect(bar.get_by_text("No existing role loses access", exact=False)).to_have_count(0)
             shot("org-apps")
+            hold_usage[0] = True
+            hold_ceiling_get[0] = True
             save.click()
-            expect(save).to_have_count(0)  # saved: nothing left to save
-            release_usage()  # pre-save response arrives late: must be ignored in favour of the post-save reset read
+            expect(bar).to_have_count(0)  # saved: bar is gone
+            for _ in range(100):
+                if parked_ceiling:
+                    break
+                page.wait_for_timeout(50)
+            assert parked_ceiling, "post-save ceiling GET was never asked for"
+            expect(commissioning).to_be_disabled()  # picker stays read-only while saved limit reloads
+            req_c, body_c = parked_ceiling.pop(0)
+            req_c.fulfill(json=body_c)
+            expect(commissioning).to_be_enabled()
+            wait_parked_usage(2)
+            release_usage()  # pre-save response arrives late: must be ignored, no numbers while new answer is held
+            expect(page.get_by_role("button", name=re.compile(r": \d+ roles?, \d+ (?:person|people)$"))).to_have_count(0)
+            expect(page.get_by_text("0 roles", exact=True)).to_have_count(0)
+            release_usage()  # post-save usage answer lands
             # A wildcard nobody touched stays one: it also covers what the app adds later.
             assert saved == [{"permissions": {"auth:org": ["read"], "nexus:box": ["read"], "warden:device": ["*"]}}], saved
             saved.clear()
             expect(page.get_by_label("Notifications").get_by_text("Apps and features saved.", exact=False)).to_be_visible()
             dismiss_toasts()
             # The numbers follow the saved limit: Nexus is used by five roles held by five people, two of them in Brantika below: its owner and one with a role.
-            bar = page.get_by_role("region", name="Unsaved changes", exact=True)
-            commissioning = page.get_by_role("checkbox", name="warden:device:commissioning", exact=True)
-            decommission = page.get_by_role("checkbox", name="warden:device:decommission", exact=True)
-            nexus_read = page.get_by_role("checkbox", name="nexus:box:read", exact=True)
             expect(page.get_by_role("button", name="Nexus: 5 roles, 5 people", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Nexus, Box: 5 roles, 5 people", exact=True)).to_be_visible()
             expect(warden_use).to_be_visible()
@@ -1007,13 +1034,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(bar).to_contain_text("Owners of Nusantara Energi (1 person) lose Device: decommission")
             shot("org-apps-warning")
             save.click()
-            expect(save).to_have_count(0)  # saved: nothing left to save
+            expect(bar).to_have_count(0)  # saved: bar is gone
             # Saving replaces the whole ceiling, so what this page does not show has to go back with it.
             assert saved == [{"permissions": {"auth:org": ["read"], "nexus:box": ["read"], "warden:device": ["commissioning"]}}], saved
             expect(page.get_by_label("Notifications").get_by_text("Apps and features saved.", exact=False)).to_be_visible()
             dismiss_toasts()
             # A limit counts for the organizations below too: the role in Brantika is named with its organization.
-            # S2 + M3: leaving with an unsaved draft asks first; staying keeps the draft; discarding follows the child role link.
+            # Discard in place restores Nexus; then S2 + M3: leaving asks first, staying keeps draft, discarding follows child role link.
             nexus_read.click()
             expect(bar).to_contain_text("Taking away 1 feature affects 5 roles (5 people)")
             child_link = bar.get_by_role("link", name="partner_view (Brantika Refinery)", exact=True)
@@ -1021,6 +1048,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(bar).to_contain_text("partner_view (Brantika Refinery) (1 person) loses Box: read")
             expect(bar).to_contain_text("box_operator (2 people) loses Box: read")  # two people, each with two roles, each counted once
             shot("org-apps-warning-below")
+            bar.get_by_role("button", name="Discard", exact=True).click()
+            expect(bar).to_have_count(0)
+            expect(nexus_read).to_be_checked()
+            nexus_read.click()
             child_link.click()
             leave = page.get_by_role("alertdialog", name="Leave without saving?")
             expect(leave).to_be_visible()
@@ -1054,7 +1085,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             context.set_offline(False)
             expect(page.get_by_text("Could not load who uses these features.", exact=True)).to_be_visible()
             commissioning.click()
-            expect(bar).to_contain_text("Could not read who uses these features, so the effect of taking features away is unknown.")
+            expect(bar).to_contain_text("Could not read who uses these features, so the effect is unknown.")
             expect(bar.get_by_text("Taking away", exact=False)).to_have_count(0)
             expect(page.get_by_role("button", name=re.compile(r": \d+ roles?, \d+ (?:person|people)$"))).to_have_count(0)  # no number while unknown
             expect(page.get_by_text("0 roles", exact=True)).to_have_count(0)
@@ -1064,6 +1095,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             usage_fail[0] = False
             page.get_by_role("button", name="Retry", exact=True).click()
             expect(page.get_by_role("button", name="Nexus: 5 roles, 5 people", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Nexus, Box: 5 roles, 5 people", exact=True)).to_be_visible()
             expect(page.get_by_text("Could not load who uses these features.", exact=True)).to_have_count(0)
             # B1 UI: a subtree custom role on the parent above appears on the child's page as losing access here (not ending).
             custom_roles.append({"id": "r_sub", "role": "regional_ops", "appliesToDescendants": True, "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"})

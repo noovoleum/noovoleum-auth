@@ -71,8 +71,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             writes = []
             pending_registration = []
             register_probes = []
-            flags = {"load_error": False, "uncertain": False, "rotation_refresh_status": 0, "disable_replies": [503, 409], "agent_replies": [409, 503], "hold_detail": False, "after_scope_save": None}
+            flags = {"load_error": False, "uncertain": False, "rotation_refresh_status": 0, "disable_replies": [503, 409], "agent_replies": [409, 503], "hold_detail": False, "after_scope_save": None, "skip_step_up": False, "hold_patch": False}
             parked_detail = []
+            parked_patch = []
             rotation_refreshes = []
             registry_pulls = []
             rotation_failure = {(1440, "light"): 503, (1440, "dark"): 401, (390, "light"): 403, (390, "dark"): 404}[width, theme]
@@ -123,13 +124,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     payload = r.request.post_data_json
                     writes.append((method, app, payload))
                     if method == "PATCH":
-                        if not payload.get("code"):
+                        if not payload.get("code") and not flags["skip_step_up"]:
                             return r.fulfill(status=403, json={"code": "step_up_required"})
+                        flags["skip_step_up"] = False
                         if app == "partner-portal/agent-clients/fixture-agent-created":
                             assert payload == {"name": "Noovoleum test CLI", "redirects": ["http://[::1]:4545/oauth/callback"], "method": "totp", "code": "000000"}
                             apps["partner-portal"]["agent_clients"][0]["redirects"] = payload["redirects"]
                             return r.fulfill(json={"ok": True})
-                        assert payload.get("method") in ("totp", "email") and len(str(payload.get("code", ""))) == 6, payload
+                        if payload.get("code"):
+                            assert payload.get("method") in ("totp", "email") and len(str(payload.get("code", ""))) == 6, payload
                         fields = {k: v for k, v in payload.items() if k not in ("method", "code")}
                         apps[app].update({k: v for k, v in fields.items() if k != "display_name"})
                         if "display_name" in fields:
@@ -138,6 +141,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         if "scopes" in fields:
                             apps[app]["scopes"] = flags["after_scope_save"] if flags["after_scope_save"] is not None else ["openid", "offline_access", *fields["scopes"]]
                             flags["after_scope_save"] = None
+                        if flags["hold_patch"]:
+                            flags["hold_patch"] = False
+                            parked_patch.append((r, {"ok": True}))
+                            return
                         return r.fulfill(json={"ok": True})
                     if app == "partner-portal/agent-clients":
                         assert method == "POST" and payload["name"] == "Noovoleum test CLI"
@@ -947,33 +954,54 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(drift_notice).to_have_count(0)
             page.get_by_role("button", name="Cancel", exact=True).click()
             apps["partner-portal"]["redirects"] = ["https://partner.example/new/callback"]
-            # S5: an untouched scope tick follows external saved changes; ticks are gone when they equal what is saved
-            # (by unticking or by an external change matching them); saving scopes (with step-up confirmation) clears picks;
-            # leaving or switching apps drops both drafts.
+            # S5 + round 3: delayed detail GET after tab change disables Save scopes (button and Enter) and the PATCH
+            # sent once settled omits the externally removed profile; ticks equal to saved clear across other tabs too;
+            # saving scopes clears picks; waiting confirmations retire if saved values change on reconnect; a late
+            # direct PATCH for app A never clears drafts on app B.
             profile_tick = page.get_by_role("checkbox", name="Name and picture (profile)", exact=True)
             save_scopes_btn = page.get_by_role("button", name="Save scopes", exact=True)
             email_tick.check()
-            apps["partner-portal"]["scopes"] = ["openid", "offline_access"]  # external editor removed profile
             tabs_nav.get_by_role("link", name="General", exact=True).click()
+            apps["partner-portal"]["scopes"] = ["openid", "offline_access"]  # external editor removed profile
+            flags["hold_detail"] = True
             tabs_nav.get_by_role("link", name="OAuth", exact=True).click()
+            for _ in range(100):
+                if parked_detail:
+                    break
+                page.wait_for_timeout(50)
+            assert parked_detail, "delayed detail GET for scopes was never asked for"
+            expect(save_scopes_btn).to_be_disabled()
+            n_writes = len(writes)
+            email_tick.focus()
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(200)
+            assert len(writes) == n_writes, writes[n_writes:]
+            req_d, body_d = parked_detail.pop(0)
+            req_d.fulfill(json=body_d)
             expect(profile_tick).not_to_be_checked()  # untouched tick followed saved value
             expect(email_tick).to_be_checked()  # touched tick kept its draft
+            expect(save_scopes_btn).to_be_enabled()
+            save_scopes_btn.click()
+            scope_step_up = page.get_by_role("dialog", name="Update user scopes for Partner Portal")
+            expect(scope_step_up).to_be_visible()
+            assert writes[-1] == ("PATCH", "partner-portal", {"scopes": ["email"]}), writes[-1]  # profile omitted
+            scope_step_up.get_by_role("button", name="Cancel", exact=True).click()
+            expect(scope_step_up).to_have_count(0)
             email_tick.uncheck()  # back to saved -> clears picks
             expect(save_scopes_btn).to_be_disabled()
             apps["partner-portal"]["scopes"] = ["openid", "offline_access", "email"]  # external editor turned on email
             tabs_nav.get_by_role("link", name="General", exact=True).click()
             tabs_nav.get_by_role("link", name="OAuth", exact=True).click()
             expect(email_tick).to_be_checked()  # followed saved because cleared picks were gone
-            # Saved value changes elsewhere to match my tick, then changes back: no unsaved change may reappear.
+            # Saved value changes to my tick while on General and back while on Permissions: no unsaved change on OAuth.
             profile_tick.check()
             expect(save_scopes_btn).to_be_enabled()
             apps["partner-portal"]["scopes"] = ["openid", "offline_access", "profile", "email"]
             tabs_nav.get_by_role("link", name="General", exact=True).click()
-            tabs_nav.get_by_role("link", name="OAuth", exact=True).click()
-            expect(profile_tick).to_be_checked()
-            expect(save_scopes_btn).to_be_disabled()
+            expect(page.get_by_role("heading", name="Application branding", exact=True)).to_be_visible()
             apps["partner-portal"]["scopes"] = ["openid", "offline_access", "email"]
-            tabs_nav.get_by_role("link", name="General", exact=True).click()
+            tabs_nav.get_by_role("link", name="Permissions", exact=True).click()
+            expect(page.get_by_role("heading", name="Permission source", exact=True)).to_be_visible()
             tabs_nav.get_by_role("link", name="OAuth", exact=True).click()
             expect(profile_tick).not_to_be_checked()
             expect(save_scopes_btn).to_be_disabled()
@@ -981,14 +1009,76 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             email_tick.uncheck()
             flags["after_scope_save"] = ["openid", "offline_access", "profile", "email"]
             save_scopes_btn.click()
-            scope_step_up = page.get_by_role("dialog", name="Update user scopes for Partner Portal")
             expect(scope_step_up).to_be_visible()
             scope_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
             expect(scope_step_up).to_have_count(0)
             dismiss_toasts()
             expect(email_tick).to_be_checked()  # saved picks were cleared on save, so they do not override the refreshed value
             expect(save_scopes_btn).to_be_disabled()
-            # Leaving the app or opening another app drops both drafts immediately.
+            # Waiting confirmation retires if saved redirects change on reconnect: old action is not sent, draft stays, hold needed.
+            edit.click()
+            redirect_box.fill("https://partner.example/new/callback\nhttps://partner.example/my-b")
+            save_redirects_btn.click()
+            expect(redir_step_up).to_be_visible()
+            apps["partner-portal"]["redirects"] = ["https://partner.example/new/callback", "https://partner.example/other-c"]
+            page.context.set_offline(True)
+            page.context.set_offline(False)
+            expect(redir_step_up).to_have_count(0)
+            expect(page.get_by_text("The saved redirect URIs changed while you were confirming. Check them and save again.", exact=True)).to_be_visible()
+            expect(redirect_box).to_have_value("https://partner.example/new/callback\nhttps://partner.example/my-b")
+            n_writes = len(writes)
+            save_redirects_btn.click()  # removing other-c now requires the hold
+            page.wait_for_timeout(1400)
+            assert len(writes) == n_writes, writes[n_writes:]
+            page.get_by_role("button", name="Cancel", exact=True).click()
+            apps["partner-portal"]["redirects"] = ["https://partner.example/new/callback"]
+            # Same for scopes: waiting confirmation retires if saved scopes change on reconnect.
+            email_tick.uncheck()
+            save_scopes_btn.click()
+            expect(scope_step_up).to_be_visible()
+            apps["partner-portal"]["scopes"] = ["openid", "offline_access", "email"]  # external editor dropped profile
+            page.context.set_offline(True)
+            page.context.set_offline(False)
+            expect(scope_step_up).to_have_count(0)
+            expect(page.get_by_text("The saved user scopes changed while you were confirming. Check them and save again.", exact=True)).to_be_visible()
+            expect(email_tick).not_to_be_checked()
+            expect(profile_tick).not_to_be_checked()
+            page.get_by_role("button", name="Discard", exact=True).click()
+            apps["partner-portal"]["scopes"] = ["openid", "offline_access", "profile", "email"]
+            # Cross-app late direct PATCH: A's PATCH held (no confirmation), edit redirects + scope on B, release A -> B's drafts stay.
+            edit.click()
+            redirect_box.fill("https://partner.example/new/callback\nhttps://partner.example/late-a")
+            flags["skip_step_up"] = True
+            flags["hold_patch"] = True
+            save_redirects_btn.click()
+            for _ in range(100):
+                if parked_patch:
+                    break
+                page.wait_for_timeout(50)
+            assert parked_patch, "held direct PATCH for A was never sent"
+            page.get_by_role("navigation", name="Breadcrumb").get_by_role("link", name="Applications", exact=True).click()
+            expect(page).to_have_url(re.compile(r"/applications(\?|$)"))
+            search.fill("")
+            page.get_by_role("link", name="dispatch-console", exact=True).click()
+            expect(page.get_by_role("heading", name="dispatch-console", exact=True)).to_be_visible()
+            edit.click()
+            redirect_box.fill("https://partner.example/b-draft")
+            email_tick.uncheck()
+            expect(save_scopes_btn).to_be_enabled()
+            req_p, body_p = parked_patch.pop(0)
+            req_p.fulfill(json=body_p)
+            page.wait_for_timeout(300)
+            expect(redirect_box).to_have_value("https://partner.example/b-draft")
+            expect(email_tick).not_to_be_checked()
+            expect(save_scopes_btn).to_be_enabled()
+            page.get_by_role("button", name="Cancel", exact=True).click()
+            page.get_by_role("button", name="Discard", exact=True).click()
+            dismiss_toasts()
+            page.get_by_role("navigation", name="Breadcrumb").get_by_role("link", name="Applications", exact=True).click()
+            search.fill("54f636a2")
+            apps["partner-portal"]["redirects"] = ["https://partner.example/new/callback"]
+            page.get_by_role("link", name=re.compile("^Partner Portal")).click()
+            # Leaving the app drops both drafts immediately.
             edit.click()
             redirect_box.fill("https://partner.example/new/callback\nhttps://partner.example/should-clear")
             email_tick.uncheck()
@@ -1378,7 +1468,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(board.get_by_role("heading", name="Colors", exact=True)).to_be_visible()
             page.goto(origin + "/applications/clients/partner-portal")
             expect(page.get_by_text("You don’t have permission to view applications.")).to_be_visible()
-            assert len(writes) == (39 if theme == "light" else 38), writes  # +7: agent client confirmations; +8: step-up preflight+confirm on audience, launch URL, scopes (x2), add-only redirects, replace redirects; +4: preflight on rotate/register, preflight+confirm on revoke-old
+            assert len(writes) == (43 if theme == "light" else 42), writes  # +7: agent client confirmations; +12: step-up preflight/confirm on audience, launch URL, scopes, redirects, stale-confirm probes and late direct PATCH; +4: preflight on rotate/register, preflight+confirm on revoke-old
             assert not errors, errors
             page.close()
             print(f"PASS console {width}px {theme}: My apps, directories, scopes, registration and rotation clipboard, redirects and read-only access")
