@@ -1413,7 +1413,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(confirm).to_be_visible()
             confirm.get_by_role("button", name="Remove Sari Wulandari", exact=True).hover()
             page.mouse.down()
-            hold_next[0] = "members"
+            hold_next[0] = f"list-{len(member_reads) + 1}"
             reconnect()
             wait_parked("the member read")
             expect(confirm).to_contain_text("Checking whether Sari Wulandari can be removed…")
@@ -1459,7 +1459,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             confirm = page.get_by_role("alertdialog", name="Remove Sari Wulandari?")
             expect(confirm).to_be_visible()
             delete_refused[0] = True
-            hold_next[0] = "members"  # the read the refusal starts is held: the question is still only Close
+            hold_next[0] = f"list-{len(member_reads) + 1}"  # the read the refusal starts is held: the question is still only Close
             hold(confirm.get_by_role("button", name="Remove Sari Wulandari", exact=True))
             wait_parked("the read after the refusal")
             expect(confirm.locator("p[role=alert]")).to_contain_text("You don’t have access to this action.")
