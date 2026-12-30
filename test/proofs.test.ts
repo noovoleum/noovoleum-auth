@@ -20548,13 +20548,14 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       expect([fixedGone.status, fixedGone.body.code ?? "ok"]).toEqual([200, "ok"])
       const malformed = await put([{ tool: "ticket_gone", reads: false, from: null, to: "allow" }], { version: null })
       expect([malformed.status, malformed.body.code]).toEqual([400, "invalid_request"])
-      // A console that sends no version is answered as before: 200, and a group allow without shown takes the whole group.
+      // A console that sends no version is answered as before. The older one sends booleans, and turning off "every change" there
+      // restores the defaults: the whole group goes, a single block with it.
       await seed([{ tool: "ticket_close", reads: false, setting: "block" }])
       const old = await put([{ tool: "ticket_close", reads: false, from: "block", to: "ask" }], { version: null, proof: await steps.next() })
       expect([old.status, old.body.code ?? "ok"]).toEqual([200, "ok"])
       expect(await stored()).toEqual(sorted([{ tool: "ticket_close", reads: false, setting: "ask" }]))
-      await seed([{ tool: "", reads: true, setting: "block" }, { tool: "ticket_rename", reads: true, setting: "ask" }])
-      const restore = await put([{ tool: "", reads: true, from: "block", to: "allow" }], { version: null, proof: await steps.next() })
+      await seed([{ tool: "", reads: false, setting: "ask" }, { tool: "ticket_close", reads: false, setting: "block" }])
+      const restore = await put([{ tool: "", from: true, to: false }] as never, { version: null, proof: await steps.next() })
       expect([restore.status, restore.body.code ?? "ok"]).toEqual([200, "ok"])
       expect(await stored()).toEqual([])
     } finally { onList = async () => {}; await qa(`delete from mcp_setting where user_id=$1`, [me]) }
