@@ -70,7 +70,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             writes = []
             pending_registration = []
             register_probes = []
-            flags = {"load_error": False, "uncertain": False, "rotation_refresh_status": 0, "disable_replies": [503, 409], "agent_replies": [409, 503], "hold_detail": False}
+            flags = {"load_error": False, "uncertain": False, "rotation_refresh_status": 0, "disable_replies": [503, 409], "agent_replies": [409, 503], "hold_detail": False, "after_scope_save": None}
             parked_detail = []
             rotation_refreshes = []
             registry_pulls = []
@@ -135,7 +135,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                             apps[app]["display_name_override"] = fields["display_name"]
                             apps[app]["display_name"] = fields["display_name"] or ("Partner Portal" if app == "partner-portal" else app)
                         if "scopes" in fields:
-                            apps[app]["scopes"] = ["openid", "offline_access", *fields["scopes"]]
+                            apps[app]["scopes"] = flags["after_scope_save"] if flags["after_scope_save"] is not None else ["openid", "offline_access", *fields["scopes"]]
+                            flags["after_scope_save"] = None
                         return r.fulfill(json={"ok": True})
                     if app == "partner-portal/agent-clients":
                         assert method == "POST" and payload["name"] == "Noovoleum test CLI"
@@ -926,7 +927,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(save_redirects_btn).to_be_disabled()
             req_d, body_d = parked_detail.pop(0)
             req_d.fulfill(json=body_d)
-            expect(page.get_by_text("The saved redirect URIs changed while you were editing. Review the current list before saving.", exact=True)).to_be_visible()
+            drift_notice = page.get_by_role("status").filter(has_text="The saved redirect URIs changed while you were editing.")
+            expect(drift_notice).to_be_visible()
+            expect(drift_notice).to_contain_text("Added: https://partner.example/other-c")
             expect(save_redirects_btn).to_be_enabled()
             n_writes = len(writes)
             save_redirects_btn.click()  # plain click must not remove other-c without the hold
@@ -935,8 +938,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("button", name="Cancel", exact=True).click()
             expect(page.get_by_text("https://partner.example/other-c", exact=True)).to_be_visible()
             apps["partner-portal"]["redirects"] = ["https://partner.example/new/callback"]
-            # S5: an untouched scope tick follows external saved changes; returning a tick to saved clears it;
-            # saving scopes (with step-up confirmation) clears picks; leaving or switching apps drops both drafts.
+            # S5: an untouched scope tick follows external saved changes; ticks are gone when they equal what is saved
+            # (by unticking or by an external change matching them); saving scopes (with step-up confirmation) clears picks;
+            # leaving or switching apps drops both drafts.
             profile_tick = page.get_by_role("checkbox", name="Name and picture (profile)", exact=True)
             save_scopes_btn = page.get_by_role("button", name="Save scopes", exact=True)
             email_tick.check()
@@ -951,17 +955,29 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             tabs_nav.get_by_role("link", name="General", exact=True).click()
             tabs_nav.get_by_role("link", name="OAuth", exact=True).click()
             expect(email_tick).to_be_checked()  # followed saved because cleared picks were gone
+            # Saved value changes elsewhere to match my tick, then changes back: no unsaved change may reappear.
+            profile_tick.check()
+            expect(save_scopes_btn).to_be_enabled()
+            apps["partner-portal"]["scopes"] = ["openid", "offline_access", "profile", "email"]
+            tabs_nav.get_by_role("link", name="General", exact=True).click()
+            tabs_nav.get_by_role("link", name="OAuth", exact=True).click()
+            expect(profile_tick).to_be_checked()
+            expect(save_scopes_btn).to_be_disabled()
+            apps["partner-portal"]["scopes"] = ["openid", "offline_access", "email"]
+            tabs_nav.get_by_role("link", name="General", exact=True).click()
+            tabs_nav.get_by_role("link", name="OAuth", exact=True).click()
+            expect(profile_tick).not_to_be_checked()
+            expect(save_scopes_btn).to_be_disabled()
+            # Saving scopes with step-up confirmation clears picks even if the post-save refresh already differs.
             email_tick.uncheck()
+            flags["after_scope_save"] = ["openid", "offline_access", "profile", "email"]
             save_scopes_btn.click()
             scope_step_up = page.get_by_role("dialog", name="Update user scopes for Partner Portal")
             expect(scope_step_up).to_be_visible()
             scope_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
             expect(scope_step_up).to_have_count(0)
             dismiss_toasts()
-            apps["partner-portal"]["scopes"] = ["openid", "offline_access", "profile", "email"]  # external change after save
-            tabs_nav.get_by_role("link", name="General", exact=True).click()
-            tabs_nav.get_by_role("link", name="OAuth", exact=True).click()
-            expect(email_tick).to_be_checked()  # saved picks were cleared, so they do not override later changes
+            expect(email_tick).to_be_checked()  # saved picks were cleared on save, so they do not override the refreshed value
             expect(save_scopes_btn).to_be_disabled()
             # Leaving the app or opening another app drops both drafts immediately.
             edit.click()

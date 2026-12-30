@@ -872,6 +872,13 @@ function EditableScopesCard({ client, locked, save, picks, onPicks }: {
     else next[key] = on
     onPicks(Object.keys(next).length ? next : null)
   }
+  useEffect(() => {
+    if (!picks) return
+    const next: ScopePicks = { ...picks }
+    if (next.profile === savedProfile) delete next.profile
+    if (next.email === savedEmail) delete next.email
+    if (next.profile !== picks.profile || next.email !== picks.email) onPicks(Object.keys(next).length ? next : null)
+  }, [picks, savedProfile, savedEmail, onPicks])
   const dirty = profile !== savedProfile || email !== savedEmail
   const nextScopes = [...(profile ? ["profile"] : []), ...(email ? ["email"] : [])]
   return (
@@ -1451,6 +1458,10 @@ function Redirects({ client, canEdit, fetching, patchApp, draft, onDraft: setDra
   useEffect(() => { if (window.location.hash === "#redirects") document.getElementById("redirects")?.scrollIntoView() }, [])
   const kept = draft === null ? null : new Set(redirectLines(draft.text))
   const removing = kept === null ? [] : values.filter((uri) => !kept.has(uri))
+  const baseSet = draft === null ? null : new Set(draft.base)
+  const currentSet = new Set(values)
+  const addedElsewhere = baseSet === null || fetching ? [] : values.filter((uri) => !baseSet.has(uri))
+  const removedElsewhere = draft === null || fetching ? [] : draft.base.filter((uri) => !currentSet.has(uri))
   const drifted = draft !== null && !fetching && !sameRedirects(values, draft.base)
   const saveDisabled = saving || fetching
   function save(event: FormEvent<HTMLFormElement>) {
@@ -1497,7 +1508,13 @@ function Redirects({ client, canEdit, fetching, patchApp, draft, onDraft: setDra
     </div>
     <div className="p-4">
       {canEdit && draft !== null ? <form onSubmit={save} className="space-y-3">
-        {drifted && <p role="status" className="rounded-md border border-tone-warning/30 bg-tone-warning/10 px-3 py-2 text-xs text-foreground">The saved redirect URIs changed while you were editing. Review the current list before saving.</p>}
+        {drifted && (
+          <div role="status" className="space-y-1 rounded-md border border-tone-warning/30 bg-tone-warning/10 px-3 py-2 text-xs text-foreground">
+            <p className="font-medium">The saved redirect URIs changed while you were editing.</p>
+            {addedElsewhere.length > 0 && <p>Added: <span className="font-mono [overflow-wrap:anywhere]">{addedElsewhere.join(", ")}</span></p>}
+            {removedElsewhere.length > 0 && <p>Removed: <span className="font-mono [overflow-wrap:anywhere]">{removedElsewhere.join(", ")}</span></p>}
+          </div>
+        )}
         <Label htmlFor={id}>Allowed callback URLs (one per line)</Label>
         <Textarea id={id} className="min-h-24 font-mono text-xs" value={draft.text} disabled={saving} onChange={(event) => { setDraft({ text: event.target.value, base: draft.base }); setError("") }} aria-invalid={!!error} aria-describedby={`${id}-help${error ? ` ${id}-error` : ""}`} />
         <p id={`${id}-help`} className="text-xs text-muted-foreground">One exact HTTPS URL per line. Removing an address stops sign-ins that use it immediately. An empty list turns off redirect-based sign-in for this client.</p>
