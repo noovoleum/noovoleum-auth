@@ -92,6 +92,10 @@ const fields = {
   "settings.updated": { key: (v: unknown) => v === "signin.sso_email_domains" ? v : undefined, before: list, after: list },
   register: catalog,
   "app.created": { app: id },
+  "app.name_changed": { app: id },
+  "app.icon_changed": { app: id },
+  "app.enabled": { app: id },
+  "app.disabled": { app: id },
   "app.audience": { app: id, before: url, after: url },
   "app.directory": { app: id, before: bool, after: bool },
   "app.mcp_url": { app: id, before: url, after: url },
@@ -107,7 +111,7 @@ const fields = {
   "mcp.cancelled": { userId: id, app: id, operation: verbatim },
   "mcp.outcome": { userId: id, app: id, operation: verbatim, status: identifier },
   "mcp.actions_read": { userId: id, app: id, status: identifier },
-  "mcp.ask_changed": { userId: id, app: id, operation: verbatim, ask: bool },
+  "mcp.ask_changed": { userId: id, app: id, operation: verbatim, ask: bool, reads: bool, setting: identifier },
   "app.custom_permissions": { ...catalog, custom_permissions: custom },
   "registry.pull": registry,
   "registry.pull_error": { app: id, error: identifier },
@@ -207,8 +211,9 @@ end $flush$;`
 
 /** AUTH-14 A1c (APPROVALS §8.5): the evidence row always commits with the caller's transaction; `outbox` decides whether this
  *  event is also the ONE audit-class outbox row of that transaction. `true` (default): it stages the semantic row, which
- *  claims the write and replaces the raw `audit.<table>.<op>` rows the audited tables' triggers staged there (noov_outbox_flush
- *  writes the transaction's rows once, at commit). `false` is for a caller on `pool` that is NOT in the transaction that wrote
+ *  claims the raw `audit.<table>.<op>` rows the audited tables' triggers staged before it, back to the previous semantic
+ *  event (noov_outbox_flush writes the transaction's rows once, at commit; raw rows staged after the last event stand).
+ *  `false` is for a caller on `pool` that is NOT in the transaction that wrote
  *  the audited row (Better Auth's own transaction, a provider hook): the trigger of that transaction already staged its single
  *  row, typed from the row change, so this writes the evidence only and the write is never counted twice. */
 export async function writeAudit(c: Reader, actor: string, what: AuditEvent, input: Record<string, unknown>, attribution?: { userId: string; email: string }, outbox = true) {

@@ -66,7 +66,7 @@ export const confirmationRoutes: Row[] = [
   { operation: "POST /v1/engine/users/:id/restore", rule: "window" },
   { operation: "POST /v1/engine/users/:id/sessions/:sid", rule: "plain" },
   { operation: "POST /v1/mcp/asks/:app", rule: "session" },
-  { operation: "PUT /v1/mcp/asks/:app", rule: "plain", when: (b) => Array.isArray(b.changes) && b.changes.every((n) => n?.to === true) },
+  { operation: "PUT /v1/mcp/asks/:app", rule: "plain", when: (_, locked) => locked === false },
   { operation: "PUT /v1/mcp/asks/:app", rule: "window" },
   { operation: "POST /v1/mcp/connections", rule: "window" },
   { operation: "DELETE /v1/mcp/connections/:id", rule: "session" },

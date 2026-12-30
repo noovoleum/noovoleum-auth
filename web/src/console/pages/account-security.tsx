@@ -222,7 +222,7 @@ export function AccountDevices() {
   const { busy, done, error, run } = useAction()
   const list = sessions.data?.list ?? []
   // No MCP address answers an empty list: then nothing can be connected.
-  const someConnection = connections.data?.some((a) => a.kind === "app") ?? false
+  const someConnection = !!connections.data?.length
   return <><PageHeader title="Devices" description="Where you’re signed in. Sign out any you don’t recognize." /><section className="max-w-3xl space-y-3 rounded-lg border bg-card p-4">
     {sessions.isPending ? <p role="status" className="text-sm text-muted-foreground">Loading sessions…</p>
       : sessions.isError ? <p role="alert" className="text-sm text-destructive">{sessions.error instanceof Error ? sessions.error.message : "Could not load your sessions."}</p>

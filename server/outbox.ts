@@ -25,7 +25,7 @@ const AUDIT_KEYS = new Set([
   "affects_descendants", "session_id", "parent_id", "previous_parent_id", "apps", "from", "to", "action_set", "actor_set", "q_set",
   "sink", "epoch", "first_seq", "last_seq", "url", "expires_at", "change_id", "detection", "detection_key", "lag_seconds",
   "type_set", "class_set", "subject_set", "group_set", "provider_id", "domain", "issuer", "previous_domain", "domain_verified", "secret_rotated", "certificate_rotated", "links", "account_subject",
-  "protocol", "idp_entity_id", "decision_deadline", "slug", "previous_slug", "mcp_client", "mcp_client_name", "mcp_tool", "ask", "asked", "asked_others",
+  "protocol", "idp_entity_id", "decision_deadline", "slug", "previous_slug", "mcp_client", "mcp_client_name", "mcp_tool", "ask", "reads", "setting", "asked", "asked_others",
   "reset", "passkeys", "purpose", "method", "fresh",
 ])
 const CONTRACT_KEYS = new Set([
@@ -141,7 +141,7 @@ const valueRules: Record<string, ValueRule> = {
   class_set: bool,
   subject_set: bool,
   group_set: bool,
-  ask: bool,
+  ask: bool, reads: bool, setting: text,
   asked: permissionMap,
   asked_others: count,
   mcp_client: text,
@@ -192,6 +192,10 @@ const auditEventRules: Record<string, EventRule> = {
   "settings.updated": { required: ["key"], values: { before: textList, after: textList } },
   "app.registered": { required: ["app"] },
   "app.created": { required: ["app"] },
+  "app.name_changed": { required: ["app"] },
+  "app.icon_changed": { required: ["app"] },
+  "app.enabled": { required: ["app"] },
+  "app.disabled": { required: ["app"] },
   "mcp.connected": { required: ["user_id", "permissions"] },
   "mcp.disconnected": { required: ["user_id"] },
   "mcp.refused": { required: ["user_id", "error"] },
