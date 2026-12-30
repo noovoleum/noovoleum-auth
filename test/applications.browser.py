@@ -998,7 +998,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(save_scopes_btn).to_be_enabled()
             apps["partner-portal"]["scopes"] = ["openid", "offline_access", "profile", "email"]
             tabs_nav.get_by_role("link", name="General", exact=True).click()
-            expect(page.get_by_role("heading", name="Application branding", exact=True)).to_be_visible()
+            expect(page.get_by_role("heading", name="Branding and addresses", exact=True)).to_be_visible()
             apps["partner-portal"]["scopes"] = ["openid", "offline_access", "email"]
             tabs_nav.get_by_role("link", name="Permissions", exact=True).click()
             expect(page.get_by_role("heading", name="Permission source", exact=True)).to_be_visible()
