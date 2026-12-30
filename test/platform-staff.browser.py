@@ -218,7 +218,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # 3. An allowed change: the server asks for a code, the step-up dialog confirms, the list refreshes.
                 #    The platform organization's member list is read first, so it is cached when the change is made.
                 page.goto(origin + "/orgs/noovoleum/members")
-                expect(page.get_by_text("Ratna Wibowo", exact=True)).to_be_visible()
+                expect(page.get_by_text("Ratna Wibowo (you)", exact=True)).to_be_visible()
                 expect(page.get_by_text("Budi Santoso", exact=True)).to_have_count(0)
                 visit("/system/staff")
                 expect(page.get_by_role("heading", name="Instance admins", exact=True)).to_be_visible()

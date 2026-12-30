@@ -141,6 +141,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.route("**/v1/engine/staff", lambda r: r.fulfill(json={"items": [{"id": "ratna", "name": "Ratna Wibowo", "email": EMAIL, "roles": ["platform_owner"], "suspended": False, "eligible": True}]
                     + ([{"id": "sari", "name": "Sari Wulandari", "email": "sari@nusantara.example", "roles": ["platform_support"], "suspended": False, "eligible": True}] if find_row("elev-soon")["status"] == "approved" else []),
                     "more": False, "owners": 1, "usable_owners": 1, "domains": ["noovoleum.example", "nusantara.example"]}))
+                page.route("**/v1/engine/orgs/*/members", lambda r: r.fulfill(json={"eligible": True, "more": False, "items": [
+                    {"id": "m-ratna", "user_id": "ratna", "name": "Ratna Wibowo", "email": EMAIL, "role": "platform_owner", "created_at": "2026-10-01T03:00:00Z"}]
+                    + ([{"id": "m-sari", "user_id": "sari", "name": "Sari Wulandari", "email": "sari@nusantara.example", "role": "member", "created_at": "2026-10-02T03:00:00Z"}]
+                       if find_row("elev-soon")["status"] == "approved" else [])}))
                 page.route("**/v1/engine/elevation-requests/**", decide)
                 page.route("**/v1/engine/elevation-requests", lambda r: r.fulfill(json={"can_request": True, "items": state["elevations"]}))
 
@@ -154,6 +158,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                                 assert button.bounding_box()["height"] >= 44, (name, text, button.bounding_box())
                     if screenshots:
                         page.screenshot(path=f"{screenshots}/{name}-{width}-{theme}.png", animations="disabled")
+
+                def visit(path):
+                    """An in-app navigation: the query cache and the browser history survive it, unlike page.goto."""
+                    page.evaluate("path => history.pushState(null, '', path)", path)
 
                 def dismiss_toasts():
                     page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
@@ -212,7 +220,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 shot("approvals-queue")
 
                 # 3. Approve goes out first with no proof (CONSOLE §3); the server asks, and the confirmation carries the
-                #    authenticator method and code in the action body.
+                #    authenticator method and code in the action body. The platform organization's member list is read
+                #    first, so it is cached when the approval is made.
+                visit("/orgs/noovoleum/members")
+                expect(page.get_by_text("Ratna Wibowo (you)", exact=True)).to_be_visible()
+                expect(page.get_by_text("Sari Wulandari", exact=True)).to_have_count(0)
+                visit("/system/staff")
+                expect(page.get_by_role("heading", name="Instance admins", exact=True)).to_be_visible()
                 soon.get_by_role("button", name="Approve access for Sari Wulandari", exact=True).click()
                 confirm = page.get_by_role("dialog", name="Approve access for Sari Wulandari")
                 expect(confirm.get_by_text("Grants Support.", exact=False)).to_be_visible()
@@ -226,6 +240,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert posts[-2:] == [{"action": "approve", "id": "elev-soon", "body": {}}, {"action": "approve", "id": "elev-soon", "body": {"method": "totp", "code": CODE}}], posts
                 expect(page.locator('[data-elevation-id="elev-soon"]')).to_contain_text("Approved")
                 expect(page.get_by_role("list", name="Instance admins")).to_contain_text("Sari Wulandari")
+                # Back on the member list without a reload: the person just approved is on it.
+                visit("/orgs/noovoleum/members")
+                expect(page.get_by_text("Sari Wulandari", exact=True)).to_be_visible()
+                shot("approvals-members")
+                visit("/system/staff")
+                expect(page.get_by_role("heading", name="Instance admins", exact=True)).to_be_visible()
                 dismiss_toasts()
 
                 # 4. Deny is deliberate but does not spend a step-up code; with both rows resolved the empty state is honest.

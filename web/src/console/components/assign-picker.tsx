@@ -1,5 +1,5 @@
 // Choosing from a long list: search it, tick what applies, save once. The same control gives a person roles and a role people.
-import { useState, type Dispatch, type SetStateAction } from "react"
+import { useEffect, useState, type Dispatch, type SetStateAction } from "react"
 import { Check } from "lucide-react"
 import {
   Badge, Button, Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList, Person, ToggleGroup,
@@ -15,11 +15,6 @@ const Mark = ({ state }: { state: "direct" | "inherited" | "none" }) => (
     {state !== "none" && <Check className="size-3.5 text-current" strokeWidth={3} />}
   </span>
 )
-
-/** Whether a pick is still unsaved: its item is no longer in the list, or the pick differs from what that item holds now.
- *  A pick somebody else has made true meanwhile is not unsaved. */
-export const picksDirty = (picks: ReadonlyMap<string, boolean>, present: ReadonlySet<string>, held: ReadonlySet<string>) =>
-  [...picks].some(([id, on]) => !present.has(id) || on !== held.has(id))
 
 /** `held` is what the server says now; only the differences are kept here and sent, so a refreshed list never undoes them and
  *  they never undo somebody else's change. `inherited` names where an item also comes from: it shows a muted check, and
@@ -43,6 +38,15 @@ export function AssignPicker({ noun, items, held, inherited, disabled, partial, 
   const add = changed.filter(direct), remove = changed.filter((id) => !direct(id))
   // A pick whose item is no longer in the list cannot be sent or judged: it waits for Undo, never cleared on its own.
   const present = new Set(items.map((i) => i.id))
+  // A pick that is already true is no pick: when the list or `held` changes, every pick that matches what its item holds
+  // now goes — it was saved, or somebody else made it true. The same map comes back when nothing goes, so no loop.
+  useEffect(() => {
+    if (busy) return
+    setDraft((d) => {
+      const next = new Map([...d].filter(([id, on]) => !(present.has(id) && held.has(id) === on)))
+      return next.size === d.size ? d : next
+    })
+  }, [busy, items, held, setDraft])
   const unresolved = [...draft.keys()].filter((id) => !present.has(id))
   const blocked = unresolved.length > 0
   const shown = view === "all" ? items : items.filter((i) => has(i.id) || held.has(i.id))

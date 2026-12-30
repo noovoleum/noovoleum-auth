@@ -212,8 +212,9 @@ function useMembers(orgId: string) {
   // Being read again after a change: what is offered stays in place, but off.
   const unknown = !org && !query.isError && !!query.data && active === undefined
   const canEdit = mayEdit && (active === true || unknown)
-  const members = query.data?.items ?? []
-  const soleOwner = query.data?.more === false && members.filter((m) => isOwner(m.role)).length === 1
+  // Only a read that succeeded names people or counts them: a failed or refused re-read keeps nothing of the last one.
+  const members = query.isSuccess ? (query.data?.items ?? []) : []
+  const soleOwner = query.isSuccess && query.data?.more === false && members.filter((m) => isOwner(m.role)).length === 1
   // App roles are for holders of auth:org:manage only. Who may not read them gets no names and no counts from them.
   const mayReadAppRoles = pinned && me.orgManage === true
   const appRoles = useQuery({ ...appRolesQuery(orgId, me.user.id), enabled: mayReadAppRoles })
@@ -274,7 +275,7 @@ export function MemberRoles({ orgId, memberId }: { orgId: string; memberId: stri
             {!pinned && custom.isError && <p role="alert" className="text-sm text-destructive">Could not load this organization’s custom roles, so only built-in roles are offered. {custom.error.message}</p>}
             {!pinned && rolesSource(me, orgId) === undefined && <p className="text-sm text-muted-foreground">Your access doesn’t include this organization’s custom roles, so only built-in roles are offered.</p>}
             <QueryState pending={list.isLoading} pendingLabel="Loading roles" error={pinned ? appRoles.error : null} errorTitle="Could not load the roles" onRetry={() => void list.refetch()} retrying={list.isFetching}>
-              {items.length === 0
+              {items.length === 0 && picks.size === 0
                 ? <EmptyState icon={KeyRound} title="No roles yet" description="Create one first, for example “Warden user”." action={<Button asChild><Link to="/orgs/$orgId/roles" params={{ orgId: orgRef(me, orgId) }}>Go to Roles</Link></Button>} />
                 : <AssignPicker noun={{ one: "role", many: "roles" }} items={items} held={held} disabled={checking} picks={[picks, setPicks]} saving={[saving, setSaving]}
                     save={async (add, remove) => {
@@ -307,7 +308,7 @@ export function Members({ orgId }: { orgId: string }) {
   const roleNames = [...new Set(["admin", "member", ...(custom ?? []).map((r) => r.role)])]
   const showSince = members.some((m) => m.createdAt)
   // The whole list is known only when the server says there is no more: counts and an exact total wait for that.
-  const complete = query.data?.more === false, more = query.data?.more === true
+  const complete = query.isSuccess && query.data?.more === false, more = query.isSuccess && query.data?.more === true
   const items = query.data?.items
   const appRolesKnown = appRoleState === "ready"
   // A chosen app-role filter is kept but not applied while the roles people hold cannot be read: every member shows.

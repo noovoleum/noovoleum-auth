@@ -30,7 +30,7 @@ export function Overview({ orgId }: { orgId: string }) {
     onRetry={() => void detail.refetch()} retrying={detail.isFetching}>{null}</QueryState>
   const count = (n: number | undefined, more: boolean | undefined) => n === undefined ? "–" : `${n}${more ? "+" : ""}`
   // Beside a refusal there is no count: a switched-off read never answers from an earlier one.
-  const memberCount = org ? (canReadMembers ? count(members.data?.items.length, members.data?.more) : "–") : count(detail.data?.members?.length, detail.data?.more_members)
+  const memberCount = org ? (canReadMembers && members.isSuccess ? count(members.data?.items.length, members.data?.more) : "–") : count(detail.data?.members?.length, detail.data?.more_members)
   const roleTotal = org ? roles.data?.length : detail.data?.roles?.length
   const roleCount = count(roleTotal, source === "directory" && (roleTotal ?? 0) >= 100) // the directory stops at 100 and does not say so
   return (

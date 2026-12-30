@@ -125,6 +125,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             writes, reads, member_reads, refused = [], [], [], []
             # `hold` names what to keep waiting ("me", or the nth directory read); `parked` keeps the answer as it was when asked.
             hold_next, parked, down, members_down, templates_down, delete_refused, delete_offline = [None], [], [False], [False], [False], [False], [False]
+            # A refusal the suite makes on purpose, and one that keeps its place in the reads it allows.
+            members_forbidden = [False]
 
             def answer(r, name, body, after=None, status=200):
                 if hold_next[0] == name:
@@ -193,6 +195,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 org, body = parts[0], r.request.post_data_json if r.request.post_data else None
                 if method == "GET" and parts[1:] == ["members"]:
                     member_reads.append(org)
+                    if members_forbidden[0]:
+                        return r.fulfill(status=403, content_type="application/problem+json", body=json.dumps({"code": "forbidden"}))
                     role = role_in(org)
                     allowed = viewer.get("orgRead") or (role is not None and (org != "noovoleum" or any(t.startswith("platform_") for t in role.split(","))))
                     if not allowed:
@@ -522,6 +526,25 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("–", exact=True)).to_be_visible()
             rosters["noovoleum"][1]["role"] = "platform_security"
             sign_in_as("ratna")
+            page.goto(origin + "/orgs/noovoleum/members")
+
+            # A refused re-read keeps no name, no address and no count: the header says only "Member", the list and the
+            # overview show nothing of the read before it.
+            page.goto(origin + "/orgs/noovoleum/members/m-dewi")
+            expect(page.get_by_role("heading", name="Dewi Anggraini", exact=True)).to_be_visible()
+            members_forbidden[0] = True
+            reconnect()
+            expect(page.get_by_text("Could not load this member", exact=True)).to_be_visible()
+            expect(page.get_by_role("heading", name="Member", exact=True)).to_be_visible()
+            expect(page.get_by_text("Dewi Anggraini", exact=True)).to_have_count(0)
+            expect(page.get_by_text("dewi@noovoleum.example", exact=True)).to_have_count(0)
+            visit("/orgs/noovoleum/members")
+            expect(page.get_by_text("Could not load members", exact=True)).to_be_visible()
+            expect(page.locator("xpath=//h1[normalize-space()='Members']/following-sibling::span[contains(@class,'tabular-nums')]")).to_have_count(0)
+            visit("/orgs/noovoleum/overview")
+            expect(page.get_by_text("–", exact=True)).to_be_visible()
+            shot("member-read-refused")
+            members_forbidden[0] = False
             page.goto(origin + "/orgs/noovoleum/members")
 
             # With auth:org:manage it takes plain members, for app access: no role to choose or change, and platform staff stay.

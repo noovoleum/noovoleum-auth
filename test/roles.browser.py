@@ -299,6 +299,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             fail_tenant_roles_get = [False]
             templates_get_count = [0]
             members_override = [None]
+            member_patches = []
+            patch_refuse = [None]
             apps_mode = ["ok"]
             parked_apps = []
             ceiling_mode = ["ok"]
@@ -399,6 +401,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         return r.fulfill(json={"ok": True})
                 if len(parts) == 4 and parts[1] == "members" and parts[3] == "roles" and method == "PATCH":
                     mid = parts[2]
+                    member_patches.append((mid, body))
+                    if patch_refuse[0] == mid:
+                        return r.fulfill(status=403, content_type="application/problem+json", body=json.dumps({"code": "forbidden"}))
                     if org == "noovoleum":
                         for role in app_roles:
                             role["members"] = [m for m in role["members"] if not (m == mid and role["id"] in body["remove"])] + ([mid] if role["id"] in body["add"] and mid not in role["members"] else [])
@@ -995,6 +1000,63 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("alertdialog", name="Leave without saving?")).to_have_count(0)
             expect(page).to_have_url(origin + "/orgs/nusantara/roles")
             members[3]["role"] = "member"
+
+            # A save that half succeeded leaves no pick behind: once the refresh shows A held, A's pick is gone for
+            # good, so a later grant to C sends C alone.
+            page.goto(origin + "/orgs/nusantara/roles/full_ops")
+            page.get_by_role("tab", name=re.compile(r"^People")).click()
+            page.get_by_role("option", name=re.compile("^Devi")).click()
+            page.get_by_role("option", name=re.compile(r"^Sari")).click()
+            expect(page.get_by_text("2 added, not saved yet", exact=True)).to_be_visible()
+            patch_refuse[0] = "m-sari"
+            page.get_by_role("button", name="Save people", exact=True).click()
+            expect(page.get_by_text("You don’t have access to this action.", exact=True)).to_be_visible()
+            patch_refuse[0] = None
+            expect(page.get_by_text("1 added, not saved yet", exact=True)).to_be_visible()  # Devi is held now: her pick is gone
+            page.get_by_role("option", name=re.compile(r"^Sari")).click()  # untick her
+            expect(page.get_by_text("No changes", exact=True)).to_be_visible()
+            members[1]["role"] = "admin,dispatcher"  # another administrator takes Devi's new role away
+            reconnect()
+            member_patches.clear()
+            page.get_by_role("option", name=re.compile(r"^Sari")).click()
+            page.get_by_role("button", name="Save people", exact=True).click()
+            expect(page.get_by_text("No changes", exact=True)).to_be_visible()
+            assert [p[0] for p in member_patches] == ["m-sari"], member_patches
+            shot("half-saved-picks")
+            members[1]["role"] = "admin,dispatcher"
+            members[3]["role"] = "member"
+
+            # One of two picks gone, then no editable person left: the picker stays, nothing is sent, Save is off,
+            # leaving asks and Undo works.
+            members_override[0] = [
+                {"id": "m-ratna", "role": "owner", "createdAt": "2026-10-01T03:00:00Z", "user": {"id": "ratna", "name": "Ratna Wibowo", "email": "ratna@noovoleum.example"}},
+                {"id": "m-devi", "role": "admin", "createdAt": "2026-10-01T03:00:00Z", "user": {"id": "devi", "name": "Devi Lestari", "email": "devi@nusantara.example"}},
+                {"id": "m-budi", "role": "member", "createdAt": "2026-10-01T03:00:00Z", "user": {"id": "budi", "name": "Budi Santoso", "email": "budi@nusantara.example"}},
+            ]
+            page.goto(origin + "/orgs/nusantara/roles/full_ops")
+            page.get_by_role("tab", name=re.compile(r"^People")).click()
+            page.get_by_role("option", name=re.compile("^Devi")).click()
+            page.get_by_role("option", name=re.compile(r"^Budi")).click()
+            expect(page.get_by_text("2 added, not saved yet", exact=True)).to_be_visible()
+            member_patches.clear()
+            members_override[0] = members_override[0][:2]  # Budi goes: one of the two picks is outside the list
+            reconnect()
+            expect(page.get_by_text("1 person you picked is no longer in this list. Undo to start again.", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Save people", exact=True)).to_be_disabled()
+            members_override[0] = members_override[0][:1]  # no editable person left at all
+            reconnect()
+            expect(page.get_by_text("2 people you picked are no longer in this list. Undo to start again.", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Save people", exact=True)).to_be_disabled()
+            page.get_by_role("main").get_by_role("link", name="Roles", exact=True).click()
+            leave = page.get_by_role("alertdialog", name="Leave without saving?")
+            expect(leave).to_be_visible()
+            leave.get_by_role("button", name="Stay", exact=True).click()
+            expect(leave).to_have_count(0)
+            shot("picks-with-nobody-left")
+            page.get_by_role("button", name="Undo", exact=True).click()
+            expect(page.get_by_text("Nobody holds this role yet.", exact=True)).to_be_visible()
+            assert member_patches == [], member_patches
+            members_override[0] = None
 
             # Tenant role page: /v1/apps held back -> skeleton, no "No longer registered", no checkbox, then picker arrives.
             apps_mode[0] = "hold"

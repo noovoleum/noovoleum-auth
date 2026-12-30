@@ -9,7 +9,7 @@ import {
   Alert, AlertDescription, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, EmptyState, Field,
   FieldLabel, Input, Person, QueryState, Skeleton, Tabs, TabsContent, TabsList, TabsTrigger, toast,
 } from "@noovoleum/ui"
-import { AssignPicker, picksDirty } from "../components/assign-picker"
+import { AssignPicker } from "../components/assign-picker"
 import { countExtraPermissions, extraNoticeText, PermissionPicker, type PickerApp } from "../components/permission-picker"
 import { ConfirmButton } from "../confirm"
 import { allows, BUILTIN, appsAtom, ba, ceilingAtom, fromMap, toMap } from "../data"
@@ -236,8 +236,8 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
   }
   const editableMembers = memberItems.filter(canSetMemberRole)
   const heldIds = useMemo(() => new Set(holders.map((m) => m.id)), [holders])
-  // Unsaved: a pick whose person is missing from the list, or one that differs from what they hold now.
-  const peopleDirty = !!role && canManagePeople && picksDirty(picks[0], new Set(editableMembers.map((m) => m.id)), heldIds)
+  // A pick that matches what its person holds now is no pick (AssignPicker drops those), so any pick left is unsaved.
+  const peopleDirty = !!role && canManagePeople && picks[0].size > 0
   const { allowLeave, dialog: leaveDialog } = useUnsavedLeaveGuard(dirty || peopleDirty)
 
   const discard = () => {
@@ -551,7 +551,7 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
                   onRetry={() => void members.refetch()}
                   retrying={members.isFetching}
                 >
-                  {role && !deletedElsewhere && canManagePeople && editableMembers.length > 0 ? (
+                  {role && !deletedElsewhere && canManagePeople && (editableMembers.length > 0 || picks[0].size > 0) ? (
                     <>
                       <AssignPicker
                         noun={{ one: "person", many: "people" }}
