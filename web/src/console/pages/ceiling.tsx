@@ -106,6 +106,7 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
   const [templateName, setTemplateName] = useState("")
   const [templateDescription, setTemplateDescription] = useState("")
   const [templateError, setTemplateError] = useState<string | null>(null)
+  const [templateBusy, setTemplateBusy] = useState(false)
   // Never claim old numbers or all-clear while a refresh is running or after one fails.
   const usageReady = usage.isSuccess && !usage.isFetching
   const used = usageReady ? usage.data : undefined
@@ -176,7 +177,8 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
     toggleMany(templateChanges(t))
     setStarting(false)
   }
-  const sameNow = templates.data?.find((t) => t.organizations.some((o) => o.id === orgId))
+  // As with the usage above: not from an answer that is being read again or could not be.
+  const sameNow = (templates.isSuccess && !templates.isFetching ? templates.data : []).find((t) => t.organizations.some((o) => o.id === orgId))
   const { dialog: leaveDialog } = useUnsavedLeaveGuard(
     changed && canEdit,
     "You have unsaved changes to apps and features. Leaving will discard them.",
@@ -377,11 +379,13 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
       <form className="space-y-4" onSubmit={(event) => {
         event.preventDefault()
         const name = templateName.trim(), permissions = [...effectiveSelected].filter((p) => knownSet.has(p)).sort()
-        if (!name || !permissions.length) return
+        if (templateBusy || !name || !permissions.length) return
         setTemplateError(null)
+        setTemplateBusy(true)
         saveOrgTemplate(crypto.randomUUID(), { name, description: templateDescription.trim(), permissions, version: 1 })
           .then(() => { toast.success(`${name} saved as a template`); setSavingTemplate(false); void cache.invalidateQueries({ queryKey: ["org-templates"] }) })
           .catch((e: unknown) => setTemplateError(e instanceof Error ? e.message : "Could not save the template."))
+          .finally(() => setTemplateBusy(false))
       }}>
         <Field><FieldLabel htmlFor="template-name">Name</FieldLabel>
           <Input id="template-name" value={templateName} onChange={(e) => { setTemplateError(null); setTemplateName(e.target.value) }} placeholder="Field partner" maxLength={80} autoComplete="off" required /></Field>
@@ -391,7 +395,7 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
         {templateError && <p role="alert" className="text-sm text-destructive">{templateError}</p>}
         <DialogFooter>
           <Button type="button" variant="outline" onClick={() => setSavingTemplate(false)}>Cancel</Button>
-          <Button disabled={!templateName.trim() || ![...effectiveSelected].some((p) => knownSet.has(p))}>Save template</Button>
+          <Button disabled={templateBusy || !templateName.trim() || ![...effectiveSelected].some((p) => knownSet.has(p))}>{templateBusy ? "Saving…" : "Save template"}</Button>
         </DialogFooter>
       </form>
     </DialogContent></Dialog>}

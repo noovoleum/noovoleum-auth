@@ -256,8 +256,9 @@ export function OrgTemplatePage({ id }: { id: string | null }) {
       await deleteOrgTemplate(template.id)
       toast.success(`${template.name} deleted`)
       allowLeave()
-      await cache.invalidateQueries({ queryKey: ["org-templates"] })
-      void navigate({ to: ORGANIZATION_TEMPLATES, replace: true })
+      // Leave first: read again here, the list would say this template was deleted elsewhere.
+      await navigate({ to: ORGANIZATION_TEMPLATES, replace: true })
+      void cache.invalidateQueries({ queryKey: ["org-templates"] })
     } catch (e) { setError(message(e)) }
   }
   const toggle = (p: string, on: boolean) => { setError(null); setSelected((prev) => { const next = new Set(prev); if (on) next.add(p); else next.delete(p); return next }) }
@@ -272,7 +273,7 @@ export function OrgTemplatePage({ id }: { id: string | null }) {
     body = <><PageHeader title={isNew ? NEW_LABEL : "Template"} /><p role="alert">You don’t have access to this directory.</p></>
   } else if (isNew && !allowed) {
     body = <>{crumb}<PageHeader title={NEW_LABEL} /><p role="alert">Creating a template needs the Instance manager or Instance owner role.</p></>
-  } else if (!isNew && (templates.isPending || (templates.isSuccess && !snapshot && template))) {
+  } else if (!isNew && (templates.isPending || (templates.isSuccess && !snapshot && (template || templates.isFetching)))) {
     body = <>{crumb}<QueryState pending pendingLabel="Loading template" error={null} errorTitle="Could not load template" onRetry={() => void templates.refetch()}>{null}</QueryState></>
   } else if (!isNew && templates.isError) {
     body = <>{crumb}<QueryState pending={false} error={templates.error} errorTitle="Could not load template" onRetry={() => void templates.refetch()} retrying={templates.isFetching}>{null}</QueryState></>
