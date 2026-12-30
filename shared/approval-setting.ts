@@ -1,5 +1,5 @@
 // What a person's saved choices mean for one action (contract/designs/mcp-gateway.md, P11 to P13). Shared, so the approval page
-// shows exactly what the server decides, also for an action that moved from one group to the other.
+// shows exactly what the server decides and what a save does, also for an action that moved from one group to the other.
 
 /** The three choices a person has for an action or a group. */
 export type Choice = "allow" | "ask" | "block"
@@ -10,6 +10,12 @@ export type Asks = "always" | "asks" | "runs" | "reads"
 /** One stored row: an empty tool names the whole group. */
 export type SavedChoice = { tool: string; reads: boolean; setting: Choice }
 
+/** A choice for one action (a tool) or one group (an empty tool): what it becomes, and for a group set to allow the names it covers. */
+export type ChoiceChange = { tool: string; reads: boolean; to: Choice; shown?: string[] }
+
+/** One choice as the page sends it and the server takes it: `from` is the stored row (null for none), `shown` only for a group set to allow. */
+export type SettingChange = ChoiceChange & { from: Choice | null }
+
 /** P12. A tool that changed groups keeps earlier restrictions but never earlier consent. */
 export function decide(rows: readonly SavedChoice[], tool: string, kind: Asks): Choice {
   const reads = kind === "reads"
@@ -18,4 +24,24 @@ export function decide(rows: readonly SavedChoice[], tool: string, kind: Asks): 
   const choice = own?.setting ?? (kind === "asks" ? "ask" : "allow")
   if (prior === "block" || choice === "block") return "block"
   return kind === "always" || prior === "ask" ? "ask" : choice
+}
+
+/** The rows these changes leave, in the order of the list: what `saveSettings` in server/mcp-ask.ts writes, without the time `at`.
+ *  A group to ask or block drops its rule and its allows, takes the choice for its other single rows and stores its rule; a group
+ *  to allow drops every row of the group and writes one allow for each name in `shown`; any name written drops that action's
+ *  single row in the other group. */
+export function applyChanges(rows: readonly SavedChoice[], changes: readonly ChoiceChange[]): SavedChoice[] {
+  let out = rows.map((r) => ({ ...r }))
+  for (const { tool, reads, to, shown } of changes) {
+    if (!tool && to === "allow") {
+      const names = shown ?? []
+      out = [...out.filter((r) => r.reads !== reads && !(r.tool && names.includes(r.tool))), ...names.map((name) => ({ tool: name, reads, setting: to }))]
+    } else if (!tool) {
+      out = [...out.filter((r) => r.reads !== reads), { tool: "", reads, setting: to },
+        ...out.filter((r) => r.reads === reads && r.tool && r.setting !== "allow").map((r) => ({ ...r, setting: to }))]
+    } else {
+      out = [...out.filter((r) => r.tool !== tool), { tool, reads, setting: to }]
+    }
+  }
+  return out
 }

@@ -150,11 +150,14 @@ export async function changeAsk(s: Session, r: Request, app: string) {
     }
     const verify = await stepUp(userId, s.session.id, before.held, { request: r, body: { method, code }, cookies, locked: before.locked }, async () => true)
     // No app request while holding the access lock.
+    let choices: { tool: string; reads: boolean; setting: Choice }[] = []
     await transaction(async (c) => {
       await verify(c, await current(c))
       await saveSettings(c, userId, app, changes)
+      // The rows stored now, so the page shows what a save did without a second read or a copy of these rules.
+      choices = (await settings(c, userId, app)).map(({ tool, reads, setting }) => ({ tool, reads, setting }))
     })
-    return Response.json({ ok: true }, { headers: { ...noStore, ...(cookies[0] && { "set-cookie": cookies[0] }) } })
+    return Response.json({ ok: true, choices }, { headers: { ...noStore, ...(cookies[0] && { "set-cookie": cookies[0] }) } })
   })
 }
 

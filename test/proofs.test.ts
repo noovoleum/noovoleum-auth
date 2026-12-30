@@ -12,6 +12,7 @@ import { pathToFileURL } from "node:url"
 import { inflateRawSync } from "node:zlib"
 import { DEFAULT_MAX_SAML_METADATA_SIZE } from "@better-auth/sso"
 import { samlIdp } from "./saml-idp.fixture.ts"
+import { applyChanges } from "../shared/approval-setting.ts"
 
 // External mode accepts only an owned, empty, loopback-forwarded disposable fixture descriptor.
 const externalFixture = process.env.PROOFS_PG_FIXTURE
@@ -20657,6 +20658,56 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       await qa(`delete from member where "userId"=$1`, [bossId])
     }
   }), 300_000)
+
+  // The page shows what a save will do with applyChanges (shared/approval-setting.ts) before it is sent. This pins that function to
+  // the real route: for each kind of change the rows the route stores and what applyChanges gives are the rows written out here.
+  test("applyChanges writes exactly the rows a save stores", () => at(async () => {
+    await fresh(); await none(); await steps.reset()
+    type Row = { tool: string; reads: boolean; setting: "allow" | "ask" | "block" }
+    type Change = { tool: string; reads: boolean; from: Row["setting"] | null; to: Row["setting"]; shown?: string[] }
+    const sorted = (rows: readonly Row[]) => [...rows].sort((a, b) => Number(b.reads) - Number(a.reads) || a.tool.localeCompare(b.tool)).map(({ tool, reads, setting }) => ({ tool, reads, setting }))
+    const stored = async () => sorted((await q(`select tool,reads,setting from mcp_setting where user_id=$1 and app=$2`, [me, A])) as Row[])
+    const seed = async (rows: readonly Row[]) => {
+      await qa(`delete from mcp_setting where user_id=$1`, [me])
+      for (const r of rows) await qa(`insert into mcp_setting(user_id,app,reads,tool,setting) values($1,$2,$3,$4,$5)`, [me, A, r.reads, r.tool, r.setting])
+    }
+    const cases: { before: Row[]; changes: Change[]; after: Row[] }[] = [
+      // One action, stricter than the group rule it sits under.
+      { before: [{ tool: "", reads: false, setting: "block" }, { tool: "ticket_close", reads: false, setting: "block" }],
+        changes: [{ tool: "ticket_close", reads: false, from: "block", to: "ask" }],
+        after: [{ tool: "", reads: false, setting: "block" }, { tool: "ticket_close", reads: false, setting: "ask" }] },
+      // A tool that moved to the other group: the old row goes, the new one is written.
+      { before: [{ tool: "ticket_show", reads: true, setting: "allow" }],
+        changes: [{ tool: "ticket_show", reads: false, from: null, to: "block" }],
+        after: [{ tool: "ticket_show", reads: false, setting: "block" }] },
+      // A group to block: its rule and its allows go, its other single rows take the choice, the other group is untouched.
+      { before: [{ tool: "", reads: true, setting: "ask" }, { tool: "ticket_show", reads: true, setting: "allow" }, { tool: "ticket_rename", reads: true, setting: "block" },
+        { tool: "ticket_delete", reads: true, setting: "ask" }, { tool: "ticket_close", reads: false, setting: "ask" }],
+        changes: [{ tool: "", reads: true, from: "ask", to: "block" }],
+        after: [{ tool: "", reads: true, setting: "block" }, { tool: "ticket_delete", reads: true, setting: "block" }, { tool: "ticket_rename", reads: true, setting: "block" },
+          { tool: "ticket_close", reads: false, setting: "ask" }] },
+      // A group to allow: every row of the group goes, one allow for each name in shown, and their single rows in the other group with it.
+      { before: [{ tool: "", reads: true, setting: "block" }, { tool: "ticket_show", reads: true, setting: "block" }, { tool: "ticket_rename", reads: true, setting: "ask" },
+        { tool: "ticket_rename", reads: false, setting: "block" }, { tool: "ticket_close", reads: false, setting: "block" }],
+        changes: [{ tool: "", reads: true, from: "block", to: "allow", shown: ["ticket_show", "ticket_rename"] }],
+        after: [{ tool: "ticket_show", reads: true, setting: "allow" }, { tool: "ticket_rename", reads: true, setting: "allow" }, { tool: "ticket_close", reads: false, setting: "block" }] },
+      // Two actions in one list, in order.
+      { before: [{ tool: "", reads: false, setting: "ask" }],
+        changes: [{ tool: "ticket_close", reads: false, from: null, to: "allow" }, { tool: "ticket_delete", reads: false, from: null, to: "block" }],
+        after: [{ tool: "", reads: false, setting: "ask" }, { tool: "ticket_close", reads: false, setting: "allow" }, { tool: "ticket_delete", reads: false, setting: "block" }] },
+    ]
+    try {
+      for (const c of cases) {
+        await seed(c.before)
+        const r = await req(host, `/v1/mcp/asks/${A}`, { method: "PUT", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ changes: c.changes, ...await steps.next() }) })
+        const answer = await r.json() as { ok?: boolean; code?: string; choices?: Row[] }
+        expect([r.status, answer.code ?? "ok"]).toEqual([200, "ok"])
+        expect(sorted(answer.choices ?? [])).toEqual(sorted(c.after))
+        expect(await stored()).toEqual(sorted(c.after))
+        expect(sorted(applyChanges(c.before, c.changes))).toEqual(sorted(c.after))
+      }
+    } finally { await qa(`delete from mcp_setting where user_id=$1`, [me]) }
+  }), 180_000)
 })
 
 describe("Application usage read", () => {
