@@ -20431,8 +20431,11 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
   // the real route: for each kind of change the rows the route stores and what applyChanges gives are the rows written out here.
   // It brings its own connection, and runs before the last test, which takes this person's sessions away.
   test("applyChanges writes exactly the rows a save stores", () => at(async () => {
-    await fresh(); await steps.reset(); await none()
-    await connect([aView, aEdit])
+    await fresh(); await none()
+    // A passkey proof, not an authenticator code: a code would wait out real 30-second periods, and one spent proof leaves a
+    // ten-minute confirmation window for the row comparisons that follow.
+    const passkey = async () => withPasskey(await softPasskey(me))
+    const agent = await connect([aView, aEdit], passkey)
     type Row = { tool: string; reads: boolean; setting: "allow" | "ask" | "block" }
     type Change = { tool: string; reads: boolean; from: Row["setting"] | null; to: Row["setting"]; shown?: string[] }
     const sorted = (rows: readonly Row[]) => [...rows].sort((a, b) => Number(b.reads) - Number(a.reads) || a.tool.localeCompare(b.tool)).map(({ tool, reads, setting }) => ({ tool, reads, setting }))
@@ -20480,10 +20483,29 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
         sent: [{ tool: "ticket_show", reads: false, from: null, to: "block" }, { tool: "", reads: true, from: "block", to: "allow", shown: ["ticket_show"] }],
         after: [{ tool: "ticket_show", reads: true, setting: "allow" }] },
     ]
+    const counter = async () => Number((await q<{ value: string }>(`select value from verification where identifier=$1`, [`noov:step-up-attempt:${me}`]))[0]?.value ?? 0)
+    const noWindow = () => { delete jar["__Host-noov.confirm.strong"]; delete jar["__Host-noov.confirm.pin"] }
+    // A refusal is decided before a proof is spent: with both confirmation cookies cleared, the stale request answers 409 with no
+    // proof and 409 again with the real one, the rows and the attempt counter keep their values, and that same proof then works on
+    // the corrected request.
+    const refusal = async (bad: Change[], at: string, good: Change[]) => {
+      noWindow()
+      const proof = await passkey(), rows = await stored(), was = await counter()
+      const bare = await put(bad, { version: at })
+      expect([bare.status, bare.body.code]).toEqual([409, "setting_changed"])
+      const proved = await put(bad, { version: at, proof })
+      expect([proved.status, proved.body.code]).toEqual([409, "setting_changed"])
+      expect([await stored(), await counter()]).toEqual([rows, was])
+      const fixed = await put(good, { proof })
+      expect([fixed.status, fixed.body.code ?? "ok"]).toEqual([200, "ok"])
+    }
     try {
-      for (const c of cases) {
+      // One confirmation window covers the row comparisons: the first locked save spends the proof and leaves its cookie, and the
+      // rest go out with no proof at all.
+      const window = await passkey()
+      for (const [i, c] of cases.entries()) {
         await seed(c.before)
-        const out = await put(c.sent, c.stricter ? {} : { proof: await steps.next() })
+        const out = await put(c.sent, c.stricter ? {} : i === 0 ? { proof: window } : {})
         expect([out.status, out.body.code ?? "ok"]).toEqual([200, "ok"])
         expect(sorted(out.body.choices ?? [])).toEqual(sorted(c.after))
         expect(out.body.version).toBe(await version())
@@ -20493,74 +20515,63 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       // A block on an action that moved to Changes is not named by a group allow to allow: it stays, and the agent's call is
       // still blocked.
       await seed([{ tool: "ticket_close", reads: true, setting: "block" }])
-      const moved = await put([{ tool: "", reads: true, from: null, to: "allow", shown: ["ticket_show"] }], { proof: await steps.next() })
+      const moved = await put([{ tool: "", reads: true, from: null, to: "allow", shown: ["ticket_show"] }], {})
       expect([moved.status, moved.body.code ?? "ok"]).toEqual([200, "ok"])
       const movedAfter = sorted([{ tool: "ticket_close", reads: true, setting: "block" as const }, { tool: "ticket_show", reads: true, setting: "allow" as const }])
       expect(await stored()).toEqual(movedAfter)
       expect(sorted(applyChanges([{ tool: "ticket_close", reads: true, setting: "block" }], [{ tool: "", reads: true, to: "allow", shown: ["ticket_show"] }]))).toEqual(movedAfter)
-      const agent = await connect([aView, aEdit])
       expect((await call(agent.access_token, A, "ticket_close")).error).toBe("blocked")
-      // Each refusal comes before a proof is spent: the stale request goes out with no proof and gets 409, the attempt counter
-      // is unchanged, and the proof offered for it still works on the corrected request.
-      const attempts = async () => (await q(`select value from verification where identifier=$1`, [`noov:step-up-attempt:${me}`])).length
-      delete jar["__Host-noov.confirm.strong"]; delete jar["__Host-noov.confirm.pin"]
       // A version that is not the stored rows.
       await seed([{ tool: "ticket_close", reads: false, setting: "block" }])
       const stale = await version()
-      const twoBlocks = [{ tool: "ticket_close", reads: false, setting: "block" as const }, { tool: "ticket_rename", reads: false, setting: "block" as const }]
+      const twoBlocks: Row[] = [{ tool: "ticket_close", reads: false, setting: "block" }, { tool: "ticket_rename", reads: false, setting: "block" }]
       await seed(twoBlocks)
-      const staleProof = await steps.next(), triedStale = await attempts()
-      const refused = await put([{ tool: "ticket_close", reads: false, from: "block", to: "ask" }], { version: stale })
-      expect([refused.status, refused.body.code]).toEqual([409, "setting_changed"])
-      expect([await stored(), await attempts()]).toEqual([sorted(twoBlocks), triedStale])
-      const fixed = await put([{ tool: "ticket_close", reads: false, from: "block", to: "ask" }], { proof: staleProof })
-      expect([fixed.status, fixed.body.code ?? "ok"]).toEqual([200, "ok"])
+      const lift: Change[] = [{ tool: "ticket_close", reads: false, from: "block", to: "ask" }]
+      await refusal(lift, stale, lift)
       expect(await stored()).toEqual(sorted([{ tool: "ticket_close", reads: false, setting: "ask" }, { tool: "ticket_rename", reads: false, setting: "block" }]))
       // A group allow that leaves out actions the page did not show, here the two that always ask: the group's block over them
       // would go unseen. Named, they are taken, and never stored as an allow.
       await seed([{ tool: "", reads: false, setting: "block" }])
-      const shortProof = await steps.next(), triedShort = await attempts()
-      const short = await put([{ tool: "", reads: false, from: "block", to: "allow", shown: ["ticket_close", "ticket_rename"] }])
-      expect([short.status, short.body.code]).toEqual([409, "setting_changed"])
-      expect([await stored(), await attempts()]).toEqual([sorted([{ tool: "", reads: false, setting: "block" }]), triedShort])
-      const complete = await put([{ tool: "", reads: false, from: "block", to: "allow", shown: ["ticket_close", "ticket_rename", "ticket_delete", "ticket_unclear"] }], { proof: shortProof })
-      expect([complete.status, complete.body.code ?? "ok"]).toEqual([200, "ok"])
+      const short: Change[] = [{ tool: "", reads: false, from: "block", to: "allow", shown: ["ticket_close", "ticket_rename"] }]
+      const full: Change[] = [{ tool: "", reads: false, from: "block", to: "allow", shown: ["ticket_close", "ticket_rename", "ticket_delete", "ticket_unclear"] }]
+      await refusal(short, await version(), full)
       expect(await stored()).toEqual(sorted([{ tool: "ticket_close", reads: false, setting: "allow" }, { tool: "ticket_rename", reads: false, setting: "allow" }]))
+      // An action the app no longer lets the person allow: a single one, and a shown list that is empty after the filter.
+      const allowClose: Change[] = [{ tool: "ticket_close", reads: false, from: null, to: "allow" }]
+      await seed([])
+      await refusal([{ tool: "ticket_gone", reads: false, from: null, to: "allow" }], await version(), allowClose)
+      expect(await stored()).toEqual(sorted([{ tool: "ticket_close", reads: false, setting: "allow" }]))
+      await seed([])
+      await refusal([{ tool: "", reads: false, from: null, to: "allow", shown: ["ticket_gone"] }], await version(), allowClose)
+      expect(await stored()).toEqual(sorted([{ tool: "ticket_close", reads: false, setting: "allow" }]))
+      // Without a version the answer is 400, as before.
+      const malformed = await put([{ tool: "ticket_gone", reads: false, from: null, to: "allow" }], { version: null })
+      expect([malformed.status, malformed.body.code]).toEqual([400, "invalid_request"])
       // The version again under the lock: the app's list is read after the first check and before the proof, and a row that
-      // appears while that read is answered is seen there.
+      // appears while that read is answered is seen there. Checking the proof may count an attempt; spending must not happen, so
+      // the same proof still works on the corrected request.
       await seed([{ tool: "ticket_close", reads: false, setting: "block" }])
       const at = await version()
       onList = async () => { onList = async () => {}; await qa(`insert into mcp_setting(user_id,app,reads,tool,setting) values($1,$2,false,'ticket_rename','block')`, [me, A]) }
-      const late = await put([{ tool: "ticket_close", reads: false, from: "block", to: "allow" }], { version: at, proof: await steps.next() })
+      noWindow()
+      const lateProof = await passkey()
+      const late = await put([{ tool: "ticket_close", reads: false, from: "block", to: "allow" }], { version: at, proof: lateProof })
       expect([late.status, late.body.code]).toEqual([409, "setting_changed"])
       expect(await stored()).toEqual(sorted([{ tool: "ticket_close", reads: false, setting: "block" }, { tool: "ticket_rename", reads: false, setting: "block" }]))
-      // With a version, an action the app no longer lets the person allow (a single one, or a shown list empty after the filter)
-      // is a change of the rows: 409, nothing stored, no attempt recorded; without a version the answer is 400, as before.
-      await seed([])
-      const empty = await version()
-      const goneProof = await steps.next(), triedGone = await attempts()
-      const gone = await put([{ tool: "ticket_gone", reads: false, from: null, to: "allow" }], { version: empty })
-      expect([gone.status, gone.body.code]).toEqual([409, "setting_changed"])
-      expect([await stored(), await attempts()]).toEqual([[], triedGone])
-      const noneLeft = await put([{ tool: "", reads: false, from: null, to: "allow", shown: ["ticket_gone"] }], { version: empty })
-      expect([noneLeft.status, noneLeft.body.code]).toEqual([409, "setting_changed"])
-      expect([await stored(), await attempts()]).toEqual([[], triedGone])
-      const fixedGone = await put([{ tool: "ticket_close", reads: false, from: null, to: "allow" }], { version: empty, proof: goneProof })
-      expect([fixedGone.status, fixedGone.body.code ?? "ok"]).toEqual([200, "ok"])
-      const malformed = await put([{ tool: "ticket_gone", reads: false, from: null, to: "allow" }], { version: null })
-      expect([malformed.status, malformed.body.code]).toEqual([400, "invalid_request"])
+      const afterLate = await put([{ tool: "ticket_close", reads: false, from: "block", to: "allow" }], { proof: lateProof })
+      expect([afterLate.status, afterLate.body.code ?? "ok"]).toEqual([200, "ok"])
       // A console that sends no version is answered as before. The older one sends booleans, and turning off "every change" there
       // restores the defaults: the whole group goes, a single block with it.
       await seed([{ tool: "ticket_close", reads: false, setting: "block" }])
-      const old = await put([{ tool: "ticket_close", reads: false, from: "block", to: "ask" }], { version: null, proof: await steps.next() })
+      const old = await put([{ tool: "ticket_close", reads: false, from: "block", to: "ask" }], { version: null })
       expect([old.status, old.body.code ?? "ok"]).toEqual([200, "ok"])
       expect(await stored()).toEqual(sorted([{ tool: "ticket_close", reads: false, setting: "ask" }]))
       await seed([{ tool: "", reads: false, setting: "ask" }, { tool: "ticket_close", reads: false, setting: "block" }])
-      const restore = await put([{ tool: "", from: true, to: false }] as never, { version: null, proof: await steps.next() })
+      const restore = await put([{ tool: "", from: true, to: false }] as never, { version: null })
       expect([restore.status, restore.body.code ?? "ok"]).toEqual([200, "ok"])
       expect(await stored()).toEqual([])
     } finally { onList = async () => {}; await qa(`delete from mcp_setting where user_id=$1`, [me]) }
-  }), 480_000)
+  }), 300_000)
 
   // Rule 18: app agents outlive the sign-in. The last tests here, because they end this person's sessions and then the person.
   type Tokens = { access_token: string; refresh_token: string }
