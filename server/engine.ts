@@ -9,7 +9,7 @@ import { activeUser, asActor, pool, readSnapshot, type Reader, transaction } fro
 export { transaction }
 import { checkPin, hasFactor, hashPin, pinStands, storePin, validPin } from "./pin.ts"
 import { easyPin, needsStrong } from "../shared/step-up.ts"
-import { assertPlatformOwners, chains, ELEVATION_DECIDE, ELEVATION_REQUEST, ManifestError, orgAccess, pathCeiling, platformOrgId, platformRoleGrants, ceiling, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, rolePermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
+import { assertPlatformOwners, chains, ELEVATION_DECIDE, ELEVATION_REQUEST, ManifestError, orgAccess, pathCeiling, platformOrgId, platformRoleGrants, ceiling, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, rolePermissions, tenantAdmin, PLATFORM_ROLES, roleTokens, unsafeText } from "./acl.ts"
 import { approvalOwnedWrite, platformOrgGrantable, TEMPLATE_MAX, tenantGrantable } from "../shared/grants.ts"
 import { cleanRedirect, endAgents, hashSecret, hasPassword, mailedCode, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { changelog } from "./changelog.ts"
@@ -32,6 +32,7 @@ import { PNG } from "pngjs"
 import { z } from "zod"
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const INSTANT_US = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.\d{6}Z$/
 const validInstantUs = (value: string) => {
   const m = INSTANT_US.exec(value)
@@ -1239,6 +1240,56 @@ export const saveAppRole = async (c: Reader, actor: string, org: string, id: str
   await c.query(`insert into acl_template values($1,$2,$3,$4,$5) on conflict(org_id,id) do update set name=excluded.name,permissions=excluded.permissions,version=excluded.version`,[org,id,b.name,JSON.stringify([...new Set(b.permissions)].sort()),b.version])
   await writeAudit(c,`user:${actor}`,old ? "role.update" : "role.create",{ orgId:org, role:`template_${id}`, permission:permissionsByResource([...new Set(b.permissions as string[])].sort()) })
   return { id,version:b.version }
+}
+
+/** Organization templates (CONSOLE §2 page 3): named sets of features an instance admin copies into an organization's draft.
+ *  A template gives nobody access, so its writes never move the access revision; they still take the access lock, so the right,
+ *  the version and the limit are checked under it. Nothing that administers Auth, and no `*`: a template names features. */
+const ORG_TEMPLATE_MAX = 100
+const administers = (p: string) => /^(auth|platform|system):/.test(p)
+const featureKey = (xs: readonly string[]) => [...new Set(xs)].sort().join("\n")
+/** Every template by name, each with the organizations that allow exactly its registered features now: worked out while
+ *  reading, stored nowhere. An organization with everything is left out: what it has grows with every app. */
+export const listOrgTemplates = async (c: Reader) => {
+  const { rows } = await c.query<{ id: string; name: string; description: string; permissions: string[]; version: number; updated_at: Date }>(
+    `select id::text,name,description,permissions,version,updated_at from org_template order by name,id`)
+  const registered = new Set((await c.query<{ p: string }>(`select resource||':'||action p from acl_permission where resource not in ('auth','platform','system')`)).rows.map((r) => r.p))
+  const { rows: orgs } = await c.query<{ id: string; name: string; slug: string; features: string[] | null }>(`select o.id,o.name,o.slug,(
+    select array_agg(p.resource||':'||p.action order by p.resource,p.action) from acl_permission p
+    where p.resource not in ('auth','platform','system') and exists(select 1 from acl_org_ceiling x where x.org_id=o.id
+      and (x.resource='*' or x.resource=p.resource) and (x.action='*' or x.action=p.action))) features
+    from organization o where o.deleted_at is null and not exists(select 1 from acl_org_ceiling x where x.org_id=o.id and x.resource='*' and x.action='*')`)
+  return { items: rows.map(({ updated_at, ...t }) => ({ ...t,
+    organizations: orgs.filter((o) => o.features && featureKey(o.features) === featureKey(t.permissions.filter((p) => registered.has(p)))).map(({ id, name, slug }) => ({ id, name, slug })) })) }
+}
+const templateNameTaken = (e: unknown) => { if ((e as { code?: string }).code === "23505") return err(409, "org_template_name"); throw e }
+/** The caller's transaction holds the access lock. New: the console makes the uuid and sends version 1; after that the current version plus 1. */
+export const saveOrgTemplate = async (c: Reader, actor: string, id: string, b: Record<string, any>) => {
+  if (!UUID.test(id)) return err(400,"invalid_org_template")
+  const name = typeof b.name === "string" ? b.name.trim() : "", description = b.description === undefined ? "" : typeof b.description === "string" ? b.description.trim() : null
+  if (!name || name.length>80 || description===null || description.length>200 || unsafeText(name) || unsafeText(description)
+    || !Array.isArray(b.permissions) || !b.permissions.length || !b.permissions.every((p) => typeof p === "string" && p.length<=128 && !p.includes("*") && !administers(p))
+    || !Number.isSafeInteger(b.version) || b.version<1 || Object.keys(b).some((k) => !["name","description","permissions","version"].includes(k))) return err(400,"invalid_org_template")
+  if (!await platformCapability(actor,"auth:org.ceiling:manage",c)) return err(403,"forbidden")
+  const old = (await c.query<{version:number}>(`select version from org_template where id=$1`,[id])).rows[0]
+  if (old ? b.version !== old.version+1 : b.version !== 1) return err(409,"org_template_version")
+  if (!old && (await c.query<{n:number}>(`select count(*)::int n from org_template`)).rows[0]!.n >= ORG_TEMPLATE_MAX) return err(409,"too_many_org_templates")
+  const permissions = [...new Set(b.permissions as string[])].sort()
+  const known = new Set((await c.query<{ p: string }>(`select resource||':'||action p from acl_permission where resource||':'||action=any($1::text[])`,[permissions])).rows.map((r) => r.p))
+  if (permissions.some((p) => !known.has(p))) return err(400,"invalid_org_template")
+  await c.query(`insert into org_template(id,name,description,permissions,version,updated_at) values($1,$2,$3,$4::jsonb,$5,clock_timestamp())
+    on conflict (id) do update set name=excluded.name,description=excluded.description,permissions=excluded.permissions,version=excluded.version,updated_at=clock_timestamp()`,
+    [id,name,description,JSON.stringify(permissions),b.version]).catch(templateNameTaken)
+  await writeAudit(c,`user:${actor}`,old ? "org_template.update" : "org_template.create",{ templateId:id, permissions:permissionsByResource(permissions) })
+  return { id, version:b.version }
+}
+export const deleteOrgTemplate = async (c: Reader, actor: string, id: string) => {
+  if (!UUID.test(id)) return err(400,"invalid_org_template")
+  if (!await platformCapability(actor,"auth:org.ceiling:manage",c)) return err(403,"forbidden")
+  const old = (await c.query<{permissions:string[]}>(`delete from org_template where id=$1 returning permissions`,[id])).rows[0]
+  if (!old) return err(404,"not_found")
+  await writeAudit(c,`user:${actor}`,"org_template.delete",{ templateId:id, permissions:permissionsByResource(old.permissions) })
+  return { ok:true }
 }
 
 /** CONTRACT §8.2. The caller, its live grant and the entire result belong to the same snapshot. */
@@ -2543,6 +2594,14 @@ export async function engine(r: Request) {
         if (r.method === "DELETE") { await c.query(`delete from acl_template where org_id=$1 and id=$2`,[org,id]); return reply({ ok:true }) }
         if (r.method !== "PUT") return err(404,"not_found")
         return reply(await saveAppRole(c,s.userId,org,id,b))
+      })
+      if (p[0] === "org-templates" && ID.test(p[1] ?? "") && p.length === 2 && (r.method === "PUT" || r.method === "DELETE")) return transaction(async (c) => {
+        if (r.method === "DELETE") return reply(await deleteOrgTemplate(c,s.userId,p[1]!))
+        return reply(await saveOrgTemplate(c,s.userId,p[1]!,b))
+      })
+      if (p[0] === "org-templates" && p.length === 1 && r.method === "GET") return readSnapshot(async (c) => {
+        if (!await platformCapability(s.userId,"auth:org:read",c)) return err(403,"forbidden")
+        return reply(await listOrgTemplates(c))
       })
       return err(404,"not_found")
     }))

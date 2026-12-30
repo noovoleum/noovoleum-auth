@@ -16,7 +16,7 @@ import { approvalOwnedWrite, platformOrgGrantable, tenantGrantable } from "../sh
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
-export const MIGRATION_VERSION = 15
+export const MIGRATION_VERSION = 16
 
 // Better Auth checks role writes against ac.statements and authorizes builtin roles via role.statements.
 // Both are plain objects held by reference, so we mutate them in place when the catalog changes (no redeploy).
@@ -616,7 +616,7 @@ const AUDITED: Record<string, "privileged" | "open"> = {
   user: "open", session: "open", account: "open", organization: "privileged", member: "privileged", invitation: "privileged",
   organizationRole: "privileged", oauthClient: "privileged", oauthClientResource: "privileged", oauthResource: "privileged",
   oauthConsent: "open", oauthRefreshToken: "open", signing_key: "privileged", signing_key_rsa: "privileged", key_rotation_request: "privileged", elevation_request: "privileged", noov_platform: "privileged",
-  acl_template: "privileged", acl_attachment: "privileged", auth_settings: "privileged",
+  acl_template: "privileged", acl_attachment: "privileged", org_template: "privileged", auth_settings: "privileged",
   acl_app: "privileged", acl_permission: "privileged", acl_tombstone: "privileged", acl_org_ceiling: "privileged", acl_registry: "privileged",
   ssoProvider: "privileged",
   passkey: "open", mcp_connection: "open",

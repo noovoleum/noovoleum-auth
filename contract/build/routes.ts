@@ -153,7 +153,9 @@ const OURS: Record<string, Class> = {
   "GET /v1/engine/orgs/:org/templates": "public-v1",
   "GET /v1/engine/orgs/:org/usage": "public-v1", // who uses an organization's apps and features (auth:org:read)
   "GET /v1/engine/orgs/:org/templates/:id": "public-v1", "PUT /v1/engine/orgs/:org/templates/:id": "public-v1", "DELETE /v1/engine/orgs/:org/templates/:id": "public-v1",
-  "PUT /v1/engine/orgs/:org/templates/:id/members/:member": "public-v1", "DELETE /v1/engine/orgs/:org/templates/:id/members/:member": "public-v1",
+  "POST /v1/engine/orgs/:org/templates/:id/members/:member": "public-v1", "DELETE /v1/engine/orgs/:org/templates/:id/members/:member": "public-v1",
+  "GET /v1/engine/org-templates": "public-v1",
+  "PUT /v1/engine/org-templates/:id": "public-v1", "DELETE /v1/engine/org-templates/:id": "public-v1", // named sets of features copied into an organization's draft
 }
 
 // ---- 5. assemble -------------------------------------------------------------------------------------
