@@ -127,6 +127,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             hold_next, parked, down, members_down, templates_down, delete_refused, delete_offline = [None], [], [False], [False], [False], [False], [False]
             # A refusal the suite makes on purpose, and one that keeps its place in the reads it allows.
             members_forbidden = [False]
+            # The list served although the fixture would refuse it: the page's own key is what is under test.
+            members_served = [False]
 
             def answer(r, name, body, after=None, status=200):
                 if hold_next[0] == name:
@@ -199,7 +201,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         return r.fulfill(status=403, content_type="application/problem+json", body=json.dumps({"code": "forbidden"}))
                     role = role_in(org)
                     allowed = viewer.get("orgRead") or (role is not None and (org != "noovoleum" or any(t.startswith("platform_") for t in role.split(","))))
-                    if not allowed:
+                    if not allowed and not members_served[0]:
                         return refuse(r, 403, "forbidden")
                     if org not in rosters:
                         return r.fulfill(status=404, content_type="application/problem+json", body=json.dumps({"code": "not_found"}))
@@ -514,14 +516,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("heading", name="Dewi Anggraini", exact=True)).to_be_visible()
             page.get_by_role("option", name=re.compile("^Warden user")).click()
             rosters["noovoleum"][1]["role"] = "member"  # her own instance role goes: the list is no longer hers to read
-            # The reread the save sets off is refused from here on: that refusal is this check's subject, not a fault.
-            members_forbidden[0] = True
+            # The reread the save sets off still answers: what keeps the old answer off the page is the page's own key.
+            members_served[0] = True
             page.get_by_role("button", name="Save roles", exact=True).click()  # a save on the page reads Me again
             expect(page.get_by_text("Your access doesn’t include this organization’s member list.", exact=True)).to_be_visible()
             expect(page.get_by_role("heading", name="Member", exact=True)).to_be_visible()
             expect(page.get_by_text("Dewi Anggraini", exact=True)).to_have_count(0)
             shot("member-read-off")
-            members_forbidden[0] = False
+            members_served[0] = False
             visit("/orgs/noovoleum/members")
             expect(page.get_by_text("You can’t see this organization’s members", exact=True)).to_be_visible()
             expect(page.locator("xpath=//h1[normalize-space()='Members']/following-sibling::span[contains(@class,'tabular-nums')]")).to_have_count(0)
