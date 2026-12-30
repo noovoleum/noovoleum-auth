@@ -28,6 +28,8 @@ test("a person shows a picture or initials, the email under a missing name, and 
   expect(named).toContain(">Budi Halim<")
   expect(named).toContain(">budi.halim@example.com<")
   expect(named).not.toContain("No name set")
+  // A letter outside the basic plane is not cut in half.
+  expect(renderToStaticMarkup(<Person name="𠮷田 太郎" email="taro@example.com" />)).toContain(">𠮷太<")
   // Without a name the email stands in, with "No name set" below.
   const unnamed = renderToStaticMarkup(<Person email="indah.kusuma@example.com" />)
   expect(unnamed).toContain(">IK<")

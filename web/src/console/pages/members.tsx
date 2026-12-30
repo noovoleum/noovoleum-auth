@@ -36,9 +36,8 @@ const BUILTIN_ROLE_DESCRIPTIONS: Record<string, string> = {
 
 /** A tenant role as the list shows it: `member` is membership itself, so it is named only when nothing else is held. */
 const tenantRoles = (role: string): string[] => {
-  const held = [...new Set(tokens(role).filter((r) => r && !r.toLowerCase().startsWith("platform_")))]
-  const real = held.filter((r) => r !== "member")
-  return real.length ? real : held
+  const held = [...new Set(tokens(role).filter((r) => r && r !== "member" && !r.toLowerCase().startsWith("platform_")))]
+  return held.length ? held : ["member"]
 }
 
 /** A role a person holds: `id` is what the server stores, `name` is only the text shown. */
@@ -149,7 +148,7 @@ function RoleBadges({ member, roles, pinned, state }: { member: OrgMember; roles
   if (pinned && state !== "ready") {
     return state === "loading" ? <span aria-hidden className="text-sm text-muted-foreground">…</span> : null
   }
-  if (!roles.length) return <span className="text-sm text-muted-foreground">{pinned ? "No roles" : "member"}</span>
+  if (!roles.length) return <span className="text-sm text-muted-foreground">No roles</span>
   return <ul aria-label={`Roles of ${memberName(member)}`} className="flex flex-wrap gap-1 max-lg:justify-end">
     {roles.map((r) => <li key={r.id} className="min-w-0">
       <HoverCard openDelay={250}>
@@ -319,10 +318,10 @@ export function Members({ orgId }: { orgId: string }) {
     if (pinned) {
       if (!appRolesKnown) return []
       const apps = appRoles.data ?? []
-      const named = new Map<string, number>()
-      for (const r of apps) named.set(r.name, (named.get(r.name) ?? 0) + 1)
-      // Two roles with one name, or one named like the list's own "All roles", are told apart by their ID.
-      return apps.map((r) => ({ id: r.id, label: (named.get(r.name) ?? 0) > 1 || r.name === "All roles" ? `${r.name} (${r.id})` : r.name }))
+      // Two roles with one name, one named like another with its ID, or one named like the list's own "All roles" are told
+      // apart by their ID.
+      const unclear = (r: AppRole) => r.name === "All roles" || apps.some((o) => o.id !== r.id && (o.name === r.name || `${o.name} (${o.id})` === r.name))
+      return apps.map((r) => ({ id: r.id, label: unclear(r) ? `${r.name} (${r.id})` : r.name }))
         .sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id))
     }
     const ids = [...new Set(["owner", "admin", "member", ...(custom ?? []).map((r) => r.role), ...rows.flatMap((r) => r.roles.map((h) => h.id))])]

@@ -14,7 +14,7 @@ type PersonProps = {
   className?: string
 }
 
-const initials = (name: string) => name.split(/[\s@.:]+/).filter(Boolean).slice(0, 2).map((part) => part[0]!.toUpperCase()).join("")
+const initials = (name: string) => name.split(/[\s@.:]+/).filter(Boolean).slice(0, 2).map((part) => [...part][0]!.toUpperCase()).join("")
 
 /** A person: picture or initials, name, email below. Put it in a link carrying `group/person` to underline the name on hover. */
 function Person({ name, email, picture, you, className }: PersonProps) {

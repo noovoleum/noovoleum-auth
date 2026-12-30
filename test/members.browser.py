@@ -584,6 +584,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("menuitem", name="Edit roles", exact=True)).to_be_visible()
             expect(page.get_by_role("menuitem", name="Remove", exact=True)).to_be_visible()
             page.keyboard.press("Escape")
+            # Someone who only runs Auth is a plain member here: in the row, in the count and in the filter.
+            expect(held_by("Tono Hartono")).to_have_text(["member"])
+            expect(page.get_by_text("2 members", exact=True)).to_be_visible()
+            filter_devi = page.get_by_role("combobox", name="Filter by role", exact=True)
+            filter_devi.click()
+            page.get_by_role("option", name="member", exact=True).click()
+            expect(page.locator("tbody tr[data-slot=table-row]")).to_have_count(2)
+            filter_devi.click()
+            page.get_by_role("option", name="All roles", exact=True).click()
+            expect(page.locator("tbody tr[data-slot=table-row]")).to_have_count(6)
             shot("admin")
 
             # A suspended organization is read-only for its owner.
@@ -1195,6 +1205,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 {"id": "owner", "name": "owner", "permissions": ["nexus:box:read"], "version": 1, "members": ["m-dewi"]},
                 {"id": "star", "name": "*", "permissions": [], "version": 1, "members": ["m-dewi"]},
                 {"id": "everyone", "name": "All roles", "permissions": [], "version": 1, "members": []},
+                {"id": "literal", "name": "Nexus viewer (nexus_viewer)", "permissions": [], "version": 1, "members": []},
             ]
             sign_in_as("ratna", platformRead=True, orgRead=True, orgManage=True)
             page.goto(origin + "/orgs/noovoleum/members")
@@ -1204,6 +1215,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             filter_app.click()
             expect(page.get_by_role("option", name="Nexus viewer (nexus_viewer)", exact=True)).to_be_visible()
             expect(page.get_by_role("option", name="Nexus viewer (nexus_viewer_2)", exact=True)).to_be_visible()
+            expect(page.get_by_role("option", name="Nexus viewer (nexus_viewer) (literal)", exact=True)).to_be_visible()  # named like another with its ID
             expect(page.get_by_role("option", name="owner", exact=True)).to_be_visible()
             expect(page.get_by_role("option", name="All roles", exact=True)).to_be_visible()
             expect(page.get_by_role("option", name="All roles (everyone)", exact=True)).to_be_visible()  # a role named like the list's own shows its ID
