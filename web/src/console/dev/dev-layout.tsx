@@ -19,7 +19,7 @@ export function DevLayout() {
   return (
     <MeContext.Provider value={me ?? null}>
       {/* Scalar's layout owns its sidebar and scrolling, so /dev/api must be the whole page below the app bar. */}
-      <AppShell app={AUTH_APP} apps={apps} appsFooter={<Link to="/">{me ? "All my apps" : "Open the console"}</Link>}
+      <AppShell app={AUTH_APP} apps={apps} appsFooter={<Link to="/">{me ? "Home" : "Open the console"}</Link>}
         crumbs={[{ label: "Developer", link: linkTo({ to: "/dev" }) }, ...(here && !here.exact ? [{ label: here.title }] : [])]}
         nav={developerNav(me, pathname)} footer={<Version me={me} />} fullBleed={pathname.startsWith("/dev/api")}
         onSearch={me && find} account={me && accountOf(me)}

@@ -8,7 +8,7 @@ async function signIn(page: Page, person: Person) {
   await page.goto("/sign-in")
   await page.getByLabel("Email").fill(person.email)
   await button(page, "Continue with SSO").click()
-  await expect(heading(page, "My apps")).toBeVisible()
+  await expect(heading(page, "Home")).toBeVisible()
 }
 async function openOrg(page: Page, name: string) {
   await page.getByRole("button", { name: /^Switch organization/ }).click()

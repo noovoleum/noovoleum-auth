@@ -1,7 +1,10 @@
 import { orgAccess } from "./acl.ts"
 import { activeUser, type Reader } from "./db.ts"
 
-export async function appOverview(user: string, c: Reader) {
+/** The apps `user` may open, with the organizations whose roles give the access. `own`: the person's own list, which alone
+ *  also says when each app was last used (`last_used`); an administrator's view of somebody else (engine.ts, user
+ *  detail) and the access check for an app's icon read this without it. */
+export async function appOverview(user: string, c: Reader, own = false) {
   if (!await activeUser(user, c)) return []
   const { rows } = await c.query<{ id: string; title: string; href: string | null; icon: boolean; audience: string }>(`
     select a.app id, coalesce(a.display_name_override,a.manifest->>'display_name',a.app) title,
@@ -19,9 +22,26 @@ export async function appOverview(user: string, c: Reader) {
     if (!byApp.has(app)) byApp.set(app, new Map())
     byApp.get(app)!.set(id, { id, name })
   }
-  return rows.flatMap(({ id, title, href, icon }) => {
+  const list = rows.flatMap(({ id, title, href, icon }) => {
     const organizations = byApp.get(id)
     return organizations ? [{ id, title, href, icon: icon ? `/v1/engine/apps/${id}/icon` : null,
       organizations: [...organizations.values()].sort((a,b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)) }] : []
   })
+  if (!own || !list.length) return list
+  const used = await lastUsed(user, list.map((a) => a.id), c)
+  return list.map((a) => ({ ...a, last_used: used.get(a.id) ?? null }))
+}
+
+/** When `user` last used each of these apps: the newest refresh token of this person through the app's OWN client
+ *  (`acl_app.client_id`). Every sign-in to the app and every renewal writes such a row, so an open tab that renews
+ *  counts; revoked and spent rows count too, as they still say when it was used. Rows of agents and automations belong
+ *  to other clients and never count. */
+export async function lastUsed(user: string, apps: readonly string[], c: Reader) {
+  const used = new Map<string, string | null>()
+  if (!apps.length) return used
+  const { rows } = await c.query<{ app: string; at: Date | null }>(`
+    select a.app, (select max(t."createdAt") from "oauthRefreshToken" t where t."userId"=$1 and t."clientId"=a.client_id) at
+    from acl_app a where a.app = any($2::text[])`, [user, [...apps]])
+  for (const { app, at } of rows) used.set(app, at ? at.toISOString() : null)
+  return used
 }

@@ -203,10 +203,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             crumbs = page.get_by_role("navigation", name="Breadcrumb")
 
-            # 1. My apps with no remembered org: first membership. The sidebar holds that organization's pages, and one way
+            # 1. Home with no remembered org: first membership. The sidebar holds that organization's pages, and one way
             # into the platform's and into Developer at its foot; nothing of either is mixed in.
             page.goto(origin + "/")
-            expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
+            expect(page.get_by_role("heading", name="Home", exact=True)).to_be_visible()
             expect_org("Nusantara Energi")
             nav = open_sidebar()
             org_items = ["Overview", "Members", "Roles", "Audit log", "General", "Single sign-on", "Developer", "Instance settings"]
@@ -355,12 +355,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 drawer.get_by_role("button", name="Close sidebar", exact=True).click()
                 expect(page.get_by_role("dialog", name="Sidebar")).to_have_count(0)
 
-            # 1b. App selector: this app first and marked, the others as links, and My apps at the foot.
+            # 1b. App selector: this app first and marked, the others as links, and Home at the foot.
             page.get_by_role("button", name="Switch app (current: Auth)", exact=True).click()
             launcher = page.get_by_role("navigation", name="Noovoleum apps")
             expect(launcher.locator("[aria-current=true]")).to_contain_text("Auth")
             assert launcher.get_by_role("link").evaluate_all("links => links.map(l => l.getAttribute('href'))") == ["https://nexus.example", "https://warden.example"]
-            expect(page.get_by_role("link", name="All my apps", exact=True)).to_be_visible()
+            expect(page.get_by_role("link", name="Home", exact=True)).to_be_visible()
             shot("app-selector")
             page.keyboard.press("Escape")
             expect(launcher).to_have_count(0)
@@ -379,15 +379,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect_org("Brantika Partners")
             assert page.evaluate("localStorage.getItem('noov.auth.lastOrg.ratna')") == "brantika"
 
-            # 3. Last org survives reload and drives My apps' Organization nav.
+            # 3. Last org survives reload and drives Home's Organization nav.
             page.goto(origin + "/")
             page.reload()
-            expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
+            expect(page.get_by_role("heading", name="Home", exact=True)).to_be_visible()
             expect_org("Brantika Partners")
             nav = open_sidebar()
             expect(nav.get_by_role("link", name="Overview", exact=True)).to_have_attribute("href", "/orgs/bpp-th/overview")
             close_sidebar()
-            shot("my-apps")
+            shot("home")
             # A stale or foreign remembered id falls back to the first membership.
             page.evaluate("localStorage.setItem('noov.auth.lastOrg.ratna', 'not-a-member')")
             page.reload()
@@ -462,7 +462,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 bar = page.get_by_role("banner")
                 expect(bar.get_by_text("Viewing as instance admin", exact=True)).to_have_count(0)
                 expect(bar.get_by_text("Not a member", exact=True)).to_have_count(len(orgs))
-                expect(page.get_by_role("main").get_by_role("link", name="My apps", exact=True)).to_have_count(0 if orgs else 1)
+                expect(page.get_by_role("main").get_by_role("link", name="Home", exact=True)).to_have_count(0 if orgs else 1)
                 page.unroute("**/v1/me", outsider)
 
             # 5d. Public developer pages do not wait for the session lookup.
