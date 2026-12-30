@@ -176,8 +176,8 @@ function RowActions({ id, org, member, canSetRole, canRemove, checking, onRemove
   const navigate = useNavigate()
   if (!canSetRole && !canRemove) return null
   return <RowMenu id={id} label={`Actions for ${member.user.email || memberName(member)}`} disabled={checking}>
-    {canSetRole && <DropdownMenuItem onSelect={() => void navigate({ to: "/orgs/$orgId/members/$memberId", params: { orgId: org, memberId: member.id } })}>Edit roles</DropdownMenuItem>}
-    {canRemove && <DropdownMenuItem variant="destructive" disabled={checking} onSelect={() => onRemove(member)}>Remove</DropdownMenuItem>}
+    {canSetRole && <DropdownMenuItem className="max-lg:min-h-11" disabled={checking} onSelect={() => void navigate({ to: "/orgs/$orgId/members/$memberId", params: { orgId: org, memberId: member.id } })}>Edit roles</DropdownMenuItem>}
+    {canRemove && <DropdownMenuItem className="max-lg:min-h-11" variant="destructive" disabled={checking} onSelect={() => onRemove(member)}>Remove</DropdownMenuItem>}
   </RowMenu>
 }
 
@@ -297,7 +297,10 @@ export function Members({ orgId }: { orgId: string }) {
   const canAdd = canEdit || (mayEdit && !readable)
   // Only editors pick roles, and not every editor may list them: the member list never waits on this read.
   const rolesReadable = rolesSource(me, orgId) !== undefined
-  const roles = useQuery({ ...orgRolesQuery(me, orgId), enabled: canEdit && rolesReadable && !pinned })
+  const rolesEnabled = canEdit && rolesReadable && !pinned
+  const roles = useQuery({ ...orgRolesQuery(me, orgId), enabled: rolesEnabled })
+  // A definitions query that never ran is not a failed one: a reader without it goes by the complete member list.
+  const tenantKnown = !rolesEnabled || roles.isSuccess
   // Custom definitions count only from a successful read: a failed one offers built-ins alone.
   const custom = roles.isSuccess ? roles.data : undefined
   const roleCounts = customRoleCounts(custom ?? [])
@@ -307,8 +310,8 @@ export function Members({ orgId }: { orgId: string }) {
   const complete = query.data?.more === false
   const items = query.data?.items
   const appRolesKnown = appRoleState === "ready"
-  // What the role list knows: a failed or unreadable definition read decides nothing about a filter that is set.
-  const rolesKnown = pinned ? appRolesKnown : !rolesReadable || roles.isSuccess
+  // A chosen app-role filter is kept but not applied while the roles people hold cannot be read: every member shows.
+  const appFilterPaused = pinned && !appRolesKnown
   const rows: MemberItem[] = useMemo(() => (items ?? []).map((member) => ({
     member, roles: heldOf(member, pinned, appRolesKnown ? appRoles.data : undefined),
   })), [items, pinned, appRolesKnown, appRoles.data])
@@ -318,13 +321,13 @@ export function Members({ orgId }: { orgId: string }) {
       const apps = appRoles.data ?? []
       const named = new Map<string, number>()
       for (const r of apps) named.set(r.name, (named.get(r.name) ?? 0) + 1)
-      const known = apps.map((r) => ({ id: r.id, label: (named.get(r.name) ?? 0) > 1 ? `${r.name} (${r.id})` : r.name }))
-      const extra = rows.flatMap((r) => r.roles).filter((h) => !apps.some((a) => a.id === h.id)).map((h) => ({ id: h.id, label: h.name }))
-      return [...new Map([...known, ...extra].map((o) => [o.id, o])).values()].sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id))
+      // Two roles with one name, or one named like the list's own "All roles", are told apart by their ID.
+      return apps.map((r) => ({ id: r.id, label: (named.get(r.name) ?? 0) > 1 || r.name === "All roles" ? `${r.name} (${r.id})` : r.name }))
+        .sort((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id))
     }
     const ids = [...new Set(["owner", "admin", "member", ...(custom ?? []).map((r) => r.role), ...rows.flatMap((r) => r.roles.map((h) => h.id))])]
     return ids.map((id) => ({ id, label: id })).sort((a, b) => byRole(a.id, b.id))
-  }, [pinned, appRolesKnown, appRoles.data, custom, rows])
+  }, [pinned, appRolesKnown, appRoles.data, custom])
   const counts = complete && appRolesKnown
     ? options.map((o) => [o, rows.filter((r) => r.roles.some((h) => h.id === o.id)).length] as const).filter(([, n]) => n > 0)
     : []
@@ -335,36 +338,48 @@ export function Members({ orgId }: { orgId: string }) {
   const [removing, setRemoving] = useState<{ id: string; name: string; email: string } | null>(null)
   const [removingBusy, setRemovingBusy] = useState(false)
   const [removingError, setRemovingError] = useState<string | null>(null)
+  // Set when the server refused or no longer knew the membership: only Close until a new read has come in.
+  const [retiredAt, setRetiredAt] = useState<number | null>(null)
   const searchRef = useRef<HTMLInputElement>(null)
+  // The list was really read: a failed read is unverified, never proof that a person is gone or a right is lost.
+  const listVerified = query.isSuccess && !query.isFetching && !checking
   const target = removing ? members.find((m) => m.id === removing.id) : undefined
   const targetRight = target ? rights(target).canRemove : false
-  const removalGone = removing !== null && !target
-  const removalDenied = removing !== null && !!target && !targetRight
-  const removalAllowed = !!target && targetRight && !checking
-  const askRemove = (m: OrgMember) => { setRemovingError(null); setRemoving({ id: m.id, name: memberName(m), email: m.user.email ?? "" }) }
-  const closeRemove = (focus: "menu" | "search") => {
+  const retired = retiredAt !== null && query.dataUpdatedAt <= retiredAt
+  const removalGone = removing !== null && listVerified && !target
+  const removalDenied = removing !== null && listVerified && !!target && !targetRight
+  const removalAllowed = removing !== null && listVerified && !!target && targetRight && !retired
+  const askRemove = (m: OrgMember) => { setRemovingError(null); setRetiredAt(null); setRemoving({ id: m.id, name: memberName(m), email: m.user.email ?? "" }) }
+  // Where the focus goes when the question closes: the row's menu button if it is there and enabled, else the search
+  // field, else the page heading. Never when the person has put the focus somewhere else meanwhile.
+  const placeFocus = (id: string | undefined) => requestAnimationFrame(() => {
+    const now = document.activeElement
+    if (now && now !== document.body) return
+    const menu = id ? document.getElementById(`member-menu-${id}`) : null
+    if (menu instanceof HTMLButtonElement && !menu.disabled && menu.offsetParent !== null) { menu.focus(); return }
+    if (searchRef.current && !searchRef.current.disabled && searchRef.current.offsetParent !== null) { searchRef.current.focus(); return }
+    const heading = document.querySelector<HTMLElement>("main h1")
+    if (heading) { heading.tabIndex = -1; heading.focus() }
+  })
+  const closeRemove = () => {
     const id = removing?.id
-    setRemoving(null); setRemovingError(null)
-    requestAnimationFrame(() => {
-      if (focus === "search") searchRef.current?.focus()
-      else if (id) document.getElementById(`member-menu-${id}`)?.focus()
-    })
+    setRemoving(null); setRemovingError(null); setRetiredAt(null)
+    placeFocus(id)
   }
-  const live = useRef({ members, rights, checking, removing })
-  live.current = { members, rights, checking, removing }
   const removeMember = async () => {
-    // The right is checked again just before sending: it may have gone while the question was open.
-    const now = live.current, m = now.removing && now.members.find((x) => x.id === now.removing!.id)
-    if (!m || now.checking || !now.rights(m).canRemove) return
+    // The same condition, asked again just before sending: it may have changed while the question was open.
+    if (!removing || !removalAllowed) return
     setRemovingBusy(true); setRemovingError(null)
     try {
-      await json(membersPath(orgId, m.id), { method: "DELETE" })
-      toast.success(`${memberName(m)} removed`)
+      await json(membersPath(orgId, removing.id), { method: "DELETE" })
+      toast.success(`${removing.name} removed`)
       setRemoving(null)
       await refresh()
-      requestAnimationFrame(() => searchRef.current?.focus())
+      placeFocus(removing.id)
     } catch (e) {
       setRemovingError(e instanceof ApiError && e.status === 404 ? "That membership no longer exists." : e instanceof Error ? e.message : "Could not remove the member.")
+      setRetiredAt(query.dataUpdatedAt)
+      void query.refetch()
     } finally { setRemovingBusy(false) }
   }
 
@@ -396,7 +411,7 @@ export function Members({ orgId }: { orgId: string }) {
     }),
     col.accessor((r) => r.roles.map((h) => h.name).join(", "), {
       id: "role", header: pinned ? "Roles" : "Organization role", sortFn: "text", enableGlobalFilter: false,
-      filterFn: (row, _columnId, value) => row.original.roles.some((h) => h.id === String(value)),
+      filterFn: (row, _columnId, value) => appFilterPaused || row.original.roles.some((h) => h.id === String(value)),
       meta: { className: "w-[24%]", phone: "badge" },
       cell: ({ row: { original: { member, roles: held } } }) => <RoleBadges member={member} roles={held} pinned={pinned} state={appRoleState} />,
     }),
@@ -413,7 +428,7 @@ export function Members({ orgId }: { orgId: string }) {
           checking={now.checking} onRemove={now.askRemove} />
       },
     }),
-  ]), [ref, me.user.id, pinned, showSince, appRoleState])
+  ]), [ref, me.user.id, pinned, showSince, appRoleState, appFilterPaused])
 
   const table = useTable({
     features, columns, data: rows, getRowId: (r) => r.member.id,
@@ -427,11 +442,16 @@ export function Members({ orgId }: { orgId: string }) {
   })
   const { globalFilter, pagination } = table.state
   const roleFilter = table.getColumn("role")?.getFilterValue() as string | undefined
-  // A role that is gone from a complete read takes its filter with it; while a read is under way it stays.
+  // App roles are the whole truth when they are in: a role gone from a successful read clears its filter at once.
   useEffect(() => {
-    if (roleFilter === undefined || !complete || !rolesKnown) return
+    if (!pinned || !appRolesKnown || roleFilter === undefined) return
+    if (!(appRoles.data ?? []).some((r) => r.id === roleFilter)) table.getColumn("role")?.setFilterValue(undefined)
+  }, [pinned, appRolesKnown, appRoles.data, roleFilter, table])
+  // Organization roles go by the complete list; a failed or never-run definition read decides nothing.
+  useEffect(() => {
+    if (pinned || roleFilter === undefined || !complete || !tenantKnown) return
     if (!options.some((o) => o.id === roleFilter)) table.getColumn("role")?.setFilterValue(undefined)
-  }, [roleFilter, complete, rolesKnown, options, table])
+  }, [pinned, roleFilter, complete, tenantKnown, options, table])
   const matched = table.getFilteredRowModel().rows.length
   const first = matched === 0 ? 0 : pagination.pageIndex * pagination.pageSize + 1
   const last = Math.min(matched, (pagination.pageIndex + 1) * pagination.pageSize)
@@ -449,20 +469,23 @@ export function Members({ orgId }: { orgId: string }) {
         </Dialog>
       )}
       {removing && (
-        <AlertDialog open onOpenChange={(open) => { if (!open && !removingBusy) closeRemove("menu") }}>
+        <AlertDialog open onOpenChange={(open) => { if (!open && !removingBusy) closeRemove() }}>
           <AlertDialogContent>
             <AlertDialogHeader>
               <AlertDialogTitle>{removalGone ? "Remove member?" : `Remove ${removing.name}?`}</AlertDialogTitle>
               <AlertDialogDescription>
-                {removalGone ? "That membership is no longer in this list."
-                  : removalDenied ? `You can no longer remove ${removedName} from this organization.`
-                    : `Remove ${removing.name}${removing.email && removing.email !== removing.name ? ` (${removing.email})` : ""} from this organization. This does not delete their account.`}
+                {!listVerified
+                  ? query.isError ? `Could not check whether ${removedName} can be removed: the member list could not be read.`
+                    : `Checking whether ${removedName} can be removed…`
+                  : removalGone ? "That membership is no longer in this list."
+                    : removalDenied ? `You can no longer remove ${removedName} from this organization.`
+                      : <>Remove {removing.name}{removing.email && removing.email !== removing.name && <> (<span className="[overflow-wrap:anywhere]">{removing.email}</span>)</>} from this organization. This does not delete their account.</>}
               </AlertDialogDescription>
             </AlertDialogHeader>
-            {removingError && <p role="alert" className="text-sm text-destructive">{removingError}</p>}
+            {removingError && <p role="alert" className="text-sm text-destructive [overflow-wrap:anywhere]">{removingError}</p>}
             <AlertDialogFooter>
               <AlertDialogCancel disabled={removingBusy}>{removalAllowed ? "Cancel" : "Close"}</AlertDialogCancel>
-              {!removalGone && !removalDenied && <ConfirmButton mode="hold" label="Remove" destructive disabled={removingBusy || !removalAllowed}
+              {removalAllowed && <ConfirmButton mode="hold" label="Remove" destructive disabled={removingBusy}
                 aria-label={`Remove ${removing.name}`} description={`Remove ${removing.name} from this organization. This does not delete their account.`}
                 onConfirm={removeMember} />}
             </AlertDialogFooter>
@@ -481,6 +504,7 @@ export function Members({ orgId }: { orgId: string }) {
         {roles.isError && !pinned && <p role="alert" className="text-sm text-destructive">Could not load this organization’s custom roles, so only built-in roles are offered. {roles.error.message}</p>}
         {appRoleState === "failed" && <p role="alert" className="text-sm text-destructive">Could not load the roles people hold. {appRoles.error?.message}</p>}
         {appRoleState === "not-allowed" && <p className="text-sm text-muted-foreground">Your access doesn’t include the roles people hold here.</p>}
+        {appFilterPaused && roleFilter !== undefined && <p role="status" className="text-sm text-muted-foreground">The role filter is paused while the roles people hold can’t be read, so every member is shown.</p>}
         {members.length === 0 ? (
           <EmptyState
             icon={Users}
@@ -500,7 +524,7 @@ export function Members({ orgId }: { orgId: string }) {
                 <Input ref={searchRef} type="search" aria-label="Search name or email" placeholder="Search name or email" value={typeof globalFilter === "string" ? globalFilter : ""}
                   onChange={(e) => table.setGlobalFilter(e.target.value)} className="pl-9" />
               </div>
-              {options.length > 0 && <Select value={roleFilter ?? ALL_ROLES}
+              {(options.length > 0 || roleFilter !== undefined) && <Select value={roleFilter ?? ALL_ROLES}
                 onValueChange={(v) => table.getColumn("role")?.setFilterValue(v === ALL_ROLES ? undefined : v)}>
                 <SelectTrigger aria-label="Filter by role" className="w-auto"><SelectValue /></SelectTrigger>
                 <SelectContent>
@@ -513,7 +537,7 @@ export function Members({ orgId }: { orgId: string }) {
             </div>
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[13px] text-muted-foreground">
               {complete && appRolesKnown
-                ? counts.map(([o, n]) => <span key={o.id}><strong className="font-semibold text-foreground tabular-nums">{n}</strong> {o.label}{plural(o.label, n)}</span>)
+                ? counts.map(([o, n]) => <span key={o.id} className="[overflow-wrap:anywhere]"><strong className="font-semibold text-foreground tabular-nums">{n}</strong> {o.label}{plural(o.label, n)}</span>)
                 : !complete ? <span>Only the first 100 members are shown and searched.</span> : null}
               <div className="ml-auto flex items-center gap-1">
                 <Button type="button" variant="ghost" size="icon-sm" aria-label="Previous page" disabled={!table.getCanPreviousPage()} onClick={() => table.previousPage()}><ChevronLeft /></Button>

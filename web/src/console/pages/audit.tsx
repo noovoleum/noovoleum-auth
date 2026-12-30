@@ -271,6 +271,8 @@ function AuditLog({ orgId }: { orgId?: string }) {
   }, [rows.length, query.isFetchingNextPage, query.isFetchNextPageError])
   const denied = query.error instanceof ApiError && query.error.status === 403
   const apply = (f: Filters) => {
+    // A pending Load more belongs to the list that is being replaced.
+    asked.current = null
     setSelection(undefined)
     const actor = !orgId && /^[\w.-]+$/.test(f.actor.trim()) && !["user", "client", "system"].includes(f.actor.trim()) ? `user:${f.actor.trim()}` : f.actor.trim()
     const kept: Partial<Filters> = {}
