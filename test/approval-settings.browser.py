@@ -267,9 +267,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(save_btn(warden)).to_have_count(0)
                 assert len(saves) == before
 
-                # 4. A group set to allow names the actions it covers, without the one that always asks. `shown` is fixed when it is
-                #    pressed; every action it changes is marked; the group still reads Mixed while the always-ask action asks, and
-                #    the Mixed text is the button group's own description.
+                # 4. A group set to allow names what it allows and, apart, what always asks beside it (`always`, never allowed).
+                #    The list is fixed when it is pressed; every action it changes is marked; the group still reads Mixed while the
+                #    always-ask action asks, and the Mixed text is the button group's own description.
                 state([])
                 reload()
                 warden = app()
@@ -283,7 +283,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 checked(warden, "Delete ticket", "Always ask")
                 expect(radio(warden, "Rename ticket", "Blocked")).to_be_disabled()  # the group choice holds the singles of its group
                 shot("group")
-                asks["plan"] = [{"body": {"changes": [{"tool": "", "reads": False, "from": None, "to": "allow", "shown": ["close_ticket", "rename_ticket", "delete_ticket"]}], "version": "v1"},
+                asks["plan"] = [{"body": {"changes": [{"tool": "", "reads": False, "from": None, "to": "allow", "shown": ["close_ticket", "rename_ticket"], "always": ["delete_ticket"]}], "version": "v1"},
                                  "choices": [R("close_ticket", False, "allow"), R("rename_ticket", False, "allow")], "version": "v2"}]
                 save_btn(warden).click()
                 clean(warden)
@@ -428,7 +428,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 reload()
                 warden = app()
                 group(warden, "All changes", "Always allow").click()
-                first = {"changes": [{"tool": "", "reads": False, "from": "block", "to": "allow", "shown": ["rename_ticket"]}], "version": "v1"}
+                first = {"changes": [{"tool": "", "reads": False, "from": "block", "to": "allow", "shown": ["rename_ticket"], "always": []}], "version": "v1"}
                 proven = {**first, "method": "passkey", "code": {"id": "key-1", "challenge": "challenge-1"}}
                 asks["plan"] = [{"body": first, "status": 403, "code": "step_up_required"}]
                 start = len(saves)
@@ -445,7 +445,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 sent(start, first, proven)
                 # The person chooses again on the list they see now: every action of the group is named, and that save goes through.
                 group(warden, "All changes", "Always allow").click()
-                again = {"changes": [{"tool": "", "reads": False, "from": "block", "to": "allow", "shown": ["close_ticket", "rename_ticket", "delete_ticket"]}], "version": "v1"}
+                again = {"changes": [{"tool": "", "reads": False, "from": "block", "to": "allow", "shown": ["close_ticket", "rename_ticket"], "always": ["delete_ticket"]}], "version": "v1"}
                 provenAgain = {**again, "method": "passkey", "code": {"id": "key-1", "challenge": "challenge-1"}}
                 asks["plan"] = [{"body": again, "status": 403, "code": "step_up_required"},
                                 {"body": provenAgain, "choices": [R("close_ticket", False, "allow"), R("rename_ticket", False, "allow")], "version": "v2"}]
@@ -537,7 +537,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(warden.get_by_text("1 change not saved")).to_be_visible()
                 checked(warden, "Close ticket", "Blocked")
                 shot("moved-block")
-                asks["plan"] = [{"body": {"changes": [{"tool": "", "reads": True, "from": None, "to": "allow", "shown": SHOWN_READS}], "version": "v1"},
+                asks["plan"] = [{"body": {"changes": [{"tool": "", "reads": True, "from": None, "to": "allow", "shown": SHOWN_READS, "always": []}], "version": "v1"},
                                  "choices": [*[R(t, True, "allow") for t in SHOWN_READS], R("close_ticket", True, "block")], "version": "v2"}]
                 save_btn(warden).click()
                 clean(warden)
@@ -555,7 +555,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(warden.get_by_text("Not set")).to_be_visible()
                 expect(radio(warden, "old_block", "Always allow")).to_have_attribute("aria-checked", "false")
                 shot("not-set")
-                asks["plan"] = [{"body": {"changes": [{"tool": "", "reads": False, "from": None, "to": "allow", "shown": ["rename_ticket"]}], "version": "v1"},
+                asks["plan"] = [{"body": {"changes": [{"tool": "", "reads": False, "from": None, "to": "allow", "shown": ["rename_ticket"], "always": []}], "version": "v1"},
                                  "choices": [R("rename_ticket", False, "allow")], "version": "v2"}]
                 save_btn(warden).click()
                 clean(warden)
@@ -741,7 +741,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 asks["plan"] = [{"body": {"changes": [{"tool": "close_ticket", "reads": False, "from": "block", "to": "ask"}], "version": "v1"},
                                  "status": 409, "code": "setting_changed", "then_apps": [two_apps()[1]]}]
                 save_btn(warden).click()
-                expect(page.get_by_text("Warden is no longer in your list. Nothing was saved.")).to_be_visible()
+                expect(page.get_by_text("Warden left your list meanwhile. Nothing was saved.")).to_be_visible()
                 expect(page).to_have_url(origin + "/approvals/settings?app=field")
                 expect(app("Field ⟨U+202E⟩work")).to_be_visible()
 
@@ -753,8 +753,28 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 asks["plan"] = [{"body": {"changes": [{"tool": "close_ticket", "reads": False, "from": "block", "to": "ask"}], "version": "v1"},
                                  "status": 409, "code": "setting_changed", "then_apps": []}]
                 save_btn(warden).click()
-                expect(page.get_by_text("Warden is no longer in your list. Nothing was saved.")).to_be_visible()
+                expect(page.get_by_text("Warden left your list meanwhile. Nothing was saved.")).to_be_visible()
                 expect(page.get_by_text("No apps yet")).to_be_visible()
+
+                # 26c. A refusal whose list holds the app again: the editor was on a draft for an app the page had lost, so the
+                #      notice still says nothing was saved, and the editor shows the app again with the rows the list has now.
+                state([R("close_ticket", False, "block")], apps=two_apps())
+                open_app()
+                warden = app()
+                radio(warden, "Close ticket", "Always ask").click()
+                frozen26 = {"changes": [{"tool": "close_ticket", "reads": False, "from": "block", "to": "ask"}], "version": "v1"}
+                asks["plan"] = [{"body": frozen26, "status": 404, "code": "not_found", "then_apps": [two_apps()[1]]},
+                                {"body": frozen26, "status": 409, "code": "setting_changed", "then_apps": two_apps()}]
+                start = len(saves)
+                save_btn(warden).click()
+                expect(warden.get_by_role("button", name="Discard", exact=True)).to_be_visible()  # the editor stays on the draft
+                expect(warden.get_by_role("alert")).to_be_visible()
+                save_btn(warden).click()
+                expect(page.get_by_text("Warden left your list meanwhile. Nothing was saved.")).to_be_visible()
+                expect(warden.get_by_role("alert")).to_have_text("These settings or the app’s actions changed meanwhile. Nothing was saved: check them and choose again.")
+                clean(warden)
+                checked(warden, "Close ticket", "Blocked")
+                sent(start, frozen26, frozen26)
 
                 # 27. The app's list is read again after a save: while that read is out no choice is possible, also after the save
                 #     is over and the settings read has failed; and a save under way blocks leaving without asking.

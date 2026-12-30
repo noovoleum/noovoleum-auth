@@ -20437,7 +20437,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     const passkey = async () => withPasskey(await softPasskey(me))
     const agent = await connect([aView, aEdit], passkey)
     type Row = { tool: string; reads: boolean; setting: "allow" | "ask" | "block" }
-    type Change = { tool: string; reads: boolean; from: Row["setting"] | null; to: Row["setting"]; shown?: string[] }
+    type Change = { tool: string; reads: boolean; from: Row["setting"] | null; to: Row["setting"]; shown?: string[]; always?: string[] }
     const sorted = (rows: readonly Row[]) => [...rows].sort((a, b) => Number(b.reads) - Number(a.reads) || a.tool.localeCompare(b.tool)).map(({ tool, reads, setting }) => ({ tool, reads, setting }))
     const stored = async () => sorted((await q(`select tool,reads,setting from mcp_setting where user_id=$1 and app=$2`, [me, A])) as Row[])
     const version = async () => ((await (await req(host, "/v1/mcp/asks", { jar })).json()) as { app: string; version: string }[]).find((a) => a.app === A)!.version
@@ -20533,7 +20533,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       // would go unseen. Named, they are taken, and never stored as an allow.
       await seed([{ tool: "", reads: false, setting: "block" }])
       const short: Change[] = [{ tool: "", reads: false, from: "block", to: "allow", shown: ["ticket_close", "ticket_rename"] }]
-      const full: Change[] = [{ tool: "", reads: false, from: "block", to: "allow", shown: ["ticket_close", "ticket_rename", "ticket_delete", "ticket_unclear"] }]
+      const full: Change[] = [{ tool: "", reads: false, from: "block", to: "allow", shown: ["ticket_close", "ticket_rename"], always: ["ticket_delete", "ticket_unclear"] }]
       await refusal(short, await version(), full)
       expect(await stored()).toEqual(sorted([{ tool: "ticket_close", reads: false, setting: "allow" }, { tool: "ticket_rename", reads: false, setting: "allow" }]))
       // An action the app no longer lets the person allow: a single one, and a shown list that is empty after the filter.
