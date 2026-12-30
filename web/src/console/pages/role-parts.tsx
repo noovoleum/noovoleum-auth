@@ -460,7 +460,10 @@ export function UnsavedBar({
       <div
         role="region"
         aria-label="Unsaved changes"
-        className={cn("flex flex-wrap items-center gap-3 rounded-xl border bg-popover px-3.5 py-2.5 shadow-lg", note && "flex-col items-stretch")}
+        className={cn(
+          "flex gap-3 rounded-xl border bg-popover px-3.5 py-2.5 shadow-lg",
+          note ? "flex-col items-stretch" : "flex-wrap items-center",
+        )}
       >
         {note}
         <div className="flex flex-wrap items-center gap-3">

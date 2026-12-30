@@ -1111,9 +1111,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("checkbox", name="warden:device:commissioning", exact=True).click()
             warn_list = bar.locator("ul")
             assert warn_list.evaluate("el => el.scrollHeight > el.clientHeight"), "long affected-roles list must scroll inside the bar"
-            expect(bar.get_by_role("button", name="Discard", exact=True)).to_be_in_viewport()
-            expect(bar.get_by_role("button", name="Save", exact=True)).to_be_in_viewport()
-            bar.get_by_role("button", name="Discard", exact=True).click()
+            discard_btn = bar.get_by_role("button", name="Discard", exact=True)
+            save_btn = bar.get_by_role("button", name="Save", exact=True)
+            expect(discard_btn).to_be_in_viewport()
+            expect(save_btn).to_be_in_viewport()
+            assert save_btn.bounding_box()["x"] + save_btn.bounding_box()["width"] <= width, (save_btn.bounding_box(), width)
+            discard_btn.click()
             catalog[:] = saved_catalog
             ceilings["nusantara"] = saved_ceiling_n
             custom_roles[:] = saved_roles_n

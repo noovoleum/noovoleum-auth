@@ -241,8 +241,8 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
     return { affected, people: new Set(affected.flatMap((x) => x.r.holders)).size }
   }, [taken, used, me.orgs, orgId])
   const nameOf = (entry: PickerUsageRole) => entry.link
-    ? <Link to="/orgs/$orgId/roles/$roleId" params={entry.link} search={{ tab: "permissions" }} className="inline-flex touch:min-h-11 touch:items-center font-medium text-foreground underline underline-offset-4 hover:text-primary">{entry.name}</Link>
-    : <span className="font-medium text-foreground">{entry.name}</span>
+    ? <Link to="/orgs/$orgId/roles/$roleId" params={entry.link} search={{ tab: "permissions" }} className="inline-flex max-w-full touch:min-h-11 touch:items-center font-medium text-foreground underline underline-offset-4 [overflow-wrap:anywhere] hover:text-primary">{entry.name}</Link>
+    : <span className="font-medium text-foreground [overflow-wrap:anywhere]">{entry.name}</span>
   const reach = taken.length === 0
     ? "No existing role loses access. Reaches members within 5 minutes."
     : !usageReady
@@ -296,13 +296,13 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
       saveLabel="Save"
       reach={reach}
       note={impact && impact.affected.length > 0 && (
-        <div className="rounded-lg border border-tone-warning/30 bg-tone-warning/10 px-3 py-2 text-xs">
+        <div className="min-w-0 rounded-lg border border-tone-warning/30 bg-tone-warning/10 px-3 py-2 text-xs">
           <p className="font-semibold text-tone-warning">
             Taking away {count(taken.length, "feature")} affects {count(impact.affected.length, "role")} ({count(impact.people, "person", "people")}){impact.affected.some((x) => x.r.from_above) ? ":" : " in this organization and the organizations below:"}
           </p>
           <ul className="mt-1 grid max-h-36 gap-1 overflow-y-auto pr-1">
             {impact.affected.map(({ r, entry, lost }) => (
-              <li key={entry.key}>
+              <li key={entry.key} className="min-w-0 [overflow-wrap:anywhere]">
                 {nameOf(entry)}{" "}
                 <span className="text-muted-foreground">
                   ({count(r.holders.length, "person", "people")}) {r.from_above ? "loses access here to" : r.kind === "builtin" ? "lose" : "loses"} {lost.map(lostFeature).join(", ")}.
