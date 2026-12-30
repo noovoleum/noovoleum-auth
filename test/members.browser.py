@@ -122,6 +122,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             app_roles = [{"id": "nexus_viewer", "name": "Nexus viewer", "permissions": ["nexus:box:read"], "version": 1, "members": []},
                          {"id": "warden_user", "name": "Warden user", "permissions": ["warden:app:open"], "version": 1, "members": []}]
             closed, viewer = set(), {"id": "ratna"}
+            slugs = {org: org for org in rosters}
             writes, reads, member_reads, refused = [], [], [], []
             # `hold` names what to keep waiting ("me", or the nth directory read); `parked` keeps the answer as it was when asked.
             hold_next, parked, down, members_down, templates_down, delete_refused, delete_offline = [None], [], [False], [False], [False], [False], [False]
@@ -174,7 +175,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 name, email = PEOPLE[viewer["id"]]
                 caps = {**CAPS, **{k: v for k, v in viewer.items() if k != "id"}}
                 staff = [p for cap, p in PLATFORM_PERMISSIONS.items() if caps[cap]]
-                orgs = [{"id": o, "slug": o, "name": NAMES[o], "role": role_in(o), "permissions": staff if o == "noovoleum" else [] if o in closed else ["nexus:box:read"],
+                orgs = [{"id": o, "slug": slugs[o], "name": NAMES[o], "role": role_in(o), "permissions": staff if o == "noovoleum" else [] if o in closed else ["nexus:box:read"],
                          "pinned": o == "noovoleum", "eligible": o not in closed} for o in sorted(rosters, key=NAMES.get) if role_in(o)]
                 answer(r, "me", {"user": {"id": viewer["id"], "name": name, "email": email, "platformAdmin": caps["platformRead"]}, "orgs": orgs, **caps})
 
@@ -195,8 +196,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             def engine(r):
                 method, parts = r.request.method, [unquote(p) for p in urlsplit(r.request.url).path.split("/")[4:]]
                 org, body = parts[0], r.request.post_data_json if r.request.post_data else None
+                if method == "GET":  # reads accept the short name too; changes require the ID
+                    org = next((key for key, slug in slugs.items() if slug == org), org)
                 if method == "GET" and parts[1:] == ["members"]:
-                    member_reads.append(org)
+                    member_reads.append(parts[0])
                     if members_forbidden[0]:
                         return r.fulfill(status=403, content_type="application/problem+json", body=json.dumps({"code": "forbidden"}))
                     role = role_in(org)
@@ -228,7 +231,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         return refuse(r, 403, "forbidden")
                     if down[0]:
                         return r.fulfill(status=503, content_type="application/problem+json", body=json.dumps({"code": "unavailable"}))
-                    return answer(r, len(reads), {"id": org, "name": NAMES[org], "slug": org, "kind": "partner", "status": "suspended" if org in closed else "active", "pinned": org == "noovoleum",
+                    return answer(r, len(reads), {"id": org, "name": NAMES[org], "slug": slugs[org], "kind": "partner", "status": "suspended" if org in closed else "active", "pinned": org == "noovoleum",
                         "eligible": org not in closed, "more_members": len(rosters[org]) > 100, "roles": [c["role"] for c in (custom_roles if org == "nusantara" else brantika_roles if org == "brantika" else [])],
                         "members": [{**m["user"], "member_id": m["id"], "role": m["role"]} for m in rosters[org][:100]]})  # this answer stops at 100
                 writes.append((method, "/".join(parts), body))
@@ -944,8 +947,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             closed.clear()
             rosters["nusantara"].pop()
 
+            # The list accepts a slug but edits need the ID. A failed lookup must not open the list, even during Retry.
+            slugs["nusantara"] = "energi"
+            down[0] = True
+            before = len(member_reads)
+            page.goto(origin + "/orgs/energi/members")
+            error = page.get_by_role("alert").filter(has_text="Could not load this organization")
+            expect(error).to_be_visible()
+            expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
+            expect(actions("sari@nusantara.example")).to_have_count(0)
+            down[0] = False
+            error.get_by_role("button", name="Retry", exact=True).click()
+            expect(actions("sari@nusantara.example")).to_be_visible()
+            assert member_reads[before:] == ["nusantara"], member_reads[before:]
+
             # Adding yourself changes who you are here at once: the page moves to the member's view.
-            page.goto(origin + "/orgs/nusantara/members")
             page.get_by_role("button", name="Add member", exact=True).click()
             dialog = page.get_by_role("dialog", name="Add member")
             dialog.get_by_label("Email", exact=True).fill("dewi@noovoleum.example")
@@ -954,6 +970,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             dialog.get_by_role("button", name="Add member", exact=True).click()
             expect(page.get_by_text("Dewi Anggraini (you)", exact=True)).to_be_visible()
             expect(page.get_by_text("Your organization role: Admin", exact=True)).to_be_visible()
+            assert writes[-1] == ("POST", "nusantara/members", {"email": "dewi@noovoleum.example", "role": "admin"}), writes
+            slugs["nusantara"] = "nusantara"
 
             # Manage without read: the server takes the add, so the button stays, and nothing it refuses is asked for.
             rosters["nusantara"][:] = deepcopy(NUSANTARA)
