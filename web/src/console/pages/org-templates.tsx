@@ -76,7 +76,7 @@ export function OrgTemplatesPage() {
     col.display({
       id: "apps",
       header: "Included apps & features",
-      meta: { className: "whitespace-normal" },
+      meta: { className: "whitespace-normal", phone: "secondary" }, // a phone: the second line under the name
       cell: ({ row }) => {
         const mine = perApp.get(row.original.id)
         return <div className="flex flex-wrap gap-1.5">{(mine ?? []).map(([app, had, total]) => {
@@ -90,7 +90,7 @@ export function OrgTemplatesPage() {
     col.display({
       id: "organizations",
       header: "Same features now",
-      meta: { className: "whitespace-nowrap", phone: "badge" },
+      meta: { className: "whitespace-nowrap", phone: "status" }, // a phone: the second line, beside the chips; the date has the first
       cell: ({ row }) => <SameFeaturesCell template={row.original} />,
     }),
     col.accessor((r) => r.updated_at, {

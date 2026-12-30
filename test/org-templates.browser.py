@@ -194,16 +194,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 partner = rows.filter(has_text="Field partner")
                 expect(partner.get_by_role("link", name="Field partner", exact=True)).to_have_attribute("href", f"/system/organization-templates/{PARTNER}")
                 expect(partner).to_contain_text("Standard field operations: Warden tickets & boxes, Nexus telemetry.")
+                expect(partner.get_by_text("Nexus · 1/2", exact=True)).to_be_visible()
+                expect(partner.get_by_text("Warden · 1/2", exact=True)).to_be_visible()
+                same = partner.get_by_role("button", name="Organizations with exactly the features of Field partner: 1 organization", exact=True)
                 if not phone:
-                    expect(partner.get_by_text("Nexus · 1/2", exact=True)).to_be_visible()
-                    expect(partner.get_by_text("Warden · 1/2", exact=True)).to_be_visible()
                     expect(partner.get_by_text(re.compile(r"^\d{1,2} Dec 2026$"))).to_be_visible()
                     expect(table.get_by_role("columnheader", name="Same features now", exact=True)).to_be_visible()
+                else:
+                    # Two lines: the chips under the name, the count under the date, side by side with the chips and never over them.
+                    chips, count_button, date = (partner.get_by_text("Nexus · 1/2", exact=True).bounding_box(), same.bounding_box(), partner.get_by_text(re.compile(r"^\d{1,2} Dec 2026$")).bounding_box())
+                    assert count_button["y"] >= date["y"] + date["height"] and chips["y"] >= date["y"] + date["height"], (chips, count_button, date)
+                    assert chips["x"] + chips["width"] <= count_button["x"] + 1, (chips, count_button)
                 reporting = rows.filter(has_text="Reporting only")
                 expect(reporting.get_by_text("1 organization", exact=True)).to_be_visible()
                 expect(partner.get_by_text("1 organization", exact=True)).to_be_visible()
                 # The organizations behind the count: a hover, a focus or a tap lists them, linked to their Apps and features page.
-                same = partner.get_by_role("button", name="Organizations with exactly the features of Field partner: 1 organization", exact=True)
                 card = page.locator('[data-slot="hover-card-content"]')
                 if phone:
                     assert same.bounding_box()["height"] >= 44
