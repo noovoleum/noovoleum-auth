@@ -1,6 +1,6 @@
 // What a person chose to be asked about (contract/designs/mcp-gateway.md, "Approval Settings"). Read and changed only in their own
 // browser session; an agent only ever meets the effect.
-import { createHmac, randomUUID } from "node:crypto"
+import { createHash, createHmac, randomUUID } from "node:crypto"
 import { isIP } from "node:net"
 import { z } from "zod"
 import { adminTool, TOOLS } from "./admin-tools.ts"
@@ -67,8 +67,11 @@ const Change = z.strictObject({ tool: Tool, reads: z.boolean(), from: Value.null
 // Older consoles send booleans. Turning off the group restores defaults, not a blanket allow.
 const legacy = z.strictObject({ tool: Tool, from: z.boolean().nullable(), to: z.boolean() }).refine((x) => x.from !== x.to && (!!x.tool || x.from !== null))
   .transform((x) => ({ tool: x.tool, reads: false, from: x.from ? "ask" : x.from === null || !x.tool ? null : "allow", to: x.to ? "ask" : "allow" } as const))
-const Save = z.strictObject({ changes: z.array(z.union([Change, legacy])).min(1).max(200) })
+const Save = z.strictObject({ changes: z.array(z.union([Change, legacy])).min(1).max(200), version: z.string().max(64).optional() })
 type Change = z.infer<typeof Change>
+/** A short hash over an app's stored rows (tool, reads, setting; sorted; without the time): which rows a page showed. */
+export const versionOf = (rows: readonly { tool: string; reads: boolean; setting: string }[]) =>
+  createHash("sha256").update(JSON.stringify(rows.map(({ reads, tool, setting }) => [reads, tool, setting]).sort((a, b) => (String(a) < String(b) ? -1 : 1)))).digest("hex").slice(0, 12)
 const appsFor = async (c: Reader, userId: string) =>
   [...new Set([...await mcpHeld(userId, "app", c), ...(await mcpHeld(userId, "admin", c)).filter((p) => p.startsWith("auth:")),
     ...(await c.query<{ app: string }>(`select distinct app||':' app from mcp_setting where user_id=$1`, [userId])).rows.map((r) => r.app)])]
@@ -98,7 +101,7 @@ export const listAsks = (s: Session) => readSnapshot(async (c) => {
     const choices = rows.filter((r) => r.app === a.app).map(({ tool, reads, setting }) => ({ tool, reads, setting }))
     const every = choices.some((r) => !r.reads && !r.tool)
     // For the older console, where turning "every change" off restores the defaults: what is kept below it is not a choice there.
-    return { ...a, choices, every,
+    return { ...a, version: versionOf(choices), choices, every,
       settings: every ? [] : choices.filter((r) => !r.reads && r.tool).map(({ tool, setting }) => ({ tool, ask: setting !== "allow" })) }
   }), { headers: noStore })
 })
@@ -107,13 +110,15 @@ export async function changeAsk(s: Session, r: Request, app: string) {
   let b: Record<string, unknown> | null = null
   try { b = JSON.parse((await boundedBody(r, 64 * 1024)).toString("utf8")) } catch (e) { if (e instanceof ManifestError) throw e }
   const { method, code, ...rest } = b && typeof b === "object" ? b : {}
-  const changes: Change[] = Save.safeParse(rest).data?.changes ?? refuse(400, "invalid_request")
+  const { changes, version } = Save.safeParse(rest).data ?? refuse(400, "invalid_request")
   if (!App.safeParse(app).success || changes.some((x, i) => (x.shown && (x.tool || x.to !== "allow")) || changes.slice(0,i).some((y) =>
     (x.tool && x.tool === y.tool) || (x.reads === y.reads && (!x.tool || !y.tool))))) return refuse(400, "invalid_request")
   const userId = s.user.id, cookies: string[] = []
   const current = async (c: Reader) => {
     if (!(await appsFor(c, userId)).some((p) => p.startsWith(`${app}:`))) return refuse(404, "not_found")
     const rows = await settings(c, userId, app), permissions = new Set<string>()
+    // The page sends the version of the rows it showed; anything else is a different list than the one the person chose on.
+    if (version !== undefined && version !== versionOf(rows)) return refuse(409, "setting_changed")
     let locked = false
     for (const { reads, tool, from, to } of changes) {
       const group = rows.filter((r) => r.reads === reads)
@@ -146,6 +151,9 @@ export async function changeAsk(s: Session, r: Request, app: string) {
           x.shown = [...new Set(x.shown.filter(allowed))]
           if (!x.shown.length) return refuse(400, "invalid_request")
         } else if (!x.tool && !tools.length) return refuse(400, "invalid_request")
+        // A group allow must name every action of its group the app can allow: an unnamed one would be allowed in silence, and a block over it would go with the group's rule.
+        if (version !== undefined && !x.tool && tools.some((t) => t.kind !== "always" && (t.kind === "reads") === x.reads && !(x.shown ?? []).includes(t.tool)))
+          return refuse(409, "setting_changed")
       }
     }
     const verify = await stepUp(userId, s.session.id, before.held, { request: r, body: { method, code }, cookies, locked: before.locked }, async () => true)
@@ -157,7 +165,7 @@ export async function changeAsk(s: Session, r: Request, app: string) {
       // The rows stored now, so the page shows what a save did without a second read or a copy of these rules.
       choices = (await settings(c, userId, app)).map(({ tool, reads, setting }) => ({ tool, reads, setting }))
     })
-    return Response.json({ ok: true, choices }, { headers: { ...noStore, ...(cookies[0] && { "set-cookie": cookies[0] }) } })
+    return Response.json({ ok: true, choices, version: versionOf(choices) }, { headers: { ...noStore, ...(cookies[0] && { "set-cookie": cookies[0] }) } })
   })
 }
 
