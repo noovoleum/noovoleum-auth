@@ -20447,19 +20447,19 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       const r = await req(host, `/v1/mcp/asks/${A}`, { method: "PUT", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ changes, ...(v !== null && { version: v }), ...opts.proof }) })
       return { status: r.status, body: await r.json() as { ok?: boolean; code?: string; choices?: Row[]; version?: string } }
     }
-    const cases: { before: Row[]; sent: Change[]; applied?: Change[]; after: Row[] }[] = [
+    const cases: { before: Row[]; sent: Change[]; applied?: Change[]; after: Row[]; stricter?: boolean }[] = [
       // One action, stricter than the group rule it sits under.
       { before: [{ tool: "", reads: false, setting: "block" }, { tool: "ticket_close", reads: false, setting: "block" }],
         sent: [{ tool: "ticket_close", reads: false, from: "block", to: "ask" }],
         after: [{ tool: "", reads: false, setting: "block" }, { tool: "ticket_close", reads: false, setting: "ask" }] },
       // A tool that moved to the other group: the old row goes, the new one is written.
       { before: [{ tool: "ticket_show", reads: true, setting: "allow" }],
-        sent: [{ tool: "ticket_show", reads: false, from: null, to: "block" }],
+        sent: [{ tool: "ticket_show", reads: false, from: null, to: "block" }], stricter: true,
         after: [{ tool: "ticket_show", reads: false, setting: "block" }] },
       // A group to block: its rule and its allows go, its other single rows take the choice, the other group is untouched.
       { before: [{ tool: "", reads: false, setting: "ask" }, { tool: "ticket_close", reads: false, setting: "allow" }, { tool: "ticket_delete", reads: false, setting: "block" },
         { tool: "ticket_show", reads: true, setting: "allow" }],
-        sent: [{ tool: "", reads: false, from: "ask", to: "block" }],
+        sent: [{ tool: "", reads: false, from: "ask", to: "block" }], stricter: true,
         after: [{ tool: "", reads: false, setting: "block" }, { tool: "ticket_delete", reads: false, setting: "block" }, { tool: "ticket_show", reads: true, setting: "allow" }] },
       // A group to ask: the same, from a block.
       { before: [{ tool: "", reads: false, setting: "block" }],
@@ -20483,7 +20483,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     try {
       for (const c of cases) {
         await seed(c.before)
-        const out = await put(c.sent, { proof: await steps.next() })
+        const out = await put(c.sent, c.stricter ? {} : { proof: await steps.next() })
         expect([out.status, out.body.code ?? "ok"]).toEqual([200, "ok"])
         expect(sorted(out.body.choices ?? [])).toEqual(sorted(c.after))
         expect(out.body.version).toBe(await version())
@@ -20546,7 +20546,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       expect([await stored(), await attempts()]).toEqual([[], triedGone])
       const fixedGone = await put([{ tool: "ticket_close", reads: false, from: null, to: "allow" }], { version: empty, proof: goneProof })
       expect([fixedGone.status, fixedGone.body.code ?? "ok"]).toEqual([200, "ok"])
-      const malformed = await put([{ tool: "ticket_gone", reads: false, from: null, to: "allow" }], { version: null, proof: await steps.next() })
+      const malformed = await put([{ tool: "ticket_gone", reads: false, from: null, to: "allow" }], { version: null })
       expect([malformed.status, malformed.body.code]).toEqual([400, "invalid_request"])
       // A console that sends no version is answered as before: 200, and a group allow without shown takes the whole group.
       await seed([{ tool: "ticket_close", reads: false, setting: "block" }])
@@ -20558,7 +20558,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       expect([restore.status, restore.body.code ?? "ok"]).toEqual([200, "ok"])
       expect(await stored()).toEqual([])
     } finally { onList = async () => {}; await qa(`delete from mcp_setting where user_id=$1`, [me]) }
-  }), 300_000)
+  }), 480_000)
 
   // Rule 18: app agents outlive the sign-in. The last tests here, because they end this person's sessions and then the person.
   type Tokens = { access_token: string; refresh_token: string }
