@@ -203,8 +203,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     expect(scope.get_by_role("button", name="Save", exact=True)).to_have_count(0)
                     expect(scope.get_by_text("Confirm with passkey")).to_have_count(0)
 
-                def refused():  # the only alert on the page, whether or not the app is still in the list
-                    expect(page.get_by_role("alert")).to_have_text("Nothing was saved: the settings or the actions of Warden changed meanwhile. Check them and choose again.")
+                def refused():  # the only alert in the page, whether or not the app is still in the list (the UI library keeps an empty one outside)
+                    expect(page.get_by_role("main").get_by_role("alert")).to_have_text("Nothing was saved: the settings or the actions of Warden changed meanwhile. Check them and choose again.")
 
                 def two_apps():
                     return [{"app": "warden", "name": "Warden", "version": "v1", "choices": [R("close_ticket", False, "block")]},
@@ -817,7 +817,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 refused()
                 sent(start, allowed26, proven26)
                 radio(app(), "Close ticket", "Blocked").click()
-                expect(page.get_by_role("alert")).to_have_count(0)  # gone with the next change
+                expect(page.get_by_role("main").get_by_role("alert")).to_have_count(0)  # gone with the next change
                 app().get_by_role("button", name="Discard", exact=True).click()
 
                 # 27. The app's list is read again after a save: while that read is out no choice is possible, also after the save
