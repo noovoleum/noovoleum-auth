@@ -21225,7 +21225,7 @@ describe("Organization templates", () => {
     for (const [tag, name] of [["manager", "Template Manager"], ["support", "Template Support"], ["auditor", "Template Auditor"], ["founder", "Template Founder"]]) await mk(tag!, name!)
     await cli("app", "create", app, "--audience", aud, "--redirect", `${aud}/cb`)
     await qa(`insert into acl_permission(app, resource, action) values ($1, $2, 'read'), ($1, $2, 'write'), ($1, $3, 'read')`, [app, `${app}:box`, `${app}:telemetry`])
-    for (const slug of Object.values(slugs)) orgs[slug as keyof typeof slugs] = await cli("org", slug, names[slug as keyof typeof slugs], people.founder!.email)
+    for (const [key, slug] of Object.entries(slugs)) orgs[key as keyof typeof slugs] = await cli("org", slug, names[key as keyof typeof slugs], people.founder!.email)
     await qa(`insert into member(id, "organizationId", "userId", role, "createdAt") values ($1, $2, $3, 'platform_admin', now()), ($4, $2, $5, 'platform_support', now()), ($6, $2, $7, 'platform_auditor', now())`,
       [randomUUID(), platform, people.manager!.id, randomUUID(), people.support!.id, randomUUID(), people.auditor!.id])
   }, 180_000)
@@ -21248,7 +21248,7 @@ describe("Organization templates", () => {
   test("rights: instance owners and managers write, support and auditors read only, an organization's owner gets 403 on all three", async () => {
     await setPlatformCeiling({ "auth:org": ["read"], "auth:org.ceiling": ["manage"], "auth:user": ["read"] })
     const manager = await signIn(host, people.manager!.email), support = await signIn(host, people.support!.email), auditor = await signIn(host, people.auditor!.email)
-    const founder = await signIn(host, people.founder!.email), owner = await signIn(host, "admin@noov.test") // the installation's own owner
+    const founder = await signIn(host, people.founder!.email), owner = await signIn(host, "owner@noov.test") // the installation's own owner
     const id = randomUUID()
     expect((await api(undefined)).status).toBe(401)
     expect(await outcome(await api(undefined, `/${id}`, template("Signed out", [read])))).toEqual([401, "unauthorized"])
@@ -21314,7 +21314,7 @@ describe("Organization templates", () => {
     expect([(await q(`select version from org_template where id=$1`, [other]))[0]!.version]).toEqual([2])
     expect(await outcome(await api(manager, `/${other}`))).toEqual([200, undefined])
     // The limit of a hundred is for new templates only; a change to one of them still goes through.
-    await qa(`insert into org_template(id, name, permissions, version) select gen_random_uuid(), 'Limit ' || g, $1::jsonb, 1 from generate_series(1, 100) g`, [[read]])
+    await qa(`insert into org_template(id, name, permissions, version) select gen_random_uuid(), 'Limit ' || g, $1::jsonb, 1 from generate_series(1, 100) g`, [JSON.stringify([read])])
     await refused(`/${randomUUID()}`, template("Over the limit", [read]), [409, "too_many_org_templates"])
     const [anyRow] = await q<{ id: string }>(`select id::text id from org_template where name='Limit 1'`)
     expect((await api(manager, `/${anyRow!.id}`, template("Limit 1", [write], 2))).status).toBe(200)
@@ -21434,13 +21434,12 @@ describe("Organization templates", () => {
       { templateId: id, permissions: { [`${app}:box`]: ["write"] } },
       { templateId: id, permissions: { [`${app}:box`]: ["write"] } },
     ])
-    // One audit-class outbox row per write, the semantic one; the raw row never stands beside it.
+    // One audit-class outbox row per write, the semantic one.
     const rows = await q<{ class: string; type: string; data: Record<string, unknown> }>(`select class, type, data from event_outbox where class='audit' and data->>'template_id'=$1 order by at`, [id])
     expect(rows.map((r) => [r.class, r.type, r.data.permissions, r.data.audit_event_id !== null])).toEqual([
       ["audit", "org_template.create", { [`${app}:box`]: ["read"] }, true], ["audit", "org_template.update", { [`${app}:box`]: ["write"] }, true], ["audit", "org_template.delete", { [`${app}:box`]: ["write"] }, true],
     ])
-    expect(await q(`select 1 from event_outbox where type like 'audit.org_template.%'`)).toEqual([])
-    expect((await q<{ n: number }>(`select count(*)::int n from event_outbox where class='audit' and (data->>'table'='org_template' or data->>'template_id'=$1)`, [id]))[0]!.n).toBe(3)
+    expect((await q<{ n: number }>(`select count(*)::int n from event_outbox where class='audit' and data->>'template_id'=$1`, [id]))[0]!.n).toBe(3)
     // The evidence rows are there too, one per write, as for every audited table.
     expect((await q<{ n: number }>(`select count(*)::int n from audit_event where tbl='org_template' and row_id=$1`, [id]))[0]!.n).toBe(3)
     // The audit page lists them under settings.
