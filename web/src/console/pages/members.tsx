@@ -339,8 +339,9 @@ export function Members({ orgId }: { orgId: string }) {
   const [removingBusy, setRemovingBusy] = useState(false)
   const [removingError, setRemovingError] = useState<string | null>(null)
   const searchRef = useRef<HTMLInputElement>(null)
-  // The list was really read: a failed read is unverified, never proof that a person is gone or a right is lost.
-  const listVerified = query.isSuccess && !query.isFetching && !checking
+  // The list was really read: a failed or paused read (offline) is unverified, never proof that a person is gone or a
+  // right is lost.
+  const listVerified = query.isSuccess && query.fetchStatus === "idle" && !checking
   const target = removing ? members.find((m) => m.id === removing.id) : undefined
   const targetRight = target ? rights(target).canRemove : false
   const removalGone = removing !== null && listVerified && !target
@@ -354,7 +355,8 @@ export function Members({ orgId }: { orgId: string }) {
   // Where the focus goes when the question closes: the row's menu button if it is there, enabled and visible, else the
   // search field, else the page heading.
   const finalFocus = () => {
-    const menu = !removalDone.current && removing ? document.getElementById(`member-menu-${removing.id}`) : null
+    // Only a verified list may send the focus back to a row's menu button: an unverified one may lose that row.
+    const menu = !removalDone.current && listVerified && removing ? document.getElementById(`member-menu-${removing.id}`) : null
     if (menu instanceof HTMLButtonElement && !menu.disabled && menu.offsetParent !== null) return menu
     const search = searchRef.current
     if (search && !search.disabled && search.offsetParent !== null) return search
@@ -371,14 +373,16 @@ export function Members({ orgId }: { orgId: string }) {
       await json(membersPath(orgId, removing.id), { method: "DELETE" })
       toast.success(`${removing.name} removed`)
       removalDone.current = true
+      const pageHeading = document.querySelector<HTMLElement>("main h1")
       setRemoving(null)
       await refresh()
-      // The refresh may have taken the search field away too (the last member, a failed read): once the page has
-      // drawn again, the heading takes the focus if the document has it.
+      // The refresh may have taken the search field away too (the last member, a failed read): once the page has drawn
+      // again, this page's heading takes the focus if the document has it, and only if this page is still on screen.
       requestAnimationFrame(() => setTimeout(() => {
         if (document.activeElement && document.activeElement !== document.body) return
-        const heading = document.querySelector<HTMLElement>("main h1")
-        if (heading) { heading.tabIndex = -1; heading.focus() }
+        if (!pageHeading?.isConnected) return
+        pageHeading.tabIndex = -1
+        pageHeading.focus()
       }, 0))
     } catch (e) {
       setRemovingError(e instanceof ApiError && e.status === 404 ? "That membership no longer exists." : e instanceof Error ? e.message : "Could not remove the member.")
@@ -476,14 +480,14 @@ export function Members({ orgId }: { orgId: string }) {
         <AlertDialog open onOpenChange={(open) => { if (!open && !removingBusy) closeRemove() }}>
           <AlertDialogContent finalFocus={finalFocus}>
             <AlertDialogHeader>
-              <AlertDialogTitle>{removalGone ? "Remove member?" : `Remove ${removing.name}?`}</AlertDialogTitle>
-              <AlertDialogDescription>
+              <AlertDialogTitle className="[overflow-wrap:anywhere]">{removalGone ? "Remove member?" : `Remove ${removing.name}?`}</AlertDialogTitle>
+              <AlertDialogDescription className="[overflow-wrap:anywhere]">
                 {!listVerified
-                  ? query.isError ? `Could not check whether ${removedName} can be removed: the member list could not be read.`
-                    : `Checking whether ${removedName} can be removed…`
+                  ? checking || query.fetchStatus === "fetching" ? `Checking whether ${removedName} can be removed…`
+                    : `Could not check whether ${removedName} can be removed: the member list could not be read.`
                   : removalGone ? "That membership is no longer in this list."
                     : removalDenied ? `You can no longer remove ${removedName} from this organization.`
-                      : <>Remove {removing.name}{removing.email && removing.email !== removing.name && <> (<span className="[overflow-wrap:anywhere]">{removing.email}</span>)</>} from this organization. This does not delete their account.</>}
+                      : `Remove ${removing.name}${removing.email && removing.email !== removing.name ? ` (${removing.email})` : ""} from this organization. This does not delete their account.`}
               </AlertDialogDescription>
             </AlertDialogHeader>
             {removingError && <p role="alert" className="text-sm text-destructive [overflow-wrap:anywhere]">{removingError}</p>}
@@ -508,7 +512,7 @@ export function Members({ orgId }: { orgId: string }) {
         {roles.isError && !pinned && <p role="alert" className="text-sm text-destructive">Could not load this organization’s custom roles, so only built-in roles are offered. {roles.error.message}</p>}
         {appRoleState === "failed" && <p role="alert" className="text-sm text-destructive">Could not load the roles people hold. {appRoles.error?.message}</p>}
         {appRoleState === "not-allowed" && <p className="text-sm text-muted-foreground">Your access doesn’t include the roles people hold here.</p>}
-        {appFilterPaused && roleFilter !== undefined && <p role="status" className="text-sm text-muted-foreground">The role filter is paused while the roles people hold can’t be read, so every member is shown.</p>}
+        {appFilterPaused && roleFilter !== undefined && <p role="status" className="text-sm text-muted-foreground">The role filter is paused while the roles people hold can’t be read.</p>}
         {members.length === 0 ? (
           <EmptyState
             icon={Users}
