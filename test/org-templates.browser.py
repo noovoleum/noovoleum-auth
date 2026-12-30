@@ -392,7 +392,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_text("Could not read the template again. Your changes are still here.", exact=True)).to_be_visible()
                 expect(alert).to_be_visible()
                 expect(page.get_by_label("Description", exact=True)).to_have_value("Now with boxes written too")
-                expect(bar()).to_have_count(0)  # a conflict is no change to save
+                expect(bar().get_by_role("button", name="Save template", exact=True)).to_be_disabled()  # the edit stays, but nothing saves over a conflict
                 state["list_fail"] = False
                 state["templates"] = [template(PARTNER, "Field partner", ["nexus:box:read"], 5, "Changed elsewhere", [NUSANTARA])] + [t for t in state["templates"] if t["id"] != PARTNER]
                 state["put_status"], state["put_code"] = 200, None
