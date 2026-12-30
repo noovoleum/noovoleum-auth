@@ -36,6 +36,7 @@ CODE = "481207"
 ORG_NAME = "Nusantara Energi"
 WHO = "Instance owners and instance managers, and members allowed to manage single sign-on, can change this connection."
 NOT_INCLUDED = "Single sign-on isn’t included in this organization’s apps and features. An instance owner or instance manager can add it."
+NO_PERMISSION = "You don’t have permission to view this organization’s single sign-on connections."
 INACTIVE = "Single sign-on can’t be changed while this organization or a parent organization is inactive."
 ORG_DETAIL = {"id": "nusantara", "slug": "nusantara", "name": ORG_NAME, "pinned": False, "eligible": True}
 ISSUER = "https://idp.nusantara.example"
@@ -101,7 +102,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         assert tail == "" and parse_qs(urlsplit(req.url).query) == {"orgId": ["central"]}, req.url
                         return r.fulfill(json={"items": []})
                     assert tail == "" and parse_qs(urlsplit(req.url).query) == {"orgId": ["nusantara"]}, req.url
-                    if not state["me"]["orgRead"] and not state["me"]["orgs"][0]["permissions"]:
+                    # What the server decides; "reads" is for when it knows more, or something newer, than this person's own entry.
+                    if not state.get("reads", state["me"]["orgRead"] or bool(state["me"]["orgs"][0]["permissions"])):
                         return r.fulfill(**problem(403, "forbidden"))
                     return r.fulfill(json={"items": conns})
                 body = req.post_data_json
@@ -303,9 +305,23 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if not phone:
                     expect(page.get_by_role("link", name="Single sign-on", exact=True).first).to_be_visible()
                 shot(f"limited-{role}")
+            # The sentence follows the server's answer: an owner or admin who can read sees who may change it, also when the right
+            # comes from an organization above; one refused with an older entry has no permission; so has a member of an inactive one.
+            for role, permissions, reads, eligible, sentence in (("owner", ["sso:connection:read"], True, True, WHO), ("admin", [], True, True, WHO),
+                    ("owner", ["sso:connection:read"], False, True, NO_PERMISSION), ("member", [], False, False, NO_PERMISSION), ("owner", [], False, False, INACTIVE)):
+                state.update(me=me(role, permissions), reads=reads)
+                state["me"]["orgs"][0]["eligible"] = eligible
+                page.goto(origin + "/orgs/nusantara/sso")
+                expect(page.get_by_text(sentence, exact=True)).to_be_visible()
+                for other in {WHO, NOT_INCLUDED, INACTIVE, NO_PERMISSION} - {sentence}:
+                    expect(page.get_by_text(other, exact=True)).to_have_count(0)
+                expect(item).to_have_count(1 if reads else 0)
+                for gone in ("Add connection", "Challenge domain for acme-sso", "Edit acme-sso", "Delete acme-sso"):
+                    expect(page.get_by_role("button", name=gone, exact=True)).to_have_count(0)
+            del state["reads"]
             state["me"] = me("member", [])
             page.goto(origin + "/orgs/nusantara/sso")
-            expect(page.get_by_text("You don’t have permission to view this organization’s single sign-on connections.", exact=True)).to_be_visible()
+            expect(page.get_by_text(NO_PERMISSION, exact=True)).to_be_visible()
             expect(page.get_by_text("forbidden", exact=False)).to_have_count(0)  # never the raw code
             expect(page.get_by_role("listitem", name="acme-sso", exact=True)).to_have_count(0)
             if not phone:

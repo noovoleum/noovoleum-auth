@@ -262,10 +262,11 @@ export function SsoPage({ orgId }: { orgId: string }) {
   const denied = query.error instanceof ApiError && (query.error.status === 401 || query.error.status === 403)
   const admin = membership && isOrgAdmin(membership.role) ? membership : undefined
   const explanation = org?.pinned ? "Staff sign-in is set up on the server, not here."
-    : denied && !admin ? "You don’t have permission to view this organization’s single sign-on connections."
-    : org?.eligible === false ? "Single sign-on can’t be changed while this organization or a parent organization is inactive."
+    : org?.eligible === false && (admin || !denied) ? "Single sign-on can’t be changed while this organization or a parent organization is inactive."
+    : !denied ? "Instance owners and instance managers, and members allowed to manage single sign-on, can change this connection."
+    // Only a refusal says it isn't included: the right to read can also come from an organization above, which /v1/me leaves out.
     : admin && !admin.permissions.includes("sso:connection:read") ? "Single sign-on isn’t included in this organization’s apps and features. An instance owner or instance manager can add it."
-    : "Instance owners and instance managers, and members allowed to manage single sign-on, can change this connection."
+    : "You don’t have permission to view this organization’s single sign-on connections."
   return <>
     <PageHeader title="Single sign-on" description="Let people at your email domain sign in with your own identity provider (OpenID Connect or SAML)." />
     {!org && detail.isError ? <div role="alert" className="flex items-center gap-3 text-sm"><span>The organization could not be loaded.</span>
