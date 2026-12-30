@@ -21197,8 +21197,8 @@ describe("Organization templates", () => {
   const host = new URL(ORIGIN).host
   const app = `otpl${hex}`, aud = `https://${app}.test`
   const read = `${app}:box:read`, write = `${app}:box:write`, telemetry = `${app}:telemetry:read`
-  const slugs = { exact: `otpl-exact-${hex}`, star: `otpl-star-${hex}`, all: `otpl-all-${hex}`, more: `otpl-more-${hex}`, less: `otpl-less-${hex}`, gone: `otpl-gone-${hex}`, reads: `otpl-reads-${hex}`, auth: `otpl-auth-${hex}` }
-  const names = { exact: "Templates Exact", star: "Templates Star", all: "Templates All", more: "Templates More", less: "Templates Less", gone: "Templates Gone", reads: "Templates Reads", auth: "Templates Auth" } as const
+  const slugs = { exact: `otpl-exact-${hex}`, star: `otpl-star-${hex}`, all: `otpl-all-${hex}`, more: `otpl-more-${hex}`, less: `otpl-less-${hex}`, gone: `otpl-gone-${hex}`, reads: `otpl-reads-${hex}`, auth: `otpl-auth-${hex}`, full: `otpl-full-${hex}` }
+  const names = { exact: "Templates Exact", star: "Templates Star", all: "Templates All", more: "Templates More", less: "Templates Less", gone: "Templates Gone", reads: "Templates Reads", auth: "Templates Auth", full: "Templates Full" } as const
   const people: Record<string, { id: string; email: string }> = {}
   const orgs: Record<keyof typeof slugs, string> = {} as Record<keyof typeof slugs, string>
   let platform = "", savedCeiling: { resource: string; action: string }[] = []
@@ -21285,6 +21285,7 @@ describe("Organization templates", () => {
       template("   ", [read]), template("n".repeat(81), [read]), { name: 5, description: "", permissions: [read], version: 1 }, { ...template("X", [read]), name: "bad\u0007name" }, { ...template("X", [read]), name: "lone\uD800" },
       { ...template("X", [read]), description: "d".repeat(201) }, { ...template("X", [read]), description: null }, { ...template("X", [read]), description: 7 },
       template("X", []), { name: "X", description: "", permissions: "read", version: 1 }, { name: "X", description: "", permissions: [42], version: 1 }, template("X", [read, "unregistered:thing:read"]), template("X", ["*"]), template("X", [`${app}:box:*`]),
+      { ...template("X", [read]), permissions: ["nexus:box:re\u0000ad"] },
       template("X", ["auth:org:read"]), template("X", ["platform:thing:read"]), template("X", ["system:thing:read"]),
       template("X", [read], 0), template("X", [read], 1.5), { ...template("X", [read]), version: "1" }, { ...template("X", [read]), extra: 1 }, { name: "X", permissions: [read] },
     ]) await refused(`/${id}`, body, [400, "invalid_org_template"])
@@ -21382,24 +21383,30 @@ describe("Organization templates", () => {
     await ceiling(slugs.gone, { [`${app}:box`]: ["read", "write"] })
     await ceiling(slugs.reads, { "*": ["read"] })
     await ceiling(slugs.auth, { "auth:org": ["read"] })
+    // The whole catalog without what administers Auth, as single rows: what a template of everything names.
+    const whole = (await q<{ p: string }>(`select resource||':'||action p from acl_permission where resource||':'||action !~ '^(auth|platform|system):'`)).map((r) => r.p).sort()
+    await ceiling(slugs.full, Object.fromEntries(Object.entries(Object.groupBy(whole, (p) => p.slice(0, p.lastIndexOf(":")))).map(([resource, own]) => [resource, own!.map((p) => p.slice(p.lastIndexOf(":") + 1))])))
     await qa(`update organization set deleted_at=now() where id=$1`, [orgs.gone])
     try {
       await qa(`delete from org_template`)
-      const two = randomUUID(), three = randomUUID(), readsOnly = randomUUID()
+      const two = randomUUID(), three = randomUUID(), readsOnly = randomUUID(), everything = randomUUID()
       // A `*:read` row covers every read feature every app registers, so the template that matches it names them all.
       const everyRead = (await q<{ p: string }>(`select resource||':'||action p from acl_permission where action='read' and resource||':'||action !~ '^(auth|platform|system):'`)).map((r) => r.p).sort()
       expect((await api(manager, `/${two}`, template("Template two", [write, read]))).status).toBe(200)
       expect((await api(manager, `/${three}`, template("Template three", [read, write, telemetry]))).status).toBe(200)
       expect((await api(manager, `/${readsOnly}`, template("Template reads", everyRead))).status).toBe(200)
+      expect((await api(manager, `/${everything}`, template("Template whole", whole))).status).toBe(200)
       const items = await listed(manager)
-      expect(items.map((t) => t.id)).toEqual([readsOnly, three, two]) // by name
+      expect(items.map((t) => t.id)).toEqual([readsOnly, three, two, everything]) // by name
       const of = (id: string) => items.find((t) => t.id === id)!.organizations
       const org = (key: keyof typeof slugs) => ({ id: orgs[key], name: names[key], slug: slugs[key] })
       // Exact rows and a `*` row allow the same two features; one more (the three), one less (read alone) and a deleted one do not count.
       expect(of(two)).toEqual([org("exact"), org("star")])
-      // The organization with everything allows exactly the three too, and is still never listed.
       expect(of(three)).toEqual([org("more")])
       expect(of(readsOnly)).toEqual([org("reads")])
+      // A template of the whole catalog is listed for the organization that allows exactly that as single rows, and never
+      // for the one with `*:*`: what that one has grows with every app, it is not "exactly" anything.
+      expect(of(everything)).toEqual([org("full")])
       expect(JSON.stringify(items)).not.toMatch(/noovoleum|Templates Gone|Templates Less|Templates All|Templates Auth/)
       expect(items[0]).toMatchObject({ name: "Template reads", description: "", permissions: everyRead, version: 1 })
       expect(typeof items[0]!.updated_at).toBe("string")
@@ -21411,6 +21418,7 @@ describe("Organization templates", () => {
         expect(nowOf(two)).toEqual([org("exact"), org("less"), org("star")]) // read alone now
         expect(nowOf(three)).toEqual([org("more")])
         expect(nowOf(readsOnly)).toEqual([org("reads")])
+        expect(nowOf(everything)).toEqual([org("full")]) // both sides lose the name alike
       } finally { await qa(`insert into acl_permission(app, resource, action) values ($1, $2, 'write')`, [app, `${app}:box`]) }
       // Who may not read organizations gets nothing; the answer is the organizations read's.
       expect((await api(await signIn(host, people.founder!.email))).status).toBe(403)

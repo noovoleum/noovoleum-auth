@@ -42,6 +42,8 @@ FULL_BOX = "44444444-4444-4444-8444-444444444444"
 WARDEN_ONLY = "66666666-6666-4666-8666-666666666666"
 NUSANTARA = {"id": "nusantara", "name": "Nusantara Energi", "slug": "nusantara"}
 BRANTIKA = {"id": "brantika", "name": "Brantika Refinery", "slug": "brantika"}
+# Eleven organizations behind one count: the card must reach its last one by keyboard and by touch.
+MANY = {n: {"id": f"many-{n:02d}", "name": f"Organization {n:02d}", "slug": f"many-{n:02d}"} for n in range(1, 12)}
 APPS = [
     {"app": "auth", "audience": "https://auth.example", "updatedAt": "2026-11-20T00:00:00Z", "permissions": ["auth:org:read"]},
     {"app": "nexus", "audience": "https://nexus.example", "updatedAt": "2026-11-20T00:00:00Z", "permissions": ["nexus:box:read", "nexus:box:write"]},
@@ -100,7 +102,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
                 errors = []
                 page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
-                state = {"orgRead": True, "manage": True, "templates": fresh_templates(), "list_fail": False, "list_hold": False, "parked": [], "recompute": False,
+                state = {"orgRead": True, "manage": True, "templates": fresh_templates(), "list_fail": False, "list_hold": False, "parked": [], "parked_ceiling": [], "parked_writes": [], "recompute": False,
                          "ceiling": {"everything": False, "permissions": ["nexus:box:read", "warden:device:commissioning", "warden:device:decommission"]},
                          "usage": WARDEN_OPS, "put_status": 200, "put_code": None, "deleted": []}
                 saves, ceiling_saves = [], []
@@ -122,6 +124,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         return
                     if state["list_fail"]:
                         return problem(r, 503, "unavailable")
+                    if state.get("bump"):
+                        # The chosen template changed under the dialog or under the editor: another version is in the list now.
+                        changed = [dict(t, version=t["version"] + 1) if t["id"] == state["bump"] else t for t in state["templates"]]
+                        state["templates"], state["bump"] = changed, None
                     items = same_now(state["templates"], state["ceiling"]) if state["recompute"] else state["templates"]
                     r.fulfill(json={"items": deepcopy(items)})
 
@@ -133,6 +139,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         return r.fulfill(json={"ok": True})
                     body = r.request.post_data_json
                     saves.append((id_, body))
+                    if state.get("put_hold"):
+                        state["put_hold"] = False
+                        state["parked_writes"].append(r)
+                        return
                     if state["put_status"] != 200:
                         return problem(r, state["put_status"], state["put_code"])
                     old = next((t for t in state["templates"] if t["id"] == id_), None)
@@ -143,14 +153,23 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     if r.request.method == "PUT":
                         ceiling_saves.append(r.request.post_data_json)
                         state["ceiling"] = {"everything": False, "permissions": sorted(f"{res}:{a}" for res, acts in ceiling_saves[-1]["permissions"].items() for a in acts)}
+                    if state.get("ceiling_hold"):
+                        state["ceiling_hold"] = False
+                        state["parked_ceiling"].append(r)
+                        return
+                    if state.get("ceiling_fail"):
+                        return problem(r, 503, "unavailable")
                     r.fulfill(json=state["ceiling"])
+
+                def apps(r):
+                    return problem(r, 503, "unavailable") if state.get("apps_fail") else r.fulfill(json=APPS)
 
                 def engine_orgs(r):
                     parts = urlsplit(r.request.url).path.split("/")[4:]
                     if parts[1:] == ["usage"]:
                         return r.fulfill(json=state["usage"])
                     assert len(parts) == 1, parts
-                    org = {"nusantara": NUSANTARA, "brantika": BRANTIKA}.get(parts[0])
+                    org = {"nusantara": NUSANTARA, "brantika": BRANTIKA}.get(parts[0]) or (MANY[int(parts[0][5:])] if parts[0].startswith("many-") else None)
                     return r.fulfill(json={**org, "kind": "partner", "status": "active", "pinned": False, "eligible": True, "more_members": False, "roles": [], "members": []}) if org else problem(r, 404, "not_found")
 
                 fixture("**/api/auth/**", {})
@@ -158,7 +177,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 fixture("**/v1/me/apps/overview", [])
                 fixture("**/v1/meta", {"issuer": "https://auth.noovoleum.example/api/auth", "sso": False, "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 25600000})
                 fixture("**/v1/setup", {"code": "not_found"}, 404)
-                fixture("**/v1/apps", APPS)
+                page.route("**/v1/apps", apps)
                 page.route("**/v1/me", me)
                 page.route("**/v1/engine/org-templates/*", template_write)
                 page.route("**/v1/engine/org-templates", templates_list)
@@ -177,6 +196,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 def bar():
                     return page.get_by_role("region", name="Unsaved changes", exact=True)
+
+                def reread():
+                    # React Query reads the queries again when the window comes back: hidden, then visible.
+                    page.evaluate("Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true }); window.dispatchEvent(new Event('visibilitychange'))")
+                    page.evaluate("Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true }); window.dispatchEvent(new Event('visibilitychange'))")
 
                 if phone:
                     assert page.evaluate("matchMedia('(pointer: coarse)').matches"), "phone run must emulate a coarse pointer"
@@ -231,6 +255,35 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     page.keyboard.press("Escape")
                     expect(same).to_have_attribute("aria-expanded", "false")
                 expect(card).to_have_count(0)
+                # Eleven organizations: the card lists them all, in a list that scrolls; the last link is reached with Tab and by touch.
+                state["templates"] = [dict(t, organizations=list(MANY.values())) if t["id"] == PARTNER else t for t in state["templates"]]
+                reread()
+                eleven = partner.get_by_role("button", name="Organizations with exactly the features of Field partner: 11 organizations", exact=True)
+                expect(eleven).to_be_visible()
+                expect(card).to_have_count(0)
+                last_link = card.get_by_role("link", name="Organization 11", exact=True)
+                if phone:
+                    eleven.tap()
+                    last_link.scroll_into_view_if_needed()
+                    expect(last_link).to_be_visible()
+                    assert last_link.evaluate("el => el.offsetHeight") >= 44
+                    last_link.tap()
+                    expect(page).to_have_url(origin + "/system/organizations/many-11/apps")
+                    page.goto(origin + "/system/organization-templates")
+                    expect(page.get_by_role("link", name="Field partner", exact=True)).to_be_visible()
+                else:
+                    partner.get_by_role("link", name="Field partner", exact=True).focus()
+                    page.keyboard.press("Tab")
+                    same.press("Enter")  # pinned: Tab now moves into the card
+                    for _ in range(10):
+                        page.keyboard.press("Tab")
+                    expect(last_link).to_be_focused()
+                    expect(card.get_by_text("And 1 more", exact=False)).to_have_count(0)
+                    page.keyboard.press("Escape")
+                    expect(card).to_have_count(0)
+                state["templates"] = fresh_templates()
+                reread()
+                expect(partner.get_by_role("button", name="Organizations with exactly the features of Field partner: 1 organization", exact=True)).to_be_visible()
                 expect(page.get_by_text("Templates are copied when applied.", exact=False)).to_be_visible()
                 tabs = page.get_by_role("navigation", name="Organizations pages")
                 expect(tabs.get_by_role("link", name="Templates", exact=True)).to_have_attribute("aria-current", "page")
@@ -330,18 +383,29 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(bar()).to_contain_text("details changed")
                 expect(bar().get_by_text("added", exact=False)).to_have_count(0)
                 shot("org-template-details")
-                # A conflict: somebody else saved first. Reload shows their version.
+                # A conflict: somebody else saved first. Delete is off meanwhile. A reload that fails keeps the edit and the
+                # conflict; one that succeeds shows their version.
                 state["put_status"], state["put_code"] = 409, "org_template_version"
                 bar().get_by_role("button", name="Save template", exact=True).click()
                 assert saves[-1] == (PARTNER, {"name": "Field partner", "description": "Now with boxes written too", "permissions": ["nexus:box:read", "nexus:box:write", "warden:device:commissioning"], "version": 5}), saves[-1]
                 alert = page.get_by_role("alert").filter(has_text="Someone else changed this template while you were editing.")
                 expect(alert).to_be_visible()
+                expect(alert).to_contain_text("Reloading shows the latest version and discards your changes.")
                 expect(page.get_by_label("Description", exact=True)).to_be_disabled()
+                expect(page.get_by_role("button", name="Delete Field partner", exact=True)).to_be_disabled()
                 shot("org-template-conflict")
+                state["list_fail"] = True
+                alert.get_by_role("button", name="Reload template", exact=True).click()
+                expect(page.get_by_text("Could not read the template again. Your changes are still here.", exact=True)).to_be_visible()
+                expect(alert).to_be_visible()
+                expect(page.get_by_label("Description", exact=True)).to_have_value("Now with boxes written too")
+                expect(bar()).to_have_count(0)  # a conflict is no change to save
+                state["list_fail"] = False
                 state["templates"] = [template(PARTNER, "Field partner", ["nexus:box:read"], 5, "Changed elsewhere", [NUSANTARA])] + [t for t in state["templates"] if t["id"] != PARTNER]
                 state["put_status"], state["put_code"] = 200, None
                 alert.get_by_role("button", name="Reload template", exact=True).click()
                 expect(alert).to_have_count(0)
+                expect(page.get_by_text("Could not read the template again. Your changes are still here.", exact=True)).to_have_count(0)
                 expect(page.get_by_label("Description", exact=True)).to_have_value("Changed elsewhere")
                 expect(page.get_by_role("checkbox", name="nexus:box:write", exact=True)).not_to_be_checked()
                 expect(bar()).to_have_count(0)
@@ -371,6 +435,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.goto(origin + "/system/organization-templates/55555555-5555-4555-8555-555555555555")
                 expect(page.get_by_role("heading", name="Template not found", exact=True)).to_be_visible()
                 expect(page.get_by_role("link", name="Back to templates", exact=True)).to_have_attribute("href", "/system/organization-templates")
+                # An existing template while the apps could not be read: that error at once, not a loading state that never ends.
+                state["apps_fail"] = True
+                page.goto(origin + f"/system/organization-templates/{saves[0][0]}")
+                expect(page.get_by_role("heading", name="Warehouse crew", exact=True)).to_be_visible()
+                expect(page.get_by_text("Could not load the apps, so the features can’t be edited. Reload the page to try again.", exact=True)).to_be_visible()
+                expect(page.get_by_role("status", name="Loading template", exact=True)).to_have_count(0)
+                state["apps_fail"] = False
 
                 # ---- Apps and features of one organization ------------------------------------------------------------
                 state["recompute"] = True
@@ -381,6 +452,23 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 apps_page = origin + "/system/organizations/nusantara/apps"
                 start = page.get_by_role("button", name="Start from template", exact=True)
                 save_as = page.get_by_role("button", name="Save as template", exact=True)
+                # The limit held back: no buttons, nothing to load. Then it fails, and Retry works.
+                state["ceiling_hold"] = True
+                page.goto(apps_page)
+                expect(page.get_by_label("Loading apps and features")).to_be_visible()
+                expect(start).to_have_count(0)
+                expect(save_as).to_have_count(0)
+                state["parked_ceiling"].pop(0).fulfill(json=state["ceiling"])
+                expect(start).to_be_visible()
+                expect(save_as).to_be_visible()
+                state["ceiling_fail"] = True
+                page.goto(apps_page)
+                expect(page.get_by_text("Could not load apps and features.", exact=True)).to_be_visible()
+                expect(start).to_have_count(0)
+                expect(save_as).to_have_count(0)
+                state["ceiling_fail"] = False
+                page.get_by_role("button", name="Retry", exact=True).click()
+                expect(start).to_be_visible()
                 page.goto(apps_page)
                 expect(page.get_by_role("heading", name="Apps and features", exact=True)).to_be_visible()
                 # The organization allows exactly "Exact now": one line says so, linked.
@@ -396,7 +484,19 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(dialog.get_by_text("This organization already has exactly these features.", exact=True)).to_be_visible()
                 expect(dialog.get_by_role("button", name="Load into editor", exact=True)).to_be_disabled()
                 shot("org-apps-start-same")
+                # The list changes under the dialog: the chosen template is gone as it was chosen, and Load is off until another is chosen.
+                dialog.get_by_label("Reporting only", exact=True).check()
+                expect(dialog.get_by_role("button", name="Load into editor", exact=True)).to_be_enabled()
+                state["bump"] = REPORTING
+                reread()
+                expect(dialog.get_by_label("Reporting only", exact=True)).not_to_be_checked()
+                expect(dialog.get_by_text("That template is no longer in the list as it was chosen. Choose again.", exact=True)).to_be_visible()
+                expect(dialog.get_by_role("button", name="Load into editor", exact=True)).to_be_disabled()
+                dialog.get_by_label("Reporting only", exact=True).check()  # the new version, chosen again
+                expect(dialog.get_by_role("button", name="Load into editor", exact=True)).to_be_enabled()
+                dialog.get_by_role("button", name="Cancel", exact=True).click()
                 # A template that takes features away from a role somebody holds: the counts, then the impact warning after the load.
+                start.click()
                 dialog.get_by_label("Reporting only", exact=True).check()
                 expect(dialog.get_by_text("+0 added, −2 removed", exact=True)).to_be_visible()
                 expect(dialog.get_by_text("will be replaced", exact=False)).to_have_count(0)
@@ -418,9 +518,18 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(dialog.get_by_role("status")).to_have_text("+0 added, −1 removed Your unsaved changes below will be replaced.")
                 dialog.get_by_role("button", name="Load into editor", exact=True).click()
                 expect(bar()).to_contain_text("2 removed")  # counted from the stored rows, not from the draft
+                # After the save the limit is read again, and that read is held back: Start opens, but nothing loads until it lands.
+                state["ceiling_hold"] = True
                 bar().get_by_role("button", name="Save", exact=True).click()
                 expect(bar()).to_have_count(0)
                 assert ceiling_saves[-1] == {"permissions": {"nexus:box": ["read"]}}, ceiling_saves[-1]
+                start.click()
+                dialog.get_by_label("Warden only", exact=True).check()
+                expect(dialog.get_by_role("button", name="Load into editor", exact=True)).to_be_disabled()
+                expect(dialog.get_by_text("+1 added, −1 removed", exact=True)).to_be_visible()
+                state["parked_ceiling"].pop(0).fulfill(json=state["ceiling"])
+                expect(dialog.get_by_role("button", name="Load into editor", exact=True)).to_be_enabled()
+                dialog.get_by_role("button", name="Cancel", exact=True).click()
                 page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
                 # A limit of one `*` row, with what administers Auth hidden under it: the load replaces the `*` by the feature it
                 # covered that administers Auth, and the save sends exactly that, never the `*` itself.
@@ -454,9 +563,18 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 dialog.get_by_label("Description", exact=True).fill("Nexus boxes, read and written")
                 shot("org-apps-save-as")
                 sent = len(saves)
+                state["put_hold"] = True
                 dialog.get_by_role("button", name="Save template", exact=True).dblclick()  # two presses, one request
-                expect(dialog).to_have_count(0)
+                # Held back: the fields are off and the dialog stays, Escape and Cancel included.
+                expect(dialog.get_by_label("Name", exact=True)).to_be_disabled()
+                expect(dialog.get_by_label("Description", exact=True)).to_be_disabled()
+                expect(dialog.get_by_role("button", name="Cancel", exact=True)).to_be_disabled()
+                page.keyboard.press("Escape")
+                expect(dialog).to_be_visible()
                 assert len(saves) == sent + 1, saves[sent:]
+                held = state["parked_writes"].pop(0)
+                held.fulfill(json={"id": urlsplit(held.request.url).path.rsplit("/", 1)[-1], "version": 1})
+                expect(dialog).to_have_count(0)
                 id_, body = saves[-1]
                 assert body == {"name": "Box reader", "description": "Nexus boxes, read and written", "permissions": ["nexus:box:read", "nexus:box:write"], "version": 1}, body
                 assert re.fullmatch(r"[0-9a-f-]{36}", id_), id_
