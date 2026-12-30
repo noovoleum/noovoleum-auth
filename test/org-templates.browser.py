@@ -428,7 +428,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 save_as.click()
                 dialog = page.get_by_role("dialog", name="Save as template")
                 expect(dialog.get_by_text("2 registered features on screen will be in it.", exact=True)).to_be_visible()
-                dialog.get_by_role("button", name="Save template", exact=True).click()  # no name yet
+                expect(dialog.get_by_role("button", name="Save template", exact=True)).to_be_disabled()  # no name yet
                 dialog.get_by_label("Name", exact=True).fill("  Box reader  ")
                 dialog.get_by_label("Description", exact=True).fill("Nexus boxes, read and written")
                 shot("org-apps-save-as")
