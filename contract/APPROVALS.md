@@ -781,8 +781,11 @@ Rules enforced by this table:
   - **The merge happens at commit.** The row triggers (`noov_audit`) and `writeAudit` stage entries in the
     transaction-local setting `noov.outbox_stage`; the deferred constraint trigger `noov_outbox_flush` (on `audit_event` and
     `acl_audit`) writes them once, when the transaction commits. A semantic event staged by `writeAudit` in the same
-    transaction claims the write: its row, with the first `audit_event_id` added, is the audit-class row and the raw
-    `audit.<table>.<op>` rows are dropped (`audit_event` still records every row change). Without one, the raw rows stand,
+    transaction claims the raw rows staged before it, back to the previous semantic event: its row, with the first `audit_event_id`
+    of those rows added (the transaction's first when it staged none of its own), is the audit-class row and the claimed raw
+    `audit.<table>.<op>` rows are dropped (`audit_event` still records every row change). Raw rows staged after the last semantic
+    event stand, one per distinct row write, so a request that writes more after its event, such as a name and a launch address in
+    one `PATCH`, gives the event and the raw row. Without a semantic event, the raw rows all stand,
     one per distinct row write, so a write that reaches an audited table by operator SQL or a path with no `writeAudit`
     still produces exactly one row, never zero.
   - **`writeAudit` outside the writing transaction** (`outbox=false`: the Better Auth member / invitation / role hooks, the

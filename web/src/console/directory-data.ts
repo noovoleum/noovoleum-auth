@@ -30,10 +30,12 @@ export async function answered(url: string, options?: RequestInit): Promise<Resp
     if (code === "step_up_required") throw fail("That confirmation is no longer valid. Confirm it’s you again.")
     if (code === "proposal_closed" || code === "proposal_changed") throw fail("This request already ended.")
     if (code === "proposal_cancelled") throw fail("Nothing was sent: the agent was disconnected or lost its access.")
+    if (code === "state_changed") throw fail("The details changed since this request was made. Nothing ran. Ask the agent for a new request.")
     if (code === "agent_renewing") throw fail("The agent is just renewing its sign-in. Nothing was sent. Try again.")
     if (code === "setting_changed") throw fail("This was changed somewhere else. Check it and save again.")
     if (code === "too_many_settings") throw fail("You can keep up to 1,000 of these choices.")
     if (code === "always_asks") throw fail("This action asks every time, so that choice can’t be saved.")
+    if (code === "app_not_connected") throw fail("Connect an agent to this app first.")
     if (code === "rate_limited") throw fail("Too many requests. Try again in a minute.")
     if (code === "step_up_failed") throw fail("Wrong code. Try again.")
     // A locked mailed code cannot be retried: only a new one works.
