@@ -15,9 +15,14 @@ test("applyChanges writes what saveSettings writes, one line of the rule each", 
   // A group to allow drops every row of the group and writes one allow for each name in `shown`; a name written drops that action's single row in the other group.
   expect(set(applyChanges([row(true, "", "block"), row(true, "a", "block"), row(true, "b", "ask"), row(true, "d", "allow"), row(false, "b", "block"), row(false, "c", "block")],
     [{ tool: "", reads: true, to: "allow", shown: ["a", "b"] }]))).toEqual({ "reads|a": "allow", "reads|b": "allow", "changes|c": "block" })
-  // In the order of the list: the second change sees the rows the first leaves.
+  // In the order of the list: the second change sees the rows the first leaves. Both groups with a moved action, in both orders:
+  // the last write owns the row.
   expect(set(applyChanges([row(false, "", "ask")], [{ tool: "a", reads: false, to: "allow" }, { tool: "b", reads: false, to: "block" }])))
     .toEqual({ "changes|": "ask", "changes|a": "allow", "changes|b": "block" })
+  expect(set(applyChanges([row(true, "", "block")], [{ tool: "", reads: true, to: "allow", shown: ["close"] }, { tool: "close", reads: false, to: "block" }])))
+    .toEqual({ "changes|close": "block" })
+  expect(set(applyChanges([row(true, "", "block")], [{ tool: "close", reads: false, to: "block" }, { tool: "", reads: true, to: "allow", shown: ["close"] }])))
+    .toEqual({ "reads|close": "allow" })
 })
 
 test("decide: a tool that changed groups keeps earlier restrictions but never earlier consent", () => {
