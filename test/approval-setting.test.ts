@@ -12,9 +12,13 @@ test("applyChanges writes what saveSettings writes, one line of the rule each", 
   // A group to ask or block drops its rule and its allows, takes the choice for its other single rows and stores its rule. The other group is untouched.
   expect(set(applyChanges([row(true, "", "ask"), row(true, "a", "allow"), row(true, "b", "block"), row(true, "c", "ask"), row(false, "d", "ask")],
     [{ tool: "", reads: true, to: "block" }]))).toEqual({ "reads|": "block", "reads|b": "block", "reads|c": "block", "changes|d": "ask" })
-  // A group to allow drops every row of the group and writes one allow for each name in `shown`; a name written drops that action's single row in the other group.
-  expect(set(applyChanges([row(true, "", "block"), row(true, "a", "block"), row(true, "b", "ask"), row(true, "d", "allow"), row(false, "b", "block"), row(false, "c", "block")],
-    [{ tool: "", reads: true, to: "allow", shown: ["a", "b"] }]))).toEqual({ "reads|a": "allow", "reads|b": "allow", "changes|c": "block" })
+  // A group to allow lifts only what it names: its rule and its allows go, a row that asks or blocks stays unless `shown` names
+  // it, and each name is written as an allow; a name written drops that action's single row in the other group.
+  expect(set(applyChanges([row(true, "", "block"), row(true, "a", "block"), row(true, "b", "ask"), row(true, "d", "allow"), row(true, "e", "block"), row(false, "b", "block"), row(false, "c", "block")],
+    [{ tool: "", reads: true, to: "allow", shown: ["a", "b"] }]))).toEqual({ "reads|a": "allow", "reads|b": "allow", "reads|e": "block", "changes|c": "block" })
+  // Without `shown` (an older console restoring the defaults) the whole group goes.
+  expect(set(applyChanges([row(true, "", "block"), row(true, "e", "block"), row(false, "c", "block")], [{ tool: "", reads: true, to: "allow" }])))
+    .toEqual({ "changes|c": "block" })
   // In the order of the list: the second change sees the rows the first leaves. Both groups with a moved action, in both orders:
   // the last write owns the row.
   expect(set(applyChanges([row(false, "", "ask")], [{ tool: "a", reads: false, to: "allow" }, { tool: "b", reads: false, to: "block" }])))

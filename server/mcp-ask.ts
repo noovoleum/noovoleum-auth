@@ -76,13 +76,16 @@ const appsFor = async (c: Reader, userId: string) =>
   [...new Set([...await mcpHeld(userId, "app", c), ...(await mcpHeld(userId, "admin", c)).filter((p) => p.startsWith("auth:")),
     ...(await c.query<{ app: string }>(`select distinct app||':' app from mcp_setting where user_id=$1`, [userId])).rows.map((r) => r.app)])]
 
-/** A group replaces its exceptions. Allow is expanded to the named, non-critical actions only. An exception that asked or blocked
- *  takes the group's choice instead of going: its action may have moved to the other group, where only that row still holds it (P12). */
+/** A group to ask or block replaces its exceptions: an exception that asked or blocked takes the group's choice instead of going,
+ *  since its action may have moved to the other group, where only that row still holds it. A group to allow lifts only what it
+ *  names: its rule and its allows go, a single row that asks or blocks stays unless `shown` names it; without `shown` (an older
+ *  console restoring the defaults) the whole group goes (P12). */
 export async function saveSettings(c: Reader, userId: string, app: string, changes: Pick<Change, "tool" | "reads" | "to" | "shown">[]) {
   for (const { tool, reads, to, shown } of changes) {
     if (!tool) {
-      await c.query(`delete from mcp_setting where user_id=$1 and app=$2 and reads=$3 and ($4 or tool='' or setting='allow')`, [userId, app, reads, to === "allow"])
-      await c.query(`update mcp_setting set setting=$4,at=clock_timestamp() where user_id=$1 and app=$2 and reads=$3`, [userId, app, reads, to])
+      await c.query(`delete from mcp_setting where user_id=$1 and app=$2 and reads=$3 and ($4 or tool='' or setting='allow')`, [userId, app, reads, to === "allow" && shown === undefined])
+      // Never for allow: the rows that stay are rows that ask or block.
+      if (to !== "allow") await c.query(`update mcp_setting set setting=$4,at=clock_timestamp() where user_id=$1 and app=$2 and reads=$3`, [userId, app, reads, to])
     }
     const names = tool || to !== "allow" ? [tool] : shown ?? []
     if (names.length) {
@@ -110,7 +113,9 @@ export async function changeAsk(s: Session, r: Request, app: string) {
   let b: Record<string, unknown> | null = null
   try { b = JSON.parse((await boundedBody(r, 64 * 1024)).toString("utf8")) } catch (e) { if (e instanceof ManifestError) throw e }
   const { method, code, ...rest } = b && typeof b === "object" ? b : {}
-  const { changes, version } = Save.safeParse(rest).data ?? refuse(400, "invalid_request")
+  const parsed = Save.safeParse(rest).data ?? refuse(400, "invalid_request")
+  const changes: Change[] = parsed.changes
+  const version = parsed.version
   if (!App.safeParse(app).success || changes.some((x, i) => (x.shown && (x.tool || x.to !== "allow")) || changes.slice(0,i).some((y) =>
     (x.tool && x.tool === y.tool) || (x.reads === y.reads && (!x.tool || !y.tool))))) return refuse(400, "invalid_request")
   const userId = s.user.id, cookies: string[] = []
