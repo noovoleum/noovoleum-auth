@@ -854,14 +854,14 @@ type AppUsage = {
   people?: { total: number; items: AppUsagePerson[] }
 }
 
-type UsageOrg = { id: string; slug: string; name: string; perms: Set<string>; total: number }
+type UsageOrg = { id: string; slug: string; name: string; path: string[]; perms: Set<string>; total: number }
 
 /** The organizations a usage read counts, in one query: eligible by the rule of `chains` (every organization on the path
  *  active and present, rooted within the depth cap, acyclic), with the catalog permissions of `app` (of every app when
  *  null) that every ceiling on the path allows, kept only where an organization there may grant them at all (CONTRACT §3.5).
  *  Only the organizations at and below `root` when it is given. */
 async function allowedOrgs(c: Reader, app: string | null, root: string | null, pid: string | null): Promise<UsageOrg[]> {
-  const { rows } = await c.query<{ org_id: string; slug: string; name: string; perms: string[]; catalog: string[] | null }>(`
+  const { rows } = await c.query<{ org_id: string; slug: string; name: string; path: string[]; perms: string[]; catalog: string[] | null }>(`
     with recursive
       cat as (
         select resource, action, resource || ':' || action as perm
@@ -893,8 +893,9 @@ async function allowedOrgs(c: Reader, app: string | null, root: string | null, p
       t.id as org_id,
       o.slug,
       o.name,
+      t.path,
       array_agg(c.perm order by c.perm) as perms,
-      (select array_agg(perm order by perm) from cat) as catalog
+      case when $1::text is not null then (select array_agg(perm order by perm) from cat) end as catalog
     from tree t
     join organization o on o.id = t.id
     cross join cat c
@@ -909,7 +910,7 @@ async function allowedOrgs(c: Reader, app: string | null, root: string | null, p
           and (ceil.action = '*' or ceil.action = c.action)
       )
     )
-    group by t.id, o.slug, o.name
+    group by t.id, o.slug, o.name, t.path
     order by o.name, t.id
   `, [app, root])
   const out: UsageOrg[] = []
@@ -917,33 +918,64 @@ async function allowedOrgs(c: Reader, app: string | null, root: string | null, p
     const grantable = row.org_id === pid ? platformOrgGrantable : tenantGrantable
     const allowed = row.perms.filter(grantable)
     if (!allowed.length) continue
-    out.push({ id: row.org_id, slug: row.slug, name: row.name, perms: new Set(allowed), total: (row.catalog ?? []).filter(grantable).length })
+    out.push({ id: row.org_id, slug: row.slug, name: row.name, path: row.path, perms: new Set(allowed), total: (row.catalog ?? []).filter(grantable).length })
   }
   return out
 }
 
 /** The roles of these organizations that grant at least one permission their organization allows: the custom roles (the
- *  platform organization has none) and the linked app-role templates, each with the permissions inside today's limit. */
-async function grantedRoles(c: Reader, orgs: readonly UsageOrg[], pid: string | null) {
+ *  platform organization has none) and the linked app-role templates, each with the permissions inside today's limit.
+ *  When `above` is given, strict ancestor custom roles with `appliesToDescendants` are loaded in the same query, intersected
+ *  with `above.rootPerms` (which already carries every limit on the ancestor's path and the edited organization's own). */
+async function grantedRoles(
+  c: Reader,
+  orgs: readonly UsageOrg[],
+  pid: string | null,
+  above?: { ancestorIds: readonly string[]; rootPerms: ReadonlySet<string> },
+) {
   const byId = new Map(orgs.map((o) => [o.id, o]))
-  const { rows } = await c.query<{ kind: "custom" | "template"; org_id: string; id: string; name: string; raw_perm: string | null; arr_perm: string[] | null }>(`
-    select 'custom'::text as kind, r."organizationId" as org_id, r.role as id, r.role as name, r.permission as raw_perm, null::jsonb as arr_perm
+  const ancestorIds = above?.ancestorIds ?? []
+  const { rows } = await c.query<{
+    kind: "custom" | "template"
+    org_id: string
+    org_slug: string | null
+    org_name: string | null
+    from_above: boolean
+    id: string
+    name: string
+    raw_perm: string | null
+    arr_perm: string[] | null
+  }>(`
+    select 'custom'::text as kind, r."organizationId" as org_id, null::text as org_slug, null::text as org_name, false as from_above, r.role as id, r.role as name, r.permission as raw_perm, null::jsonb as arr_perm
     from "organizationRole" r
     where r."organizationId" = any($1::text[]) and ($2::text is null or r."organizationId" <> $2)
     union all
-    select 'template'::text as kind, t.org_id, t.id, t.name, null::text as raw_perm, t.permissions as arr_perm
+    select 'template'::text as kind, t.org_id, null::text as org_slug, null::text as org_name, false as from_above, t.id, t.name, null::text as raw_perm, t.permissions as arr_perm
     from acl_template t
     where t.org_id = any($1::text[])
+    union all
+    select 'custom'::text as kind, r."organizationId" as org_id, o.slug as org_slug, o.name as org_name, true as from_above, r.role as id, r.role as name, r.permission as raw_perm, null::jsonb as arr_perm
+    from "organizationRole" r
+    join organization o on o.id = r."organizationId"
+    where r."organizationId" = any($3::text[]) and r."appliesToDescendants" is true and ($2::text is null or r."organizationId" <> $2)
     order by name, org_id, id
-  `, [[...byId.keys()], pid])
-  const out: { kind: "custom" | "template"; org: UsageOrg; id: string; name: string; permissions: string[] }[] = []
+  `, [[...byId.keys()], pid, ancestorIds])
+  const out: { kind: "custom" | "template"; org: { id: string; slug: string; name: string }; from_above: boolean; id: string; name: string; permissions: string[] }[] = []
   for (const row of rows) {
+    if (row.from_above) {
+      const rootPerms = above?.rootPerms
+      if (!rootPerms) continue
+      const matched = new Set(rolePermissions(row.raw_perm).filter((p) => tenantGrantable(p) && rootPerms.has(p)))
+      if (!matched.size) continue
+      out.push({ kind: "custom", org: { id: row.org_id, slug: row.org_slug!, name: row.org_name! }, from_above: true, id: row.id, name: row.name, permissions: [...matched].sort() })
+      continue
+    }
     const org = byId.get(row.org_id)
     if (!org) continue
     const raw = row.kind === "custom" ? rolePermissions(row.raw_perm) : Array.isArray(row.arr_perm) ? row.arr_perm : []
     const matched = new Set(raw.filter((p) => org.perms.has(p)))
     if (!matched.size) continue
-    out.push({ kind: row.kind, org, id: row.id, name: row.name, permissions: [...matched].sort() })
+    out.push({ kind: row.kind, org, from_above: false, id: row.id, name: row.name, permissions: [...matched].sort() })
   }
   return out
 }
@@ -1048,22 +1080,26 @@ export async function readAppUsage(c: Reader, actor: string, app: string): Promi
   return out
 }
 
-export type OrgUsageRole = { id: string; name: string; kind: "builtin" | "custom" | "template"; org_id: string; org_slug: string; org_name: string; permissions: string[]; holders: string[] }
+export type OrgUsageRole = { id: string; name: string; kind: "builtin" | "custom" | "template"; org_id: string; org_slug: string; org_name: string; from_above?: boolean; permissions: string[]; holders: string[] }
 export type OrgUsage = { app_roles_included: boolean; roles: { total: number; items: OrgUsageRole[] } }
 
-/** Who uses what an organization has: its roles and those of the organizations below it (a limit counts for them too), each
+/** Who uses what an organization has: its roles, those of the organizations below it (a limit counts for them too), and any
+ *  custom role of a strict ancestor with `appliesToDescendants` (whose effective grants here are inside both limits), each
  *  with the permissions it grants inside today's limit and the people who hold it (user ids, so somebody with two roles
- *  counts once), and the owners and administrators of each organization, who hold everything that is allowed. Custom roles
- *  need auth:org:read, as readOrg does; app roles (templates) are named only with auth:org:manage, as listAppRoles does,
- *  and the answer says when they are left out. No name or address of a person. One query per kind, no query per role. */
-export async function readOrgUsage(c: Reader, actor: string, org: string): Promise<OrgUsage> {
-  const canAppRoles = (await platformPermissions(actor, c)).includes("auth:org:manage")
+ *  counts once), and the owners and administrators of each organization in the subtree, who hold everything that is allowed.
+ *  Caller checks `auth:org:read` first and passes whether `auth:org:manage` lets app roles (templates) be listed.
+ *  No name or address of a person. One query per kind, no query per role. */
+export async function readOrgUsage(c: Reader, org: string, canAppRoles: boolean): Promise<OrgUsage> {
   const pid = await platformOrgId(c)
   const orgs = await allowedOrgs(c, null, org, pid)
   const out: OrgUsage = { app_roles_included: canAppRoles, roles: { total: 0, items: [] } }
   if (!orgs.length) return out
-  const granted = (await grantedRoles(c, orgs, pid)).filter((r) => r.kind === "custom" || canAppRoles)
-  // Query 3 (holders): every role word and linked template of the tree's members, for people who may act now.
+  const rootOrg = orgs.find((o) => o.id === org)
+  const ancestorIds = (rootOrg?.path ?? []).filter((id) => id !== org && id !== pid)
+  const granted = (await grantedRoles(c, orgs, pid, rootOrg && ancestorIds.length ? { ancestorIds, rootPerms: rootOrg.perms } : undefined))
+    .filter((r) => r.kind === "custom" || canAppRoles)
+  const orgIds = orgs.map((o) => o.id)
+  // Query 3 (holders): every role word (tree + strict ancestors) and linked template (tree) for people who may act now.
   const { rows } = await c.query<{ org_id: string; kind: "word" | "template"; role_id: string; user_ids: string[] }>(`
     with held as (
       select m."organizationId" as org_id, 'word'::text as kind, unnest(string_to_array(coalesce(m.role, ''), ',')) as role_id, m."userId" as user_id
@@ -1072,22 +1108,26 @@ export async function readOrgUsage(c: Reader, actor: string, org: string): Promi
       union all
       select a.org_id, 'template'::text, a.template_id, m."userId"
       from acl_attachment a join member m on m.id = a.member_id and m."organizationId" = a.org_id join "user" u on u.id = m."userId"
-      where a.org_id = any($1::text[]) and u.deleted_at is null and (not coalesce(u.banned, false) or u."banExpires" <= now())
+      where a.org_id = any($2::text[]) and u.deleted_at is null and (not coalesce(u.banned, false) or u."banExpires" <= now())
     )
     select org_id, kind, role_id, array_agg(distinct user_id order by user_id) as user_ids
     from held group by org_id, kind, role_id
-  `, [orgs.map((o) => o.id)])
+  `, [[...orgIds, ...ancestorIds], orgIds])
   const holders = new Map(rows.map((r) => [`${r.org_id}:${r.kind}:${r.role_id}`, r.user_ids]))
   const holding = (orgId: string, kind: "word" | "template", id: string) => holders.get(`${orgId}:${kind}:${id}`) ?? []
   for (const o of orgs) {
     if (o.id === pid) continue // there the words owner and admin give nothing (orgAccess)
     for (const [id, name] of [["owner", "Owners"], ["admin", "Administrators"]] as const) {
       const users = holding(o.id, "word", id)
-      if (users.length && o.perms.size) out.roles.items.push({ id, name, kind: "builtin", org_id: o.id, org_slug: o.slug, org_name: o.name, permissions: [...o.perms].sort(), holders: users })
+      if (users.length) out.roles.items.push({ id, name, kind: "builtin", org_id: o.id, org_slug: o.slug, org_name: o.name, permissions: [...o.perms].sort(), holders: users })
     }
   }
-  for (const { kind, org, id, name, permissions } of granted) {
-    out.roles.items.push({ id, name, kind, org_id: org.id, org_slug: org.slug, org_name: org.name, permissions, holders: holding(org.id, kind === "custom" ? "word" : "template", id) })
+  for (const { kind, org: roleOrg, from_above, id, name, permissions } of granted) {
+    out.roles.items.push({
+      id, name, kind, org_id: roleOrg.id, org_slug: roleOrg.slug, org_name: roleOrg.name,
+      ...(from_above ? { from_above: true } : {}),
+      permissions, holders: holding(roleOrg.id, kind === "custom" ? "word" : "template", id),
+    })
   }
   out.roles.total = out.roles.items.length
   return out
@@ -2468,10 +2508,11 @@ export async function engine(r: Request) {
       if (p[0] === "orgs" && p[2] === "usage" && p.length === 3 && r.method === "GET") return readSnapshot(async (c) => {
         const org = p[1]
         if (!org || !ID.test(org)) return err(400,"invalid_id")
-        if (!await platformCapability(s.userId,"auth:org:read",c)) return err(403,"forbidden")
+        const perms = await platformPermissions(s.userId, c)
+        if (!perms.includes("auth:org:read")) return err(403,"forbidden")
         const found = await recordId(c,"orgs",org)
         if (!found) return err(404,"not_found")
-        return reply(await readOrgUsage(c,s.userId,found))
+        return reply(await readOrgUsage(c, found, perms.includes("auth:org:manage")))
       })
       if (p[0] === "orgs" && ID.test(p[1] ?? "") && p[2] === "templates") return transaction(async (c) => {
         const org = p[1]!, id = p[3]

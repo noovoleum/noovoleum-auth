@@ -20194,7 +20194,7 @@ describe("Application usage read", () => {
 })
 
 describe("Organization usage read", () => {
-  type Row = { id: string; name: string; kind: string; org_id: string; org_slug: string; permissions: string[]; holders: string[] }
+  type Row = { id: string; name: string; kind: string; org_id: string; org_slug: string; from_above?: boolean; permissions: string[]; holders: string[] }
   const hex = randomBytes(4).toString("hex")
   const app = `uorg${hex}`, aud = `https://${app}.test`
   const host = new URL(ORIGIN).host
@@ -20209,8 +20209,8 @@ describe("Organization usage read", () => {
     memberOf[`${tag}:${slug}`] = id
     if (role !== "member") await qa(`update member set role=$3 where id=$1 and "organizationId"=$2`, [id, orgs[slug]!, role])
   }
-  const role = (slug: string, name: string, permission: Record<string, string[]>) =>
-    qa(`insert into "organizationRole"(id, "organizationId", role, permission, "createdAt") values ($1, $2, $3, $4, now())`, [randomUUID(), orgs[slug]!, name, JSON.stringify(permission)])
+  const role = (slug: string, name: string, permission: Record<string, string[]>, appliesToDescendants = false) =>
+    qa(`insert into "organizationRole"(id, "organizationId", role, permission, "appliesToDescendants", "createdAt") values ($1, $2, $3, $4, $5, now())`, [randomUUID(), orgs[slug]!, name, JSON.stringify(permission), appliesToDescendants])
   const setPlatformCeiling = (perms: Record<string, string[]>) => cli("ceiling", "noovoleum", JSON.stringify(perms))
   const usage = (ref: string, jar?: Jar) => req(host, `/v1/engine/orgs/${ref}/usage`, { jar })
   const row = (r: Row, id: string, kind: string, slug: string, holders: string[], permissions: string[]) =>
@@ -20221,7 +20221,7 @@ describe("Organization usage read", () => {
     platform = await ORG("noovoleum")
     savedCeiling = await q(`select resource, action from acl_org_ceiling where org_id=$1`, [platform])
     for (const [tag, name] of [["caller", "Usage Caller"], ["narrow", "Narrow Reader"], ["noread", "No Org Reader"], ["ownerp", "Owner Parent"], ["adminp", "Admin Parent"],
-      ["alice", "Alice Two"], ["bob", "Bob One"], ["wide", "Wide Role"], ["none", "None Role"], ["banned", "Banned Holder"], ["banover", "Ban Over"],
+      ["alice", "Alice Two"], ["bob", "Bob One"], ["sub", "Subtree Only"], ["wide", "Wide Role"], ["none", "None Role"], ["banned", "Banned Holder"], ["banover", "Ban Over"],
       ["deleted", "Deleted Holder"], ["erin", "Template Holder"], ["ownerc", "Owner Child"], ["carol", "Carol Child"], ["dave", "Dave Template"],
       ["owners", "Owner Suspended"], ["sam", "Suspended Org Holder"], ["ownere", "Owner Empty"], ["eve", "Empty Org Holder"], ["owneru", "Owner Unrelated"]]) await mk(tag!, name!)
     await cli("app", "create", app, "--audience", aud, "--redirect", `${aud}/cb`)
@@ -20240,6 +20240,7 @@ describe("Organization usage read", () => {
     await cli("ceiling", uSlug, JSON.stringify({ [`${app}:box`]: ["read"] }))
     await qa(`update organization set status='suspended' where id=$1`, [orgs[sSlug]!])
     await role(pSlug, "p_ops", { [`${app}:box`]: ["read", "write"] })
+    await role(pSlug, "p_sub", { [`${app}:box`]: ["read", "write"] }, true) // applies to descendants too
     await role(pSlug, "p_view", { [`${app}:box`]: ["read"] })
     await role(pSlug, "p_wide", { [`${app}:box`]: ["read"], [`${app}:telemetry`]: ["write"] }) // one permission outside the limit
     await role(pSlug, "p_none", { [`${app}:telemetry`]: ["write"] }) // nothing inside the limit
@@ -20249,6 +20250,7 @@ describe("Organization usage read", () => {
     await join("adminp", pSlug, "admin")
     await join("alice", pSlug, "member,p_ops,p_view") // two roles
     await join("bob", pSlug, "member,p_ops")
+    await join("sub", pSlug, "member,p_sub") // member of the parent only, via a subtree role
     await join("wide", pSlug, "member,p_wide")
     await join("none", pSlug, "member,p_none")
     await join("banned", pSlug, "member,p_ops")
@@ -20272,6 +20274,7 @@ describe("Organization usage read", () => {
 
   afterAll(async () => {
     await qa(`delete from member where "organizationId"=$1 and "userId"=any($2::text[])`, [platform, Object.values(people).map((p) => p.id)])
+    await qa(`delete from acl_template where org_id=$1 and id='tpl_plat'`, [platform])
     await qa(`delete from acl_template where org_id=$1 and id='tpl_p'`, [orgs[pSlug]!])
     await qa(`delete from acl_template where org_id=$1 and id='tpl_c'`, [orgs[cSlug]!])
     for (const org of [orgs[scSlug]!, orgs[cSlug]!, orgs[eSlug]!, orgs[sSlug]!, orgs[pSlug]!, orgs[uSlug]!]) {
@@ -20294,7 +20297,7 @@ describe("Organization usage read", () => {
     expect(res.status).toBe(200)
     expect(res.headers.get("cache-control")).toBe("no-store")
     const full = await res.json()
-    expect([full.app_roles_included, full.roles.total, full.roles.items.length]).toEqual([true, 9, 9])
+    expect([full.app_roles_included, full.roles.total, full.roles.items.length]).toEqual([true, 10, 10])
     const items = full.roles.items as Row[]
     // In each organization the owners and administrators hold everything that is allowed there.
     const at = (slug: string, id: string) => items.find((r) => r.org_slug === slug && r.id === id)!
@@ -20304,6 +20307,8 @@ describe("Organization usage read", () => {
     row(at(pSlug, "owner"), "owner", "builtin", pSlug, ids(["ownerp"]), [read, write, telemetry])
     row(at(pSlug, "admin"), "admin", "builtin", pSlug, ids(["adminp"]), [read, write, telemetry])
     row(at(pSlug, "p_ops"), "p_ops", "custom", pSlug, ids(["alice", "banover", "bob"]), [read, write]) // a ban that is over still holds; a suspension and a deletion do not
+    row(at(pSlug, "p_sub"), "p_sub", "custom", pSlug, ids(["sub"]), [read, write])
+    expect(at(pSlug, "p_sub").from_above).toBeUndefined()
     row(at(pSlug, "p_view"), "p_view", "custom", pSlug, ids(["alice"]), [read]) // the person with two roles
     row(at(pSlug, "p_wide"), "p_wide", "custom", pSlug, ids(["wide"]), [read]) // only what is inside today's limit
     row(at(pSlug, "tpl_p"), "tpl_p", "template", pSlug, ids(["erin"]), [read])
@@ -20312,12 +20317,38 @@ describe("Organization usage read", () => {
     expect(JSON.stringify(full)).not.toMatch(/@noov\.test|Usage Caller|Alice/)
     for (const id of ids(["none", "sam", "eve", "owneru", "banned", "deleted", "owners"])) expect(JSON.stringify(full)).not.toContain(id)
 
+    // B1: a custom role of a strict ancestor with appliesToDescendants counts in the child too, even for a member of the parent only.
+    const prevIssuer = process.env.ISSUER
+    process.env.ISSUER = ISSUER
+    const evaluate = await (async () => {
+      try { return (await import("../server/guards.ts")).evaluate }
+      finally { if (prevIssuer === undefined) delete process.env.ISSUER; else process.env.ISSUER = prevIssuer }
+    })()
+    expect(await evaluate(people.sub!.id, aud, orgs[cSlug]!, read, db)).toBe(true)
+    expect(await evaluate(people.sub!.id, aud, orgs[cSlug]!, write, db)).toBe(false) // outside the child's limit
+    const childRes = await usage(cSlug, callerJar)
+    expect(childRes.status).toBe(200)
+    const childItems = (await childRes.json()).roles.items as Row[]
+    const fromAbove = childItems.find((r) => r.org_slug === pSlug && r.id === "p_sub")!
+    expect(fromAbove).toBeDefined()
+    row(fromAbove, "p_sub", "custom", pSlug, ids(["sub"]), [read])
+    expect(fromAbove.from_above).toBe(true)
+    expect(childItems.some((r) => r.id === "p_ops")).toBe(false) // non-subtree parent role does not apply below
+    await cli("ceiling", cSlug, JSON.stringify({ [`${app}:telemetry`]: ["read"] }))
+    try {
+      expect(await evaluate(people.sub!.id, aud, orgs[cSlug]!, read, db)).toBe(false)
+      const afterChild = (await (await usage(cSlug, callerJar)).json()).roles.items as Row[]
+      expect(afterChild.some((r) => r.id === "p_sub")).toBe(false)
+    } finally {
+      await cli("ceiling", cSlug, JSON.stringify({ [`${app}:box`]: ["read"], [`${app}:telemetry`]: ["read"] }))
+    }
+
     // Without auth:org:manage the app roles are left out and the answer says so: the app-role list refuses that caller.
     const narrowJar = await signIn(host, people.narrow!.email)
     const narrowRes = await usage(pSlug, narrowJar)
     expect(narrowRes.status).toBe(200)
     const narrow = await narrowRes.json()
-    expect([narrow.app_roles_included, narrow.roles.total]).toEqual([false, 7])
+    expect([narrow.app_roles_included, narrow.roles.total]).toEqual([false, 8])
     expect(narrow.roles.items).toEqual(items.filter((r) => r.kind !== "template"))
     expect((await req(host, `/v1/engine/orgs/${orgs[pSlug]!}/templates`, { jar: narrowJar })).status).toBe(403)
 
@@ -20331,11 +20362,26 @@ describe("Organization usage read", () => {
     expect(other.status).toBe(200)
     expect((await other.json()).roles).toEqual({ total: 1, items: [{ id: "owner", name: "Owners", kind: "builtin", org_id: orgs[uSlug]!, org_slug: uSlug, org_name: "Usage Unrelated", permissions: [read], holders: ids(["owneru"]) }] })
 
-    // In the platform organization the words owner and admin give nothing (orgAccess), so nobody is listed under them.
-    await qa(`insert into member(id, "organizationId", "userId", role, "createdAt") values ($1, $2, $3, 'admin', now())`, [randomUUID(), platform, people.none!.id])
-    const own = await usage(platform, callerJar)
-    expect(own.status).toBe(200)
-    expect(((await own.json()).roles.items as Row[]).filter((r) => r.org_id === platform && r.kind === "builtin")).toEqual([])
+    // In the platform organization the words owner and admin give nothing (orgAccess), even when a real app is allowed there
+    // and a linked app role uses it: only the app role is listed, never a built-in role.
+    const platMember = randomUUID()
+    await setPlatformCeiling({ "auth:app": ["read"], "auth:org": ["read", "manage"], "auth:user": ["read"], [`${app}:box`]: ["read"] })
+    await qa(`insert into member(id, "organizationId", "userId", role, "createdAt") values ($1, $2, $3, 'admin', now())`, [platMember, platform, people.none!.id])
+    await qa(`insert into acl_template(org_id, id, name, permissions, version) values ($1, 'tpl_plat', 'Platform app role', $2::jsonb, 1)`, [platform, JSON.stringify([read])])
+    await qa(`insert into acl_attachment(org_id, template_id, member_id) values ($1, 'tpl_plat', $2)`, [platform, platMember])
+    try {
+      const own = await usage(platform, callerJar)
+      expect(own.status).toBe(200)
+      const ownItems = (await own.json()).roles.items as Row[]
+      const platTpl = ownItems.find((r) => r.org_id === platform && r.id === "tpl_plat")!
+      expect(platTpl).toBeDefined()
+      row(platTpl, "tpl_plat", "template", "noovoleum", ids(["none"]), [read])
+      expect(ownItems.filter((r) => r.org_id === platform && r.kind === "builtin")).toEqual([])
+    } finally {
+      await qa(`delete from acl_template where org_id=$1 and id='tpl_plat'`, [platform])
+      await qa(`delete from member where id=$1`, [platMember])
+      await setPlatformCeiling({ "auth:app": ["read"], "auth:org": ["read", "manage"], "auth:user": ["read"] })
+    }
 
     // Refused callers get what the organization's own read gives: signed out, without the read, a malformed id, unknown.
     const same = async (ref: string, jar?: Jar) => {
@@ -20361,18 +20407,19 @@ describe("Organization usage read", () => {
     const res = await req(host, `/v1/engine/apps/${app}/usage`, { jar })
     expect(res.status).toBe(200)
     const answer = await res.json()
-    const expected = new Set<string>()
-    for (const { id } of await q<{ id: string }>(`select id from "user"`)) {
-      if ((await orgAccess(id, [aud], db)).some((e) => e.permissions.length) && await activeUser(id, db)) expected.add(id)
+    const expected: { id: string; key: string }[] = []
+    for (const { id, name, email } of await q<{ id: string; name: string | null; email: string }>(`select id, name, email from "user" where id = any($1::text[])`, [Object.values(people).map((p) => p.id)])) {
+      if ((await orgAccess(id, [aud], db)).some((e) => e.permissions.length) && await activeUser(id, db)) expected.push({ id, key: name || email })
     }
-    expect(answer.people.total).toBe(expected.size)
-    expect(answer.people.items.length).toBe(Math.min(expected.size, 10))
-    for (const p of answer.people.items) expect(expected.has(p.id)).toBe(true)
-    // `*` as a limit, a child below it, a ban that is over, and an app role in an ordinary organization all count; an empty
-    // limit, a suspended parent, a current suspension and a deleted person do not.
-    for (const tag of ["ownerp", "adminp", "alice", "bob", "wide", "banover", "erin", "ownerc", "carol", "dave", "owneru"]) expect(expected.has(people[tag]!.id)).toBe(true)
-    for (const tag of ["none", "banned", "deleted", "owners", "sam", "ownere", "eve", "caller", "narrow"]) expect(expected.has(people[tag]!.id)).toBe(false)
-    expect(answer.roles.items.map((r: { id: string; org_slug: string }) => [r.id, r.org_slug])).toEqual([["tpl_c", cSlug], ["c_view", cSlug], ["tpl_p", pSlug], ["p_ops", pSlug], ["p_view", pSlug], ["p_wide", pSlug]]) // by name
+    expected.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    const expectedIds = new Set(expected.map((x) => x.id))
+    expect(answer.people.total).toBe(expected.length)
+    expect(answer.people.items.map((p: { id: string }) => p.id)).toEqual(expected.slice(0, 10).map((x) => x.id))
+    // `*` as a limit, a child below it, a subtree parent role, a ban that is over, and an app role in an ordinary organization
+    // all count; an empty limit, a suspended parent, a current suspension and a deleted person do not.
+    for (const tag of ["ownerp", "adminp", "alice", "bob", "sub", "wide", "banover", "erin", "ownerc", "carol", "dave", "owneru"]) expect(expectedIds.has(people[tag]!.id)).toBe(true)
+    for (const tag of ["none", "banned", "deleted", "owners", "sam", "ownere", "eve", "caller", "narrow"]) expect(expectedIds.has(people[tag]!.id)).toBe(false)
+    expect(answer.roles.items.map((r: { id: string; org_slug: string }) => [r.id, r.org_slug])).toEqual([["tpl_c", cSlug], ["c_view", cSlug], ["tpl_p", pSlug], ["p_ops", pSlug], ["p_sub", pSlug], ["p_view", pSlug], ["p_wide", pSlug]]) // by name
     expect(answer.organizations.items.map((o: { id: string; allowed: number }) => `${o.id}:${o.allowed}`).sort()).toEqual([`${orgs[cSlug]!}:2`, `${orgs[pSlug]!}:3`, `${orgs[uSlug]!}:1`].sort())
   }, 120_000)
 })

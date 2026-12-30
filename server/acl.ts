@@ -34,7 +34,7 @@ const builtin = new Set(Object.keys(defaultStatements))
 // Stored roles use exact comma splitting: admission never repairs whitespace or case, and readers never trim tokens.
 export const roleTokens = (role: string) => role.split(",").filter(Boolean)
 /** The permissions a custom role's stored JSON grants, as `resource:action`. An unreadable or wrong-shaped entry grants
- *  nothing. One rule for `orgAccess` and for the usage reads, so they cannot disagree about who holds what. */
+ *  nothing. Shared by the two usage reads (`readAppUsage` and `readOrgUsage`), which never fail a page over one bad row. */
 export const rolePermissions = (raw: string | null | undefined): string[] => {
   if (!raw) return []
   try {
@@ -1189,7 +1189,7 @@ export async function orgAccess(userId: string, audiences: string[] | null, c?: 
           if (n === "owner" || n === "admin") add("org", n, known)
         }
       }
-      for (const d of dyn) add(d.sub ? "subtree" : "org", d.role, rolePermissions(d.permission))
+      for (const d of dyn) add(d.sub ? "subtree" : "org", d.role, Object.entries(JSON.parse(d.permission) as Perms).flatMap(([r, acts]) => acts.map((a) => `${r}:${a}`)))
       for (const t of linked) add("org", `template_${t.id}`, t.permissions.filter((p) => !/^(auth|platform|system):/.test(p)))
     }
     for (const scope of ["org", "subtree"] as const) {
