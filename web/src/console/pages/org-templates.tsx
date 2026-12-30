@@ -96,7 +96,7 @@ export function OrgTemplatesPage() {
     col.accessor((r) => r.updated_at, {
       id: "updated",
       header: "Updated",
-      sortFn: "basic",
+      sortFn: "number",
       meta: { className: "w-36 whitespace-nowrap", phone: "time" },
       cell: ({ row }) => <span className="text-sm text-muted-foreground">{day(row.original.updated_at)}</span>,
     }),

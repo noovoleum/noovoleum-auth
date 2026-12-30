@@ -183,7 +183,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.goto(origin + "/system/organization-templates")
                 expect(page.get_by_role("heading", name="Organization templates", exact=True)).to_be_visible()
                 expect(page.get_by_role("status", name="Loading templates", exact=True)).to_be_visible()
-                expect(page.get_by_role("button", name="New template", exact=True)).to_be_visible()  # the strip's, for who may write
+                expect(page.get_by_role("link", name="New template", exact=True).first).to_be_visible()  # the strip's, for who may write
                 state["parked"].pop(0).fulfill(json={"items": state["templates"]})
                 table = page.get_by_role("table", name="Organization templates")
                 rows = table.locator("tbody tr[data-slot=table-row]")
