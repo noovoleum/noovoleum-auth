@@ -128,7 +128,8 @@ function SameFeaturesCell({ template }: { template: Pick<TemplateRow, "name" | "
   const label = count(n, "organization")
   return <HoverCard openDelay={200}>
     <HoverCardTrigger asChild>
-      <button type="button" aria-label={`Organizations with exactly the features of ${template.name}: ${label}`} className="touch:inline-flex touch:min-h-11 touch:items-center rounded-sm text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-ring">{label}</button>
+      {/* Not a <button>: on a touch screen a button's tap and its click are two presses, and the card closes as it opened. */}
+      <span role="button" tabIndex={0} aria-label={`Organizations with exactly the features of ${template.name}: ${label}`} className="touch:inline-flex touch:min-h-11 touch:items-center rounded-sm text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-ring">{label}</span>
     </HoverCardTrigger>
     <HoverCardContent align="end" className="w-64 p-3 text-xs">
       <p className="mb-1.5 font-medium text-foreground">Same features as {template.name} now</p>
