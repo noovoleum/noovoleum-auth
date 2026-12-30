@@ -533,9 +533,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert ceiling_saves[-1] == {"permissions": {"nexus:box": ["read"]}}, ceiling_saves[-1]
                 start.click()
                 dialog.get_by_label("Warden only", exact=True).check()
+                # Counted against what the page still holds from before the save; Load is off until the limit has landed.
+                expect(dialog.get_by_text("+0 added, −2 removed", exact=True)).to_be_visible()
                 expect(dialog.get_by_role("button", name="Load into editor", exact=True)).to_be_disabled()
-                expect(dialog.get_by_text("+1 added, −1 removed", exact=True)).to_be_visible()
                 state["parked_ceiling"].pop(0).fulfill(json=state["ceiling"])
+                expect(dialog.get_by_text("+1 added, −1 removed", exact=True)).to_be_visible()
                 expect(dialog.get_by_role("button", name="Load into editor", exact=True)).to_be_enabled()
                 dialog.get_by_role("button", name="Cancel", exact=True).click()
                 page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
