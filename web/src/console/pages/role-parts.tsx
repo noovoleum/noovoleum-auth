@@ -406,12 +406,15 @@ export function RolesTable({
 }
 
 /** Sticky bar at the bottom of the role editor while changes are unsaved. `note` sits above the summary (the Apps and features
- *  page says there what taking features away does), `reach` replaces the reach sentence, `saveLabel` names the save. */
+ *  page says there what taking features away does), `reach` replaces the reach sentence, `saveLabel` names the save,
+ *  `detailsChanged` adds "details changed" (a name or a description), and `newLabel` replaces "New role" for a new empty one. */
 export function UnsavedBar({
   added,
   removed,
   nameChanged,
+  detailsChanged,
   isNew,
+  newLabel = "New role",
   selectedCount,
   peopleCount,
   canSave,
@@ -425,7 +428,9 @@ export function UnsavedBar({
   added: number
   removed: number
   nameChanged: boolean
+  detailsChanged?: boolean
   isNew: boolean
+  newLabel?: string
   selectedCount: number
   peopleCount?: number
   canSave: boolean
@@ -437,8 +442,8 @@ export function UnsavedBar({
   saveLabel?: string
 }) {
   const parts = isNew
-    ? [selectedCount > 0 ? `${selectedCount} ${selectedCount === 1 ? "permission" : "permissions"} selected` : "New role"]
-    : [added && `${added} added`, removed && `${removed} removed`, nameChanged && "name changed"].filter(Boolean) as string[]
+    ? [selectedCount > 0 ? `${selectedCount} ${selectedCount === 1 ? "permission" : "permissions"} selected` : newLabel]
+    : [added && `${added} added`, removed && `${removed} removed`, nameChanged && "name changed", detailsChanged && "details changed"].filter(Boolean) as string[]
 
   const reachText = isNew
     ? "You can add people after saving."

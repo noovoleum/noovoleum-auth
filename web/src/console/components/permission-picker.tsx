@@ -232,7 +232,9 @@ function UsageBadge({ usage, label, of }: { usage: PickerUsage; label: string; o
     <HoverCard
       open={open}
       openDelay={200}
-      onOpenChange={(next) => {
+      onOpenChange={(next, details) => {
+        // Pinned by a press: the pointer leaving does not close it.
+        if (!next && pinned.current && details.reason === "trigger-hover") return details.cancel()
         if (!next) pinned.current = false
         setOpen(next)
       }}

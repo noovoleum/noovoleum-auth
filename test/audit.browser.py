@@ -469,6 +469,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(card).to_have_count(0)
             panel.get_by_role("button", name="Copy User ID", exact=True).click()
             assert page.evaluate("window.copied") == long_id
+            # On a phone the "copied" message lies over the list of people that is opened below.
+            expect(page.locator("[data-slot=toast]").first).to_be_visible()
+            page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
+            expect(page.locator("[data-slot=toast]")).to_have_count(0)
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             if phone:
                 button("Back to list").click()
