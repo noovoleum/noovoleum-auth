@@ -20686,11 +20686,11 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
         changes: [{ tool: "", reads: true, from: "ask", to: "block" }],
         after: [{ tool: "", reads: true, setting: "block" }, { tool: "ticket_delete", reads: true, setting: "block" }, { tool: "ticket_rename", reads: true, setting: "block" },
           { tool: "ticket_close", reads: false, setting: "ask" }] },
-      // A group to allow: every row of the group goes, one allow for each name in shown, and their single rows in the other group with it.
+      // A group to allow: every row of the group goes, one allow for each name in shown, and that name's single row in the other group with it.
       { before: [{ tool: "", reads: true, setting: "block" }, { tool: "ticket_show", reads: true, setting: "block" }, { tool: "ticket_rename", reads: true, setting: "ask" },
-        { tool: "ticket_rename", reads: false, setting: "block" }, { tool: "ticket_close", reads: false, setting: "block" }],
-        changes: [{ tool: "", reads: true, from: "block", to: "allow", shown: ["ticket_show", "ticket_rename"] }],
-        after: [{ tool: "ticket_show", reads: true, setting: "allow" }, { tool: "ticket_rename", reads: true, setting: "allow" }, { tool: "ticket_close", reads: false, setting: "block" }] },
+        { tool: "ticket_show", reads: false, setting: "block" }, { tool: "ticket_close", reads: false, setting: "block" }],
+        changes: [{ tool: "", reads: true, from: "block", to: "allow", shown: ["ticket_show"] }],
+        after: [{ tool: "ticket_show", reads: true, setting: "allow" }, { tool: "ticket_close", reads: false, setting: "block" }] },
       // Two actions in one list, in order.
       { before: [{ tool: "", reads: false, setting: "ask" }],
         changes: [{ tool: "ticket_close", reads: false, from: null, to: "allow" }, { tool: "ticket_delete", reads: false, from: null, to: "block" }],
