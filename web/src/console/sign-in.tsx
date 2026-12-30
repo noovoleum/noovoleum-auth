@@ -6,7 +6,7 @@ import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { ArrowRight, Building2, Fingerprint, KeyRound, Mail, TriangleAlert, X } from "lucide-react"
 import {
-  AppIcon, Button, Checkbox, Input, OTPInput, OTPInputGroup, OTPInputSeparator, OTPInputSlot, cn,
+  AppIcon, Button, Checkbox, Input, OTPInput, OTPInputGroup, OTPInputSeparator, OTPInputSlot, cn, initials,
 } from "@noovoleum/ui"
 import { getSetup } from "./setup"
 import { metaAtom } from "./data"
@@ -99,7 +99,6 @@ const writeProfile = (p: Profile | null) => {
   clearCompletion()
   try { if (p) localStorage.setItem(PROFILE_KEY, JSON.stringify(p)); else localStorage.removeItem(PROFILE_KEY) } catch { /* storage blocked */ }
 }
-const initials = (p: Profile) => (p.name || p.email).split(/[\s@.]+/).filter(Boolean).slice(0, 2).map((w) => w[0]!.toUpperCase()).join("")
 const profileMethod = (method: Method) => SOCIAL[method] ?? (method === "sso"
   ? { label: "SSO", Mark: Building2 } : { label: "Email", Mark: Mail })
 
@@ -385,7 +384,7 @@ export function SignIn() {
       <Title sub="Kept in this browser only. You still sign in each time.">Saved profile</Title>
       <button type="button" disabled={busy || !AsyncResult.isSuccess(meta) && !AsyncResult.isFailure(meta)} onClick={() => resume(profile)}
         className="flex w-full items-center gap-2.5 rounded-md border border-muted-foreground/40 px-3.5 py-3 text-left hover:bg-accent disabled:opacity-60">
-        <span className="grid size-9 shrink-0 place-items-center rounded-full bg-primary/15 text-[13px] font-semibold">{initials(profile)}</span>
+        <span className="grid size-9 shrink-0 place-items-center rounded-full bg-primary/15 text-[13px] font-semibold">{initials(profile.name || profile.email)}</span>
         <span className="flex min-w-0 flex-1 flex-col gap-1">
           {profile.name && <b className="font-semibold">{profile.name}</b>}
           <span className="text-[13px] break-all text-muted-foreground">{profile.email}</span>

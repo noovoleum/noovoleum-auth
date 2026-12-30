@@ -60,7 +60,7 @@ export function PlatformRoles({ orgId }: { orgId: string }) {
   const membersById = useMemo(() => {
     const map = new Map<string, RolePerson>()
     for (const m of people.data?.items ?? []) {
-      map.set(m.id, { id: m.id, name: nameOf(m), email: m.user.email })
+      map.set(m.id, { id: m.id, name: nameOf(m), email: m.user.email, image: m.image })
     }
     return map
   }, [people.data?.items])
@@ -488,7 +488,7 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
                     }}
                   />
                 )}
-                {people.data?.more && <p className="text-xs text-muted-foreground">Only the first 100 members can be chosen here.</p>}
+                {people.data?.more && <p className="text-xs text-muted-foreground">Only the first 1,000 members can be chosen here.</p>}
               </QueryState>
             </TabsContent>
           </Tabs>

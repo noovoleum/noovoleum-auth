@@ -7,14 +7,14 @@ import { Effect } from "effect"
 import { KeyRound, Plus } from "lucide-react"
 import {
   Alert, AlertDescription, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, EmptyState, Field,
-  FieldLabel, Input, QueryState, Skeleton, Tabs, TabsContent, TabsList, TabsTrigger, toast,
+  FieldLabel, Input, Person, QueryState, Skeleton, Tabs, TabsContent, TabsList, TabsTrigger, toast,
 } from "@noovoleum/ui"
 import { AssignPicker } from "../components/assign-picker"
 import { countExtraPermissions, extraNoticeText, PermissionPicker, type PickerApp } from "../components/permission-picker"
 import { ConfirmButton } from "../confirm"
 import { allows, BUILTIN, appsAtom, ba, ceilingAtom, fromMap, toMap } from "../data"
 import {
-  changeMemberRoles, json, membersSource, orgMembersQuery, orgRolesQuery, rolesSource, useRefreshAccess,
+  changeMemberRoles, json, membersReadable, orgMembersQuery, orgRolesQuery, rolesSource, useRefreshAccess,
   type OrgMember, type OrgRole,
 } from "../directory-data"
 import { isOrgAdmin, orgRef, PageHeader, useMe } from "../shell"
@@ -66,11 +66,11 @@ function TenantRoles({ orgId }: { orgId: string }) {
     ? <Button disabled><Plus aria-hidden />New role</Button>
     : <Button asChild><Link to="/orgs/$orgId/roles/-/new" params={{ orgId: slug }}><Plus aria-hidden />New role</Link></Button>
 
-  const membersReadable = membersSource(me, orgId) !== undefined
+  const readable = membersReadable(me, orgId)
   const tableRows: RoleListRow[] = useMemo(
     () => (roles.data ?? []).map((r) => {
-      const holders: RolePerson[] | undefined = membersReadable && members.isSuccess
-        ? members.data.items.filter((m) => tokens(m.role).includes(r.role)).map((m) => ({ id: m.id, name: nameOf(m), email: m.user.email }))
+      const holders: RolePerson[] | undefined = readable && members.isSuccess
+        ? members.data.items.filter((m) => tokens(m.role).includes(r.role)).map((m) => ({ id: m.id, name: nameOf(m), email: m.user.email, image: m.image }))
         : undefined
       return {
         key: r.role,
@@ -81,7 +81,7 @@ function TenantRoles({ orgId }: { orgId: string }) {
         peopleMore: members.data?.more,
       }
     }),
-    [roles.data, membersReadable, members.isSuccess, members.data],
+    [roles.data, readable, members.isSuccess, members.data],
   )
 
   return (
@@ -143,7 +143,7 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
   const canManagePeople = canEdit || me.orgManage === true
 
   const roles = useQuery({ ...orgRolesQuery(me, orgId), enabled: !isNew && rolesSource(me, orgId) !== undefined })
-  const members = useQuery({ ...orgMembersQuery(me, orgId), enabled: !isNew && membersSource(me, orgId) !== undefined })
+  const members = useQuery({ ...orgMembersQuery(me, orgId), enabled: !isNew && membersReadable(me, orgId) })
   const apps = useAtomValue(appsAtom)
   const ceiling = useAtomValue(ceilingAtom(orgId))
 
@@ -537,7 +537,7 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
             </TabsContent>
             <TabsContent value="people" keepMounted className="space-y-3 pt-4">
               <p className="text-sm text-muted-foreground">Choose who holds this role. Changes reach them within 5 minutes.</p>
-              {membersSource(me, orgId) === undefined ? (
+              {!membersReadable(me, orgId) ? (
                 <p className="text-sm text-muted-foreground">Your access doesn’t include this organization’s member list.</p>
               ) : (
                 <QueryState
@@ -580,19 +580,18 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
                     </>
                   ) : holders.length === 0 ? (
                     <p className="text-sm text-muted-foreground">
-                      {membersMore ? "None of the first 100 members hold this role." : "Nobody holds this role yet."}
+                      {membersMore ? "None of the first 1,000 members hold this role." : "Nobody holds this role yet."}
                     </p>
                   ) : (
                     <ul className="divide-y rounded-lg border text-sm">
                       {holders.map((m) => (
-                        <li key={m.id} className="flex items-center justify-between gap-3 px-4 py-2.5">
-                          <span className="font-medium">{nameOf(m)}{m.user.id === me.user.id && <span className="text-muted-foreground"> (you)</span>}</span>
-                          {m.user.email && m.user.name && <span className="text-xs text-muted-foreground">{m.user.email}</span>}
+                        <li key={m.id} className="min-w-0 px-4 py-1">
+                          <Person name={m.user.name} email={m.user.email} picture={m.image} you={m.user.id === me.user.id} />
                         </li>
                       ))}
                     </ul>
                   )}
-                  {membersMore && <p className="text-xs text-muted-foreground">Only the first 100 members can be chosen here.</p>}
+                  {membersMore && <p className="text-xs text-muted-foreground">Only the first 1,000 members can be chosen here.</p>}
                 </QueryState>
               )}
             </TabsContent>

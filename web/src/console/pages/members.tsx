@@ -16,7 +16,7 @@ import {
 } from "@noovoleum/ui"
 import { DataTable, RowMenu, type ColumnMeta } from "@noovoleum/ui/table"
 import { BUILTIN, fromMap, meAtom } from "../data"
-import { ApiError, appRolesQuery, changeMemberRoles, json, membersSource, orgMembersQuery, orgRolesQuery, path, rolesSource, useRefreshAccess, type AppRole, type OrgMember, type OrgRole } from "../directory-data"
+import { ApiError, appRolesQuery, changeMemberRoles, json, membersReadable, orgMembersQuery, orgRolesQuery, path, rolesSource, useRefreshAccess, type AppRole, type OrgMember, type OrgRole } from "../directory-data"
 import { AssignPicker, type PickItem } from "../components/assign-picker"
 import { ConfirmButton } from "../confirm"
 import { isOrgAdmin, orgRef, PageHeader, SectionHeader, useMe } from "../shell"
@@ -264,7 +264,7 @@ export function MemberRoles({ orgId, memberId }: { orgId: string; memberId: stri
   return <>
     <PageHeader title={member ? memberName(member) : "Member"} description={member?.user.email} actions={back} />
     <QueryState pending={query.isPending} pendingLabel="Loading this member" error={query.error} errorTitle="Could not load this member" onRetry={() => void query.refetch()} retrying={query.isFetching}>
-      {!member ? <EmptyState icon={Users} title="This person isn’t in the list" description={query.data?.more ? "Only the first 100 members can be opened here." : "They may have been removed from this organization."} />
+      {!member ? <EmptyState icon={Users} title="This person isn’t in the list" description={query.data?.more ? "Only the first 1,000 members can be opened here." : "They may have been removed from this organization."} />
         : !rights(member).canSetRole ? <EmptyState icon={Users} title="You can’t change this person’s roles" description={member.user.id === me.user.id ? "Another administrator has to change your own roles." : "Your access doesn’t include it."} />
         : <section className="grid max-w-3xl grid-cols-1 gap-3" aria-label="Roles">
             <SectionHeader title="Roles" description={pinned
@@ -291,7 +291,7 @@ export function Members({ orgId }: { orgId: string }) {
   const refresh = useRefreshAccess()
   const [addOpen, setAddOpen] = useState(false)
   const { me, myRole, pinned, query, members, mayEdit, active, canEdit, checking, appRoles, appRoleState, rights } = useMembers(orgId)
-  const readable = membersSource(me, orgId) !== undefined
+  const readable = membersReadable(me, orgId)
   // The server takes an add from an operator who may not read the list, so that person still gets the button.
   const canAdd = canEdit || (mayEdit && !readable)
   // Only editors pick roles, and not every editor may list them: the member list never waits on this read.
@@ -306,7 +306,7 @@ export function Members({ orgId }: { orgId: string }) {
   const roleNames = [...new Set(["admin", "member", ...(custom ?? []).map((r) => r.role)])]
   const showSince = members.some((m) => m.createdAt)
   // The whole list is known only when the server says there is no more: counts and an exact total wait for that.
-  const complete = query.data?.more === false
+  const complete = query.data?.more === false, more = query.data?.more === true
   const items = query.data?.items
   const appRolesKnown = appRoleState === "ready"
   // A chosen app-role filter is kept but not applied while the roles people hold cannot be read: every member shows.
@@ -403,7 +403,7 @@ export function Members({ orgId }: { orgId: string }) {
           <HoverCardTrigger asChild>
             <Link to="/orgs/$orgId/members/$memberId" params={{ orgId: ref, memberId: member.id }}
               className="group/person flex min-h-11 min-w-0 items-center gap-2 rounded-md">
-              <Person name={member.user.name} email={member.user.email} you={member.user.id === me.user.id} className="min-w-0 flex-1" />
+              <Person name={member.user.name} email={member.user.email} picture={member.image} you={member.user.id === me.user.id} className="min-w-0 flex-1" />
               {/* A phone has no hover: the arrow says the row opens. */}
               <ChevronRight aria-hidden className="size-4 shrink-0 text-muted-foreground lg:hidden" />
             </Link>
@@ -545,7 +545,7 @@ export function Members({ orgId }: { orgId: string }) {
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[13px] text-muted-foreground">
               {complete && appRolesKnown
                 ? counts.map(([o, n]) => <span key={o.id} className="[overflow-wrap:anywhere]"><strong className="font-semibold text-foreground tabular-nums">{n}</strong> {o.label}{plural(o.label, n)}</span>)
-                : !complete ? <span>Only the first 100 members are shown and searched.</span> : null}
+                : more ? <span>Only the first 1,000 members are shown and searched.</span> : null}
               <div className="ml-auto flex items-center gap-1">
                 <Button type="button" variant="ghost" size="icon-sm" aria-label="Previous page" disabled={!table.getCanPreviousPage()} onClick={() => table.previousPage()}><ChevronLeft /></Button>
                 <span className="tabular-nums">{matched === 0 ? "0" : `${first}–${last}`}{complete && ` of ${matched}`}</span>

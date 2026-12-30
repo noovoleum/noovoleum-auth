@@ -6,7 +6,7 @@ import { Boxes, Building2, ChartLine, Check, Fingerprint, KeyRound, Minus, Radio
 import { QueryState, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, EmptyState, cn } from "@noovoleum/ui"
 import { orgRef, PageHeader, SectionHeader, useMe } from "../shell"
 import { appsAtom, splitPermission } from "../data"
-import { directoryDetailQuery, membersSource, orgMembersQuery, orgRole, orgRolesQuery, rolesSource } from "../directory-data"
+import { directoryDetailQuery, membersReadable, orgMembersQuery, orgRole, orgRolesQuery, rolesSource } from "../directory-data"
 import { OrgAppsNote } from "./ceiling"
 
 export const APP_ICON: Record<string, LucideIcon> = { nexus: Radio, warden: Truck, wellspring: ChartLine, ucoapp: UsersRound }
@@ -15,8 +15,8 @@ export function Overview({ orgId }: { orgId: string }) {
   const me = useMe()
   const org = me.orgs.find((o) => o.id === orgId)
   const source = rolesSource(me, orgId)
-  const membersReadable = !org || membersSource(me, orgId) !== undefined
-  const members = useQuery({ ...orgMembersQuery(me, orgId), enabled: !!org && membersReadable })
+  const canReadMembers = !org || membersReadable(me, orgId)
+  const members = useQuery({ ...orgMembersQuery(me, orgId), enabled: !!org && canReadMembers })
   const roles = useQuery({ ...orgRolesQuery(me, orgId), enabled: !!org && source !== undefined })
   // An instance admin outside this organization sees its counts, all from this one answer, without the parts about their own access.
   const detail = useQuery({ ...directoryDetailQuery("orgs", me.user.id, orgId), enabled: !org && !!me.orgRead })
@@ -38,7 +38,7 @@ export function Overview({ orgId }: { orgId: string }) {
         ? orgRole(org.role) ? <>Your role here is <span className="rounded-md border px-1.5 py-0.5 font-mono text-xs text-foreground">{orgRole(org.role)}</span></> : "You have no role in this organization."
         : "Viewing as an instance admin. You are not a member of this organization."} />
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-3">
-        <Stat icon={Users} label="Members" value={memberCount} to={membersReadable ? "members" : undefined} orgId={orgId} foot={<p className="mt-1 text-xs text-muted-foreground">{membersReadable ? "Manage members →" : "Your access doesn’t include these."}</p>} />
+        <Stat icon={Users} label="Members" value={memberCount} to={canReadMembers ? "members" : undefined} orgId={orgId} foot={<p className="mt-1 text-xs text-muted-foreground">{canReadMembers ? "Manage members →" : "Your access doesn’t include these."}</p>} />
         <Stat icon={KeyRound} label="Custom roles" value={roleCount} to={source ? "roles" : undefined} orgId={orgId} foot={<p className="mt-1 text-xs text-muted-foreground">{source ? "plus owner, admin, member" : "Your access doesn’t include these."}</p>} />
         {org && <Stat icon={Fingerprint} label="Your permissions" value={org.permissions.length} foot={<p className="mt-1 text-xs text-muted-foreground">across {new Set(org.permissions.map((p) => p.split(":")[0])).size} apps</p>} />}
       </div>

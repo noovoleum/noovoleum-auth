@@ -7,15 +7,15 @@ import {
 import { SearchX } from "lucide-react"
 import {
   AlertDialog, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
-  Avatar, AvatarFallback, Button, DropdownMenuItem, EmptyState, HoverCard, HoverCardContent, HoverCardTrigger,
-  ListToolbar, cn,
+  Avatar, AvatarFallback, AvatarImage, Button, DropdownMenuItem, EmptyState, HoverCard, HoverCardContent, HoverCardTrigger,
+  ListToolbar, cn, initials,
 } from "@noovoleum/ui"
 import { DataTable, RowMenu, type ColumnMeta } from "@noovoleum/ui/table"
 import { appDisplayNames, splitPermission, type AppNameInfo } from "../data"
 import { niceLabel, resourceTitle, sortActions, type PickerApp } from "../components/permission-picker"
 import { orgRef, useMe } from "../shell"
 
-export type RolePerson = { id: string; name: string; email?: string }
+export type RolePerson = { id: string; name: string; email?: string; image?: string }
 
 export type RoleListRow = {
   /** URL segment for `/orgs/$orgId/roles/$roleId`. */
@@ -32,12 +32,6 @@ export type RoleListRow = {
 }
 
 type WordChip = { id: string; text: string; vanished: boolean }
-
-function initials(name: string) {
-  const parts = name.trim().split(/\s+/).filter(Boolean)
-  if (parts.length >= 2) return (parts[0]![0]! + parts[1]![0]!).toUpperCase()
-  return name.slice(0, 2).toUpperCase()
-}
 
 /** One app's permissions inside a role row: shows resource chips while they fit in 2 lines, otherwise "N of M" with a HoverCard. */
 function AppAccessLine({
@@ -202,6 +196,7 @@ function RolePeopleCell({ people, count, more }: { people?: readonly RolePerson[
     <span className="inline-flex items-center gap-2 whitespace-nowrap tabular-nums">
       {first && (
         <Avatar className="size-6 shrink-0">
+          {first.image && <AvatarImage src={first.image} alt="" />}
           <AvatarFallback className="bg-muted text-[10px] font-semibold text-foreground">
             {initials(first.name)}
           </AvatarFallback>
@@ -229,7 +224,7 @@ function RolePeopleCell({ people, count, more }: { people?: readonly RolePerson[
         </ul>
         {(people.length > 10 || more) && (
           <p className="mt-2 text-muted-foreground">
-            {more ? "Showing the first 100 members." : `And ${people.length - 10} more.`}
+            {more ? "Showing the first 1,000 members." : `And ${people.length - 10} more.`}
           </p>
         )}
       </HoverCardContent>

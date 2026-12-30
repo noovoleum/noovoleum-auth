@@ -14,6 +14,7 @@ import { Popover, PopoverClose, PopoverContent, PopoverTrigger } from "@ui-sdk/r
 import { Tooltip, TooltipContent, TooltipTrigger } from "@ui-sdk/react/tooltip"
 import { AppIcon } from "./app-icon.js"
 import { cn } from "./cn.js"
+import { initials } from "./person.js"
 import { iconButton, setTheme, ThemeToggle, useHtmlDark } from "./theme.js"
 
 /** A Noovoleum app. The mark comes from `id`; `icon` is only for apps without one. */
@@ -32,7 +33,6 @@ export type ShellAccount = { name: string; email: string; /** Their picture; the
 const popup =
   "z-50 origin-(--transform-origin) rounded-lg border bg-popover text-popover-foreground shadow-md outline-none motion-safe:transition-[opacity,scale] motion-safe:duration-150 data-starting-style:scale-95 data-starting-style:opacity-0 data-ending-style:opacity-0"
 const row = "flex w-full cursor-default items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm outline-none pointer-coarse:min-h-11 [&_svg]:shrink-0"
-const initials = (s: string) => s.split(/[\s@.]+/).filter(Boolean).slice(0, 2).map((x) => x[0]!.toUpperCase()).join("")
 
 // ---------- app bar ----------
 
