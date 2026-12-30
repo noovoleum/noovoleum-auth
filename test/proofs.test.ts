@@ -15565,7 +15565,6 @@ syncBuiltinESMExports();`)
     // At most three owners: earlier proofs on this database can leave that many, so the third steps aside. One with a passkey stays.
     const [third] = await q<{ id: string; role: string }>(`select id,role from member m where "organizationId"=$1 and role ~ '(^|,)platform_owner(,|$)'
       order by exists(select 1 from passkey p where p."userId"=m."userId") desc,id offset 2`, [pin])
-    if (third) await qa(`update member set role='member' where id=$1`, [third.id])
     await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'member',now())`, [member, pin, staff.uid])
     const role = (name: string) => qa(`update member set role=$2 where id=$1`, [member, name])
     const added = await qa(`insert into acl_org_ceiling values($1,'*','*') on conflict do nothing returning org_id`, [pin])
@@ -15581,6 +15580,7 @@ syncBuiltinESMExports();`)
       expect(await q(`select 1 from "ssoProvider" where "providerId"=$1`, [body.providerId])).toEqual([])
     }
     try {
+      if (third) await qa(`update member set role='member' where id=$1`, [third.id])
       await waitHealthy(`http://127.0.0.1:${port}`, "server", srv)
       reqBase = `http://127.0.0.1:${port}`
       await refused("tenant admin outside ceiling", limited.id, tenant.jar)
