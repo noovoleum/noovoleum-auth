@@ -165,8 +165,9 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
     || vanishedStored.some((p) => stored.includes(p) !== draft.includes(p))
   )
   const canEdit = !!me.ceilingManage && !everything
-  // A load starts from the stored rows: it waits until they have arrived and are not being read again, and for an idle editor.
-  const ready = canEdit && loaded && !ceiling.waiting && !busy
+  // A load starts from the stored rows and goes through the apps' features: it waits until both have arrived and are not being
+  // read again, and for an idle editor.
+  const ready = canEdit && loaded && !apps.waiting && !ceiling.waiting && !busy
 
   // Templates: counted over the registered features without those that administer Auth, which is also what a load touches.
   const features = useMemo(() => known.filter((p) => !administersAuth(p)), [known])

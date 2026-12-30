@@ -122,14 +122,18 @@ export function OrgTemplatesPage() {
 }
 
 /** The organizations that allow exactly this template's registered features now; a hover, a focus, a tap or Enter lists them,
- *  linked. As the picker's usage badge: a press pins the card, the next press or a close unpins it. */
+ *  linked. As the picker's usage badge: a press pins the card, so it stays when the pointer leaves; the next press or another close unpins it. */
 function SameFeaturesCell({ template }: { template: Pick<TemplateRow, "name" | "organizations"> }) {
   const [open, setOpen] = useState(false)
   const pinned = useRef(false)
   const n = template.organizations.length
   if (!n) return <span className="text-muted-foreground">None</span>
   const label = count(n, "organization")
-  return <HoverCard open={open} openDelay={200} onOpenChange={(next) => { if (!next) pinned.current = false; setOpen(next) }}>
+  return <HoverCard open={open} openDelay={200} onOpenChange={(next, details) => {
+    if (!next && pinned.current && details.reason === "trigger-hover") return details.cancel()
+    if (!next) pinned.current = false
+    setOpen(next)
+  }}>
     <HoverCardTrigger asChild>
       <button type="button" aria-expanded={open} aria-label={`Organizations with exactly the features of ${template.name}: ${label}`}
         onClick={() => { if (open && pinned.current) { pinned.current = false; setOpen(false) } else { pinned.current = true; setOpen(true) } }}

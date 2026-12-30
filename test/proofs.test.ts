@@ -21402,7 +21402,7 @@ describe("Organization templates", () => {
   const names = { exact: "Templates Exact", star: "Templates Star", all: "Templates All", more: "Templates More", less: "Templates Less", gone: "Templates Gone", reads: "Templates Reads", auth: "Templates Auth", full: "Templates Full" } as const
   const people: Record<string, { id: string; email: string }> = {}
   const orgs: Record<keyof typeof slugs, string> = {} as Record<keyof typeof slugs, string>
-  let platform = "", savedCeiling: { resource: string; action: string }[] = []
+  let platform = "", savedCeiling: { resource: string; action: string }[] = [], third: { id: string; role: string } | undefined
   const mk = async (tag: string, name: string) => { const email = `otpl-${tag}-${hex}@noov.test`; people[tag] = { id: await cli("user", email, name), email }; return people[tag]! }
   const setPlatformCeiling = (perms: Record<string, string[]>) => cli("ceiling", "noovoleum", JSON.stringify(perms))
   const ceiling = (slug: string, perms: Record<string, string[]>) => cli("ceiling", slug, JSON.stringify(perms))
@@ -21427,6 +21427,10 @@ describe("Organization templates", () => {
     await cli("app", "create", app, "--audience", aud, "--redirect", `${aud}/cb`)
     await qa(`insert into acl_permission(app, resource, action) values ($1, $2, 'read'), ($1, $2, 'write'), ($1, $3, 'read')`, [app, `${app}:box`, `${app}:telemetry`])
     for (const [key, slug] of Object.entries(slugs)) orgs[key as keyof typeof slugs] = await cli("org", slug, names[key as keyof typeof slugs], people.founder!.email)
+    // At most three owners: earlier proofs on this database can leave that many, so the third steps aside. One with a passkey stays.
+    ;[third] = await q<{ id: string; role: string }>(`select id,role from member m where "organizationId"=$1 and role ~ '(^|,)platform_owner(,|$)'
+      order by exists(select 1 from passkey p where p."userId"=m."userId") desc,id offset 2`, [platform])
+    if (third) await qa(`update member set role='member' where id=$1`, [third.id])
     await cli("member", "noovoleum", people.owner!.email, "platform_owner") // the fixture's own owner is a tenant owner only
     await qa(`insert into member(id, "organizationId", "userId", role, "createdAt") values ($1, $2, $3, 'platform_admin', now()), ($4, $2, $5, 'platform_support', now()), ($6, $2, $7, 'platform_auditor', now())`,
       [randomUUID(), platform, people.manager!.id, randomUUID(), people.support!.id, randomUUID(), people.auditor!.id])
@@ -21435,6 +21439,7 @@ describe("Organization templates", () => {
   afterAll(async () => {
     await qa(`delete from org_template where name = any($1::text[])`, [["Manager’s", "Owner’s", "Owner’s edit", "Padded", "Waiting", "Waiting delete", "Template two", "Template three", "Template reads", "Between runs", "Between"].flat()])
     await qa(`delete from member where "organizationId"=$1 and "userId"=any($2::text[])`, [platform, Object.values(people).map((p) => p.id)])
+    if (third) await qa(`update member set role=$2 where id=$1`, [third.id, third.role])
     for (const org of Object.values(orgs)) {
       await qa(`delete from acl_org_ceiling where org_id=$1`, [org])
       await qa(`delete from organization where id=$1`, [org])
@@ -21647,12 +21652,12 @@ describe("Organization templates", () => {
       { templateId: id, permissions: { [`${app}:box`]: ["write"] } },
       { templateId: id, permissions: { [`${app}:box`]: ["write"] } },
     ])
-    // One audit-class outbox row per write, the semantic one.
+    // One audit-class outbox row per write, the semantic one: it has the raw row's id, and no raw row is left beside it.
     const rows = await q<{ class: string; type: string; data: Record<string, unknown> }>(`select class, type, data from event_outbox where class='audit' and data->>'template_id'=$1 order by at`, [id])
-    expect(rows.map((r) => [r.class, r.type, r.data.permissions, r.data.audit_event_id !== null])).toEqual([
+    expect(rows.map((r) => [r.class, r.type, r.data.permissions, typeof r.data.audit_event_id === "number"])).toEqual([
       ["audit", "org_template.create", { [`${app}:box`]: ["read"] }, true], ["audit", "org_template.update", { [`${app}:box`]: ["write"] }, true], ["audit", "org_template.delete", { [`${app}:box`]: ["write"] }, true],
     ])
-    expect((await q<{ n: number }>(`select count(*)::int n from event_outbox where class='audit' and data->>'template_id'=$1`, [id]))[0]!.n).toBe(3)
+    expect((await q<{ n: number }>(`select count(*)::int n from event_outbox where class='audit' and (data->>'template_id'=$1 or (data->>'table'='org_template' and data->>'row_id'=$1))`, [id]))[0]!.n).toBe(3)
     // The evidence rows are there too, one per write, as for every audited table.
     expect((await q<{ n: number }>(`select count(*)::int n from audit_event where tbl='org_template' and row_id=$1`, [id]))[0]!.n).toBe(3)
     // The audit page lists them under settings.

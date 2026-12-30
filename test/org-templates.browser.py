@@ -236,6 +236,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     expect(card.get_by_role("link", name="Nusantara Energi", exact=True)).to_have_attribute("href", "/system/organizations/nusantara/apps")
                     page.mouse.move(0, 0)
                     expect(card).to_have_count(0)
+                    same.hover()
+                    expect(card).to_be_visible()
+                    same.click()  # a press on the hovered card pins it: it stays when the pointer leaves
+                    page.mouse.move(0, 0)
+                    page.wait_for_timeout(600)  # longer than the card's own delay to close
+                    expect(card).to_be_visible()  # pinned stays
+                    page.keyboard.press("Escape")
+                    expect(card).to_have_count(0)
                     partner.get_by_role("link", name="Field partner", exact=True).focus()  # the keyboard: Tab lands on the count, which opens the card
                     page.keyboard.press("Tab")
                     expect(same).to_be_focused()

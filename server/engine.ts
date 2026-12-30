@@ -1283,8 +1283,11 @@ export const listOrgTemplates = async (c: Reader) => {
     where p.resource||':'||p.action !~ '^(auth|platform|system):' and exists(select 1 from acl_org_ceiling x where x.org_id=o.id
       and (x.resource='*' or x.resource=p.resource) and (x.action='*' or x.action=p.action))) features
     from organization o where o.deleted_at is null and not exists(select 1 from acl_org_ceiling x where x.org_id=o.id and x.resource='*' and x.action='*') order by o.name,o.id`)
-  return { items: rows.map((t) => ({ ...t, updated_at: t.updated_at.toISOString(),
-    organizations: orgs.filter((o) => o.features && featureKey(o.features) === featureKey(t.permissions.filter((p) => registered.has(p)))).map(({ id, name, slug }) => ({ id, name, slug })) })) }
+  const keyed = orgs.flatMap(({ features, ...org }) => features ? [{ key: featureKey(features), org }] : [])
+  return { items: rows.map((t) => {
+    const key = featureKey(t.permissions.filter((p) => registered.has(p)))
+    return { ...t, updated_at: t.updated_at.toISOString(), organizations: keyed.filter((o) => o.key === key).map((o) => o.org) }
+  }) }
 }
 const templateNameTaken = (e: unknown) => { if ((e as { code?: string }).code === "23505") return err(409, "org_template_name"); throw e }
 /** The caller's transaction holds the access lock. New: the console makes the uuid and sends version 1; after that the current version plus 1. */
