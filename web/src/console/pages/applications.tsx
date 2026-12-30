@@ -923,6 +923,12 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchA
     if (!applied) return "step_up"
     toast.success("Application updated")
   })
+  // Redirects keeps its form open while it saves, so it does not go through run(): the guard still has to hold, or the leave
+  // question opens first and the confirmation on top of it.
+  const patchRedirects: PatchApp = async (body, options) => {
+    pending.current = true
+    try { return await patchApp(body, options) } finally { pending.current = false }
+  }
   const rotate = () => run(async () => {
     // Pause synchronously before cancelling so an online event cannot start another read.
     pauseDetail(true)
@@ -950,7 +956,7 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchA
     {leaveDialog}
     {section === "oauth" && <>
       <ConnectionDetailsCard client={client} />
-      <Redirects key={client.app} client={client} canEdit={canEdit && !locked} patchApp={patchApp} onDirty={setRedirectsDirty} />
+      <Redirects key={client.app} client={client} canEdit={canEdit && !locked} patchApp={patchRedirects} onDirty={setRedirectsDirty} />
       {canEdit && Array.isArray(client.scopes) && (
         <EditableScopesCard key={scopes.join(" ")} client={client} locked={locked} save={save} onDirty={setScopesDirty} />
       )}

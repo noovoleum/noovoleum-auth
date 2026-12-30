@@ -914,6 +914,28 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 app_tabs.get_by_role("link", name="OAuth", exact=True).click()  # nothing unsaved: no question
                 expect(edit).to_be_visible()
                 expect(email_tick).to_be_checked(checked=had_email)
+            # While redirect lines are being saved a change of tab waits: never the question and the confirmation together.
+            held = []
+            hold_patch = lambda r: held.append(r) if r.request.method == "PATCH" else r.fallback()
+            page.route("**/v1/engine/apps/partner-portal", hold_patch)
+            edit.click()
+            redirect_box.fill("https://partner.example/new/callback\nhttps://partner.example/unsaved")
+            page.get_by_role("button", name="Save redirects", exact=True).click()
+            expect(redirect_box).to_be_disabled()
+            app_tabs.get_by_role("link", name="General", exact=True).click()
+            page.wait_for_timeout(300)
+            expect(leave).to_have_count(0)
+            expect(redirect_box).to_be_visible()
+            assert len(held) == 1, held
+            held[0].fulfill(status=403, json={"code": "step_up_required"})
+            expect(redir_step_up).to_be_visible()
+            page.unroute("**/v1/engine/apps/partner-portal", hold_patch)
+            redir_step_up.get_by_role("button", name="Cancel", exact=True).click()
+            expect(redir_step_up).to_have_count(0)
+            expect(redirect_box).to_have_value("https://partner.example/new/callback\nhttps://partner.example/unsaved")
+            app_tabs.get_by_role("link", name="General", exact=True).click()
+            leave.get_by_role("button", name="Discard and leave", exact=True).click()
+            expect(page.get_by_role("heading", name="Branding and addresses", exact=True)).to_be_visible()
             assert len(writes) == n, writes[n:]
             page.get_by_role("navigation", name="Application sections").get_by_role("link", name="Permissions", exact=True).click()
             expect(page.get_by_role("heading", name="Permission source", exact=True)).to_be_visible()
