@@ -124,6 +124,7 @@ for (const person of [PEOPLE.devi, PEOPLE.ratna]) {
     await page.getByRole("button", { name: `Actions for ${PEOPLE.putri.email}`, exact: true }).click()
     await page.getByRole("menuitem", { name: "Remove", exact: true }).click()
     await hold(page, page.getByRole("alertdialog", { name: `Remove ${PEOPLE.putri.name}?` }).getByRole("button", { name: `Remove ${PEOPLE.putri.name}`, exact: true }))
+    await expect(page.getByText(PEOPLE.sari.email, { exact: true })).toBeVisible() // a surviving row: the list is there
     await expect(page.getByText(PEOPLE.putri.email, { exact: true })).toBeHidden() // the list itself has let her go
     await page.reload()
     await expect(page.getByText(PEOPLE.sari.email, { exact: true })).toBeVisible()

@@ -557,6 +557,18 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             filter_budi.click()
             page.get_by_role("option", name="All roles", exact=True).click()
             expect(page.locator("tbody tr[data-slot=table-row]")).to_have_count(4)
+            # The last holder of the role goes on a refresh: a reader without the definitions still loses the filter.
+            rosters["nusantara"][:] = [member("ratna", "owner"), {**member("devi", "admin"), "role": "admin,dispatcher"},
+                                       member("budi", "member"), member("sari", "member")]
+            reconnect()
+            filter_budi.click()
+            page.get_by_role("option", name="dispatcher", exact=True).click()
+            expect(page.locator("tbody tr[data-slot=table-row]")).to_have_count(1)
+            rosters["nusantara"][1]["role"] = "admin"
+            reconnect()
+            expect(filter_budi).to_contain_text("All roles")
+            expect(page.locator("tbody tr[data-slot=table-row]")).to_have_count(4)
+            rosters["nusantara"][:] = deepcopy(NUSANTARA)
 
             # An admin neither changes nor removes an owner, and staff rows are never removed.
             rosters["nusantara"][:] = [*deepcopy(NUSANTARA), member("wulan", "owner,dispatcher"), member("tono", "platform_admin")]
@@ -1180,6 +1192,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 {"id": "nexus_viewer_2", "name": "Nexus viewer", "permissions": ["nexus:box:write"], "version": 1, "members": ["m-dewi"]},
                 {"id": "owner", "name": "owner", "permissions": ["nexus:box:read"], "version": 1, "members": ["m-dewi"]},
                 {"id": "star", "name": "*", "permissions": [], "version": 1, "members": ["m-dewi"]},
+                {"id": "everyone", "name": "All roles", "permissions": [], "version": 1, "members": []},
             ]
             sign_in_as("ratna", platformRead=True, orgRead=True, orgManage=True)
             page.goto(origin + "/orgs/noovoleum/members")
@@ -1191,6 +1204,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("option", name="Nexus viewer (nexus_viewer_2)", exact=True)).to_be_visible()
             expect(page.get_by_role("option", name="owner", exact=True)).to_be_visible()
             expect(page.get_by_role("option", name="All roles", exact=True)).to_be_visible()
+            expect(page.get_by_role("option", name="All roles (everyone)", exact=True)).to_be_visible()  # a role named like the list's own shows its ID
             page.get_by_role("option", name="Nexus viewer (nexus_viewer_2)", exact=True).click()
             expect(page.locator("tbody tr[data-slot=table-row]")).to_have_count(1)
             expect(page.get_by_text("1–1 of 1", exact=True)).to_be_visible()
@@ -1318,6 +1332,29 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(actions("sari@nusantara.example")).to_be_focused()  # the row is there: its menu gets the focus back
             rosters["noovoleum"][2]["role"] = "member"
 
+            # A member read that is under way while the question is open and a hold is half done: the hold stops at once,
+            # nothing is sent, and the question says it is checking.
+            writes.clear()
+            page.goto(origin + "/orgs/noovoleum/members")
+            menu_remove("sari@nusantara.example").click()
+            confirm = page.get_by_role("alertdialog", name="Remove Sari Wulandari?")
+            expect(confirm).to_be_visible()
+            confirm.get_by_role("button", name="Remove Sari Wulandari", exact=True).hover()
+            page.mouse.down()
+            hold_next[0] = "members"
+            reconnect()
+            wait_parked("the member read")
+            expect(confirm).to_contain_text("Checking whether Sari Wulandari can be removed…")
+            expect(confirm.get_by_role("button", name="Remove Sari Wulandari", exact=True)).to_have_count(0)
+            page.wait_for_timeout(1500)  # past the hold: it was cancelled when the read began
+            page.mouse.up()
+            assert writes == [], writes
+            # Closing while the list is not verified: the focus goes to the search field, not to a row's menu button.
+            confirm.get_by_role("button", name="Close", exact=True).click()
+            expect(confirm).to_have_count(0)
+            expect(page.get_by_role("searchbox", name="Search name or email", exact=True)).to_be_focused()
+            release()
+
             # The member list fails to read while the question is open and a hold is half done: the hold stops, nothing is
             # sent, and the question says the list could not be read, never that the person is gone or the right is lost.
             writes.clear()
@@ -1361,6 +1398,27 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(confirm.get_by_role("button", name="Remove Sari Wulandari", exact=True)).to_be_enabled()
             expect(confirm.locator("p[role=alert]")).to_contain_text("You don’t have access to this action.")
             delete_refused[0] = False
+            confirm.get_by_role("button", name="Cancel", exact=True).click()
+            expect(confirm).to_have_count(0)
+
+            # Offline the DELETE fails and the read that follows is paused, not fetching: the error shows, and the hold
+            # stays away while the connection is down. Back online the read comes in and the question is whole again.
+            writes.clear()
+            page.goto(origin + "/orgs/noovoleum/members")
+            menu_remove("sari@nusantara.example").click()
+            confirm = page.get_by_role("alertdialog", name="Remove Sari Wulandari?")
+            expect(confirm).to_be_visible()
+            context.set_offline(True)
+            hold(confirm.get_by_role("button", name="Remove Sari Wulandari", exact=True))
+            expect(confirm.locator("p[role=alert]")).to_be_visible()
+            expect(confirm).to_contain_text("Could not check whether Sari Wulandari can be removed: the member list could not be read.")
+            expect(confirm.get_by_role("button", name="Remove Sari Wulandari", exact=True)).to_have_count(0)
+            page.wait_for_timeout(1000)  # still offline: no hold may start on the old list
+            expect(confirm.get_by_role("button", name="Remove Sari Wulandari", exact=True)).to_have_count(0)
+            shot("offline")
+            context.set_offline(False)
+            expect(confirm.get_by_role("button", name="Remove Sari Wulandari", exact=True)).to_be_enabled()
+            expect(confirm).to_contain_text("Remove Sari Wulandari (sari@nusantara.example) from this organization.")
             confirm.get_by_role("button", name="Cancel", exact=True).click()
             expect(confirm).to_have_count(0)
 
