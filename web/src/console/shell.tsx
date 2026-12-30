@@ -81,7 +81,7 @@ type Entry = { section?: string; title: string; icon: LucideIcon; at: string; li
 // Organization admins can also see why single sign-on isn't included (SSO §5).
 // ponytail: visibility, like the page's own gating, reads this member's own org entry only — an ancestor's
 // subtree grant is invisible in the shell though the server allows it (review F4). Surface through /v1/me if used.
-const canSeeSso = (me: Me, org: Org) => !!me.orgRead || !!me.orgManage || (!org.pinned && isOrgAdmin(org.role)) || org.permissions.some((p) => p === "sso:connection:read" || p === "sso:connection:manage")
+const canSeeSso = (me: Me, org: Org) => !!me.orgRead || (!org.pinned && isOrgAdmin(org.role)) || org.permissions.some((p) => p === "sso:connection:read" || p === "sso:connection:manage")
 
 function orgEntries(me: Me, org: Org): Entry[] {
   const page = (id: string, title: string, icon: LucideIcon, show = true): Entry =>

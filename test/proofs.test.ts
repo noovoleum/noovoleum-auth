@@ -15585,6 +15585,8 @@ syncBuiltinESMExports();`)
         const me = await (await req(host, "/v1/me", { jar: staff.jar })).json() as { orgs: Org[]; orgManage: boolean }
         expect(me.orgs.map((o) => o.id)).toEqual([pin])
         expect(me.orgManage).toBe(true)
+        // Reading the platform organization's own list is allowed (auth:org:read); only changing it is refused below.
+        expect((await engineCall(staff.jar, "GET", `sso/connections?orgId=${pin}`)).status).toBe(200)
         await refused("platform organization", pin)
         for (const target of [org, limited]) {
           const body = create(target.id), { providerId, domain } = body, path = `/${providerId}`
@@ -15632,6 +15634,31 @@ syncBuiltinESMExports();`)
         await role(name)
         await refused(name, limited.id)
       }
+      // A suspended instance owner, and one whose address is no longer verified, are refused by the same re-check under
+      // the access lock: the session, the recent confirmation and the role are all still there.
+      await role("platform_owner")
+      for (const [label, change, undo] of [
+        ["suspended", `update "user" set banned=true where id=$1`, `update "user" set banned=false where id=$1`],
+        ["unverified", `update "user" set "emailVerified"=false where id=$1`, `update "user" set "emailVerified"=true where id=$1`],
+      ] as const) {
+        const fence = await db.connect(), draft = create(limited.id)
+        try {
+          await fence.query("begin")
+          await fence.query("select set_config('noov.actor','test:fixture',true)")
+          const { rows: [{ pid }] } = await fence.query("select pg_backend_pid() pid from acl_revision where one for update")
+          const saving = post("", draft)
+          await blockedBy(pid, "select revision from acl_revision%")
+          await fence.query(change, [staff.uid])
+          await fence.query("commit")
+          const r = await saving
+          expect([label, r.status, r.body.code]).toEqual([label, 403, "step_up_required"])
+          expect(await q(`select 1 from "ssoProvider" where "providerId"=$1`, [draft.providerId])).toEqual([])
+        } finally {
+          await fence.query("rollback").catch(() => {})
+          fence.release()
+          await qa(undo, [staff.uid])
+        }
+      }
     } finally {
       reqBase = BASE
       await stopServer(srv)
@@ -15639,7 +15666,7 @@ syncBuiltinESMExports();`)
       await qa(`delete from member where id=$1`, [member])
       if (added.length) await qa(`delete from acl_org_ceiling where org_id=$1 and resource='*' and action='*'`, [pin])
     }
-  })
+  }, 120_000)
 
   test("f sso domain challenge and verify: TXT host and token issue, an unproved domain is refused, a re-issued token refuses verify, and a proved domain verifies", async () => {
     const txtFile = `${REG_DIR}/sso-txt-${hex()}.json`

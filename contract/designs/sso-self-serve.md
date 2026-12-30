@@ -210,7 +210,7 @@ For any other organization, it and all its ancestors must be active. Either of t
 
 - A member holds `sso:connection:manage` through an organization role within its ceiling, including a role
   scoped to a subtree. Organization owners and admins receive it when the ceiling allows it.
-- An instance owner or admin holds `auth:org:manage` in the platform organization. This does not require
+- An instance owner or instance manager holds `auth:org:manage` in the platform organization. This does not require
   membership in the target organization and is independent of that organization's ceiling.
 
 The native routes

@@ -236,7 +236,8 @@ export function SsoPage({ orgId }: { orgId: string }) {
   const me = useMe()
   const cache = useQueryClient()
   const membership = me.orgs.find((o) => o.id === orgId)
-  // Outside their memberships, instance admins need the directory name for the delete confirmation.
+  // Outside their memberships, the directory answers for the organization: its name, whether it is pinned and whether it
+  // is active decide the buttons and the sentence. Until that answer is in, the page says nothing about who may change it.
   const detail = useQuery({ ...directoryDetailQuery("orgs", me.user.id, orgId), enabled: !membership && !!me.orgRead })
   const org = membership ?? (me.orgRead && detail.isSuccess ? detail.data : undefined)
   // ponytail: the capability is read from this member's own org entry; an ancestor's subtree grant is not shown here
@@ -259,14 +260,17 @@ export function SsoPage({ orgId }: { orgId: string }) {
   // no add action that could only ever end in a conflict refusal (review F2).
   const add = <Button onClick={() => { setNotice(""); setDialog("create") }}><Plus aria-hidden />Add connection</Button>
   const denied = query.error instanceof ApiError && (query.error.status === 401 || query.error.status === 403)
+  const admin = membership && isOrgAdmin(membership.role) ? membership : undefined
   const explanation = org?.pinned ? "Staff sign-in is set up on the server, not here."
+    : denied && !admin ? "You don’t have permission to view this organization’s single sign-on connections."
     : org?.eligible === false ? "Single sign-on can’t be changed while this organization or a parent organization is inactive."
-    : !canManage && membership && isOrgAdmin(membership.role) ? "Single sign-on isn’t included in this organization’s apps and features. An instance admin can add it."
-    : denied ? "You don’t have permission to view this organization’s single sign-on connections."
-    : "Instance owners and admins, and members allowed to manage single sign-on, can change this connection."
+    : admin && !admin.permissions.includes("sso:connection:read") ? "Single sign-on isn’t included in this organization’s apps and features. An instance owner or instance manager can add it."
+    : "Instance owners and instance managers, and members allowed to manage single sign-on, can change this connection."
   return <>
     <PageHeader title="Single sign-on" description="Let people at your email domain sign in with your own identity provider (OpenID Connect or SAML)." />
-    {!canManage && query.isSuccess && <Alert><AlertDescription><p>{explanation}</p></AlertDescription></Alert>}
+    {!org && detail.isError ? <div role="alert" className="flex items-center gap-3 text-sm"><span>The organization could not be loaded.</span>
+      <Button variant="outline" size="sm" onClick={() => void detail.refetch()}>Retry</Button></div>
+      : org && !canManage && query.isSuccess && <Alert><AlertDescription><p>{explanation}</p></AlertDescription></Alert>}
     {notice && <Alert variant="destructive"><AlertDescription>{notice}</AlertDescription></Alert>}
     {query.isPending ? <Skeleton className="h-36 w-full" aria-label="Loading connections" />
       : denied ? <p role="alert" className="text-sm">{explanation}</p>

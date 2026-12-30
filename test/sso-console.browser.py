@@ -34,6 +34,10 @@ if screenshots:
 
 CODE = "481207"
 ORG_NAME = "Nusantara Energi"
+WHO = "Instance owners and instance managers, and members allowed to manage single sign-on, can change this connection."
+NOT_INCLUDED = "Single sign-on isn’t included in this organization’s apps and features. An instance owner or instance manager can add it."
+INACTIVE = "Single sign-on can’t be changed while this organization or a parent organization is inactive."
+ORG_DETAIL = {"id": "nusantara", "slug": "nusantara", "name": ORG_NAME, "pinned": False, "eligible": True}
 ISSUER = "https://idp.nusantara.example"
 DISCOVERY = f"{ISSUER}/.well-known/openid-configuration"
 TOKEN = "noovoleum-auth=DEMO-ONLY-NOT-A-CREDENTIAL"
@@ -66,7 +70,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             errors = []
             page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
             # What the server would answer now: who is asking, what is stored, and which refusal the next write meets.
-            state: dict = {"me": me("owner", MANAGE), "claimable": False, "dns": False, "identity_conflict": True, "stranded": ["devi@nusantara.example", "budi@nusantara.example"]}
+            state: dict = {"me": me("owner", MANAGE), "claimable": False, "dns": False, "identity_conflict": True, "stranded": ["devi@nusantara.example", "budi@nusantara.example"],
+                           "org_detail": dict(ORG_DETAIL), "hold_org": [], "hold": False, "org_fail": False}
             conns, posts, unproven = [], [], []  # writes with a proof, and the same writes as they went out first, with none
 
             def fixture(pattern, body, status=200):
@@ -79,7 +84,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             fixture("**/v1/setup", {"code": "not_found"}, 404)
             fixture("**/api/auth/**", {})
 
-            fixture("**/v1/engine/orgs/nusantara", {"id": "nusantara", "slug": "nusantara", "name": ORG_NAME, "pinned": False, "eligible": True})
+            def org_detail(r):
+                # A held answer is parked in a list and answered later by the test itself: a route handler must never block.
+                if state["hold"]:
+                    return state["hold_org"].append(r)
+                if state["org_fail"]:
+                    return r.fulfill(status=500, json={"code": "internal"})
+                return r.fulfill(json=state["org_detail"])
+            page.route("**/v1/engine/orgs/nusantara", org_detail)
 
             def connections(r):
                 req = r.request
@@ -155,6 +167,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), f"{name}: horizontal overflow"
                 if screenshots:
                     page.screenshot(path=f"{screenshots}/sso-{name}-{width}-{theme}.png", animations="disabled")
+
+            def wait_until(check, what):
+                # Waits on the state itself, pumping the driver so the route handler runs; never a fixed time.
+                for _ in range(400):
+                    if check():
+                        return
+                    page.wait_for_timeout(25)
+                raise AssertionError(f"timed out waiting for {what}")
 
             def enter_code(title):
                 confirm = page.get_by_role("dialog", name=title, exact=True)
@@ -268,7 +288,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.goto(origin + "/orgs/nusantara/sso")
             item = page.get_by_role("listitem", name="acme-sso", exact=True)
             expect(item).to_contain_text("Domain not verified")
-            expect(page.get_by_text("Instance owners and admins, and members allowed to manage single sign-on, can change this connection.", exact=True)).to_be_visible()
+            expect(page.get_by_text(WHO, exact=True)).to_be_visible()
             expect(page.get_by_text(MANAGE[1], exact=False)).to_have_count(0)
             expect(page.get_by_role("button", name="Add connection", exact=True)).to_have_count(0)
             for gone in ("Challenge domain for acme-sso", "Verify domain for acme-sso", "Edit acme-sso", "Delete acme-sso"):
@@ -277,7 +297,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             for role in ("owner", "admin"):
                 state["me"] = me(role, [])
                 page.goto(origin + "/orgs/nusantara/sso")
-                expect(page.get_by_text("Single sign-on isn’t included in this organization’s apps and features. An instance admin can add it.", exact=True)).to_be_visible()
+                expect(page.get_by_text(NOT_INCLUDED, exact=True)).to_be_visible()
                 expect(add).to_have_count(0)
                 expect(item).to_have_count(0)
                 if not phone:
@@ -291,6 +311,57 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             if not phone:
                 expect(page.get_by_role("link", name="Single sign-on", exact=True)).to_have_count(0)
             shot("member-refused")
+            assert len(posts) == written and len(unproven) == written, "read-only views must not write"
+
+            # 3b. An instance admin who is no member: the directory answer decides the sentence and the buttons. Held back,
+            # the page says nothing about who may change it and shows no write button; released, both are right.
+            state.update(me={**staff, "orgRead": True, "orgManage": False}, hold=True)
+            with page.expect_request("**/v1/engine/orgs/nusantara"):
+                page.goto(origin + "/orgs/nusantara/sso")
+            wait_until(lambda: len(state["hold_org"]) == 1, "the held organization read")
+            expect(page.get_by_text("Loading organization…", exact=True)).to_be_visible()
+            expect(page.get_by_text(WHO, exact=True)).to_have_count(0)
+            expect(add).to_have_count(0)
+            shot("outsider-held")
+            state["hold_org"].pop().fulfill(json=state["org_detail"])
+            state["hold"] = False
+            item = page.get_by_role("listitem", name="acme-sso", exact=True)
+            expect(item).to_be_visible()
+            expect(page.get_by_text(WHO, exact=True)).to_be_visible()
+            expect(add).to_have_count(0)
+            for gone in ("Challenge domain for acme-sso", "Edit acme-sso", "Delete acme-sso"):
+                expect(page.get_by_role("button", name=gone, exact=True)).to_have_count(0)
+            shot("outsider-reader")
+
+            # The directory read fails: the page says so and Retry asks again. While the retry is held back, still
+            # nothing about who may change it and no write button; released, both are right.
+            state.update(me=staff, org_fail=True)
+            page.goto(origin + "/orgs/nusantara/sso")
+            expect(page.get_by_text("The organization could not be loaded.", exact=True)).to_be_visible()
+            expect(page.get_by_text(WHO, exact=True)).to_have_count(0)
+            expect(page.get_by_role("button", name="Edit acme-sso", exact=True)).to_have_count(0)
+            shot("org-failed")
+            state.update(org_fail=False, hold=True)
+            page.get_by_role("button", name="Retry", exact=True).click()
+            wait_until(lambda: len(state["hold_org"]) == 1, "the held organization retry")
+            expect(page.get_by_text("The organization could not be loaded.", exact=True)).to_have_count(0)
+            expect(page.get_by_text(WHO, exact=True)).to_have_count(0)
+            expect(page.get_by_role("button", name="Edit acme-sso", exact=True)).to_have_count(0)
+            shot("org-retry-held")
+            state["hold_org"].pop().fulfill(json=state["org_detail"])
+            state["hold"] = False
+            expect(page.get_by_role("button", name="Edit acme-sso", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Delete acme-sso", exact=True)).to_be_visible()
+
+            # An instance manager on an organization that is not active: no write button, and the page says why.
+            state.update(me=staff, org_detail={**ORG_DETAIL, "eligible": False})
+            page.goto(origin + "/orgs/nusantara/sso")
+            expect(page.get_by_text(INACTIVE, exact=True)).to_be_visible()
+            expect(add).to_have_count(0)
+            for gone in ("Edit acme-sso", "Delete acme-sso"):
+                expect(page.get_by_role("button", name=gone, exact=True)).to_have_count(0)
+            shot("instance-manager-inactive")
+            state["org_detail"] = dict(ORG_DETAIL)
             assert len(posts) == written and len(unproven) == written, "read-only views must not write"
 
             # 4. Manager again: challenge shows the TXT record; verify says so until DNS has it.
