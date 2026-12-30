@@ -301,7 +301,7 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
     {leaveDialog}
     <PageHeader title={APPS_AND_FEATURES} description="What this organization can use. No role there can allow more than this."
       actions={canEdit && loaded && <div className="flex flex-wrap gap-2">
-        {listed.length > 0 && <Button variant="outline" onClick={() => { setChoice(null); setStarting(true); void templates.refetch() }}>Start from template</Button>}
+        {shown.length > 0 && <Button variant="outline" onClick={() => { setChoice(null); setStarting(true); void templates.refetch() }}>Start from template</Button>}
         <Button variant="outline" onClick={() => { setTemplateName(""); setTemplateDescription(""); setTemplateError(null); setSavingTemplate(true) }}>Save as template</Button>
       </div>} />
     {sameNow && <p className="text-sm text-muted-foreground">Same features as the template <Link to="/system/organization-templates/$id" params={{ id: sameNow.id }} className="underline underline-offset-4 hover:text-foreground">{sameNow.name}</Link>.</p>}
@@ -367,12 +367,14 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
       <fieldset className="space-y-2">
         <legend className="sr-only">Templates</legend>
         {shown.map((t) => <label key={t.id} className="flex min-h-11 cursor-pointer items-start gap-3 rounded-lg border px-3 py-2 text-sm has-checked:border-primary">
-          <input type="radio" name="org-template" className="mt-1" checked={chosen?.id === t.id} onChange={() => setChoice({ id: t.id, version: t.version })} />
+          <input type="radio" name="org-template" className="mt-1" checked={choice?.id === t.id && choice.version === t.version} onChange={() => setChoice({ id: t.id, version: t.version })} />
           <span className="min-w-0"><span className="font-medium [overflow-wrap:anywhere]">{t.name}</span>
             {t.description && <span className="block text-xs text-muted-foreground [overflow-wrap:anywhere]">{t.description}</span>}</span>
         </label>)}
       </fieldset>
-      {choice && (templates.isFetching || templates.isError
+      {templates.isError && !templates.isFetching
+        ? <p role="alert" className="text-sm text-destructive">Could not read the templates again, so none can be loaded. Close this and try again.</p>
+        : choice && (templates.isFetching
         ? <p role="status" className="text-sm text-muted-foreground">The templates are being read again. Load is off until that is done.</p>
         : !chosen
           ? <p role="status" className="text-sm text-muted-foreground">That template is no longer in the list as it was chosen. Choose again.</p>
