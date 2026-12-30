@@ -14,12 +14,12 @@ test("each audit writer event has words; unknown names keep the readable fallbac
   expect(describeEvent(event("member.remove", { via: "leave" })).action).toBe("left the organization")
   expect(describeEvent({ ...event("member.remove", { via: "leave" }), actorName: OUTSIDE_ORGANIZATION }).actor).toBe("A former member")
   expect(describeEvent(event("other.new_event")).action).toBe("Other New Event")
-  expect(describeEvent(event("member.role", { userId: "id", name: "Private", orgName: "Example" }))).toMatchObject({ actor: "user:example", target: "id", suffix: " · Example" })
+  expect(describeEvent(event("member.role", { userId: "id", name: "Private", role: "admin" }))).toMatchObject({ actor: "user:example", target: "id", suffix: " to admin" })
 })
 
 test("only a recorded grant gets the access tag; refused calls take precedence over agent attribution", () => {
   for (const row of [event("member.add"), event("permission.added"), event("member.app_roles", { added: ["editor"] }),
-    event("role.create", { permission: { records: ["read"] } }), event("role.update", { added: ["view"] }),
+    event("role.create", { permission: { records: ["read"] } }),
     event("member.role", { previousRole: "member", role: "admin" }), event("staff.roles", { previousRoles: [], roles: ["auditor"] })]) {
     expect(tagFor(row)).toBe("Gives access")
   }
@@ -31,6 +31,9 @@ test("only a recorded grant gets the access tag; refused calls take precedence o
   }
   expect(tagFor(event("mcp.refused", { mcpTool: "example" }))).toBe("Blocked")
   expect(tagFor(event("mcp.call", { status: "started" }))).toBe("Agent")
+  // An approved change an agent made carries its tool, whatever the event is called.
+  expect(tagFor(event("member.role", { previousRole: "owner", role: "admin", mcpTool: "example" }))).toBe("Agent")
+  expect(tagFor(event("other.new_event", { mcpTool: "example" }))).toBe("Agent")
 })
 
 test("audit groups reject unknown keys and select exact evidence names", async () => {

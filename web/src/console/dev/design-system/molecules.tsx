@@ -6,14 +6,14 @@ import {
   CardDescription, CardFooter, CardHeader, CardTitle, Checkbox, EmptyState, Field, FieldDescription, FieldError,
   FieldGroup, FieldLabel, Input, Label, Pagination, PaginationContent, PaginationEllipsis, PaginationItem,
   PaginationLink, PaginationNext, PaginationPrevious, Popover, PopoverContent, PopoverDescription, PopoverHeader,
-  PopoverTitle, PopoverTrigger, Select, SelectContent, SelectItem, SelectTrigger, SelectValue, Separator, cn, toast,
+  Person, PopoverTitle, PopoverTrigger, Select, SelectContent, SelectItem, SelectTrigger, SelectValue, Separator, cn, toast,
 } from "@noovoleum/ui"
 import {
   Building2, Fuel, Inbox, Loader2, Minus, Plus, Search, SearchX, ServerCrash, ShieldCheck, Trash2,
   TrendingDown, TrendingUp, Undo2, UserPlus, Users, X,
 } from "lucide-react"
 import { ConfirmButton } from "../../confirm"
-import { Kbd, MEMBERS, Page, Spec, STATIONS, StatusBadge } from "./shared"
+import { Kbd, MEMBERS, Page, Panel, Spec, STATIONS, StatusBadge } from "./shared"
 
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
@@ -852,6 +852,40 @@ export function ConfirmButtonPage() {
               : <li className="text-muted-foreground">Nothing fired yet — make a gesture above.</li>}
           </ul>
         </Spec>
+      </div>
+    </Page>
+  )
+}
+
+// ---------- person (molecule) ----------
+
+const PICTURE = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><rect width="40" height="40" fill="#0a5914"/><circle cx="20" cy="15" r="7" fill="#ffffff"/><path d="M6 40c2-9 8-13 14-13s12 4 14 13z" fill="#ffffff"/></svg>')}`
+
+export function PersonPage() {
+  return (
+    <Page title="Person" description="Picture or initials, name, email below. Without a name the email stands in, with “No name set” below; “(you)” marks the signed-in person. The picture address is optional: until there is one, the initials show."
+      composes={["Avatar", "Person"]}>
+      <div className="grid gap-4 sm:grid-cols-2">
+        <Panel>
+          <Spec level="molecule" title="Name and email">
+            <span className="group/person inline-flex min-w-0 rounded-md"><Person name="Budi Halim" email="budi.halim@example.com" /></span>
+          </Spec>
+        </Panel>
+        <Panel>
+          <Spec level="molecule" title="No name set">
+            <span className="group/person inline-flex min-w-0 rounded-md"><Person email="indah.kusuma@example.com" /></span>
+          </Spec>
+        </Panel>
+        <Panel>
+          <Spec level="molecule" title="You">
+            <span className="group/person inline-flex min-w-0 rounded-md"><Person name="Ratna Wibowo" email="ratna@noovoleum.example" you /></span>
+          </Spec>
+        </Panel>
+        <Panel>
+          <Spec level="molecule" title="With a picture">
+            <span className="group/person inline-flex min-w-0 rounded-md"><Person name="Sari Wulandari" email="sari@nusantara.example" picture={PICTURE} /></span>
+          </Spec>
+        </Panel>
       </div>
     </Page>
   )

@@ -21,7 +21,7 @@ import {
 import { QueryBoundaryPage } from "./patterns"
 import { InputGroupsPage, KbdTooltipsPage, MetersPage } from "./atoms"
 import {
-  ConfirmButtonPage, ConfirmRecipesPage, EmptyStatesPage, FormPatternsPage, PaginationPage, StatCardsPage, ToastRecipesPage,
+  ConfirmButtonPage, ConfirmRecipesPage, EmptyStatesPage, FormPatternsPage, PaginationPage, PersonPage, StatCardsPage, ToastRecipesPage,
 } from "./molecules"
 import {
   CommandMenuPage, HoverCardPage, RadioGroupPage, TextareaPage, ToggleGroupPage,
@@ -85,6 +85,7 @@ const PAGES: DsPage[] = [
   { id: "empty-states", title: "Empty states", group: "Molecules", icon: Inbox, keywords: ["empty", "zero", "first run", "no results", "blank", "molecule"], render: () => <EmptyStatesPage /> },
   { id: "toast-recipes", title: "Toast recipes", group: "Molecules", icon: Megaphone, keywords: ["toast", "undo", "retry", "promise", "sticky", "loading", "molecule"], render: () => <ToastRecipesPage /> },
   { id: "pagination", title: "Pagination", group: "Molecules", icon: ListOrdered, keywords: ["pagination", "pager", "page", "next", "previous", "load more", "cursor", "rows per page", "molecule"], render: () => <PaginationPage /> },
+  { id: "person", title: "Person", group: "Molecules", icon: IdCard, keywords: ["avatar", "initials", "name", "email", "you", "picture", "no name set", "molecule"], render: () => <PersonPage /> },
   // Organisms
   { id: "app-shell", title: "App shell (@noovoleum/ui)", group: "Organisms", icon: PanelTop, keywords: ["top bar", "header", "app switcher", "launcher", "app selector", "shell", "noovoleum/ui", "package", "shared", "organism"], render: () => <AppShellPage /> },
   { id: "map-template", title: "Map tile template", group: "Organisms", icon: MapPinned, keywords: ["map", "tile", "marker", "pin", "cluster", "popup", "legend", "zone", "polygon", "layer", "zoom", "bottom sheet", "fleet", "station", "appadmin", "organism"], render: () => <MapTemplatePage /> },
