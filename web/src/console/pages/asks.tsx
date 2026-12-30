@@ -9,7 +9,7 @@ import { useCallback, useEffect, useId, useRef, useState } from "react"
 import { queryOptions, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, Navigate, useBlocker } from "@tanstack/react-router"
 import { Ban, ChevronLeft, CircleCheck, Hand, Lock, ShieldCheck } from "lucide-react"
-import { Button, EmptyState, Input, QueryState, RadioGroup, RadioOption, cn, toast } from "@noovoleum/ui"
+import { Button, EmptyState, Input, QueryState, RadioGroup, RadioOption, cn } from "@noovoleum/ui"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { applyChanges, decide, type Asks, type Choice, type ChoiceChange, type SavedChoice, type SettingChange } from "../../../../shared/approval-setting.ts"
 import { idUnlessSame } from "../components/grant-picker"
@@ -89,7 +89,7 @@ function ChoiceButtons({ label, value, onValue, disabled, why, describedBy }: { 
 
 /** One app: the edit lives here, and the editor is keyed by the app in the address, so a draft, its confirmation and its message
  *  go with the app. It draws the frozen edit while there is one, and the queries otherwise. */
-function Editor({ app, live, retryActions, onEditing }: { app: string; live: Omit<View, "changes"> | null; retryActions: () => void; onEditing: (app: string | null) => void }) {
+function Editor({ app, live, retryActions, onEditing, onRefused }: { app: string; live: Omit<View, "changes"> | null; retryActions: () => void; onEditing: (app: string | null) => void; onRefused: (name: string) => void }) {
   const me = useMe(), cache = useQueryClient(), ids = useId()
   const [edit, setEdit] = useState<Edit | null>(null)
   // The body the confirmation was opened for: every change of the body clears it, and it comes back only if the server asks again.
@@ -171,12 +171,10 @@ function Editor({ app, live, retryActions, onEditing }: { app: string; live: Omi
       if (code === "step_up_required" && !asking) { setConfirming(submitted); await reread() }
       else if (code === "step_up_strong_required") { setStrong(true); setError(e instanceof Error ? e.message : "This needs a passkey or an authenticator.") }
       else if (code === "setting_changed") {
-        // Nothing was saved: the rows or the app's list changed meanwhile. Read both again and let the person choose again.
-        setEdit(null); setConfirming(""); setStrong(false)
-        setError("These settings or the app’s actions changed meanwhile. Nothing was saved: check them and choose again.")
+        // Nothing was saved: the rows or the app's list changed meanwhile. Read both again and let the person choose again. The
+        // page says it, not this editor, which goes when the app has left the list.
+        setEdit(null); setConfirming(""); setStrong(false); onRefused(name)
         retryActions(); await reread()
-        // The editor, and its message with it, is gone when the app has left the list, also when it is back by now.
-        if (!live || !cache.getQueryData<AppRow[]>(choicesQuery(me.user.id).queryKey)?.some((a) => a.app === app)) toast.error(`${name} left your list meanwhile. Nothing was saved.`)
       } else {
         setError(code === "app_not_connected" ? `Allowing can’t be saved: no agent is connected to ${name}. Asking and blocking can be saved.`
           : e instanceof Error ? e.message : "Could not save. Try again.")
@@ -286,7 +284,9 @@ export function AsksPage({ app }: { app?: string }) {
   const chosen = all.find((a) => a.app === app)
   // An edit keeps its app on screen, also after the app has left the list.
   const [editing, setEditing] = useState<string | null>(null)
-  const onEditing = useCallback((who: string | null) => setEditing(who), [])
+  // The app whose save was refused: said until the next change, whatever happens to its editor.
+  const [refused, setRefused] = useState("")
+  const onEditing = useCallback((who: string | null) => { setEditing(who); if (who) setRefused("") }, [])
   const held = !!app && editing === app
   const actions = useQuery({ ...actionsQuery(me.user.id, app ?? ""), enabled: !!app })
   const answered = !actions.isPending && !actions.isError && !!actions.data?.connected && !actions.data.error
@@ -312,9 +312,11 @@ export function AsksPage({ app }: { app?: string }) {
           </nav>
           <div className={cn(several && !chosen && !held && "max-md:hidden")}>
             {several && <Link to="/approvals/settings" search={{ app: undefined }} className="mb-2 inline-flex min-h-11 items-center gap-1 text-sm text-muted-foreground md:hidden"><ChevronLeft aria-hidden className="size-4" />Apps</Link>}
-            {app && (chosen || held) && <Editor key={app} app={app} live={live} retryActions={() => void actions.refetch()} onEditing={onEditing} />}
+            {app && (chosen || held) && <Editor key={app} app={app} live={live} retryActions={() => void actions.refetch()} onEditing={onEditing} onRefused={setRefused} />}
           </div>
         </div>}
     </QueryState>
+    {refused && <div className="sticky bottom-3 z-20 mt-4 rounded-xl border bg-popover px-3.5 py-2.5 text-sm shadow-lg">
+      <p role="alert" className="text-destructive">Nothing was saved: the settings or the actions of {refused} changed meanwhile. Check them and choose again.</p></div>}
   </>
 }

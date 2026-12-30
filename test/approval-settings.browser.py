@@ -203,6 +203,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     expect(scope.get_by_role("button", name="Save", exact=True)).to_have_count(0)
                     expect(scope.get_by_text("Confirm with passkey")).to_have_count(0)
 
+                def refused():  # the only alert on the page, whether or not the app is still in the list
+                    expect(page.get_by_role("alert")).to_have_text("Nothing was saved: the settings or the actions of Warden changed meanwhile. Check them and choose again.")
+
                 def two_apps():
                     return [{"app": "warden", "name": "Warden", "version": "v1", "choices": [R("close_ticket", False, "block")]},
                             {"app": "field", "name": "Field \u202ework", "version": "v1", "choices": []}]
@@ -395,7 +398,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(warden.get_by_role("button", name="Confirm with passkey", exact=True)).to_be_visible()
                 asks["plan"] = [{"body": proven, "status": 409, "code": "setting_changed"}]
                 warden.get_by_role("button", name="Confirm with passkey", exact=True).click()
-                expect(warden.get_by_role("alert")).to_have_text("These settings or the app’s actions changed meanwhile. Nothing was saved: check them and choose again.")
+                refused()
                 expect(save_btn(warden)).to_have_count(0)
                 checked(warden, "Close ticket", "Always allow")
                 shot("changed", full=False)
@@ -418,7 +421,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 checked(warden, "Rename ticket", "Always ask")
                 asks["plan"] = [{"body": proven, "status": 409, "code": "setting_changed"}]
                 warden.get_by_role("button", name="Confirm with passkey", exact=True).click()
-                expect(warden.get_by_role("alert")).to_have_text("These settings or the app’s actions changed meanwhile. Nothing was saved: check them and choose again.")
+                refused()
                 expect(save_btn(warden)).to_have_count(0)
                 checked(warden, "Rename ticket", "Blocked")
                 sent(start, frozen, proven)
@@ -440,7 +443,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 asks["tools"]["warden"] = {"connected": True, "error": None, "tools": WARDEN}  # Close ticket appears under the block
                 asks["plan"] = [{"body": proven, "status": 409, "code": "setting_changed"}]
                 warden.get_by_role("button", name="Confirm with passkey", exact=True).click()
-                expect(warden.get_by_role("alert")).to_have_text("These settings or the app’s actions changed meanwhile. Nothing was saved: check them and choose again.")
+                refused()
                 expect(save_btn(warden)).to_have_count(0)
                 expect(warden.get_by_role("region", name="Changes").get_by_role("listitem")).to_have_count(3)
                 assert titles(warden, "Changes") == ["Close ticket", "Rename ticket", "Delete ticket"], titles(warden, "Changes")
@@ -755,7 +758,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 asks["plan"] = [{"body": {"changes": [{"tool": "close_ticket", "reads": False, "from": "block", "to": "ask"}], "version": "v1"},
                                  "status": 409, "code": "setting_changed", "then_apps": [two_apps()[1]]}]
                 save_btn(warden).click()
-                expect(page.get_by_text("Warden left your list meanwhile. Nothing was saved.")).to_be_visible()
+                refused()
                 expect(page).to_have_url(origin + "/approvals/settings?app=field")
                 expect(app("Field ⟨U+202E⟩work")).to_be_visible()
 
@@ -767,11 +770,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 asks["plan"] = [{"body": {"changes": [{"tool": "close_ticket", "reads": False, "from": "block", "to": "ask"}], "version": "v1"},
                                  "status": 409, "code": "setting_changed", "then_apps": []}]
                 save_btn(warden).click()
-                expect(page.get_by_text("Warden left your list meanwhile. Nothing was saved.")).to_be_visible()
+                refused()
                 expect(page.get_by_text("No apps yet")).to_be_visible()
 
-                # 26c. A refusal whose list holds the app again: the editor was on a draft for an app the page had lost, so the
-                #      notice still says nothing was saved, and the editor shows the app again with the rows the list has now.
+                # 26c. A refusal whose list holds the app again: the editor was on a draft for an app the page had lost. The notice
+                #      says nothing was saved, and the editor shows the app again with the rows the list has now.
                 state([R("close_ticket", False, "block")], apps=two_apps())
                 open_app()
                 warden = app()
@@ -785,15 +788,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(warden.get_by_role("alert")).to_be_visible()
                 asks["apps"] = copy.deepcopy(two_apps())  # back on the server; the page has not read the list again
                 save_btn(warden).click()
-                expect(page.get_by_text("Warden left your list meanwhile. Nothing was saved.")).to_be_visible()
-                # The draft is gone with its message: the notice is what says nothing was saved. Which app is on screen after the
+                refused()
+                # The draft is gone, and the notice says nothing was saved. Which app is on screen after the
                 # read (Warden again, or the first one) depends on how fast that read lands, so only one editor and a clean bar.
                 expect(page.get_by_role("article")).to_have_count(1)
                 clean(page.get_by_role("article"))
                 sent(start, frozen26, frozen26)
 
                 # 26d. An allow being confirmed while the app leaves the list at the 403's read and is back at the read after the
-                #      409: the notice is on screen (the editor had no app when the refusal came), and nothing was saved.
+                #      409: the notice outlives the first editor, stands beside the new one, and goes with the next change.
                 only_warden = [{**two_apps()[0], "choices": []}]  # only Warden, no stored rows
                 state([], apps=only_warden)
                 open_app()
@@ -808,10 +811,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(warden.get_by_role("button", name="Confirm with passkey", exact=True)).to_be_visible()
                 asks["apps"] = copy.deepcopy(only_warden)  # back on the server; the page has not read the list again
                 warden.get_by_role("button", name="Confirm with passkey", exact=True).click()
-                expect(page.get_by_text("Warden left your list meanwhile. Nothing was saved.")).to_be_visible()
+                refused()
                 expect(page.get_by_role("article", name="Warden")).to_be_visible()
                 clean(page.get_by_role("article"))
+                refused()
                 sent(start, allowed26, proven26)
+                radio(app(), "Close ticket", "Blocked").click()
+                expect(page.get_by_role("alert")).to_have_count(0)  # gone with the next change
+                app().get_by_role("button", name="Discard", exact=True).click()
 
                 # 27. The app's list is read again after a save: while that read is out no choice is possible, also after the save
                 #     is over and the settings read has failed; and a save under way blocks leaving without asking.
