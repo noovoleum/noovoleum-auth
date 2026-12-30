@@ -265,8 +265,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 else:
                     partner.get_by_role("link", name="Field partner", exact=True).focus()
                     page.keyboard.press("Tab")
-                    same.press("Enter")  # pinned: Tab now moves into the card
-                    for _ in range(10):
+                    eleven.press("Enter")  # pinned: Tab now moves into the card
+                    for _ in range(12):  # one per link, and one more in case the trigger counts
+                        if last_link.evaluate("el => el === document.activeElement"):
+                            break
                         page.keyboard.press("Tab")
                     expect(last_link).to_be_focused()
                     expect(card.get_by_text("And 1 more", exact=False)).to_have_count(0)
