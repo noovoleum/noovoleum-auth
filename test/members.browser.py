@@ -180,7 +180,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if route == "get-full-organization":
                     if members_down[0]:
                         return r.fulfill(status=503, json={"message": "unavailable"})
-                    return r.fulfill(json={"id": org, "slug": org, "name": NAMES[org], "members": rosters[org]})
+                    return answer(r, "members", {"id": org, "slug": org, "name": NAMES[org], "members": rosters[org]})
                 assert route == "list-roles", route
                 # Needs ac:read, which platform_* and custom roles never hold.
                 if not {"owner", "admin", "member"} & set(role.split(",")):
@@ -494,6 +494,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert writes == [("POST", "noovoleum/members", {"email": "sari@nusantara.example", "role": "member"})], writes
             expect(page.get_by_text("Sari Wulandari", exact=True)).to_be_visible()
             expect(page.get_by_role("combobox", name="Filter by role", exact=True)).to_be_visible()
+            expect(page.get_by_role("combobox")).to_have_count(1)  # the role filter is the only one on the list
             # Staff keep their instance roles, so nothing removes them here; the menu offers only Edit roles.
             actions("dewi@noovoleum.example").click()
             expect(page.get_by_role("menuitem", name="Remove", exact=True)).to_have_count(0)
@@ -1091,7 +1092,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("row-menu")
             if phone:
                 for item in menu.get_by_role("menuitem").all():
-                    assert item.bounding_box()["height"] >= 40, (item, item.bounding_box())
+                    assert item.bounding_box()["height"] >= 44, (item, item.bounding_box())
+                menu.get_by_role("menuitem", name="Remove", exact=True).tap()  # a finger, not a mouse
+                tapped = page.get_by_role("alertdialog", name="Remove Budi Santoso?")
+                expect(tapped).to_be_visible()
+                tapped.get_by_role("button", name="Cancel", exact=True).click()
+                expect(page.get_by_role("alertdialog")).to_have_count(0)
+                menu_button.focus()
+                page.keyboard.press("Enter")
+                menu = page.get_by_role("menu")
+                expect(menu).to_be_visible()
             assert page.evaluate("!!document.activeElement.closest('[role=menu]')"), "the keyboard did not move into the menu"
             page.keyboard.press("Escape")
             expect(menu).to_have_count(0)
@@ -1189,6 +1199,44 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(held_by("Dewi Anggraini").filter(has_text=re.compile("^owner$")).locator("[data-slot=badge]")).to_have_attribute("data-tone", "neutral")
             expect(held_by("Dewi Anggraini").filter(has_text=re.compile("^admin$")).locator("[data-slot=badge]")).to_have_count(0)
             shot("app-roles-by-id")
+            # A chosen app-role filter is kept but not applied while the roles people hold cannot be read: every member
+            # shows, the filter says it is paused, and it works again when the read is back.
+            filter_app.click()
+            page.get_by_role("option", name="Nexus viewer (nexus_viewer_2)", exact=True).click()
+            expect(page.locator("tbody tr[data-slot=table-row]")).to_have_count(1)
+            templates_down[0] = True
+            reconnect()  # a failing refetch, not a new page
+            expect(page.get_by_role("alert").filter(has_text="Could not load the roles people hold.")).to_be_visible()
+            expect(page.locator("tbody tr[data-slot=table-row]")).to_have_count(2)  # everybody, not nobody
+            expect(page.get_by_role("status").filter(has_text="The role filter is paused")).to_be_visible()
+            expect(filter_app).to_contain_text("nexus_viewer_2")  # the chosen ID stays; no cached label is shown
+            expect(page.get_by_text("No members match", exact=True)).to_have_count(0)
+            shot("filter-paused")
+            templates_down[0] = False
+            reconnect()
+            expect(page.locator("tbody tr[data-slot=table-row]")).to_have_count(1)  # the filter is back
+            expect(page.get_by_role("status").filter(has_text="The role filter is paused")).to_have_count(0)
+            # A successful app-role read that no longer has the role clears the filter, even on a roster the page calls partial.
+            rosters["noovoleum"][:] = [member("dewi", "platform_owner"), member("ratna", "platform_owner"), *[
+                {"id": f"m-f{i}", "role": "member", "createdAt": "2026-10-02T03:00:00Z",
+                 "user": {"id": f"f{i}", "name": f"Filler {i:02d}", "email": f"filler.{i:02d}@noovoleum.example"}} for i in range(1, 99)]]
+            reconnect()
+            expect(page.get_by_text("Only the first 100 members are shown and searched.", exact=True)).to_be_visible()
+            expect(page.locator("tbody tr[data-slot=table-row]")).to_have_count(1)
+            app_roles[:] = [r for r in app_roles if r["id"] != "nexus_viewer_2"]
+            reconnect()
+            expect(filter_app).to_contain_text("All roles")
+            expect(page.locator("tbody tr[data-slot=table-row]")).to_have_count(10)
+            rosters["noovoleum"][:] = [member("dewi", "platform_owner"), member("ratna", "platform_owner")]
+            app_roles[:] = [
+                {"id": "nexus_viewer", "name": "Nexus viewer", "permissions": ["nexus:box:read"], "version": 1, "members": ["m-ratna"]},
+                {"id": "nexus_viewer_2", "name": "Nexus viewer", "permissions": ["nexus:box:write"], "version": 1, "members": ["m-dewi"]},
+                {"id": "owner", "name": "owner", "permissions": ["nexus:box:read"], "version": 1, "members": ["m-dewi"]},
+                {"id": "star", "name": "*", "permissions": [], "version": 1, "members": ["m-dewi"]},
+            ]
+            reconnect()
+            expect(page.locator("tbody tr[data-slot=table-row]")).to_have_count(2)
+
             # The app roles could not be read: no counts, no "No roles", and the reason above the list.
             templates_down[0] = True
             page.goto(origin + "/orgs/noovoleum/members")
@@ -1257,10 +1305,57 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("right-lost")
             confirm.get_by_role("button", name="Close", exact=True).click()
             expect(confirm).to_have_count(0)
+            expect(actions("sari@nusantara.example")).to_be_focused()  # the row is there: its menu gets the focus back
             rosters["noovoleum"][2]["role"] = "member"
 
-            # The DELETE is out while the list is refreshed under the dialog, and is then refused: the error is shown, and
-            # the question does not vanish with the row it came from.
+            # The member list fails to read while the question is open and a hold is half done: the hold stops, nothing is
+            # sent, and the question says the list could not be read, never that the person is gone or the right is lost.
+            writes.clear()
+            page.goto(origin + "/orgs/noovoleum/members")
+            menu_remove("sari@nusantara.example").click()
+            confirm = page.get_by_role("alertdialog", name="Remove Sari Wulandari?")
+            expect(confirm).to_be_visible()
+            confirm.get_by_role("button", name="Remove Sari Wulandari", exact=True).hover()
+            page.mouse.down()
+            members_down[0] = True
+            reconnect()
+            expect(confirm).to_contain_text("Could not check whether Sari Wulandari can be removed: the member list could not be read.")
+            expect(confirm.get_by_role("button", name="Remove Sari Wulandari", exact=True)).to_have_count(0)
+            expect(confirm.get_by_role("button", name="Close", exact=True)).to_be_visible()
+            page.wait_for_timeout(1500)
+            page.mouse.up()
+            assert writes == [], writes
+            shot("roster-failed")
+            members_down[0] = False
+            reconnect()
+            expect(confirm.get_by_role("button", name="Remove Sari Wulandari", exact=True)).to_be_enabled()
+            expect(confirm).to_contain_text("Remove Sari Wulandari (sari@nusantara.example) from this organization.")
+            confirm.get_by_role("button", name="Cancel", exact=True).click()
+            expect(confirm).to_have_count(0)
+
+            # A refused DELETE keeps its message and leaves only Close; the read it starts brings the question back.
+            writes.clear()
+            page.goto(origin + "/orgs/noovoleum/members")
+            menu_remove("sari@nusantara.example").click()
+            confirm = page.get_by_role("alertdialog", name="Remove Sari Wulandari?")
+            expect(confirm).to_be_visible()
+            delete_refused[0] = True
+            hold_next[0] = "members"  # the read the refusal starts is held: the question is still only Close
+            hold(confirm.get_by_role("button", name="Remove Sari Wulandari", exact=True))
+            wait_parked("the read after the refusal")
+            expect(confirm.locator("p[role=alert]")).to_contain_text("You don’t have access to this action.")
+            expect(confirm.get_by_role("button", name="Remove Sari Wulandari", exact=True)).to_have_count(0)
+            expect(confirm.get_by_role("button", name="Close", exact=True)).to_be_enabled()
+            shot("delete-refused")
+            release()  # the new read is in: the question is whole again, the message stays
+            expect(confirm.get_by_role("button", name="Remove Sari Wulandari", exact=True)).to_be_enabled()
+            expect(confirm.locator("p[role=alert]")).to_contain_text("You don’t have access to this action.")
+            delete_refused[0] = False
+            confirm.get_by_role("button", name="Cancel", exact=True).click()
+            expect(confirm).to_have_count(0)
+
+            # The person is gone from the list while the DELETE is still out: the question says so, only Close is left,
+            # and closing it puts the focus on the search field, because the row's menu is gone with the row.
             writes.clear()
             page.goto(origin + "/orgs/noovoleum/members")
             menu_remove("sari@nusantara.example").click()
@@ -1282,29 +1377,50 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("membership-gone")
             gone.get_by_role("button", name="Close", exact=True).click()
             expect(page.get_by_role("alertdialog")).to_have_count(0)
+            expect(page.get_by_role("searchbox", name="Search name or email", exact=True)).to_be_focused()
             delete_refused[0] = False
             rosters["noovoleum"][:] = [member("dewi", "platform_owner"), member("ratna", "platform_security")]
             app_roles[:] = [
                 {"id": "nexus_viewer", "name": "Nexus viewer", "permissions": ["nexus:box:read"], "version": 1, "members": []},
                 {"id": "warden_user", "name": "Warden user", "permissions": ["warden:app:open"], "version": 1, "members": []},
             ]
-            sign_in_as("ratna", platformRead=True, orgRead=True, orgManage=True)
+
+            # A successful removal whose refresh fails: the search field is gone with the list, so the focus goes to the
+            # page heading rather than to the document.
+            rosters["nusantara"][:] = [member("ratna", "owner"), member("sari", "member")]
+            sign_in_as("ratna")
+            writes.clear()
+            page.goto(origin + "/orgs/nusantara/members")
+            menu_remove("sari@nusantara.example").click()
+            members_down[0] = True
+            hold(page.get_by_role("button", name="Remove Sari Wulandari", exact=True))
+            expect(page.get_by_text("Could not load members", exact=True)).to_be_visible()
+            expect(page.get_by_role("heading", name="Members", exact=True)).to_be_focused()
+            shot("refresh-failed")
+            assert writes == [("DELETE", "nusantara/members/m-sari", None)], writes
+            members_down[0] = False
+            page.get_by_role("button", name="Retry", exact=True).click()
+            expect(page.get_by_text("Ratna Wibowo", exact=True)).to_be_visible()
             rosters["nusantara"][:] = deepcopy(NUSANTARA)
             custom_roles[:] = [{"id": "r1", "role": "dispatcher", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"}]
             writes.clear()
-            # The last person on the last page: removed, the list steps back a page, and the focus lands on the search.
+            # Eleven members over two pages, one on the second: removed, the list goes back a page and the focus lands on
+            # the search field, the row's menu button having gone with the row.
             rosters["nusantara"][:] = [member("ratna", "owner"), *[
                 {"id": f"m-{i}", "role": "member", "createdAt": "2026-10-02T03:00:00Z",
-                 "user": {"id": f"p{i}", "name": f"Person {i:02d}", "email": f"person.{i:02d}@nusantara.example"}} for i in range(1, 12)]]
+                 "user": {"id": f"p{i}", "name": f"Person {i:02d}", "email": f"person.{i:02d}@nusantara.example"}} for i in range(1, 10)],
+                {"id": "m-zulfa", "role": "member", "createdAt": "2026-10-02T03:00:00Z",
+                 "user": {"id": "zulfa", "name": "Zulfa Rahma", "email": "zulfa@nusantara.example"}}]
             page.goto(origin + "/orgs/nusantara/members")
-            expect(page.get_by_text("1–10 of 12", exact=True)).to_be_visible()
-            page.get_by_role("button", name="Next page", exact=True).click()
-            expect(page.get_by_text("11–12 of 12", exact=True)).to_be_visible()
-            menu_remove("person.11@nusantara.example").click()
-            hold(page.get_by_role("button", name="Remove Person 11", exact=True))
             expect(page.get_by_text("1–10 of 11", exact=True)).to_be_visible()
+            page.get_by_role("button", name="Next page", exact=True).click()
+            expect(page.get_by_text("11–11 of 11", exact=True)).to_be_visible()
+            expect(rows).to_have_count(1)
+            menu_remove("zulfa@nusantara.example").click()
+            hold(page.get_by_role("button", name="Remove Zulfa Rahma", exact=True))
+            expect(page.get_by_text("1–10 of 10", exact=True)).to_be_visible()
             expect(page.get_by_role("searchbox", name="Search name or email", exact=True)).to_be_focused()
-            assert writes == [("DELETE", "nusantara/members/m-11", None)], writes
+            assert writes == [("DELETE", "nusantara/members/m-zulfa", None)], writes
 
             assert not refused, f"reads the server refuses: {refused}"
             assert not errors, errors
@@ -1369,11 +1485,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return issues;
                 }""")
 
-            # Every page, not only the first ten: 50 rows over five pages.
+            # Every page, not only the first ten: 50 rows over five pages, 50 different people.
+            seen = set()
             for page_no in range(5):
                 page.wait_for_function("!document.querySelector('[data-starting-style],[data-ending-style]') && document.getAnimations().every(a => a.playState !== 'running')")
                 overflow = overflow_now()
                 assert not overflow, f"large {width}px {theme} page {page_no + 1} layout overflow: {overflow[:5]}"
+                seen.update(page.locator("tbody tr[data-slot=table-row] a[href*='/members/']").evaluate_all("els => els.map(e => e.getAttribute('href'))"))
                 if page_no == 0 and screenshots and width in (1440, 390):
                     page.screenshot(path=f"{screenshots}/members-large-{width}-{theme}.png", animations="disabled")
                 if page_no < 4:
@@ -1381,6 +1499,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 else:
                     expect(page.get_by_role("button", name="Next page", exact=True)).to_be_disabled()
                     expect(page.get_by_text("41–50 of 50", exact=True)).to_be_visible()
+            assert len(seen) == 50, f"large {width}px {theme}: 50 different people over the five pages, saw {len(seen)}"
             finding = page.get_by_role("searchbox", name="Search name or email", exact=True)
             finding.fill("raditya")
             expect(page.locator("tbody tr[data-slot=table-row]")).to_have_count(1)

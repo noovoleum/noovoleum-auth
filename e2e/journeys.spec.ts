@@ -124,6 +124,7 @@ for (const person of [PEOPLE.devi, PEOPLE.ratna]) {
     await page.getByRole("button", { name: `Actions for ${PEOPLE.putri.email}`, exact: true }).click()
     await page.getByRole("menuitem", { name: "Remove", exact: true }).click()
     await hold(page, page.getByRole("alertdialog", { name: `Remove ${PEOPLE.putri.name}?` }).getByRole("button", { name: `Remove ${PEOPLE.putri.name}`, exact: true }))
+    await expect(page.getByText(PEOPLE.putri.email, { exact: true })).toBeHidden() // the list itself has let her go
     await page.reload()
     await expect(page.getByText(PEOPLE.sari.email, { exact: true })).toBeVisible()
     await expect(page.getByText(PEOPLE.putri.email, { exact: true })).toBeHidden()
@@ -215,6 +216,7 @@ test("give staff access to an app in the Noovoleum organization", async ({ page,
   await hold(page, page.getByRole("alertdialog", { name: `Remove ${PEOPLE.putri.name}?` }).getByRole("button", { name: `Remove ${PEOPLE.putri.name}`, exact: true }))
   await expect(page.getByText(PEOPLE.putri.email, { exact: true })).toBeHidden()
   await page.getByRole("button", { name: `Actions for ${PEOPLE.dewi.email}`, exact: true }).click()
+  await expect(page.getByRole("menuitem", { name: "Edit roles", exact: true })).toBeVisible() // the menu is open, then what it holds
   await expect(page.getByRole("menuitem", { name: "Remove", exact: true })).toHaveCount(0) // instance admins are managed on their own page
   await page.keyboard.press("Escape")
   await context.close()
