@@ -1,6 +1,6 @@
 import { createContext, useContext, type ComponentType } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { createRootRoute, createRoute, createRouter, Navigate, Outlet, useLocation } from "@tanstack/react-router"
+import { createRootRoute, createRoute, createRouter, Navigate, Outlet } from "@tanstack/react-router"
 import { QueryState } from "@noovoleum/ui"
 import { SignIn } from "./sign-in"
 import { Consent } from "./consent"
@@ -48,14 +48,13 @@ function OrgScope() {
   const mine = findOrg(me, ref)
   const cache = useQueryClient(), lookup = directoryDetailQuery("orgs", me.user.id, ref)
   const outside = useQuery({ ...lookup, enabled: !mine && !!me.orgRead })
-  const ssoPage = useLocation({ select: (l) => l.pathname.endsWith("/sso") })
   const found = mine ?? (me.orgRead ? outside.data : undefined)
   const moved = useAddress(ref, found?.slug)
   // Not `isPending`: after a 404 the page below may read again on mount, which would cause a remount loop.
   if (moved || (!mine && me.orgRead && !outside.isFetched)) return <p role="status" className="text-sm text-muted-foreground">Loading organization…</p>
   // Reset on Retry so the page waits for the ID again. A slug works for member reads but not edits.
   if (!found && me.orgRead && outside.isError && !(outside.error instanceof ApiError && outside.error.status === 404)) {
-    return <QueryState pending={false} error={outside.error} errorTitle={ssoPage ? "The organization could not be loaded." : "Could not load this organization"}
+    return <QueryState pending={false} error={outside.error} errorTitle="Could not load this organization"
       onRetry={() => void cache.resetQueries({ queryKey: lookup.queryKey, exact: true })} retrying={outside.isFetching}>{null}</QueryState>
   }
   return <OrgId.Provider value={found?.id ?? ref}><Outlet /></OrgId.Provider> // unknown: the page says so
