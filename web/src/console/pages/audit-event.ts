@@ -24,7 +24,9 @@ export function tagFor(row: Event) {
 // The strings describe the event, not its effect on anyone's effective permissions.
 const actions: Record<string, string> = {
   boot: "started the service", "bootstrap-owner": "set up the first owner",
-  ceiling: "changed apps and features", "org.created": "created an organization", "org.status.changed": "changed organization status",
+  ceiling: "changed apps and features",
+  "org_template.create": "created an organization template", "org_template.update": "changed an organization template", "org_template.delete": "deleted an organization template",
+  "org.created": "created an organization", "org.status.changed": "changed organization status",
   "org.reparented": "moved an organization", "org.deleted": "deleted an organization", "org.restored": "restored an organization",
   "organization.status": "changed organization status", "organization.rename": "renamed an organization",
   "role.create": "created role", "role.update": "changed role", "role.changed": "changed a role",

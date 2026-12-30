@@ -48,6 +48,8 @@ export const confirmationRoutes: Row[] = [
   { operation: "PUT /v1/engine/orgs/:org/templates/:id", rule: "session" },
   { operation: "DELETE /v1/engine/orgs/:org/templates/:id/members/:member", rule: "session" },
   { operation: "PUT /v1/engine/orgs/:org/templates/:id/members/:member", rule: "session" },
+  { operation: "PUT /v1/engine/org-templates/:id", rule: "session" },
+  { operation: "DELETE /v1/engine/org-templates/:id", rule: "session" },
   { operation: "POST /v1/engine/sessions/:sid/end", rule: "plain" },
   { operation: "PATCH /v1/engine/settings", rule: "window" },
   { operation: "POST /v1/engine/sso/connections", rule: "window" },
