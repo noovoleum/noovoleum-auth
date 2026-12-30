@@ -119,9 +119,9 @@ function AppChoices({ choices }: { choices: AppRow }) {
   }
   const setOne = (reads: boolean, tool: string, to: Choice) => {
     reset()
-    const next = draft.filter((c) => !(c.reads === reads && c.tool === tool))
-    // A choice the action already makes is no change at all.
-    keep(to === decide(rows, tool, actionFor(tool, reads).kind) ? next : [...next, { tool, reads, to }])
+    const rest = draft.filter((c) => !(c.reads === reads && c.tool === tool))
+    // A choice that is what the action would do anyway (with the other drafts applied, without this one) is no change at all.
+    keep(to === decide(applyChanges(rows, rest), tool, actionFor(tool, reads).kind) ? rest : [...rest, { tool, reads, to }])
   }
   const discard = () => { reset(); setDraft([]) }
 

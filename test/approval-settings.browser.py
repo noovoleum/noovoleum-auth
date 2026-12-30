@@ -415,7 +415,29 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(save_btn(warden)).to_have_count(0)
                 checked(warden, "Delete ticket", "Blocked")
 
-                # 16. A saved choice for an action the app did not name stays under its own name; two actions with one title show
+                # 16. A stored block in Reads on an action that moved to Changes: a group allow drops that block, and Blocked on the
+                #     action still keeps it (a choice is judged by what the action would do with the other drafts applied).
+                state([R("close_ticket", True, "block")])
+                page.reload()
+                warden = app()
+                checked(warden, "Close ticket", "Blocked")
+                group(warden, "All reads", "Always allow").click()
+                checked(warden, "Close ticket", "Always ask")
+                expect(warden.get_by_role("region", name="Changes").get_by_text("Not saved")).to_have_count(1)
+                radio(warden, "Close ticket", "Blocked").click()
+                checked(warden, "Close ticket", "Blocked")
+                expect(warden.get_by_text("2 changes not saved")).to_be_visible()
+                shown_reads = ["list_tickets", "get_ticket"] + [f"read_{n:02}" for n in range(1, 13)]
+                asks["plan"] = [{"body": {"changes": [
+                    {"tool": "", "reads": True, "from": None, "to": "allow", "shown": shown_reads},
+                    {"tool": "close_ticket", "reads": False, "from": None, "to": "block"}]},
+                    "choices": [*[R(t, True, "allow") for t in shown_reads], R("close_ticket", False, "block")]}]
+                save_btn(warden).click()
+                expect(save_btn(warden)).to_have_count(0)
+                checked(warden, "Close ticket", "Blocked")
+                checked(warden, "List tickets", "Always allow")
+
+                # 17. A saved choice for an action the app did not name stays under its own name; two actions with one title show
                 #     their tool, in the control's name and in the message.
                 state([R("old_action", False, "block")], tools={"connected": True, "error": None, "tools": [
                     {"tool": "close_ticket", "title": "Close", "kind": "runs"}, {"tool": "close_task", "title": "Close", "kind": "runs"}]})
@@ -435,7 +457,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 save_btn(warden).click()
                 expect(save_btn(warden)).to_have_count(0)
 
-                # 17. No agent, and an app that does not answer: the saved choices stay, allow is off, ask and block can be saved.
+                # 18. No agent, and an app that does not answer: the saved choices stay, allow is off, ask and block can be saved.
                 #     The list's own Try again is off while a draft waits.
                 state([R("close_ticket", False, "ask")], tools={"connected": False, "error": None, "tools": []})
                 page.reload()
@@ -462,7 +484,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 warden.get_by_role("button", name="Discard", exact=True).click()
                 expect(again).to_be_enabled()
 
-                # 18. Auth's own actions are there, and an app with no choices yet still opens.
+                # 19. Auth's own actions are there, and an app with no choices yet still opens.
                 state([], apps=[{"app": "auth", "name": "Auth", "choices": []}], slug="auth")
                 page.goto(origin + "/approvals/settings")
                 auth = app("Auth")
@@ -474,7 +496,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.goto(origin + "/approvals/settings")
                 expect(page.get_by_text("No apps yet")).to_be_visible()
 
-                # 19. Ctrl+K reaches the page from anywhere in Approvals.
+                # 20. Ctrl+K reaches the page from anywhere in Approvals.
                 state([])
                 page.goto(origin + "/approvals")
                 expect(page.get_by_role("heading", name="Approvals", exact=True)).to_be_visible()
