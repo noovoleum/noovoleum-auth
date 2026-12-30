@@ -772,8 +772,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 asks["apps"] = copy.deepcopy(two_apps())  # back on the server; the page has not read the list again
                 save_btn(warden).click()
                 expect(page.get_by_text("Warden left your list meanwhile. Nothing was saved.")).to_be_visible()
-                clean(warden)  # the editor's own message went with the draft: the notice is what says nothing was saved
-                checked(warden, "Close ticket", "Blocked")
+                # The draft is gone with its message: the notice is what says nothing was saved. Which app is on screen after the
+                # read (Warden again, or the first one) depends on how fast that read lands, so only one editor and a clean bar.
+                expect(page.get_by_role("article")).to_have_count(1)
+                clean(page.get_by_role("article"))
                 sent(start, frozen26, frozen26)
 
                 # 27. The app's list is read again after a save: while that read is out no choice is possible, also after the save
