@@ -764,11 +764,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 radio(warden, "Close ticket", "Always ask").click()
                 frozen26 = {"changes": [{"tool": "close_ticket", "reads": False, "from": "block", "to": "ask"}], "version": "v1"}
                 asks["plan"] = [{"body": frozen26, "status": 404, "code": "not_found", "then_apps": [two_apps()[1]]},
-                                {"body": frozen26, "status": 409, "code": "setting_changed", "then_apps": two_apps()}]
+                                {"body": frozen26, "status": 409, "code": "setting_changed"}]
                 start = len(saves)
                 save_btn(warden).click()
                 expect(warden.get_by_role("button", name="Discard", exact=True)).to_be_visible()  # the editor stays on the draft
                 expect(warden.get_by_role("alert")).to_be_visible()
+                asks["apps"] = copy.deepcopy(two_apps())  # back on the server; the page has not read the list again
                 save_btn(warden).click()
                 expect(page.get_by_text("Warden left your list meanwhile. Nothing was saved.")).to_be_visible()
                 expect(warden.get_by_role("alert")).to_have_text("These settings or the app’s actions changed meanwhile. Nothing was saved: check them and choose again.")
