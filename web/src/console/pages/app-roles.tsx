@@ -134,7 +134,8 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
   // Kept here and not in the picker: a failed refresh takes the picker off the page, not what was picked.
   const picks = useState<ReadonlyMap<string, boolean>>(new Map())
   const saving = useState(false)
-  const peopleDirty = !!role && !!people.data?.items.some((m) => picks[0].has(m.id) && picks[0].get(m.id) !== role.members.includes(m.id))
+  // Any pick is unsaved, also one whose person is no longer in the list: the picker keeps it until Undo.
+  const peopleDirty = !!role && picks[0].size > 0
 
   const stale = !isNew && roles.fetchStatus !== "idle"
   const trimmed = name.trim()
@@ -472,11 +473,13 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
                     disabled={stale}
                     picks={picks}
                     saving={saving}
+                    partial={people.data?.more === true}
                     items={(people.data?.items ?? []).map((m) => ({
                       id: m.id,
                       name: nameOf(m),
                       group: "Members",
                       detail: m.user.name ? m.user.email : undefined,
+                      person: { name: m.user.name, email: m.user.email, picture: m.image },
                     }))}
                     save={async (add, removeIds) => {
                       try {

@@ -142,17 +142,22 @@ export const membersReadable = (me: Me, orgId: string) => {
 export const rolesSource = (me: Me, orgId: string): Source =>
   roleIn(me, orgId)?.split(",").some((r) => r === "owner" || r === "admin" || r === "member") ? "native" : directory(me)
 
-/** One organization's people: the engine's own read, up to 1,000 of them with their picture and whether there are others. */
-export const orgMembersQuery = (me: Me, orgId: string) => queryOptions({
-  queryKey: ["org", orgId, "members", me.user.id],
-  enabled: membersReadable(me, orgId),
-  retry: false,
-  queryFn: async ({ signal }): Promise<{ items: OrgMember[]; more: boolean; eligible: boolean }> => {
-    const read = await json<{ items: { id: string; user_id: string; name: string; email: string; role: string; created_at: string; image?: string }[]; more: boolean; eligible: boolean }>(
-      `${path("orgs", orgId)}/members`, { signal })
-    return { items: read.items.map((m) => ({ id: m.id, role: m.role, createdAt: m.created_at, image: m.image, user: { id: m.user_id, name: m.name, email: m.email } })), more: read.more, eligible: read.eligible }
-  },
-})
+/** One organization's people: the engine's own read, up to 1,000 of them with their picture and whether there are others.
+ *  Readability is part of the key: a read switched off after a change of access must never answer from what was read
+ *  before it (the same person's name and email would stay on screen). */
+export const orgMembersQuery = (me: Me, orgId: string) => {
+  const readable = membersReadable(me, orgId)
+  return queryOptions({
+    queryKey: ["org", orgId, "members", me.user.id, readable],
+    enabled: readable,
+    retry: false,
+    queryFn: async ({ signal }): Promise<{ items: OrgMember[]; more: boolean; eligible: boolean }> => {
+      const read = await json<{ items: { id: string; user_id: string; name: string; email: string; role: string; created_at: string; image?: string }[]; more: boolean; eligible: boolean }>(
+        `${path("orgs", orgId)}/members`, { signal })
+      return { items: read.items.map((m) => ({ id: m.id, role: m.role, createdAt: m.created_at, image: m.image, user: { id: m.user_id, name: m.name, email: m.email } })), more: read.more, eligible: read.eligible }
+    },
+  })
+}
 export const orgRolesQuery = (me: Me, orgId: string) => {
   const source = rolesSource(me, orgId)
   return queryOptions({

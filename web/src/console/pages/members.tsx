@@ -226,7 +226,7 @@ function useMembers(orgId: string) {
       canRemove: other && !isStaff(m.role) && (!isOwner(m.role) || (admin && isOwner(myRole) && !soleOwner)),
     }
   }
-  return { me, org, myRole, pinned, query, members, mayEdit, active, canEdit, checking: meWaiting || unknown, appRoles, appRoleState, rights }
+  return { me, org, myRole, pinned, query, members, mayEdit, active, canEdit, checking: meWaiting || unknown, readable: membersReadable(me, orgId), appRoles, appRoleState, rights }
 }
 
 const heldOf = (m: OrgMember, pinned: boolean, appRoles: readonly AppRole[] | undefined): Held[] => pinned
@@ -241,7 +241,7 @@ const roleGroup = (permissions: readonly string[]) => { const apps = appsOf(perm
  *  lose either: the picker comes back as it was. */
 export function MemberRoles({ orgId, memberId }: { orgId: string; memberId: string }) {
   const refresh = useRefreshAccess()
-  const { me, myRole, pinned, query, members, canEdit, checking, appRoles, rights } = useMembers(orgId)
+  const { me, myRole, pinned, query, members, canEdit, checking, readable, appRoles, rights } = useMembers(orgId)
   const custom = useQuery({ ...orgRolesQuery(me, orgId), enabled: canEdit && !pinned && rolesSource(me, orgId) !== undefined })
   const [picks, setPicks] = useState<ReadonlyMap<string, boolean>>(new Map())
   const [saving, setSaving] = useState(false)
@@ -262,8 +262,9 @@ export function MemberRoles({ orgId, memberId }: { orgId: string; memberId: stri
   for (const id of held) if (!items.some((i) => i.id === id)) items.push({ id, name: id, group: "Other roles" })
   const list = pinned ? appRoles : custom
   return <>
-    <PageHeader title={member ? memberName(member) : "Member"} description={member?.user.email} actions={back} />
-    <QueryState pending={query.isPending} pendingLabel="Loading this member" error={query.error} errorTitle="Could not load this member" onRetry={() => void query.refetch()} retrying={query.isFetching}>
+    <PageHeader title={readable && member ? memberName(member) : "Member"} description={readable ? member?.user.email : undefined} actions={back} />
+    {!readable ? <EmptyState icon={Users} title="You can’t see this organization’s members" description="Your access doesn’t include this organization’s member list." />
+    : <QueryState pending={query.isPending} pendingLabel="Loading this member" error={query.error} errorTitle="Could not load this member" onRetry={() => void query.refetch()} retrying={query.isFetching}>
       {!member ? <EmptyState icon={Users} title="This person isn’t in the list" description={query.data?.more ? "Only the first 1,000 members can be opened here." : "They may have been removed from this organization."} />
         : !rights(member).canSetRole ? <EmptyState icon={Users} title="You can’t change this person’s roles" description={member.user.id === me.user.id ? "Another administrator has to change your own roles." : "Your access doesn’t include it."} />
         : <section className="grid max-w-3xl grid-cols-1 gap-3" aria-label="Roles">
@@ -283,7 +284,7 @@ export function MemberRoles({ orgId, memberId }: { orgId: string; memberId: stri
                     }} />}
             </QueryState>
           </section>}
-    </QueryState>
+    </QueryState>}
   </>
 }
 
@@ -469,7 +470,7 @@ export function Members({ orgId }: { orgId: string }) {
   return (
     <>
       <PageHeader title="Members" description={checking ? "Checking your access…" : "People in this organization and the roles they hold."}
-        count={complete && members.length > 0 ? members.length : undefined} actions={canAdd && (members.length > 0 || !readable) && addButton} />
+        count={readable && complete && members.length > 0 ? members.length : undefined} actions={canAdd && (members.length > 0 || !readable) && addButton} />
       {canAdd && addOpen && (
         <Dialog open onOpenChange={(open) => { if (!open) setAddOpen(false) }}>
           <AddMemberDialog orgId={orgId} roles={pinned ? null : roleNames} roleCounts={roleCounts} checking={checking} close={() => setAddOpen(false)} added={refresh} />

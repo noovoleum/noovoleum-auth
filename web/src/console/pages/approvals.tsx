@@ -6,7 +6,7 @@ import { createColumnHelper, rowSortingFeature, tableFeatures, useTable } from "
 import { QueryState, Badge, Button, toast } from "@noovoleum/ui"
 import { DataTable } from "@noovoleum/ui/table"
 import { ConfirmButton } from "../confirm"
-import { INSTANCE_ROLE, json } from "../directory-data"
+import { INSTANCE_ROLE, json, useRefreshAccess } from "../directory-data"
 import { SectionHeader, useMe } from "../shell"
 import { ConfirmUserAction, type UserAction } from "./access"
 
@@ -97,8 +97,10 @@ export function AccessRequests({ children }: { children: ReactNode }) {
   const items = query.data?.items ?? []
   const pending = items.filter((row) => row.status === "pending").sort((a, b) => a.decision_deadline.localeCompare(b.decision_deadline) || a.id.localeCompare(b.id))
   const history = items.filter((row) => row.status !== "pending")
-  // An approval changes the list of admins between the two tables as well.
-  const refresh = () => Promise.all([["elevation-requests"], ["staff"]].map((queryKey) => cache.invalidateQueries({ queryKey })))
+  // An approval changes the list of admins between the two tables as well, and the platform organization's members.
+  // Nothing here changes your own access, so Me is left alone.
+  const refreshAccess = useRefreshAccess()
+  const refresh = () => Promise.all([...([["elevation-requests"], ["staff"]] as const).map((queryKey) => cache.invalidateQueries({ queryKey })), refreshAccess(false)])
   const refusal = (e: Error & { code?: string }) => {
     const code = e.code ?? ""
     if (code === "step_up_required") return false
