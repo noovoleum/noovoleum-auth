@@ -21658,8 +21658,8 @@ describe("Organization templates", () => {
       ["audit", "org_template.create", { [`${app}:box`]: ["read"] }, true], ["audit", "org_template.update", { [`${app}:box`]: ["write"] }, true], ["audit", "org_template.delete", { [`${app}:box`]: ["write"] }, true],
     ])
     expect((await q<{ n: number }>(`select count(*)::int n from event_outbox where class='audit' and (data->>'template_id'=$1 or (data->>'table'='org_template' and data->>'row_id'=$1))`, [id]))[0]!.n).toBe(3)
-    // The evidence rows are there too, one per write, as for every audited table.
-    expect((await q<{ n: number }>(`select count(*)::int n from audit_event where tbl='org_template' and row_id=$1`, [id]))[0]!.n).toBe(3)
+    // The evidence rows are there too, one per write, as for every audited table, and each outbox row names its own.
+    expect((await q<{ id: number }>(`select id::int from audit_event where tbl='org_template' and row_id=$1 order by id`, [id])).map((r) => r.id)).toEqual(rows.map((r) => r.data.audit_event_id as number))
     // The audit page lists them under settings.
     const { auditFilters, selectAuditPage } = await import("../server/audit-log.ts")
     let names: unknown
