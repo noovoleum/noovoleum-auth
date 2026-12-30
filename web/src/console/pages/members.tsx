@@ -345,6 +345,8 @@ export function Members({ orgId }: { orgId: string }) {
   const listVerified = query.isSuccess && query.fetchStatus === "idle" && !checking
   const target = removing ? members.find((m) => m.id === removing.id) : undefined
   const targetRight = target ? rights(target).canRemove : false
+  // Refused, not merely failed: whoever may no longer read the list is not shown a name from it here either.
+  const removalRefused = !readable || (query.error instanceof ApiError && query.error.status === 403)
   const removalGone = removing !== null && listVerified && !target
   const removalDenied = removing !== null && listVerified && !!target && !targetRight
   const removalAllowed = removing !== null && listVerified && !!target && targetRight
@@ -481,9 +483,10 @@ export function Members({ orgId }: { orgId: string }) {
         <AlertDialog open onOpenChange={(open) => { if (!open && !removingBusy) closeRemove() }}>
           <AlertDialogContent finalFocus={finalFocus}>
             <AlertDialogHeader>
-              <AlertDialogTitle className="[overflow-wrap:anywhere]">{removalGone ? "Remove member?" : `Remove ${removing.name}?`}</AlertDialogTitle>
+              <AlertDialogTitle className="[overflow-wrap:anywhere]">{removalGone || removalRefused ? "Remove member?" : `Remove ${removing.name}?`}</AlertDialogTitle>
               <AlertDialogDescription className="[overflow-wrap:anywhere]">
-                {!listVerified
+                {removalRefused ? "Your access doesn’t include this organization’s member list."
+                  : !listVerified
                   ? checking || query.fetchStatus === "fetching" ? `Checking whether ${removedName} can be removed…`
                     : `Could not check whether ${removedName} can be removed: the member list could not be read.`
                   : removalGone ? "That membership is no longer in this list."

@@ -1823,6 +1823,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             reconnect()
             expect(confirm.get_by_role("button", name="Remove Sari Wulandari", exact=True)).to_be_enabled()
             expect(confirm).to_contain_text("Remove Sari Wulandari (sari@nusantara.example) from this organization.")
+            # The list is refused, not failed: the open question keeps no name either.
+            members_forbidden[0] = True
+            reconnect()
+            refused = page.get_by_role("alertdialog", name="Remove member?")
+            expect(refused).to_contain_text("Your access doesn’t include this organization’s member list.")
+            expect(refused.get_by_text("Sari", exact=False)).to_have_count(0)
+            expect(refused.get_by_role("button", name="Close", exact=True)).to_be_visible()
+            members_forbidden[0] = False
+            reconnect()
             confirm.get_by_role("button", name="Cancel", exact=True).click()
             expect(confirm).to_have_count(0)
 
