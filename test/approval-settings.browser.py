@@ -640,7 +640,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                                  "choices": [R("close_ticket", False, "ask")], "version": "v2"}]
                 save_btn(warden).click()
                 expect(app()).to_be_visible()
-                expect(warden.get_by_text("1 change not saved")).to_be_visible()
+                expect(warden.get_by_role("region", name="Changes").get_by_text("Not saved")).to_be_visible()
                 expect(warden.get_by_role("button", name="Confirm with passkey", exact=True)).to_be_visible()
                 warden.get_by_role("button", name="Confirm with passkey", exact=True).click()
                 closed(warden)
