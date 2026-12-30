@@ -1124,6 +1124,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(commissioning).to_be_enabled()
             wait_parked_usage(2)
             release_usage()  # pre-save response arrives late: must be ignored, no numbers while new answer is held
+            page.wait_for_timeout(300)  # let the page take the late answer in, or the absence below proves nothing
             expect(page.get_by_role("button", name=re.compile(r": \d+ roles?, \d+ (?:person|people)$"))).to_have_count(0)
             expect(page.get_by_text("0 roles", exact=True)).to_have_count(0)
             release_usage()  # post-save usage answer lands
