@@ -63,7 +63,7 @@ const App = z.string().regex(/^[a-z][a-z0-9_-]{1,31}$/)
 const Tool = z.string().regex(/^[A-Za-z0-9_.-]{0,128}$/).refine((v) => !isIP(v))
 const Value = z.enum(["allow", "ask", "block"])
 const Change = z.strictObject({ tool: Tool, reads: z.boolean(), from: Value.nullable(), to: Value,
-  shown: z.array(Tool.min(1)).max(1000).optional() }).refine((x) => x.tool || x.to !== "allow" || x.shown?.length)
+  shown: z.array(Tool.min(1)).max(1000).optional(), always: z.array(Tool.min(1)).max(1000).optional() }).refine((x) => x.tool || x.to !== "allow" || x.shown?.length)
 // Older consoles send booleans. Turning off the group restores defaults, not a blanket allow.
 const legacy = z.strictObject({ tool: Tool, from: z.boolean().nullable(), to: z.boolean() }).refine((x) => x.from !== x.to && (!!x.tool || x.from !== null))
   .transform((x) => ({ tool: x.tool, reads: false, from: x.from ? "ask" : x.from === null || !x.tool ? null : "allow", to: x.to ? "ask" : "allow" } as const))
@@ -116,7 +116,7 @@ export async function changeAsk(s: Session, r: Request, app: string) {
   const parsed = Save.safeParse(rest).data ?? refuse(400, "invalid_request")
   const changes: Change[] = parsed.changes
   const version = parsed.version
-  if (!App.safeParse(app).success || changes.some((x, i) => (x.shown && (x.tool || x.to !== "allow")) || changes.slice(0,i).some((y) =>
+  if (!App.safeParse(app).success || changes.some((x, i) => (x.shown && (x.tool || x.to !== "allow")) || (x.always && !x.shown) || changes.slice(0,i).some((y) =>
     (x.tool && x.tool === y.tool) || (x.reads === y.reads && (!x.tool || !y.tool))))) return refuse(400, "invalid_request")
   const userId = s.user.id, cookies: string[] = []
   const current = async (c: Reader) => {
@@ -155,13 +155,14 @@ export async function changeAsk(s: Session, r: Request, app: string) {
         // the page reads again and drops a draft that can never be saved. Without one, 400 as before.
         const gone = () => version === undefined ? refuse(400, "invalid_request") : refuse(409, "setting_changed")
         if (x.tool && !allowed(x.tool)) return gone()
-        const named = x.shown ?? []
+        const named = x.shown ?? [], always = x.always ?? []
         if (x.shown) {
           x.shown = [...new Set(x.shown.filter(allowed))]
           if (!x.shown.length) return gone()
         } else if (!x.tool && !tools.length) return refuse(400, "invalid_request")
-        // A group allow must name every action of its group, also one that always asks and is not stored as an allow: a block over an unnamed one would go with the group's rule, unseen.
-        if (version !== undefined && !x.tool && tools.some((t) => (t.kind === "reads") === x.reads && !named.includes(t.tool)))
+        // A group allow must name every action of its group, or a block over an unnamed one would go with the group's rule, unseen.
+        // What always asks is named apart, in `always`: such a name is never an allow, also not when the app lets it run meanwhile.
+        if (version !== undefined && !x.tool && tools.some((t) => (t.kind === "reads") === x.reads && !named.includes(t.tool) && !(t.kind === "always" && always.includes(t.tool))))
           return refuse(409, "setting_changed")
       }
     }

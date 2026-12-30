@@ -126,8 +126,8 @@ function Editor({ app, live, retryActions, onEditing }: { app: string; live: Omi
   const actionFor = (tool: string, reads: boolean): Action => everyRow.find((t) => t.tool === tool) ?? { tool, title: tool, kind: reads ? "reads" : "runs" }
 
   // What Save sends: the rows of the frozen edit give `from`, and `version` says which rows the person chose on. A group allow names
-  // every action the page showed in that group, also those that always ask: the server refuses it when the app has another one.
-  const changes: SettingChange[] = draft.map(({ tool, reads, to, shown }) => ({ tool, reads, from: rows.find((r) => r.reads === reads && r.tool === tool)?.setting ?? null, to, ...(shown && { shown: tools.filter((t) => (t.kind === "reads") === reads).map((t) => t.tool) }) }))
+  // what it allows and, apart, what the page showed there that always asks: the server refuses it when the app has another one.
+  const changes: SettingChange[] = draft.map(({ tool, reads, to, shown }) => ({ tool, reads, from: rows.find((r) => r.reads === reads && r.tool === tool)?.setting ?? null, to, ...(shown && { shown, always: tools.filter((t) => (t.kind === "reads") === reads && t.kind === "always").map((t) => t.tool) }) }))
   const body = JSON.stringify({ changes, version })
   const asking = confirming !== "" && confirming === body && !leave.blocked
 
@@ -175,8 +175,8 @@ function Editor({ app, live, retryActions, onEditing }: { app: string; live: Omi
         setEdit(null); setConfirming(""); setStrong(false)
         setError("These settings or the app’s actions changed meanwhile. Nothing was saved: check them and choose again.")
         retryActions(); await reread()
-        // The editor, and its message with it, is gone when the app has left the list.
-        if (!cache.getQueryData<AppRow[]>(choicesQuery(me.user.id).queryKey)?.some((a) => a.app === app)) toast.error(`${name} is no longer in your list. Nothing was saved.`)
+        // The editor, and its message with it, is gone when the app has left the list, also when it is back by now.
+        if (!live || !cache.getQueryData<AppRow[]>(choicesQuery(me.user.id).queryKey)?.some((a) => a.app === app)) toast.error(`${name} left your list meanwhile. Nothing was saved.`)
       } else {
         setError(code === "app_not_connected" ? `Allowing can’t be saved: no agent is connected to ${name}. Asking and blocking can be saved.`
           : e instanceof Error ? e.message : "Could not save. Try again.")

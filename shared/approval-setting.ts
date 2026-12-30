@@ -13,8 +13,9 @@ export type SavedChoice = { tool: string; reads: boolean; setting: Choice }
 /** A choice for one action (a tool) or one group (an empty tool): what it becomes, and for a group set to allow the names it covers. */
 export type ChoiceChange = { tool: string; reads: boolean; to: Choice; shown?: string[] }
 
-/** One choice as the page sends it and the server takes it: `from` is the stored row (null for none), `shown` only for a group set to allow. */
-export type SettingChange = ChoiceChange & { from: Choice | null }
+/** One choice as the page sends it and the server takes it: `from` is the stored row (null for none). Only for a group set to allow:
+ *  `shown`, what it allows, and `always`, what the page showed beside it that always asks and is never allowed by it. */
+export type SettingChange = ChoiceChange & { from: Choice | null; always?: string[] }
 
 /** P12. A tool that changed groups keeps earlier restrictions but never earlier consent. */
 export function decide(rows: readonly SavedChoice[], tool: string, kind: Asks): Choice {
