@@ -305,7 +305,7 @@ export function OrgTemplatePage({ id }: { id: string | null }) {
         {crumb}
         <PageHeader title={heading} description={isNew ? "Pick what it allows in each app. It is copied onto an organization when somebody starts from it there." : undefined}
           actions={allowed && !isNew && template && !deletedElsewhere && (
-            <ConfirmButton mode="hold" label="Delete" variant="outline" className="text-tone-error hover:text-tone-error" disabled={stale || busy || !!conflict}
+            <ConfirmButton mode="hold" label="Delete" variant="outline" className="text-tone-error hover:text-tone-error" disabled={stale || templates.isError || busy || !!conflict}
               aria-label={`Delete ${template.name}`} description={`Delete ${template.name}. Organizations that already used it keep their apps and features.`} onConfirm={remove} />
           )} />
       </div>
@@ -315,6 +315,11 @@ export function OrgTemplatePage({ id }: { id: string | null }) {
         {conflict && <Alert variant="destructive"><AlertDescription className="flex flex-wrap items-center justify-between gap-2">
           <span>{conflict}</span>
           {template && !deletedElsewhere && <Button type="button" variant="outline" size="sm" onClick={() => void reload()}>Reload template</Button>}
+        </AlertDescription></Alert>}
+        {/* After a save the name on screen may be newer than the list's: no Delete until the list has been read. */}
+        {!isNew && templates.isError && !conflict && <Alert variant="destructive"><AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+          <span>Could not read this template again, so it may not be the latest version.</span>
+          <Button type="button" variant="outline" size="sm" disabled={stale} onClick={() => void templates.refetch()}>Retry</Button>
         </AlertDescription></Alert>}
         <div className="grid gap-4 sm:grid-cols-2">
           <Field><FieldLabel htmlFor={nameId}>Name</FieldLabel>

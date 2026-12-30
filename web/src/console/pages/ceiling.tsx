@@ -100,9 +100,9 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
   const usage = useQuery(orgUsageQuery(orgId, me))
   // Templates to start from, and the template this organization has the same features as now. A failed read changes nothing else.
   const templates = useQuery({ ...orgTemplatesQuery(me.user.id), enabled: !!me.orgRead })
-  // The list as it stands: not while it is being read again, and not after that failed. The radios may show what was read
+  // The list as it stands: not while it is being read again (or waits for the network to be), and not after that failed. The radios may show what was read
   // last; only what stands can be chosen.
-  const listed = templates.isSuccess && !templates.isFetching ? templates.data ?? [] : []
+  const listed = templates.isSuccess && templates.fetchStatus === "idle" ? templates.data ?? [] : []
   const shown = templates.data ?? []
   const [starting, setStarting] = useState(false)
   // The choice keeps the id and the version; the template is looked up in the current list, so one that is gone or
@@ -115,7 +115,7 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
   const [templateError, setTemplateError] = useState<string | null>(null)
   const [templateBusy, setTemplateBusy] = useState(false)
   // Never claim old numbers or all-clear while a refresh is running or after one fails.
-  const usageReady = usage.isSuccess && !usage.isFetching
+  const usageReady = usage.isSuccess && usage.fetchStatus === "idle"
   const used = usageReady ? usage.data : undefined
   // As stored: with what is not shown here, and with each `*`, which also covers what an app adds later.
   // Null while clean so the very first render after load already reflects `stored` without an effect flash.
@@ -372,9 +372,9 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
             {t.description && <span className="block text-xs text-muted-foreground [overflow-wrap:anywhere]">{t.description}</span>}</span>
         </label>)}
       </fieldset>
-      {templates.isError && !templates.isFetching
+      {templates.isError && templates.fetchStatus === "idle"
         ? <p role="alert" className="text-sm text-destructive">Could not read the templates again, so none can be loaded. Close this and try again.</p>
-        : choice && (templates.isFetching
+        : choice && (templates.fetchStatus !== "idle"
         ? <p role="status" className="text-sm text-muted-foreground">The templates are being read again. Load is off until that is done.</p>
         : !chosen
           ? <p role="status" className="text-sm text-muted-foreground">That template is no longer in the list as it was chosen. Choose again.</p>

@@ -404,8 +404,24 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_label("Description", exact=True)).to_have_value("Changed elsewhere")
                 expect(page.get_by_role("checkbox", name="nexus:box:write", exact=True)).not_to_be_checked()
                 expect(bar()).to_have_count(0)
+                # Renamed, and the read after the save fails: that is said, and Delete is off, which would still carry the old name.
+                state["list_fail"] = True
+                name_field.fill("Field crew")
+                bar().get_by_role("button", name="Save template", exact=True).click()
+                expect(bar()).to_have_count(0)
+                assert saves[-1][1]["name"] == "Field crew" and saves[-1][1]["version"] == 6, saves[-1]
+                unread = page.get_by_role("alert").filter(has_text="Could not read this template again, so it may not be the latest version.")
+                expect(unread).to_be_visible()
+                expect(name_field).to_have_value("Field crew")
+                expect(page.get_by_role("button", name=re.compile("^Delete "))).to_be_disabled()  # no delete after a failed read
+                page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
+                shot("org-template-unread")
+                state["list_fail"] = False
+                unread.get_by_role("button", name="Retry", exact=True).click()
+                expect(unread).to_have_count(0)
                 # Delete, with the existing confirmation: a short press only hints, a press held to the end deletes.
-                delete = page.get_by_role("button", name="Delete Field partner", exact=True)
+                delete = page.get_by_role("button", name="Delete Field crew", exact=True)
+                expect(delete).to_be_enabled()
                 delete.click()
                 expect(page.get_by_role("status").filter(has_text="Hold to confirm")).to_be_visible()
                 if phone:
@@ -424,7 +440,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(rows).to_have_count(2)
                 assert PARTNER in state["deleted"], state["deleted"]
                 assert page.evaluate("window.__elsewhere") is False, "own delete reported as deleted elsewhere"
-                expect(page.get_by_label("Notifications").get_by_text("Field partner deleted", exact=False)).to_be_visible()
+                expect(page.get_by_label("Notifications").get_by_text("Field crew deleted", exact=False)).to_be_visible()
                 page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
                 # Not found.
                 page.goto(origin + "/system/organization-templates/55555555-5555-4555-8555-555555555555")
@@ -496,6 +512,20 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(dialog.get_by_role("button", name="Load into editor", exact=True)).to_be_enabled()
                 dialog.get_by_role("button", name="Cancel", exact=True).click()
                 expect(start).to_be_focused()  # the focus comes back to what opened the dialog
+                # Offline the read waits for the network: a template deleted meanwhile is on screen, and never loads.
+                context.set_offline(True)
+                start.click()
+                dialog.get_by_label("Reporting only", exact=True).check()
+                expect(dialog.get_by_role("button", name="Load into editor", exact=True)).to_be_disabled()  # no load while offline
+                expect(dialog.get_by_text("The templates are being read again. Load is off until that is done.", exact=True)).to_be_visible()
+                kept = state["templates"]
+                state["templates"] = [t for t in kept if t["id"] != REPORTING]
+                context.set_offline(False)
+                expect(dialog.get_by_text("That template is no longer in the list as it was chosen. Choose again.", exact=True)).to_be_visible()
+                expect(dialog.get_by_label("Reporting only", exact=True)).to_have_count(0)
+                expect(dialog.get_by_role("button", name="Load into editor", exact=True)).to_be_disabled()
+                state["templates"] = kept
+                dialog.get_by_role("button", name="Cancel", exact=True).click()
                 # The list fails while the dialog opens: said, and nothing can be loaded.
                 state["list_fail"] = True
                 start.click()
