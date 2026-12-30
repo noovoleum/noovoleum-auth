@@ -21222,10 +21222,11 @@ describe("Organization templates", () => {
   beforeAll(async () => {
     platform = await ORG("noovoleum")
     savedCeiling = await q(`select resource, action from acl_org_ceiling where org_id=$1`, [platform])
-    for (const [tag, name] of [["manager", "Template Manager"], ["support", "Template Support"], ["auditor", "Template Auditor"], ["founder", "Template Founder"]]) await mk(tag!, name!)
+    for (const [tag, name] of [["owner", "Template Owner"], ["manager", "Template Manager"], ["support", "Template Support"], ["auditor", "Template Auditor"], ["founder", "Template Founder"]]) await mk(tag!, name!)
     await cli("app", "create", app, "--audience", aud, "--redirect", `${aud}/cb`)
     await qa(`insert into acl_permission(app, resource, action) values ($1, $2, 'read'), ($1, $2, 'write'), ($1, $3, 'read')`, [app, `${app}:box`, `${app}:telemetry`])
     for (const [key, slug] of Object.entries(slugs)) orgs[key as keyof typeof slugs] = await cli("org", slug, names[key as keyof typeof slugs], people.founder!.email)
+    await cli("member", "noovoleum", people.owner!.email, "platform_owner") // the fixture's own owner is a tenant owner only
     await qa(`insert into member(id, "organizationId", "userId", role, "createdAt") values ($1, $2, $3, 'platform_admin', now()), ($4, $2, $5, 'platform_support', now()), ($6, $2, $7, 'platform_auditor', now())`,
       [randomUUID(), platform, people.manager!.id, randomUUID(), people.support!.id, randomUUID(), people.auditor!.id])
   }, 180_000)
@@ -21248,7 +21249,7 @@ describe("Organization templates", () => {
   test("rights: instance owners and managers write, support and auditors read only, an organization's owner gets 403 on all three", async () => {
     await setPlatformCeiling({ "auth:org": ["read"], "auth:org.ceiling": ["manage"], "auth:user": ["read"] })
     const manager = await signIn(host, people.manager!.email), support = await signIn(host, people.support!.email), auditor = await signIn(host, people.auditor!.email)
-    const founder = await signIn(host, people.founder!.email), owner = await signIn(host, "owner@noov.test") // the installation's own owner
+    const founder = await signIn(host, people.founder!.email), owner = await signIn(host, people.owner!.email) // an instance owner of this describe's own
     const id = randomUUID()
     expect((await api(undefined)).status).toBe(401)
     expect(await outcome(await api(undefined, `/${id}`, template("Signed out", [read])))).toEqual([401, "unauthorized"])
@@ -21384,9 +21385,11 @@ describe("Organization templates", () => {
     try {
       await qa(`delete from org_template`)
       const two = randomUUID(), three = randomUUID(), readsOnly = randomUUID()
+      // A `*:read` row covers every read feature every app registers, so the template that matches it names them all.
+      const everyRead = (await q<{ p: string }>(`select resource||':'||action p from acl_permission where action='read' and resource not in ('auth','platform','system')`)).rows.map((r) => r.p).sort()
       expect((await api(manager, `/${two}`, template("Template two", [write, read]))).status).toBe(200)
       expect((await api(manager, `/${three}`, template("Template three", [read, write, telemetry]))).status).toBe(200)
-      expect((await api(manager, `/${readsOnly}`, template("Template reads", [telemetry, read]))).status).toBe(200)
+      expect((await api(manager, `/${readsOnly}`, template("Template reads", everyRead))).status).toBe(200)
       const items = await listed(manager)
       expect(items.map((t) => t.id)).toEqual([readsOnly, three, two]) // by name
       const of = (id: string) => items.find((t) => t.id === id)!.organizations
@@ -21397,7 +21400,7 @@ describe("Organization templates", () => {
       expect(of(three)).toEqual([org("more")])
       expect(of(readsOnly)).toEqual([org("reads")])
       expect(JSON.stringify(items)).not.toMatch(/noovoleum|Templates Gone|Templates Less|Templates All|Templates Auth/)
-      expect(items[0]).toMatchObject({ name: "Template reads", description: "", permissions: [read, telemetry], version: 1 })
+      expect(items[0]).toMatchObject({ name: "Template reads", description: "", permissions: everyRead, version: 1 })
       expect(typeof items[0]!.updated_at).toBe("string")
       // A name no app registers any more is not a feature: the template keeps it, the list does not count it.
       await qa(`delete from acl_permission where app=$1 and resource=$2 and action='write'`, [app, `${app}:box`])
@@ -21405,8 +21408,8 @@ describe("Organization templates", () => {
         const after = await listed(manager)
         const nowOf = (id: string) => after.find((t) => t.id === id)!.organizations
         expect(nowOf(two)).toEqual([org("exact"), org("less"), org("star")]) // read alone now
-        expect(nowOf(three)).toEqual([org("more"), org("reads")])
-        expect(nowOf(readsOnly)).toEqual([org("more"), org("reads")])
+        expect(nowOf(three)).toEqual([org("more")])
+        expect(nowOf(readsOnly)).toEqual([org("reads")])
       } finally { await qa(`insert into acl_permission(app, resource, action) values ($1, $2, 'write')`, [app, `${app}:box`]) }
       // Who may not read organizations gets nothing; the answer is the organizations read's.
       expect((await api(await signIn(host, people.founder!.email))).status).toBe(403)

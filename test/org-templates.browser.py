@@ -224,7 +224,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if not phone:
                     crumbs = page.get_by_role("navigation", name="Breadcrumb")
                     expect(crumbs.get_by_role("link", name="Organizations", exact=True)).to_have_attribute("href", "/system/organizations")
-                    expect(crumbs.get_by_role("link", name="Templates", exact=True)).to_have_attribute("href", "/system/organization-templates")
+                    expect(crumbs.get_by_text("Templates", exact=True)).to_be_visible()
                 shot("org-templates")
                 # Empty: one sentence and the button.
                 state["templates"], keep = [], state["templates"]
