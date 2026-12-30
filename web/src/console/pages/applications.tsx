@@ -634,16 +634,15 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
   const savedProfile = (client?.scopes ?? []).includes("profile")
   const savedEmail = (client?.scopes ?? []).includes("email")
   // Reconcile scope ticks against settled reads across every tab so an external match then revert never resurrects a tick.
-  // Not while a confirmed save runs: it clears the very ticks it sent, and only knows them unchanged.
   useEffect(() => {
-    if (!client || confirmBusy || query.isFetching || !query.isSuccess || !scopePicks) return
+    if (!client || query.isFetching || !query.isSuccess || !scopePicks) return
     const next: ScopePicks = { ...scopePicks }
     if (next.profile === savedProfile) delete next.profile
     if (next.email === savedEmail) delete next.email
     if (next.profile !== scopePicks.profile || next.email !== scopePicks.email) {
       setScopePicks(Object.keys(next).length ? next : null)
     }
-  }, [client, confirmBusy, query.isFetching, query.isSuccess, scopePicks, savedProfile, savedEmail, setScopePicks])
+  }, [client, query.isFetching, query.isSuccess, scopePicks, savedProfile, savedEmail, setScopePicks])
   // A settled read shows that another editor changed the saved values before anything was sent. Known in the same render
   // that shows them, so the waiting confirmation is blocked at once; the effect then retires it.
   const baseline = stepUp?.baseline
@@ -932,14 +931,14 @@ function EditableScopesCard({ client, locked, fetching, save, picks, onPicks }: 
       <form className="space-y-3 p-4" onSubmit={(e) => {
         e.preventDefault()
         if (saveDisabled) return
-        const submitted = picks
         setStaleNote("")
         void save(
           { scopes: nextScopes },
           {
             title: `Update user scopes for ${client.display_name ?? client.app}`,
             description: "Changes which user scopes this client can request.",
-            onSuccess: () => onPicks((cur) => cur === submitted ? null : cur),
+            // Nothing can be ticked and the page cannot be left while this runs, so what is left of the ticks was sent.
+            onSuccess: () => onPicks(null),
             baseline: {
               kind: "scopes",
               values: savedOptional,

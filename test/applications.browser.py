@@ -1039,17 +1039,27 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(redir_step_up).to_be_visible()
             apps["partner-portal"]["redirects"] = ["https://partner.example/new/callback", "https://partner.example/other-c"]
             # A proof that arrives in the very moment the changed list is drawn: the form is sent as soon as it is enabled again.
-            redir_step_up.get_by_role("button", name="Update", exact=True).evaluate("""el => {
+            flags["hold_detail"] = True
+            page.context.set_offline(True)
+            page.context.set_offline(False)
+            for _ in range(100):
+                if parked_detail:
+                    break
+                page.wait_for_timeout(50)
+            assert parked_detail, "the details were not read again on reconnect"
+            update_btn = redir_step_up.get_by_role("button", name="Update", exact=True)
+            expect(update_btn).to_be_disabled()
+            update_btn.evaluate("""el => {
                 window.enabledAgain = 0
                 new MutationObserver(() => {
-                    if (el.disabled || !el.isConnected) return
+                    if (el.disabled) return
                     window.enabledAgain++
                     el.form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
                 }).observe(el, { attributes: true, attributeFilter: ["disabled"] })
             }""")
             n_writes = len(writes)
-            page.context.set_offline(True)
-            page.context.set_offline(False)
+            req_d, body_d = parked_detail.pop(0)
+            req_d.fulfill(json=body_d)
             expect(redir_step_up).to_have_count(0)
             assert page.evaluate("window.enabledAgain") == 0, "the confirmation could be sent again after the list had changed"
             assert len(writes) == n_writes, writes[n_writes:]
