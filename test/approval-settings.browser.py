@@ -113,10 +113,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     saves.append((slug, body))
                     if not asks["plan"]:
                         print("UNSCRIPTED PUT", slug, json.dumps(body), flush=True)
+                        errors.append(f"unscripted PUT {slug}")
                         return r.fulfill(status=500, json={"code": "fixture_unscripted"})
                     step = asks["plan"].pop(0)
                     if "body" not in step or ("app" in step and step["app"] != slug) or body != step["body"]:
                         print("BODY MISMATCH", slug, json.dumps(body), "!=", json.dumps(step["body"]), flush=True)
+                        errors.append(f"wrong body for {slug}")
                         return r.fulfill(status=400, json={"code": "invalid_request"})
                     if "then" in step:
                         row["choices"] = [dict(x) for x in step["then"]]  # another person's save lands while this one is answered
@@ -422,8 +424,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 sent(start, frozen, proven)
 
                 # 11. A new action under a blocked group while the confirmation is open: the group allow names only what the page
-                #     showed, in both submissions, so the server refuses it rather than lifting the block in silence. The page reads
-                #     the list again, shows the new action blocked, and the next group allow, which names it, goes through.
+                #     showed, in both submissions, so the server refuses it rather than lifting the block in silence. The open
+                #     editor keeps its list; after the refusal the page reads it again, shows the new action blocked, and the next
+                #     group allow, which names it, goes through.
                 state([R("", False, "block")], tools={"connected": True, "error": None, "tools": READS + [WARDEN[-2]]})
                 reload()
                 warden = app()
@@ -570,6 +573,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 checked(warden, "close_ticket", "Blocked")
                 expect(radio(warden, "close_ticket", "Always allow")).to_have_attribute("aria-checked", "false")
                 expect(radio(warden, "close_ticket", "Always allow")).to_be_disabled()
+                expect(radio(warden, "close_ticket", "Always ask")).to_be_enabled()  # a stored choice can still be made stricter
                 expect(warden.get_by_role("button", name="Try again")).to_be_enabled()
                 shot("no-answer")
                 radio(warden, "close_ticket", "Always ask").click()
@@ -579,24 +583,34 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(warden.get_by_role("button", name="Try again")).to_be_disabled()
 
                 # 18. A warm list read that fails after a save with HTTP 503, so the tools the page had are still in its cache: they
-                #     are not used, only stored choices are listed, Allow is off, and the save that was made stands.
+                #     are not used, only stored choices are listed, Allow is off, and the save that was made stands. A stricter save
+                #     after that still goes out with the version the page holds, and the page is clean afterwards.
                 state([R("close_ticket", False, "ask")])
                 reload()
                 warden = app()
                 expect(warden.get_by_role("region", name="Changes").get_by_role("listitem")).to_have_count(3)
                 checked(warden, "Close ticket", "Always ask")
                 asks["post"] = 503  # the read after the save fails
-                asks["plan"] = [{"body": {"changes": [{"tool": "close_ticket", "reads": False, "from": "ask", "to": "block"}], "version": "v1"},
-                                 "choices": [R("close_ticket", False, "block")], "version": "v2"}]
-                radio(warden, "Close ticket", "Blocked").click()
+                asks["plan"] = [{"body": {"changes": [{"tool": "rename_ticket", "reads": False, "from": None, "to": "block"}], "version": "v1"},
+                                 "choices": [R("close_ticket", False, "ask"), R("rename_ticket", False, "block")], "version": "v2"}]
+                radio(warden, "Rename ticket", "Blocked").click()
                 save_btn(warden).click()
                 expect(save_btn(warden)).to_have_count(0)
                 expect(warden.get_by_text("Warden didn’t answer, so some actions may be missing.")).to_be_visible()
-                expect(warden.get_by_role("region", name="Changes").get_by_role("listitem")).to_have_count(1)
-                assert titles(warden, "Changes") == ["close_ticket"], titles(warden, "Changes")
+                expect(warden.get_by_role("region", name="Changes").get_by_role("listitem")).to_have_count(2)
+                assert titles(warden, "Changes") == ["close_ticket", "rename_ticket"], titles(warden, "Changes")
                 expect(warden.get_by_text("Delete ticket")).to_have_count(0)
-                checked(warden, "close_ticket", "Blocked")
+                checked(warden, "close_ticket", "Always ask")
+                checked(warden, "rename_ticket", "Blocked")
                 expect(radio(warden, "close_ticket", "Always allow")).to_be_disabled()
+                expect(radio(warden, "close_ticket", "Always ask")).to_be_enabled()
+                clean(warden)
+                asks["plan"] = [{"body": {"changes": [{"tool": "close_ticket", "reads": False, "from": "ask", "to": "block"}], "version": "v2"},
+                                 "choices": [R("close_ticket", False, "block"), R("rename_ticket", False, "block")], "version": "v3"}]
+                radio(warden, "close_ticket", "Blocked").click()
+                save_btn(warden).click()
+                expect(save_btn(warden)).to_have_count(0)
+                checked(warden, "close_ticket", "Blocked")
                 clean(warden)
 
                 # 19. A disconnected app: no actions are invented, a stored choice is listed, and Allow is off.
@@ -777,6 +791,26 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_role("article")).to_have_count(1)
                 clean(page.get_by_role("article"))
                 sent(start, frozen26, frozen26)
+
+                # 26d. An allow being confirmed while the app leaves the list at the 403's read and is back at the read after the
+                #      409: the notice is on screen (the editor had no app when the refusal came), and nothing was saved.
+                only_warden = [{**two_apps()[0], "choices": []}]  # only Warden, no stored rows
+                state([], apps=only_warden)
+                open_app()
+                warden = app()
+                radio(warden, "Close ticket", "Always allow").click()
+                allowed26 = {"changes": [{"tool": "close_ticket", "reads": False, "from": None, "to": "allow"}], "version": "v1"}
+                proven26 = {**allowed26, "method": "passkey", "code": {"id": "key-1", "challenge": "challenge-1"}}
+                asks["plan"] = [{"body": allowed26, "status": 403, "code": "step_up_required", "then_apps": []},
+                                {"body": proven26, "status": 409, "code": "setting_changed", "then_apps": only_warden}]
+                start = len(saves)
+                save_btn(warden).click()
+                expect(warden.get_by_role("button", name="Confirm with passkey", exact=True)).to_be_visible()
+                warden.get_by_role("button", name="Confirm with passkey", exact=True).click()
+                expect(page.get_by_text("Warden left your list meanwhile. Nothing was saved.")).to_be_visible()
+                expect(page.get_by_role("article", name="Warden")).to_be_visible()
+                clean(page.get_by_role("article"))
+                sent(start, allowed26, proven26)
 
                 # 27. The app's list is read again after a save: while that read is out no choice is possible, also after the save
                 #     is over and the settings read has failed; and a save under way blocks leaving without asking.

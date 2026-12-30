@@ -20536,6 +20536,33 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       const full: Change[] = [{ tool: "", reads: false, from: "block", to: "allow", shown: ["ticket_close", "ticket_rename"], always: ["ticket_delete", "ticket_unclear"] }]
       await refusal(short, await version(), full)
       expect(await stored()).toEqual(sorted([{ tool: "ticket_close", reads: false, setting: "allow" }, { tool: "ticket_rename", reads: false, setting: "allow" }]))
+      // The full list but for one ordinary action: completeness covers what can be allowed too, not only what always asks.
+      await seed([{ tool: "", reads: false, setting: "block" }])
+      const partial: Change[] = [{ tool: "", reads: false, from: "block", to: "allow", shown: ["ticket_close"], always: ["ticket_delete", "ticket_unclear"] }]
+      await refusal(partial, await version(), full)
+      expect(await stored()).toEqual(sorted([{ tool: "ticket_close", reads: false, setting: "allow" }, { tool: "ticket_rename", reads: false, setting: "allow" }]))
+      // A blocked action that always asks, named in `always` only: the app lets it run between the first request and the proved
+      // one. That name is no longer one it may not allow, so the proved request answers 409, the block stays and nothing is an
+      // allow; the same proof still works on the request that names it among what it allows.
+      await seed([{ tool: "ticket_delete", reads: false, setting: "block" }])
+      const atAlways = await version()
+      const namedAlways: Change[] = [{ tool: "", reads: false, from: null, to: "allow", shown: ["ticket_close", "ticket_rename"], always: ["ticket_delete"] }]
+      const namesIt: Change[] = [{ tool: "", reads: false, from: null, to: "allow", shown: ["ticket_close", "ticket_rename", "ticket_delete"], always: [] }]
+      noWindow()
+      const alwaysProof = await passkey()
+      const asked = await put(namedAlways, { version: atAlways })
+      expect([asked.status, asked.body.code]).toEqual([403, "step_up_required"])
+      onList = async (id) => Response.json({ jsonrpc: "2.0", id, result: { resultType: "complete",
+        tools: toolsIn(A).map((t) => t.name === "ticket_delete" ? { ...t, annotations: { destructiveHint: false } } : t) } })
+      try {
+        const changed = await put(namedAlways, { version: atAlways, proof: alwaysProof })
+        expect([changed.status, changed.body.code]).toEqual([409, "setting_changed"])
+        expect(await stored()).toEqual(sorted([{ tool: "ticket_delete", reads: false, setting: "block" }]))
+        const corrected = await put(namesIt, { proof: alwaysProof })
+        expect([corrected.status, corrected.body.code ?? "ok"]).toEqual([200, "ok"])
+        expect(await stored()).toEqual(sorted([{ tool: "ticket_close", reads: false, setting: "allow" }, { tool: "ticket_rename", reads: false, setting: "allow" },
+          { tool: "ticket_delete", reads: false, setting: "allow" }]))
+      } finally { onList = async () => {} }
       // An action the app no longer lets the person allow: a single one, and a shown list that is empty after the filter.
       const allowClose: Change[] = [{ tool: "ticket_close", reads: false, from: null, to: "allow" }]
       await seed([])
