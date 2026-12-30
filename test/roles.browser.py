@@ -16,6 +16,7 @@ Covers:
 - Dynamic 2-line permission chips vs "N of M" with HoverCard on desktop, resize, and phone (390px)
 - Built-in roles explanation on ordinary orgs only
 """
+import base64
 import json
 import os
 import re
@@ -26,6 +27,8 @@ from threading import Thread
 from urllib.parse import unquote, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
+
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
 
 
 class Site(SimpleHTTPRequestHandler):
@@ -359,7 +362,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     cur_members = members_override[0] if members_override[0] is not None else members
                     return r.fulfill(json={"eligible": True, "more": len(cur_members) > 1000, "items": [
                         {"id": m["id"], "user_id": m["user"]["id"], "name": m["user"]["name"], "email": m["user"]["email"],
-                         "role": m["role"], "created_at": m["createdAt"]} for m in cur_members[:1000]]})
+                         "role": m["role"], "created_at": m["createdAt"], **({"image": m["image"]} if m.get("image") else {})}
+                        for m in cur_members[:1000]]})
                 if parts[1:] == ["templates"] and method == "GET":
                     templates_get_count[0] += 1
                     if fail_templates_get[0]:
@@ -449,6 +453,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.route("**/v1/apps", handle_apps)
             page.route("**/v1/orgs/*/ceiling", handle_ceiling)
             page.route("**/v1/engine/orgs/**", handle_engine)
+            page.route("**/v1/engine/users/*/avatar*", lambda r: r.fulfill(body=PNG, content_type="image/png"))
 
             def handle_usage(r):
                 # Who uses what, from the same rows: owners and administrators hold everything allowed there, roles what the
@@ -937,10 +942,42 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("region", name="Unsaved changes").get_by_role("button", name="Discard", exact=True).click()
             page.goto(origin + "/orgs/nusantara/roles/dispatcher")
             expect(page.get_by_role("tab", name="People 2+", exact=True)).to_be_visible()
+            # A list that is not the whole list: the picker names no counts of what it loaded.
+            page.get_by_role("tab", name="People 2+", exact=True).click()
+            expect(page.get_by_role("button", name="All", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Selected", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name=re.compile(r"^All \d+$"))).to_have_count(0)
+            expect(page.get_by_role("button", name=re.compile(r"^Selected \d+$"))).to_have_count(0)
+            expect(page.get_by_text(re.compile(r"^\d+ of \d+$"))).to_have_count(0)
+            shot("partial-picker")
             del_disp = page.get_by_role("button", name="Delete dispatcher", exact=True)
             del_disp_desc = page.locator(f"#{del_disp.get_attribute('aria-describedby')}").text_content() or ""
             assert "People with this role lose what it allows." in del_disp_desc, del_disp_desc
             assert "People with this role now:" not in del_disp_desc, del_disp_desc
+            members_override[0] = None
+
+            # 150 people, a pictured holder at place 140: the face in the Roles table, and the person with their
+            # picture in the editable People tab.
+            members_override[0] = [
+                {"id": "m-ratna", "role": "owner", "createdAt": "2026-10-01T03:00:00Z", "user": {"id": "ratna", "name": "Ratna Wibowo", "email": "ratna@noovoleum.example"}},
+                *[{"id": f"m-p{i}", "role": "member", "createdAt": "2026-10-02T03:00:00Z", "user": {"id": f"u{i}", "name": f"Person {i:03d}", "email": f"person.{i:03d}@nusantara.example"}} for i in range(1, 140)],
+                {"id": "m-p140", "role": "full_ops", "createdAt": "2026-10-02T03:00:00Z", "image": "/v1/engine/users/u140/avatar?v=1",
+                 "user": {"id": "u140", "name": "Person 140", "email": "person.140@nusantara.example"}},
+                *[{"id": f"m-p{i}", "role": "member", "createdAt": "2026-10-02T03:00:00Z", "user": {"id": f"u{i}", "name": f"Person {i:03d}", "email": f"person.{i:03d}@nusantara.example"}} for i in range(141, 150)],
+            ]
+            page.goto(origin + "/orgs/nusantara/roles")
+            pic_row = page.locator("tbody tr", has_text="full_ops")
+            expect(pic_row.locator('img[src="/v1/engine/users/u140/avatar?v=1"]')).to_be_visible()
+            shot("role-face")
+            pic_row.get_by_role("link", name="full_ops", exact=True).click()
+            page.get_by_role("tab", name=re.compile(r"^People")).click()
+            people_search = page.get_by_role("combobox", name="Search people", exact=True)
+            expect(people_search).to_be_visible()
+            people_search.fill("person.140")
+            pic_option = page.get_by_role("option", name=re.compile("^Person 140"))
+            expect(pic_option.locator('img[src="/v1/engine/users/u140/avatar?v=1"]')).to_be_visible()
+            expect(pic_option.get_by_text("Person 140", exact=True)).to_be_visible()
+            shot("role-people-face")
             members_override[0] = None
 
             # Tenant role page: /v1/apps held back -> skeleton, no "No longer registered", no checkbox, then picker arrives.

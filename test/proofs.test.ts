@@ -20853,8 +20853,10 @@ describe("Member list and pictures", () => {
     const outsider = await mk("outsider", "List Outsider")
     const admin = await mk("admin", "Platform Auditor", "noov.test")
     const staff = await mk("staff", "Platform Role Only")
+    const developer = await mk("developer", "Platform Developer", "noov.test")
+    const plain2 = await mk("plain2", "Platform Other Member")
     const banned = await mk("banned", "Banned Member")
-    const created = [owner, peer, person, selfOnly, outsider, admin, staff, banned]
+    const created = [owner, peer, person, selfOnly, outsider, admin, staff, developer, plain2, banned]
     const orgSlug = `members-${hex}`
     let org = ""
     try {
@@ -20864,12 +20866,16 @@ describe("Member list and pictures", () => {
       await cli("member", orgSlug, banned.email, "member")
       await cli("member", "noovoleum", selfOnly.email, "member")
       await cli("member", "noovoleum", admin.email, "platform_auditor")
+      await cli("member", "noovoleum", plain2.email, "member")
+      // A valid instance role whose own grants are neither auth:org:read nor auth:user:read.
+      await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_developer',now())`, [randomUUID(), platform, developer.id])
       // A platform role on an address that is no longer on the instance-admin list: the role stands, the other half does not.
       await qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_security',now())`, [randomUUID(), platform, staff.id])
       const jars = {
         owner: await signIn(host, owner.email), peer: await signIn(host, peer.email), person: await signIn(host, person.email),
         selfOnly: await signIn(host, selfOnly.email), outsider: await signIn(host, outsider.email),
         admin: await signIn(host, admin.email), staff: await signIn(host, staff.email), banned: await signIn(host, banned.email),
+        developer: await signIn(host, developer.email), plain2: await signIn(host, plain2.email),
       }
       const list = (ref: string, jar: Jar) => req(host, `/v1/engine/orgs/${ref}/members`, { jar })
 
@@ -20894,32 +20900,12 @@ describe("Member list and pictures", () => {
       expect((await list(org, jars.outsider)).status).toBe(403)
       expect((await list(org, jars.selfOnly)).status).toBe(403)
       expect((await list(org, jars.staff)).status).toBe(403)
-      // A banned person is refused as on every other engine route.
-      await qa(`update "user" set banned=true where id=$1`, [banned.id])
-      expect((await list(org, jars.banned)).status).toBe(401)
-      expect((await req(host, `/v1/engine/orgs/${org}`, { jar: jars.banned })).status).toBe(401)
-      await qa(`update "user" set banned=false where id=$1`, [banned.id])
-
       // The platform organization: an instance admin holding a platform role, never its plain members or a role without the list.
       expect((await list(platform, jars.admin)).status).toBe(200)
       expect((await list(platform, jars.selfOnly)).status).toBe(403)
       expect((await list(platform, jars.staff)).status).toBe(403)
       expect((await list(platform, jars.peer)).status).toBe(403)
       expect((await list(platform, jars.outsider)).status).toBe(403)
-
-      // An inactive organization answers as the neighbouring reads do: the list, marked not eligible.
-      const native = (jar: Jar) => req(host, `/api/auth/organization/get-full-organization?organizationId=${org}`, { jar })
-      expect((await native(jars.owner)).status).toBe(200)
-      expect((await req(host, `/v1/engine/orgs/${org}`, { jar: jars.admin })).status).toBe(200)
-      await qa(`update organization set status='suspended' where id=$1`, [org])
-      const suspended = await list(org, jars.owner)
-      expect([suspended.status, (await suspended.json()).eligible]).toEqual([200, false])
-      expect((await native(jars.owner)).status).toBe(200)
-      const neighbour = await req(host, `/v1/engine/orgs/${org}`, { jar: jars.admin })
-      expect([neighbour.status, (await neighbour.json()).eligible]).toEqual([200, false])
-      const suspendedReader = await list(org, jars.admin)
-      expect([suspendedReader.status, (await suspendedReader.json()).eligible]).toEqual([200, false])
-      await qa(`update organization set status='active' where id=$1`, [org])
 
       // Pictures: the person, a holder of auth:user:read, and a reader of the member list of an organization the person is in.
       const png = PNG.sync.write(new PNG({ width: 8, height: 8 }))
@@ -20966,6 +20952,40 @@ describe("Member list and pictures", () => {
       expect((await picture(person.id, jars.admin)).status).toBe(200)
       expect((await picture(outsider.id, jars.admin)).status).toBe(200)
 
+      // An instance role without either directory grant still reads the platform organization's list and another
+      // platform member's picture: the roster rule alone. For that same picture a plain member of the platform
+      // organization and a role holder who is no longer eligible are refused.
+      await setPlatformCeiling({ "auth:app": ["read"] })
+      expect((await list(platform, jars.developer)).status).toBe(200)
+      expect((await picture(selfOnly.id, jars.developer)).status).toBe(200)
+      expect((await list(platform, jars.plain2)).status).toBe(403)
+      expect((await picture(selfOnly.id, jars.plain2)).status).toBe(404)
+      expect((await list(platform, jars.staff)).status).toBe(403)
+      expect((await picture(selfOnly.id, jars.staff)).status).toBe(404)
+
+      // A banned person is refused as on every other engine route, the picture included, asked while banned.
+      await qa(`update "user" set banned=true where id=$1`, [banned.id])
+      expect((await list(org, jars.banned)).status).toBe(401)
+      expect((await req(host, `/v1/engine/orgs/${org}`, { jar: jars.banned })).status).toBe(401)
+      expect((await picture(person.id, jars.banned)).status).toBe(401)
+      await qa(`update "user" set banned=false where id=$1`, [banned.id])
+
+      // An inactive organization answers as the neighbouring reads do: the list, marked not eligible, and the
+      // picture of its member, asked while it is suspended.
+      const native = (jar: Jar) => req(host, `/api/auth/organization/get-full-organization?organizationId=${org}`, { jar })
+      expect((await native(jars.owner)).status).toBe(200)
+      expect((await req(host, `/v1/engine/orgs/${org}`, { jar: jars.admin })).status).toBe(200)
+      await qa(`update organization set status='suspended' where id=$1`, [org])
+      const suspended = await list(org, jars.owner)
+      expect([suspended.status, (await suspended.json()).eligible]).toEqual([200, false])
+      expect((await native(jars.owner)).status).toBe(200)
+      const neighbour = await req(host, `/v1/engine/orgs/${org}`, { jar: jars.admin })
+      expect([neighbour.status, (await neighbour.json()).eligible]).toEqual([200, false])
+      const suspendedReader = await list(org, jars.admin)
+      expect([suspendedReader.status, (await suspendedReader.json()).eligible]).toEqual([200, false])
+      expect((await picture(person.id, jars.peer)).status).toBe(200)
+      await qa(`update organization set status='active' where id=$1`, [org])
+
       // The read past 100: 1,000 people given, and `more` once there are others. Four people are in the organization already.
       // Rows only: no sign-in, no audit, so the bulk insert skips the per-row triggers.
       const bulk = async (from: number, to: number) => {
@@ -20992,7 +21012,7 @@ describe("Member list and pictures", () => {
         await qa(`delete from acl_org_ceiling where org_id=$1`, [org])
         await qa(`delete from organization where id=$1`, [org])
       }
-      await qa(`delete from member where "organizationId"=$1 and "userId"=any($2::text[])`, [platform, [selfOnly.id, admin.id, staff.id]])
+      await qa(`delete from member where "organizationId"=$1 and "userId"=any($2::text[])`, [platform, [selfOnly.id, admin.id, staff.id, developer.id, plain2.id]])
       await qa(`delete from "user" where id=any($1::text[])`, [created.map((u) => u.id)])
       const restored = Object.fromEntries(Object.entries(Object.groupBy(savedCeiling, (r) => r.resource)).map(([k, rows]) => [k, rows!.map((r) => r.action)]))
       await setPlatformCeiling(restored)

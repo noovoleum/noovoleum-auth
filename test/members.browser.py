@@ -502,6 +502,25 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.goto(origin + "/orgs/noovoleum/overview")
             expect(page.get_by_text("Your access doesn’t include these.", exact=True)).to_be_visible()
 
+            # A read switched off by a change of access never answers from an earlier one: the person's page keeps no
+            # name or email and says what is missing, and the list keeps no count beside the refusal.
+            page.goto(origin + "/orgs/noovoleum/members/m-dewi")
+            expect(page.get_by_role("heading", name="Dewi Anggraini", exact=True)).to_be_visible()
+            rosters["noovoleum"][1]["role"] = "member"  # her own instance role goes: the list is no longer hers to read
+            reconnect()
+            expect(page.get_by_text("Your access doesn’t include this organization’s member list.", exact=True)).to_be_visible()
+            expect(page.get_by_role("heading", name="Member", exact=True)).to_be_visible()
+            expect(page.get_by_text("Dewi Anggraini", exact=True)).to_have_count(0)
+            shot("member-read-off")
+            visit("/orgs/noovoleum/members")
+            expect(page.get_by_text("You can’t see this organization’s members", exact=True)).to_be_visible()
+            expect(page.locator("xpath=//h1[normalize-space()='Members']/following-sibling::span[contains(@class,'tabular-nums')]")).to_have_count(0)
+            visit("/orgs/noovoleum/overview")
+            expect(page.get_by_text("–", exact=True)).to_be_visible()
+            rosters["noovoleum"][1]["role"] = "platform_security"
+            sign_in_as("ratna")
+            reconnect()
+
             # With auth:org:manage it takes plain members, for app access: no role to choose or change, and platform staff stay.
             rosters["noovoleum"][1]["role"] = "platform_admin"
             sign_in_as("ratna", platformRead=True, orgRead=True, orgManage=True)

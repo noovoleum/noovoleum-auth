@@ -132,7 +132,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                                  headers={"content-disposition": 'attachment; filename="system-audit.csv"'},
                                  body='id,at,actor,what,detail\n"3","2026-11-24T09:12:00Z","r***@noovoleum.example","member.role","{}"\n')
 
+            # 150 people: the 140th is Person 140, and Devi and Rina are there too.
             page.route("**/v1/engine/orgs/*/members", lambda r: r.fulfill(json={"eligible": True, "more": False, "items": [
+                *[{"id": f"m-p{i}", "user_id": f"u{i}", "name": f"Person {i:03d}", "email": f"person.{i:03d}@example.test",
+                   "role": "member", "created_at": "2026-10-01T03:00:00Z"} for i in range(1, 149)],
                 {"id": "m-devi", "user_id": "devi", "name": "Devi Example", "email": "devi@example.test", "role": "member", "created_at": "2026-10-01T03:00:00Z"},
                 {"id": "m-rina", "user_id": "rina", "name": "Rina Example", "email": "rina@example.test", "role": "member", "created_at": "2026-10-01T03:00:00Z"}]}))
             page.route("**/api/auth/organization/list-roles?*", lambda r: r.fulfill(json=[]))
@@ -478,6 +481,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 choose("Person", "Devi Example")
             assert parse_qs(urlsplit(requests[-1]).query).get("actor") == ["user:devi"]
             expect(event_row("invitation.create")).to_have_count(0)
+            # Person 140, the 140th of 150, is offered and sends that person's actor.
+            with page.expect_response("**/v1/orgs/*/audit**"):
+                choose("Person", "Person 140")
+            assert parse_qs(urlsplit(requests[-1]).query).get("actor") == ["user:u140"], requests[-1]
+            with page.expect_response("**/v1/orgs/*/audit**"):
+                choose("Person", "Devi Example")
             for period in [7, 90, 30]:
                 with page.expect_response("**/v1/orgs/*/audit**"):
                     choose("Period", f"Last {period} days")
