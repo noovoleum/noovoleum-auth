@@ -1253,10 +1253,10 @@ const featureKey = (xs: readonly string[]) => [...new Set(xs)].sort().join("\n")
 export const listOrgTemplates = async (c: Reader) => {
   const { rows } = await c.query<{ id: string; name: string; description: string; permissions: string[]; version: number; updated_at: Date }>(
     `select id::text,name,description,permissions,version,updated_at from org_template order by name,id`)
-  const registered = new Set((await c.query<{ p: string }>(`select resource||':'||action p from acl_permission where resource not in ('auth','platform','system')`)).rows.map((r) => r.p))
+  const registered = new Set((await c.query<{ p: string }>(`select resource||':'||action p from acl_permission where resource||':'||action !~ '^(auth|platform|system):'`)).rows.map((r) => r.p))
   const { rows: orgs } = await c.query<{ id: string; name: string; slug: string; features: string[] | null }>(`select o.id,o.name,o.slug,(
     select array_agg(p.resource||':'||p.action order by p.resource,p.action) from acl_permission p
-    where p.resource not in ('auth','platform','system') and exists(select 1 from acl_org_ceiling x where x.org_id=o.id
+    where p.resource||':'||p.action !~ '^(auth|platform|system):' and exists(select 1 from acl_org_ceiling x where x.org_id=o.id
       and (x.resource='*' or x.resource=p.resource) and (x.action='*' or x.action=p.action))) features
     from organization o where o.deleted_at is null and not exists(select 1 from acl_org_ceiling x where x.org_id=o.id and x.resource='*' and x.action='*') order by o.name,o.id`)
   return { items: rows.map(({ updated_at, ...t }) => ({ ...t,

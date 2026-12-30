@@ -400,8 +400,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(bar()).to_contain_text("1 removed")
                 start.click()
                 dialog.get_by_label("Reporting only", exact=True).check()
-                expect(dialog.get_by_text("+0 added, −1 removed", exact=True)).to_be_visible()
-                expect(dialog.get_by_text("Your unsaved changes below will be replaced.", exact=True)).to_be_visible()
+                expect(dialog.get_by_role("status")).to_have_text("+0 added, −1 removed Your unsaved changes below will be replaced.")
                 dialog.get_by_role("button", name="Load into editor", exact=True).click()
                 expect(bar()).to_contain_text("2 removed")  # counted from the stored rows, not from the draft
                 bar().get_by_role("button", name="Save", exact=True).click()
