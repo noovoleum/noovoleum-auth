@@ -514,11 +514,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("heading", name="Dewi Anggraini", exact=True)).to_be_visible()
             page.get_by_role("option", name=re.compile("^Warden user")).click()
             rosters["noovoleum"][1]["role"] = "member"  # her own instance role goes: the list is no longer hers to read
+            # The reread the save sets off is refused from here on: that refusal is this check's subject, not a fault.
+            members_forbidden[0] = True
             page.get_by_role("button", name="Save roles", exact=True).click()  # a save on the page reads Me again
             expect(page.get_by_text("Your access doesn’t include this organization’s member list.", exact=True)).to_be_visible()
             expect(page.get_by_role("heading", name="Member", exact=True)).to_be_visible()
             expect(page.get_by_text("Dewi Anggraini", exact=True)).to_have_count(0)
             shot("member-read-off")
+            members_forbidden[0] = False
             visit("/orgs/noovoleum/members")
             expect(page.get_by_text("You can’t see this organization’s members", exact=True)).to_be_visible()
             expect(page.locator("xpath=//h1[normalize-space()='Members']/following-sibling::span[contains(@class,'tabular-nums')]")).to_have_count(0)
