@@ -52,7 +52,8 @@ const PHONE = {
   time: "max-lg:col-start-2 max-lg:row-start-1 max-lg:text-right",
   secondary: "max-lg:col-start-1 max-lg:row-start-2 max-lg:text-muted-foreground",
   status: "max-lg:col-start-2 max-lg:row-start-2 max-lg:text-right",
-  badge: "max-lg:col-start-2 max-lg:row-start-1 max-lg:text-right",
+  // At most a third of the screen: a long badge wraps instead of squeezing the name.
+  badge: "max-lg:col-start-2 max-lg:row-start-1 max-lg:max-w-[33vw] max-lg:text-right",
   menu: "max-lg:col-start-3 max-lg:row-span-2 max-lg:row-start-1 max-lg:w-11",
 } as const
 // One DOM, two lines: below lg a row is a grid, with the heading row gone. The name keeps a 44px target for a finger while

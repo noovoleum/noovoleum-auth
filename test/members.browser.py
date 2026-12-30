@@ -1554,6 +1554,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         if (box && trRect.right > box.right + 1) {
                             issues.push(`row ${idx} right ${trRect.right} > table right ${box.right}`);
                         }
+                        const names = tr.querySelector('[data-slot=person-names]').getBoundingClientRect();
+                        if (names.width < 80) {
+                            issues.push(`row ${idx} name squeezed to ${names.width}`);
+                        }
                         tr.querySelectorAll('td').forEach((td, ci) => {
                             if (td.scrollWidth > td.clientWidth + 1) {
                                 issues.push(`row ${idx} col ${ci} td scrollWidth ${td.scrollWidth} > clientWidth ${td.clientWidth}`);
