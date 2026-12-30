@@ -525,6 +525,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             visit("/orgs/noovoleum/overview")
             expect(page.locator("[data-slot=card]", has_text="Members").get_by_text("–", exact=True)).to_be_visible()
             rosters["noovoleum"][1]["role"] = "platform_security"
+            for app_role in app_roles:
+                app_role["members"] = [m for m in app_role["members"] if m != "m-dewi"]  # the save above gave her one
             sign_in_as("ratna")
             page.goto(origin + "/orgs/noovoleum/members")
 
