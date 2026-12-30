@@ -21227,7 +21227,7 @@ describe("Organization templates", () => {
     await qa(`insert into acl_permission(app, resource, action) values ($1, $2, 'read'), ($1, $2, 'write'), ($1, $3, 'read')`, [app, `${app}:box`, `${app}:telemetry`])
     for (const slug of Object.values(slugs)) orgs[slug as keyof typeof slugs] = await cli("org", slug, names[slug as keyof typeof slugs], people.founder!.email)
     await qa(`insert into member(id, "organizationId", "userId", role, "createdAt") values ($1, $2, $3, 'platform_admin', now()), ($4, $2, $5, 'platform_support', now()), ($6, $2, $7, 'platform_auditor', now())`,
-      [randomUUID(), platform, people.manager!.id, randomUUID(), platform, people.support!.id, randomUUID(), platform, people.auditor!.id])
+      [randomUUID(), platform, people.manager!.id, randomUUID(), people.support!.id, randomUUID(), people.auditor!.id])
   }, 180_000)
 
   afterAll(async () => {
