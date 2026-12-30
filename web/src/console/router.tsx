@@ -1,11 +1,12 @@
 import { createContext, useContext, type ComponentType } from "react"
-import { useQuery } from "@tanstack/react-query"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { createRootRoute, createRoute, createRouter, Navigate, Outlet } from "@tanstack/react-router"
+import { QueryState } from "@noovoleum/ui"
 import { SignIn } from "./sign-in"
 import { Consent } from "./consent"
 import { Setup, getSetup } from "./setup"
 import { findOrg, Shell, useAddress, useMe } from "./shell"
-import { directoryDetailQuery } from "./directory-data"
+import { ApiError, directoryDetailQuery } from "./directory-data"
 import { Directory, DirectoryDetail, MyApps } from "./pages/access"
 import { AccountDevices, AccountGeneral, AccountSecurity } from "./pages/account-security"
 import { AccountConnections } from "./pages/connections"
@@ -46,12 +47,17 @@ const OrgId = createContext("")
 function OrgScope() {
   const me = useMe(), { orgId: ref } = org.useParams()
   const mine = findOrg(me, ref)
-  const outside = useQuery({ ...directoryDetailQuery("orgs", me.user.id, ref), enabled: !mine && !!me.orgRead })
+  const cache = useQueryClient(), lookup = directoryDetailQuery("orgs", me.user.id, ref)
+  const outside = useQuery({ ...lookup, enabled: !mine && !!me.orgRead })
   const found = mine ?? (me.orgRead ? outside.data : undefined)
   const moved = useAddress(ref, found?.slug)
-  // Not `isPending`: a failed read is pending again once the page below mounts and reads it too, which would take the page
-  // away and bring it back without end. After the first answer the page shows its own loading, error and Retry.
+  // Not `isPending`: after a 404 the page below may read again on mount, which would cause a remount loop.
   if (moved || (!mine && me.orgRead && !outside.isFetched)) return <p role="status" className="text-sm text-muted-foreground">Loading organization…</p>
+  // Reset on Retry so the page waits for the ID again. A slug works for member reads but not edits.
+  if (!found && me.orgRead && outside.isError && !(outside.error instanceof ApiError && outside.error.status === 404)) {
+    return <QueryState pending={false} error={outside.error} errorTitle="Could not load this organization"
+      onRetry={() => void cache.resetQueries({ queryKey: lookup.queryKey, exact: true })} retrying={outside.isFetching}>{null}</QueryState>
+  }
   return <OrgId.Provider value={found?.id ?? ref}><Outlet /></OrgId.Provider> // unknown: the page says so
 }
 // Keyed by organization: a draft or an open dialog must not follow you into the next one, where it would be saved.

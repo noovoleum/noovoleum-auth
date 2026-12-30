@@ -4,15 +4,13 @@
 // decided on this same page.
 import { useId, useState, type FormEvent } from "react"
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query"
-import { useAtomRefresh } from "@effect/atom-react"
 import { Plus, UserCog } from "lucide-react"
 import {
   QueryState,
   Badge, Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, EmptyState, Input,
 } from "@noovoleum/ui"
 import { PageHeader, useMe } from "../shell"
-import { meAtom } from "../data"
-import { INSTANCE_ROLE, json, path, type Row } from "../directory-data"
+import { INSTANCE_ROLE, json, path, useRefreshAccess, type Row } from "../directory-data"
 import { AccessRequests } from "./approvals"
 import { ConfirmUserAction, type UserAction } from "./access"
 
@@ -112,9 +110,10 @@ function StaffRow({ member, owners, canWrite, self }: { member: Member; owners: 
  *  draft stays but neither Save nor the confirm dialog can submit. */
 function RoleForm({ member, owners, canWrite, self = false, onDone }: { member: Member; owners: number; canWrite: boolean; self?: boolean; onDone: () => void }) {
   const cache = useQueryClient()
-  const refreshMe = useAtomRefresh(meAtom)
-  // A self-removal can drop staff management; refresh Me too so the controls match the server.
-  const settled = async () => { await cache.invalidateQueries({ queryKey: ["staff"] }); if (self) refreshMe(); onDone() }
+  const refreshAccess = useRefreshAccess()
+  // The member lists of the platform organization follow a change of its members; a self-removal can drop staff
+  // management, so Me is read again too and the controls match the server.
+  const settled = async () => { await Promise.all([cache.invalidateQueries({ queryKey: ["staff"] }), refreshAccess(self)]); onDone() }
   const [roles, setRoles] = useState(member.roles.filter((r) => r in INSTANCE_ROLE && r !== "platform_developer"))
   const [busy, setBusy] = useState(false), [error, setError] = useState(""), [action, setAction] = useState<UserAction>()
   const hint = useId()

@@ -70,7 +70,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
                 state = {"manage": True, "staff": staff_fixture(), "refuse": None, "late": None, "hold": False, "more": False, "users_down": False,
                          # No requests here: this suite only files them; the approvals suite has the queue.
-                         "elevations": []}
+                         "elevations": [],
+                         # The platform organization's member list, as the roster read answers it.
+                         "members": [{"id": "m-ratna", "user_id": "ratna", "name": "Ratna Wibowo", "email": EMAIL,
+                                      "role": "platform_owner", "created_at": "2026-10-01T03:00:00Z"}]}
                 patches, held, elevation_posts = [], [], []
                 page.clock.install()  # time flows; lets a test make the staff read stale and refetch it on reconnect
 
@@ -102,6 +105,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                                            "owners": sum("platform_owner" in m["roles"] for m in state["staff"]), "usable_owners": 2, "domains": ["noovoleum.example", "nusantara.example", "cendana.example"]})
 
                 page.route("**/v1/engine/staff", staff_read)
+                page.route("**/v1/engine/orgs/*/members", lambda r: r.fulfill(json={"eligible": True, "more": False, "items": state["members"]}))
 
                 def change(r):
                     body = r.request.post_data_json
@@ -118,6 +122,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         row = {"id": uid, "name": "Sari Wulandari", "email": "sari@nusantara.example", "roles": [], "suspended": False, "eligible": True}
                         state["staff"].append(row)
                     row["roles"] = body["roles"] + [x for x in row["roles"] if x == "platform_developer"]
+                    if not any(m["user_id"] == uid for m in state["members"]):
+                        state["members"].append({"id": f"m-{uid}", "user_id": uid, "name": row["name"], "email": row["email"],
+                                                 "role": "member", "created_at": "2026-10-02T03:00:00Z"})
                     if uid == "ratna" and "platform_owner" not in row["roles"]:
                         state["manage"] = False  # the server stops granting staff management with the owner role
                     return r.fulfill(json={"ok": True})
@@ -151,6 +158,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 def row(name):
                     return page.get_by_role("list", name="Instance admins").get_by_role("listitem").filter(has_text=name)
+
+                def visit(path):
+                    """An in-app navigation: the query cache and the browser history survive it, unlike page.goto."""
+                    page.evaluate("path => history.pushState(null, '', path)", path)
 
                 # 1. The list: owner count, roles as labels; on one's own row only the roles one holds can be removed.
                 page.goto(origin + "/system/staff")
@@ -205,6 +216,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 form.get_by_role("button", name="Cancel").click()
 
                 # 3. An allowed change: the server asks for a code, the step-up dialog confirms, the list refreshes.
+                #    The platform organization's member list is read first, so it is cached when the change is made.
+                page.goto(origin + "/orgs/noovoleum/members")
+                expect(page.get_by_text("Ratna Wibowo (you)", exact=True)).to_be_visible()
+                expect(page.get_by_text("Budi Santoso", exact=True)).to_have_count(0)
+                visit("/system/staff")
+                expect(page.get_by_role("heading", name="Instance admins", exact=True)).to_be_visible()
                 row("Budi Santoso").get_by_role("button", name="Change roles").click()
                 form = row("Budi Santoso")
                 expect(form.get_by_role("checkbox", name="Instance manager")).to_be_checked()
@@ -220,6 +237,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(row("Budi Santoso").get_by_text("Developer", exact=True)).to_be_visible()
                 assert patches[-2:] == [{"roles": ["platform_admin", "platform_support"]},
                                         {"roles": ["platform_admin", "platform_support"], "method": "totp", "code": CODE}], patches
+                # Back on the member list without a reload: the person just granted a role is on it, with no old count.
+                visit("/orgs/noovoleum/members")
+                expect(page.get_by_text("Budi Santoso", exact=True)).to_be_visible()
+                expect(page.get_by_text("Ratna Wibowo (you)", exact=True)).to_be_visible()
+                shot("members-after-grant")
+                visit("/system/staff")
+                expect(page.get_by_role("heading", name="Instance admins", exact=True)).to_be_visible()
 
                 # 3b. A wrong code stays in the confirmation; a refusal the server finds only in the write returns to the form.
                 row("Devi Lestari").get_by_role("button", name="Change roles").click()
@@ -314,13 +338,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert patches[-1] == {"roles": ["platform_auditor"], "method": "totp", "code": CODE}, patches
 
                 # The list outgrows its first 200 while the picker is open, and a reread of users fails: nobody can be
-                # picked, and Retry reads the users again although some are shown.
+                # picked, and Retry reads the users again.
+                # A change of roles drops the picker's cached users, so a reread of users that fails leaves nobody to
+                # pick at all, and Retry reads them again.
                 page.clock.fast_forward(31_000)
                 state.update(more=True, users_down=True)
                 open_picker.click()
                 expect(page.get_by_text("Showing the first 200.")).to_be_visible()
                 expect(picker.get_by_role("alert")).to_be_visible()
-                expect(picker.get_by_role("button", name="Add Devi Anggraini")).to_be_disabled()
+                expect(picker.get_by_role("button", name=re.compile("^Add "))).to_have_count(0)
                 state["users_down"] = False
                 with page.expect_response(lambda r: "/v1/engine/users?" in r.url and r.ok):
                     picker.get_by_role("button", name="Retry", exact=True).click()

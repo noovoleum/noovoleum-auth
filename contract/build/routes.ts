@@ -140,6 +140,7 @@ const OURS: Record<string, Class> = {
   "PATCH /v1/engine/me": "public-v1", "GET /v1/engine/me/avatar": "public-v1", "PUT /v1/engine/me/avatar": "public-v1", "DELETE /v1/engine/me/avatar": "public-v1",
   "GET /v1/engine/orgs/:id/avatar": "public-v1", "PUT /v1/engine/orgs/:id/avatar": "public-v1", "DELETE /v1/engine/orgs/:id/avatar": "public-v1",
   "GET /v1/engine/users": "public-v1", "POST /v1/engine/users": "public-v1", "GET /v1/engine/users/:id": "public-v1", "PATCH /v1/engine/users/:id": "public-v1",
+  "GET /v1/engine/users/:id/avatar": "public-v1",
   "POST /v1/engine/users/:id/sessions/:sid": "public-v1", "PATCH /v1/engine/users/:id/developer": "public-v1",
   "POST /v1/engine/users/:id/delete": "public-v1", "POST /v1/engine/users/:id/restore": "public-v1",
   "GET /v1/engine/staff": "public-v1", "PATCH /v1/engine/staff/:id": "public-v1", // F3b Platform staff (CONSOLE §2 page 6)
@@ -149,7 +150,7 @@ const OURS: Record<string, Class> = {
   "GET /v1/engine/orgs": "public-v1", "POST /v1/engine/orgs": "public-v1",
   "GET /v1/engine/orgs/:id": "public-v1", "PATCH /v1/engine/orgs/:id": "public-v1",
   "POST /v1/engine/orgs/:id/delete": "public-v1", "POST /v1/engine/orgs/:id/restore": "public-v1", "POST /v1/engine/orgs/:id/reparent": "public-v1",
-  "POST /v1/engine/orgs/:org/members": "public-v1", "PATCH /v1/engine/orgs/:org/members/:member": "public-v1", "DELETE /v1/engine/orgs/:org/members/:member": "public-v1", "PATCH /v1/engine/orgs/:org/members/:member/roles": "public-v1",
+  "GET /v1/engine/orgs/:org/members": "public-v1", "POST /v1/engine/orgs/:org/members": "public-v1", "PATCH /v1/engine/orgs/:org/members/:member": "public-v1", "DELETE /v1/engine/orgs/:org/members/:member": "public-v1", "PATCH /v1/engine/orgs/:org/members/:member/roles": "public-v1",
   "GET /v1/engine/orgs/:org/templates": "public-v1",
   "GET /v1/engine/orgs/:org/usage": "public-v1", // who uses an organization's apps and features (auth:org:read)
   "GET /v1/engine/orgs/:org/templates/:id": "public-v1", "PUT /v1/engine/orgs/:org/templates/:id": "public-v1", "DELETE /v1/engine/orgs/:org/templates/:id": "public-v1",

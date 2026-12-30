@@ -60,7 +60,7 @@ export function PlatformRoles({ orgId }: { orgId: string }) {
   const membersById = useMemo(() => {
     const map = new Map<string, RolePerson>()
     for (const m of people.data?.items ?? []) {
-      map.set(m.id, { id: m.id, name: nameOf(m), email: m.user.email })
+      map.set(m.id, { id: m.id, name: nameOf(m), email: m.user.email, image: m.image })
     }
     return map
   }, [people.data?.items])
@@ -134,7 +134,8 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
   // Kept here and not in the picker: a failed refresh takes the picker off the page, not what was picked.
   const picks = useState<ReadonlyMap<string, boolean>>(new Map())
   const saving = useState(false)
-  const peopleDirty = !!role && !!people.data?.items.some((m) => picks[0].has(m.id) && picks[0].get(m.id) !== role.members.includes(m.id))
+  // Compared with the role itself: the picker drops picks that are already true, but it is off the page while the people cannot be read.
+  const peopleDirty = !!role && [...picks[0]].some(([id, on]) => role.members.includes(id) !== on)
 
   const stale = !isNew && roles.fetchStatus !== "idle"
   const trimmed = name.trim()
@@ -472,11 +473,13 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
                     disabled={stale}
                     picks={picks}
                     saving={saving}
+                    partial={people.data?.more === true}
                     items={(people.data?.items ?? []).map((m) => ({
                       id: m.id,
                       name: nameOf(m),
                       group: "Members",
                       detail: m.user.name ? m.user.email : undefined,
+                      person: { name: m.user.name, email: m.user.email, picture: m.image },
                     }))}
                     save={async (add, removeIds) => {
                       try {
@@ -489,7 +492,7 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
                     }}
                   />
                 )}
-                {people.data?.more && <p className="text-xs text-muted-foreground">Only the first 100 members can be chosen here.</p>}
+                {people.data?.more && <p className="text-xs text-muted-foreground">Only the first 1,000 members can be chosen here.</p>}
               </QueryState>
             </TabsContent>
           </Tabs>
