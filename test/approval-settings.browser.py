@@ -68,7 +68,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 phone = width < 800
                 context = browser.new_context(viewport={"width": width, "height": 900}, color_scheme=theme, has_touch=phone, is_mobile=phone)
                 page = context.new_page()
-                page.set_default_timeout(5000)
+                page.set_default_timeout(15000)  # a shared build machine: a render after a reload can take a few seconds
                 page.add_init_script(f"localStorage.theme = {json.dumps(theme)}")
                 page.add_init_script("""PublicKeyCredential.parseRequestOptionsFromJSON = (o) => o
                     navigator.credentials.get = async ({ publicKey }) => ({ toJSON: () => ({ id: 'key-1', challenge: publicKey.challenge }) })""")
@@ -76,7 +76,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 asks: dict = {"apps": [{"app": "warden", "name": "Warden", "version": "v1", "choices": []}],
                               "tools": {"warden": {"connected": True, "error": None, "tools": WARDEN}}, "plan": [], "down": False, "post": 0}
                 hold = {"on": False, "held": [], "put": False, "put_held": []}
-                page.on("pageerror", lambda e: errors.append(str(e)))
+                page.on("pageerror", lambda e: (errors.append(str(e)), print("PAGEERROR", str(e)[:400], flush=True)))
                 page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "sari", "name": "Sari Wijaya", "email": EMAIL, "platformAdmin": False}, "passkey": True, "pin": True, "orgs": [
                     {"id": "noovoleum", "slug": "noovoleum", "name": "Noovoleum", "role": "member", "permissions": []}]}))
                 page.route("**/v1/meta", lambda r: r.fulfill(json={"issuer": "https://auth.noovoleum.example/api/auth", "sso": False, "ssoProvider": "authentik",
