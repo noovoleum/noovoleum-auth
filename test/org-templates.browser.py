@@ -491,6 +491,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 dialog.get_by_label("Reporting only", exact=True).check()  # the new version, chosen again
                 expect(dialog.get_by_role("button", name="Load into editor", exact=True)).to_be_enabled()
                 dialog.get_by_role("button", name="Cancel", exact=True).click()
+                expect(start).to_be_focused()  # the focus comes back to what opened the dialog
+                # The list fails while the dialog opens: said, and nothing can be loaded.
+                state["list_fail"] = True
+                start.click()
+                expect(dialog.get_by_text("Could not read the templates again, so none can be loaded. Close this and try again.", exact=True)).to_be_visible()
+                expect(dialog.get_by_role("button", name="Load into editor", exact=True)).to_be_disabled()
+                state["list_fail"] = False
+                dialog.get_by_role("button", name="Cancel", exact=True).click()
+                expect(start).to_be_focused()
                 # A template that takes features away from a role somebody holds: the counts, then the impact warning after the load.
                 start.click()
                 dialog.get_by_label("Reporting only", exact=True).check()
