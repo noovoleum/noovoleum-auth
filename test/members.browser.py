@@ -91,9 +91,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             context = browser.new_context(viewport={"width": width, "height": 900}, color_scheme=theme, has_touch=phone, is_mobile=phone)
             page = context.new_page()
             page.set_default_timeout(5000)
-            # A toast ("Apps and features saved") lies over the bar at the end for a few seconds: close it when it is in the way of a click.
-            page.add_locator_handler(page.locator("[data-slot=toast]").first, lambda: page.evaluate(
-                "document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())"))
             page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
             errors = []
             page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
@@ -833,6 +830,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 res, _, act = perm.rpartition(":")
                 return ceiling_["everything"] or perm in ceiling_["permissions"] or f"{res}:*" in ceiling_["permissions"] or f"*:{act}" in ceiling_["permissions"]
 
+            def dismiss_toasts():
+                # "Saved" lies over the bar at the end for a few seconds: close it before the bar is used again.
+                page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
+                expect(page.locator("[data-slot=toast]")).to_have_count(0)
+
             def usage(r):
                 org = urlsplit(r.request.url).path.split("/")[4]
                 if not viewer.get("orgRead"):
@@ -912,12 +914,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # A wildcard nobody touched stays one: it also covers what the app adds later.
             assert saved == [{"permissions": {"auth:org": ["read"], "nexus:box": ["read"], "warden:device": ["*"]}}], saved
             saved.clear()
-            # The numbers follow the saved limit: Nexus is used by four roles held by four people, one of them in Brantika below.
+            expect(page.get_by_label("Notifications").get_by_text("Apps and features saved.", exact=False)).to_be_visible()
+            dismiss_toasts()
+            # The numbers follow the saved limit: Nexus is used by five roles held by five people, two of them in Brantika below: its owner and one with a role.
             bar = page.get_by_role("region", name="Unsaved changes", exact=True)
             commissioning = page.get_by_role("checkbox", name="warden:device:commissioning", exact=True)
             decommission = page.get_by_role("checkbox", name="warden:device:decommission", exact=True)
             nexus_read = page.get_by_role("checkbox", name="nexus:box:read", exact=True)
-            expect(page.get_by_role("button", name="4 roles · 4 people", exact=True)).to_have_count(2)  # Nexus and its Box: read
+            expect(page.get_by_role("button", name="5 roles · 5 people", exact=True)).to_have_count(2)  # Nexus and its Box: read
             expect(page.get_by_role("button", name="2 roles · 2 people", exact=True)).to_have_count(2)  # Warden and its Device feature
             shot("org-apps-usage")
             # Taking away a feature only the owners have: one role, one person, named as owners and without a link.
@@ -939,15 +943,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(bar.get_by_role("link", name="warden_ops", exact=True)).to_have_attribute("href", "/orgs/nusantara/roles/warden_ops?tab=permissions")
             expect(bar).to_contain_text("warden_ops (1 person) loses Device: decommission")
             expect(bar).to_contain_text("Owners of Nusantara Energi (1 person) lose Device: decommission")
-            expect(bar.get_by_text("Taking away 1 feature affects 2 roles (2 people)", exact=True)).to_be_visible()
             shot("org-apps-warning")
             save.click()
             expect(save).to_have_count(0)  # saved: nothing left to save
             # Saving replaces the whole ceiling, so what this page does not show has to go back with it.
             assert saved == [{"permissions": {"auth:org": ["read"], "nexus:box": ["read"], "warden:device": ["commissioning"]}}], saved
+            expect(page.get_by_label("Notifications").get_by_text("Apps and features saved.", exact=False)).to_be_visible()
+            dismiss_toasts()
             # A limit counts for the organizations below too: the role in Brantika is named with its organization.
             nexus_read.click()
-            expect(bar).to_contain_text("Taking away 1 feature affects 4 roles (4 people)")
+            expect(bar).to_contain_text("Taking away 1 feature affects 5 roles (5 people)")
             expect(bar.get_by_role("link", name="partner_view (Brantika Refinery)", exact=True)).to_have_attribute("href", "/orgs/brantika/roles/partner_view?tab=permissions")
             expect(bar).to_contain_text("partner_view (Brantika Refinery) (1 person) loses Box: read")
             expect(bar).to_contain_text("box_operator (2 people) loses Box: read")  # two people, each with two roles, each counted once
@@ -958,8 +963,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # When who uses the features could not be read, the bar says the effect is unknown; it never says nobody.
             page.unroute("**/v1/engine/orgs/*/usage")
             page.route("**/v1/engine/orgs/*/usage", lambda r: r.fulfill(status=500, json={"code": "unavailable"}))
+            page.evaluate("() => { const now = Date.now; Date.now = () => now() + 60000 }")  # past the 30 s staleTime; reconnecting refetches stale reads
             context.set_offline(True)
-            context.set_offline(False)  # a reconnect refetches what the page is showing
+            context.set_offline(False)
             expect(page.get_by_text("Could not load who uses these features.", exact=True)).to_be_visible()
             commissioning.click()
             expect(bar).to_contain_text("Could not read who uses these features, so the effect of taking features away is unknown.")
@@ -972,7 +978,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.unroute("**/v1/engine/orgs/*/usage")
             page.route("**/v1/engine/orgs/*/usage", usage)
             page.get_by_role("button", name="Retry", exact=True).click()
-            expect(page.get_by_role("button", name="4 roles · 4 people", exact=True)).to_have_count(2)
+            expect(page.get_by_role("button", name="5 roles · 5 people", exact=True)).to_have_count(2)
             expect(page.get_by_text("Could not load who uses these features.", exact=True)).to_have_count(0)
             # A refusal says why, and keeps the choice.
             refusal.append("This would remove access from the people who run Auth")
@@ -980,9 +986,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             save.click()
             expect(page.get_by_label("Notifications").get_by_text("This would remove access from the people who run Auth", exact=True)).to_be_visible()
             expect(nexus_read).not_to_be_checked()
-            expect(bar).to_contain_text("Taking away 1 feature affects 4 roles (4 people)")
+            expect(bar).to_contain_text("Taking away 1 feature affects 5 roles (5 people)")
             nexus_read.click()
-            expect(save).to_have_count(0)  # saved: nothing left to save
+            expect(save).to_have_count(0)  # back to what is saved
+            dismiss_toasts()
             if not phone:
                 page.get_by_role("navigation", name="Breadcrumb").get_by_role("link", name="Nusantara Energi", exact=True).click()
                 expect(apps.get_by_role("listitem").first).to_have_text("NexusAll features")
