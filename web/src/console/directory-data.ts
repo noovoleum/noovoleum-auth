@@ -91,6 +91,10 @@ export async function answered(url: string, options?: RequestInit): Promise<Resp
     if (code === "inactive_org") throw fail("This organization is not active.")
     if (code === "protected_member") throw fail("This membership is protected.")
     if (code === "too_many_roles") throw fail("One person can hold up to 50 roles here.")
+    if (code === "org_template_version") throw fail("Someone else changed this template while you were editing. Reload it to see the latest version before saving.")
+    if (code === "org_template_name") throw fail("Another template has this name. Choose a different one.")
+    if (code === "too_many_org_templates") throw fail("There can be at most 100 templates. Delete one first.")
+    if (code === "invalid_org_template") throw fail("This template can’t be saved: check its name, its description (up to 200 characters) and that every feature is one an app registers.")
     if (code === "invalid_roles") throw fail("Choose only the roles listed here.")
     if (res.status === 429) throw fail("Too many attempts. Try again in five minutes.")
     throw fail(res.status===401 || res.status===403 ? "You don’t have access to this action." : res.status===409 ? "This change conflicts with current state." : res.status===404 ? "Not found." : "Could not complete the request.")
@@ -181,6 +185,22 @@ export const appRolesQuery = (orgId: string, userId: string) => queryOptions({
 })
 export const changeMemberRoles = (orgId: string, memberId: string, add: string[], remove: string[]) =>
   json(`${path("orgs", orgId)}/members/${encodeURIComponent(memberId)}/roles`, { method: "PATCH", body: JSON.stringify({ add, remove }) })
+
+/** An organization template: a named set of features an instance admin copies into an organization's draft. `organizations` are
+ *  the ones that allow exactly its registered features now; the server works that out on each read and stores nothing. */
+export type OrgTemplate = { id: string; name: string; description: string; permissions: string[]; version: number; updated_at: string
+  organizations: { id: string; name: string; slug: string }[] }
+export type OrgTemplateInput = { name: string; description: string; permissions: string[]; version: number }
+export const orgTemplatesQuery = (userId: string) => queryOptions({
+  queryKey: ["org-templates", userId],
+  retry: false,
+  staleTime: 0,
+  queryFn: async ({ signal }) => (await json<{ items: OrgTemplate[] }>("/v1/engine/org-templates", { signal })).items,
+})
+/** New: the console makes the id (a uuid) and sends version 1; after that the current version plus 1. */
+export const saveOrgTemplate = (id: string, body: OrgTemplateInput) =>
+  json<{ id: string; version: number }>(`/v1/engine/org-templates/${id}`, { method: "PUT", body: JSON.stringify(body) })
+export const deleteOrgTemplate = (id: string) => json(`/v1/engine/org-templates/${id}`, { method: "DELETE" })
 
 /** Who uses an organization's apps and features: its roles, those of the organizations below it, and any subtree custom role
  *  from an ancestor above (`from_above`). `permissions` are the ones inside today's limit; `holders` are user ids, so a person

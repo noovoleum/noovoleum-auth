@@ -7,12 +7,12 @@ import { useAtomRefresh, useAtomSet, useAtomValue } from "@effect/atom-react"
 import { Cause, Option } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import { Plus, ShieldHalf } from "lucide-react"
-import { Alert, AlertDescription, Button, Card, EmptyState, Skeleton, toast } from "@noovoleum/ui"
+import { Alert, AlertDescription, Button, Card, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, EmptyState, Field, FieldLabel, Input, Skeleton, toast } from "@noovoleum/ui"
 import { platformOrgGrantable } from "../../../../shared/grants.ts"
 import { APPS_AND_FEATURES, PageHeader, SectionHeader, useMe } from "../shell"
 import { allows, appDisplayNames, appsAtom, ceilingAtom, setCeiling, splitPermission, toMap } from "../data"
 import { niceLabel, PermissionPicker, resourceTitle, type PickerUsage, type PickerUsageRole } from "../components/permission-picker"
-import { orgUsageQuery, type OrgUsageRole } from "../directory-data"
+import { orgTemplatesQuery, saveOrgTemplate, type OrgTemplate, type OrgUsageRole, orgUsageQuery } from "../directory-data"
 import { UnsavedBar, useUnsavedLeaveGuard } from "./role-parts"
 
 const list = (names: string[]) => new Intl.ListFormat("en", { type: "conjunction" }).format(names)
@@ -98,6 +98,14 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
   const refreshApps = useAtomRefresh(appsAtom), refresh = useAtomRefresh(ceilingAtom(orgId))
   const save = useAtomSet(setCeiling, { mode: "promiseExit" })
   const usage = useQuery(orgUsageQuery(orgId, me))
+  // Templates to start from, and the template this organization has the same features as now. A failed read changes nothing else.
+  const templates = useQuery({ ...orgTemplatesQuery(me.user.id), enabled: !!me.orgRead })
+  const [starting, setStarting] = useState(false)
+  const [chosen, setChosen] = useState<OrgTemplate | null>(null)
+  const [savingTemplate, setSavingTemplate] = useState(false)
+  const [templateName, setTemplateName] = useState("")
+  const [templateDescription, setTemplateDescription] = useState("")
+  const [templateError, setTemplateError] = useState<string | null>(null)
   // Never claim old numbers or all-clear while a refresh is running or after one fails.
   const usageReady = usage.isSuccess && !usage.isFetching
   const used = usageReady ? usage.data : undefined
@@ -149,6 +157,26 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
     || vanishedStored.some((p) => stored.includes(p) !== draft.includes(p))
   )
   const canEdit = !!me.ceilingManage && !everything
+
+  // Templates: counted over the registered features without those that administer Auth, which is also what a load touches.
+  const features = useMemo(() => known.filter((p) => !administersAuth(p)), [known])
+  const templateChanges = (t: OrgTemplate) => features.map((p) => ({ permission: p, on: t.permissions.includes(p) }))
+  /** The same rule as `changed`: a load that leaves every feature and every stored name as it is changes nothing. */
+  const sameAsStored = (t: OrgTemplate) => {
+    if (!stored) return false
+    const loaded = templateChanges(t).reduce((rows, c) => applyToggle(rows, c.permission, c.on), [...stored])
+    return known.every((p) => covers(stored, p) === covers(loaded, p)) && vanishedStored.every((p) => stored.includes(p) === loaded.includes(p))
+  }
+  const againstScreen = (t: OrgTemplate) => ({
+    added: features.filter((p) => t.permissions.includes(p) && !covers(selected, p)).length,
+    removed: features.filter((p) => !t.permissions.includes(p) && covers(selected, p)).length,
+  })
+  const load = (t: OrgTemplate) => {
+    setDraft(stored ? [...stored] : [])
+    toggleMany(templateChanges(t))
+    setStarting(false)
+  }
+  const sameNow = templates.data?.find((t) => t.organizations.some((o) => o.id === orgId))
   const { dialog: leaveDialog } = useUnsavedLeaveGuard(
     changed && canEdit,
     "You have unsaved changes to apps and features. Leaving will discard them.",
@@ -183,8 +211,10 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
     if (done._tag === "Success") {
       toast.success("Apps and features saved. Members get the change within 5 minutes.")
       setDraft(null)
-      // Drop every organization's cached/in-flight usage so pre-save numbers never answer for the new limit.
+      // Drop every organization's cached/in-flight usage so pre-save numbers never answer for the new limit, and the
+      // templates' "same features now", which this save may have changed.
       void cache.resetQueries({ predicate: (q) => q.queryKey[0] === "org" && q.queryKey[2] === "usage" })
+      void cache.invalidateQueries({ queryKey: ["org-templates"] })
       refresh()
       return
     }
@@ -257,7 +287,12 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
   if (!me.orgRead) return <p role="alert">You don’t have access to this directory.</p>
   return <>
     {leaveDialog}
-    <PageHeader title={APPS_AND_FEATURES} description="What this organization can use. No role there can allow more than this." />
+    <PageHeader title={APPS_AND_FEATURES} description="What this organization can use. No role there can allow more than this."
+      actions={canEdit && <div className="flex flex-wrap gap-2">
+        {!!templates.data?.length && <Button variant="outline" onClick={() => { setChosen(null); setStarting(true) }}>Start from template</Button>}
+        <Button variant="outline" onClick={() => { setTemplateName(""); setTemplateDescription(""); setTemplateError(null); setSavingTemplate(true) }}>Save as template</Button>
+      </div>} />
+    {sameNow && <p className="text-sm text-muted-foreground">Same features as the template <Link to="/system/organization-templates/$id" params={{ id: sameNow.id }} className="underline underline-offset-4 hover:text-foreground">{sameNow.name}</Link>.</p>}
     {everything && <Alert><AlertDescription>This organization has everything, including apps added later.</AlertDescription></Alert>}
     {!me.ceilingManage && <p className="text-sm text-muted-foreground">You can view this. Changing it needs the Instance manager or Instance owner role.</p>}
     {usage.isError && !usage.isFetching && <div role="alert" className="flex flex-wrap items-center gap-3 text-sm">
@@ -314,5 +349,51 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
         </div>
       )}
     />}
+    {starting && <Dialog open onOpenChange={(open) => { if (!open) setStarting(false) }}><DialogContent>
+      <DialogHeader><DialogTitle>Start from template</DialogTitle>
+        <DialogDescription>The template’s features are copied into this page. Nothing changes for the organization until you save.</DialogDescription></DialogHeader>
+      <fieldset className="space-y-2">
+        <legend className="sr-only">Templates</legend>
+        {(templates.data ?? []).map((t) => <label key={t.id} className="flex min-h-11 cursor-pointer items-start gap-3 rounded-lg border px-3 py-2 text-sm has-checked:border-primary">
+          <input type="radio" name="org-template" className="mt-1" checked={chosen?.id === t.id} onChange={() => setChosen(t)} />
+          <span className="min-w-0"><span className="font-medium [overflow-wrap:anywhere]">{t.name}</span>
+            {t.description && <span className="block text-xs text-muted-foreground [overflow-wrap:anywhere]">{t.description}</span>}</span>
+        </label>)}
+      </fieldset>
+      {chosen && (sameAsStored(chosen)
+        ? <p role="status" className="text-sm text-muted-foreground">This organization already has exactly these features.</p>
+        : <p role="status" className="text-sm text-muted-foreground">
+          {(() => { const { added, removed } = againstScreen(chosen!); return <>+{added} added, −{removed} removed</> })()}
+          {draft !== null && " Your unsaved changes below will be replaced."}
+        </p>)}
+      <DialogFooter>
+        <Button variant="outline" onClick={() => setStarting(false)}>Cancel</Button>
+        <Button disabled={!chosen || sameAsStored(chosen!)} onClick={() => chosen && load(chosen)}>Load into editor</Button>
+      </DialogFooter>
+    </DialogContent></Dialog>}
+    {savingTemplate && <Dialog open onOpenChange={(open) => { if (!open) setSavingTemplate(false) }}><DialogContent>
+      <DialogHeader><DialogTitle>Save as template</DialogTitle>
+        <DialogDescription>A named set of the features on screen now. It gives nobody access; it can be copied onto any organization later.</DialogDescription></DialogHeader>
+      <form className="space-y-4" onSubmit={(event) => {
+        event.preventDefault()
+        const name = templateName.trim(), permissions = [...effectiveSelected].filter((p) => knownSet.has(p)).sort()
+        if (!name || !permissions.length) return
+        setTemplateError(null)
+        saveOrgTemplate(crypto.randomUUID(), { name, description: templateDescription.trim(), permissions, version: 1 })
+          .then(() => { toast.success(`${name} saved as a template`); setSavingTemplate(false); void cache.invalidateQueries({ queryKey: ["org-templates"] }) })
+          .catch((e: unknown) => setTemplateError(e instanceof Error ? e.message : "Could not save the template."))
+      }}>
+        <Field><FieldLabel htmlFor="template-name">Name</FieldLabel>
+          <Input id="template-name" value={templateName} onChange={(e) => { setTemplateError(null); setTemplateName(e.target.value) }} placeholder="Field partner" maxLength={80} autoComplete="off" required /></Field>
+        <Field><FieldLabel htmlFor="template-description">Description</FieldLabel>
+          <Input id="template-description" value={templateDescription} onChange={(e) => setTemplateDescription(e.target.value)} placeholder="What an organization gets from it" maxLength={200} autoComplete="off" /></Field>
+        <p className="text-sm text-muted-foreground">{count([...effectiveSelected].filter((p) => knownSet.has(p)).length, "registered feature")} on screen will be in it.</p>
+        {templateError && <p role="alert" className="text-sm text-destructive">{templateError}</p>}
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={() => setSavingTemplate(false)}>Cancel</Button>
+          <Button disabled={!templateName.trim() || ![...effectiveSelected].some((p) => knownSet.has(p))}>Save template</Button>
+        </DialogFooter>
+      </form>
+    </DialogContent></Dialog>}
   </>
 }

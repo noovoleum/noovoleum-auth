@@ -22,6 +22,7 @@ import { AsksPage } from "./pages/asks"
 import { ProposalsPage } from "./pages/proposals"
 import { PlatformStaff } from "./pages/staff"
 import { SessionsPage } from "./pages/sessions"
+import { OrgTemplatePage, OrgTemplatesPage } from "./pages/org-templates"
 import { DevLayout } from "./dev/dev-layout"
 import { DevIndex } from "./dev"
 import { ApiReferencePage } from "./dev/api-reference"
@@ -104,6 +105,13 @@ function OrganizationApps() {
   const orgId = org.data?.id ?? ref
   return <OrgAppsPage key={orgId} orgId={orgId} />
 }
+// Organization templates have their own address, below /system and not below /system/organizations/: the shell would take
+// the next part of the address for an organization.
+const organizationTemplates = createRoute({ getParentRoute: () => shell, path: "/system/organization-templates", component: () => <OrgTemplatesPage key="templates" /> })
+const organizationTemplateNew = createRoute({ getParentRoute: () => shell, path: "/system/organization-templates/new",
+  component: () => <OrgTemplatePage key="new" id={null} /> })
+const organizationTemplate = createRoute({ getParentRoute: () => shell, path: "/system/organization-templates/$id",
+  component: () => { const { id } = organizationTemplate.useParams(); return <OrgTemplatePage key={id} id={decodeURIComponent(id)} /> } })
 const staff = createRoute({ getParentRoute: () => shell, path: "/system/staff", component: PlatformStaff })
 const approvals = createRoute({ getParentRoute: () => shell, path: "/approvals", validateSearch: (search: Record<string, unknown>) => ({ id: typeof search.id === "string" ? search.id.slice(0, 64) : undefined }),
   component: () => <ProposalsPage id={approvals.useSearch().id} /> })
@@ -137,7 +145,7 @@ const publicDocs = createRoute({ getParentRoute: () => devLayout, path: "/integr
 const devApi = createRoute({ getParentRoute: () => devLayout, path: "/api", component: () => <ApiReferencePage className="h-full" heading={false} /> })
 
 export const router = createRouter({
-  routeTree: root.addChildren([signIn, consent, setup, devLayout.addChildren([devIndex, devDesign, devDocs, publicDocs, devApi]), shell.addChildren([index, account, accountSecurity, accountDevices, accountConnections, org.addChildren([orgIndex, overview, members, memberRoles, roles, roleNew, roleDetail, ceiling, sso, orgSettings, orgAudit]), applications, register, client, general, oauth, redirects, permissions, agents, users, user, organizations, organization, organizationApps, staff, approvals, asks, sessions, systemOverview, systemSettings, system, apps, audit])]),
+  routeTree: root.addChildren([signIn, consent, setup, devLayout.addChildren([devIndex, devDesign, devDocs, publicDocs, devApi]), shell.addChildren([index, account, accountSecurity, accountDevices, accountConnections, org.addChildren([orgIndex, overview, members, memberRoles, roles, roleNew, roleDetail, ceiling, sso, orgSettings, orgAudit]), applications, register, client, general, oauth, redirects, permissions, agents, users, user, organizations, organization, organizationApps, organizationTemplates, organizationTemplateNew, organizationTemplate, staff, approvals, asks, sessions, systemOverview, systemSettings, system, apps, audit])]),
   defaultPreload: "intent",
 })
 
