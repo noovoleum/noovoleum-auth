@@ -92,7 +92,7 @@ function ChoiceButtons({ label, value, onValue, disabled, why, describedBy }: { 
 function Editor({ app, live, retryActions, onEditing }: { app: string; live: Omit<View, "changes"> | null; retryActions: () => void; onEditing: (app: string | null) => void }) {
   const me = useMe(), cache = useQueryClient(), ids = useId()
   const [edit, setEdit] = useState<Edit | null>(null)
-  // The body the confirmation was opened for: it closes for good as soon as the body differs, and comes back only if the server asks again.
+  // The body the confirmation was opened for: every change of the body clears it, and it comes back only if the server asks again.
   const [confirming, setConfirming] = useState(""), [strong, setStrong] = useState(false)
   const [busy, setBusy] = useState(false), [error, setError] = useState(""), [attempt, setAttempt] = useState(0), [q, setQ] = useState("")
   // While a save is under way, navigation waits (the same pattern as applications.tsx) and leaving is no question but a wait.
@@ -105,7 +105,7 @@ function Editor({ app, live, retryActions, onEditing }: { app: string; live: Omi
   // The page keeps this app on screen while the edit is here, also after the app has left the list.
   useEffect(() => { onEditing(dirty ? app : null) }, [app, dirty, onEditing])
   useEffect(() => () => onEditing(null), [onEditing])
-  if (!view) return null
+  if (!view) return null // the app is gone and nothing is being edited; no hook may stand below this line
 
   const { rows, version, tools, answered, reading, listError, changes: draft } = view
   const preview = applyChanges(rows, draft)
@@ -129,9 +129,6 @@ function Editor({ app, live, retryActions, onEditing }: { app: string; live: Omi
   const changes: SettingChange[] = draft.map(({ tool, reads, to, shown }) => ({ tool, reads, from: rows.find((r) => r.reads === reads && r.tool === tool)?.setting ?? null, to, ...(shown && { shown }) }))
   const body = JSON.stringify({ changes, version })
   const asking = confirming !== "" && confirming === body && !leave.blocked
-  useEffect(() => {
-    if (confirming && confirming !== body) { setConfirming(""); setStrong(false) }
-  }, [body, confirming])
 
   const reset = () => { setConfirming(""); setStrong(false); setError("") }
   const change = (next: Draft[]) => {
