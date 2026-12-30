@@ -1060,8 +1060,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert warden_use.bounding_box()["height"] >= 44
                 warden_use.tap()
                 expect(card.get_by_role("link", name="warden_ops", exact=True)).to_have_attribute("href", "/orgs/nusantara/roles/warden_ops?tab=permissions")
-                card.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
-                assert card.get_by_role("link", name="warden_ops", exact=True).bounding_box()["height"] >= 44
+                # The laid-out height: the card's opening animation scales what bounding_box measures.
+                assert card.get_by_role("link", name="warden_ops", exact=True).evaluate("el => el.offsetHeight") >= 44
                 expect(card.get_by_text("Owners of Nusantara Energi", exact=True)).to_be_visible()
                 warden_use.tap()
                 expect(card).to_have_count(0)
