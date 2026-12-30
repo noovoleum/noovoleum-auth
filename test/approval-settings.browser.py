@@ -802,10 +802,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 allowed26 = {"changes": [{"tool": "close_ticket", "reads": False, "from": None, "to": "allow"}], "version": "v1"}
                 proven26 = {**allowed26, "method": "passkey", "code": {"id": "key-1", "challenge": "challenge-1"}}
                 asks["plan"] = [{"body": allowed26, "status": 403, "code": "step_up_required", "then_apps": []},
-                                {"body": proven26, "status": 409, "code": "setting_changed", "then_apps": only_warden}]
+                                {"body": proven26, "status": 409, "code": "setting_changed"}]
                 start = len(saves)
                 save_btn(warden).click()
                 expect(warden.get_by_role("button", name="Confirm with passkey", exact=True)).to_be_visible()
+                asks["apps"] = copy.deepcopy(only_warden)  # back on the server; the page has not read the list again
                 warden.get_by_role("button", name="Confirm with passkey", exact=True).click()
                 expect(page.get_by_text("Warden left your list meanwhile. Nothing was saved.")).to_be_visible()
                 expect(page.get_by_role("article", name="Warden")).to_be_visible()

@@ -20546,8 +20546,8 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       // allow; the same proof still works on the request that names it among what it allows.
       await seed([{ tool: "ticket_delete", reads: false, setting: "block" }])
       const atAlways = await version()
-      const namedAlways: Change[] = [{ tool: "", reads: false, from: null, to: "allow", shown: ["ticket_close", "ticket_rename"], always: ["ticket_delete"] }]
-      const namesIt: Change[] = [{ tool: "", reads: false, from: null, to: "allow", shown: ["ticket_close", "ticket_rename", "ticket_delete"], always: [] }]
+      const namedAlways: Change[] = [{ tool: "", reads: false, from: null, to: "allow", shown: ["ticket_close", "ticket_rename"], always: ["ticket_delete", "ticket_unclear"] }]
+      const namesIt: Change[] = [{ tool: "", reads: false, from: null, to: "allow", shown: ["ticket_close", "ticket_rename", "ticket_delete"], always: ["ticket_unclear"] }]
       noWindow()
       const alwaysProof = await passkey()
       const asked = await put(namedAlways, { version: atAlways })
