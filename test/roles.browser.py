@@ -16,6 +16,7 @@ Covers:
 - Dynamic 2-line permission chips vs "N of M" with HoverCard on desktop, resize, and phone (390px)
 - Built-in roles explanation on ordinary orgs only
 """
+import base64
 import json
 import os
 import re
@@ -23,9 +24,11 @@ from copy import deepcopy
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import unquote, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
+
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
 
 
 class Site(SimpleHTTPRequestHandler):
@@ -293,9 +296,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             reject_vanished_on_put = [True]
             tenant_update_error = [None]
             fail_templates_get = [False]
+            fail_members_get = [False]
             fail_tenant_roles_get = [False]
             templates_get_count = [0]
             members_override = [None]
+            member_patches = []
+            patch_refuse = [None]
             apps_mode = ["ok"]
             parked_apps = []
             ceiling_mode = ["ok"]
@@ -355,6 +361,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 parts = [unquote(p) for p in urlsplit(r.request.url).path.split("/")[4:]]
                 org = parts[0]
                 body = r.request.post_data_json if r.request.post_data else None
+                if parts[1:] == ["members"] and method == "GET":
+                    if fail_members_get[0]:
+                        return r.fulfill(status=503, json={"code": "unavailable"})
+                    cur_members = members_override[0] if members_override[0] is not None else members
+                    return r.fulfill(json={"eligible": True, "more": len(cur_members) > 1000, "items": [
+                        {"id": m["id"], "user_id": m["user"]["id"], "name": m["user"]["name"], "email": m["user"]["email"],
+                         "role": m["role"], "created_at": m["createdAt"], **({"image": m["image"]} if m.get("image") else {})}
+                        for m in cur_members[:1000]]})
                 if parts[1:] == ["templates"] and method == "GET":
                     templates_get_count[0] += 1
                     if fail_templates_get[0]:
@@ -390,6 +404,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         return r.fulfill(json={"ok": True})
                 if len(parts) == 4 and parts[1] == "members" and parts[3] == "roles" and method == "PATCH":
                     mid = parts[2]
+                    member_patches.append((mid, body))
+                    if patch_refuse[0] == mid:
+                        return r.fulfill(status=403, content_type="application/problem+json", body=json.dumps({"code": "forbidden"}))
                     if org == "noovoleum":
                         for role in app_roles:
                             role["members"] = [m for m in role["members"] if not (m == mid and role["id"] in body["remove"])] + ([mid] if role["id"] in body["add"] and mid not in role["members"] else [])
@@ -410,10 +427,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             def handle_auth(r):
                 url = urlsplit(r.request.url)
-                if url.path.endswith("/organization/get-full-organization"):
-                    org = parse_qs(url.query)["organizationId"][0]
-                    cur_members = members_override[0] if members_override[0] is not None else members
-                    return r.fulfill(json={"id": org, "slug": org, "name": "Nusantara Energi", "members": cur_members})
                 if url.path.endswith("/organization/list-roles"):
                     if fail_tenant_roles_get[0]:
                         return r.fulfill(status=500, json={"message": "unavailable"})
@@ -448,6 +461,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.route("**/v1/apps", handle_apps)
             page.route("**/v1/orgs/*/ceiling", handle_ceiling)
             page.route("**/v1/engine/orgs/**", handle_engine)
+            page.route("**/v1/engine/users/*/avatar*", lambda r: r.fulfill(body=PNG, content_type="image/png"))
 
             def handle_usage(r):
                 # Who uses what, from the same rows: owners and administrators hold everything allowed there, roles what the
@@ -729,6 +743,25 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.reload()
             expect(page.get_by_role("heading", name="Nexus operations", exact=True)).to_be_visible()
 
+            # The people cannot be read, so the picker is off the page; meanwhile another administrator gives Budi the role.
+            # The pick is true now and nothing is unsaved: leaving does not ask.
+            nexus_ops = next(x for x in app_roles if x["id"] == "nexus_ops")
+            page.get_by_role("tab", name=re.compile(r"^People")).click()
+            budi_opt.click()
+            expect(page.get_by_text("1 added, not saved yet", exact=True)).to_be_visible()
+            fail_members_get[0] = True
+            nexus_ops["members"] = ["m-ratna", "m-devi", "m-budi"]
+            reconnect()
+            expect(page.get_by_text("Could not load people", exact=True)).to_be_visible()
+            expect(page.get_by_role("tab", name=re.compile(r"^People\s*3$"))).to_be_visible()  # the role was read again
+            page.get_by_role("main").get_by_role("link", name="Roles", exact=True).click()
+            expect(page).to_have_url(origin + "/orgs/noovoleum/roles")
+            expect(leave).to_have_count(0)
+            fail_members_get[0] = False
+            nexus_ops["members"] = ["m-ratna", "m-devi"]
+            page.goto(origin + "/orgs/noovoleum/roles/nexus_ops")
+            expect(page.get_by_role("heading", name="Nexus operations", exact=True)).to_be_visible()
+
             # Vanished/extra permissions are NEVER silently dropped on save: saving while still checked sends them!
             # Real server answers 400 invalid_template for `*` / not-grantable, and 403 outside_ceiling for unregistered.
             page.get_by_role("checkbox", name="nexus:box:command", exact=True).click()
@@ -914,11 +947,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page).to_have_url(origin + "/orgs/nusantara/roles")
             expect(page.get_by_role("link", name="new", exact=True)).to_have_count(0)
 
-            # Truncated tenant members (100+): 0 holders -> "—" (not "Nobody"), N holders -> "N+ people",
+            # Truncated tenant members (more than 1,000): 0 holders -> "—" (not "Nobody"), N holders -> "N+ people",
             # People tab shows "N+" (never exact 0), UnsavedBar omits count, delete text names no number.
             members_override[0] = list(members) + [
                 {"id": f"m-extra-{i}", "role": "member", "createdAt": "2026-10-05T00:00:00Z", "user": {"id": f"extra-{i}", "name": f"Member {i}", "email": f"m{i}@nusantara.example"}}
-                for i in range(100 - len(members))
+                for i in range(1001 - len(members))
             ]
             page.reload()
             full_ops_row = page.locator("tbody tr", has_text="full_ops")
@@ -936,10 +969,115 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("region", name="Unsaved changes").get_by_role("button", name="Discard", exact=True).click()
             page.goto(origin + "/orgs/nusantara/roles/dispatcher")
             expect(page.get_by_role("tab", name="People 2+", exact=True)).to_be_visible()
+            # A list that is not the whole list: the picker names no counts of what it loaded.
+            page.get_by_role("tab", name="People 2+", exact=True).click()
+            expect(page.get_by_role("button", name="All", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Selected", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name=re.compile(r"^All \d+$"))).to_have_count(0)
+            expect(page.get_by_role("button", name=re.compile(r"^Selected \d+$"))).to_have_count(0)
+            expect(page.get_by_text(re.compile(r"^\d+ of \d+$"))).to_have_count(0)
+            shot("partial-picker")
             del_disp = page.get_by_role("button", name="Delete dispatcher", exact=True)
             del_disp_desc = page.locator(f"#{del_disp.get_attribute('aria-describedby')}").text_content() or ""
             assert "People with this role lose what it allows." in del_disp_desc, del_disp_desc
             assert "People with this role now:" not in del_disp_desc, del_disp_desc
+            members_override[0] = None
+
+            # 150 people, a pictured holder at place 140: the face in the Roles table, and the person with their
+            # picture in the editable People tab.
+            members_override[0] = [
+                {"id": "m-ratna", "role": "owner", "createdAt": "2026-10-01T03:00:00Z", "user": {"id": "ratna", "name": "Ratna Wibowo", "email": "ratna@noovoleum.example"}},
+                *[{"id": f"m-p{i}", "role": "member", "createdAt": "2026-10-02T03:00:00Z", "user": {"id": f"u{i}", "name": f"Person {i:03d}", "email": f"person.{i:03d}@nusantara.example"}} for i in range(1, 140)],
+                {"id": "m-p140", "role": "full_ops", "createdAt": "2026-10-02T03:00:00Z", "image": "/v1/engine/users/u140/avatar?v=1",
+                 "user": {"id": "u140", "name": "Person 140", "email": "person.140@nusantara.example"}},
+                *[{"id": f"m-p{i}", "role": "member", "createdAt": "2026-10-02T03:00:00Z", "user": {"id": f"u{i}", "name": f"Person {i:03d}", "email": f"person.{i:03d}@nusantara.example"}} for i in range(141, 150)],
+            ]
+            page.goto(origin + "/orgs/nusantara/roles")
+            pic_row = page.locator("tbody tr", has_text="full_ops")
+            expect(pic_row.locator('img[src="/v1/engine/users/u140/avatar?v=1"]')).to_be_visible()
+            shot("role-face")
+            pic_row.get_by_role("link", name="full_ops", exact=True).click()
+            page.get_by_role("tab", name=re.compile(r"^People")).click()
+            people_search = page.get_by_role("combobox", name="Search people", exact=True)
+            expect(people_search).to_be_visible()
+            people_search.fill("person.140")
+            pic_option = page.get_by_role("option", name=re.compile("^Person 140"))
+            expect(pic_option.locator('img[src="/v1/engine/users/u140/avatar?v=1"]')).to_be_visible()
+            expect(pic_option.get_by_text("Person 140", exact=True)).to_be_visible()
+            shot("role-people-face")
+            members_override[0] = None
+
+            # A pick somebody else has made true meanwhile is no longer unsaved: the picker says "No changes" and
+            # leaving the page does not ask.
+            page.goto(origin + "/orgs/nusantara/roles/dispatcher")
+            page.get_by_role("tab", name=re.compile(r"^People")).click()
+            page.get_by_role("option", name=re.compile("^Sari")).click()
+            expect(page.get_by_text("1 added, not saved yet", exact=True)).to_be_visible()
+            members[3]["role"] = "dispatcher"  # another administrator gives her the role
+            reconnect()
+            expect(page.get_by_text("No changes", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Save people", exact=True)).to_be_disabled()
+            expect(page.get_by_role("button", name="Undo", exact=True)).to_be_disabled()
+            page.get_by_role("main").get_by_role("link", name="Roles", exact=True).click()
+            expect(page.get_by_role("alertdialog", name="Leave without saving?")).to_have_count(0)
+            expect(page).to_have_url(origin + "/orgs/nusantara/roles")
+            members[3]["role"] = "member"
+
+            # A save that half succeeded leaves no pick behind: once the refresh shows A held, A's pick is gone for
+            # good, so a later grant to C sends C alone.
+            page.goto(origin + "/orgs/nusantara/roles/full_ops")
+            page.get_by_role("tab", name=re.compile(r"^People")).click()
+            page.get_by_role("option", name=re.compile("^Devi")).click()
+            page.get_by_role("option", name=re.compile(r"^Sari")).click()
+            expect(page.get_by_text("2 added, not saved yet", exact=True)).to_be_visible()
+            patch_refuse[0] = "m-sari"
+            page.get_by_role("button", name="Save people", exact=True).click()
+            expect(page.get_by_text("You don’t have access to this action.", exact=True)).to_be_visible()
+            patch_refuse[0] = None
+            expect(page.get_by_text("1 added, not saved yet", exact=True)).to_be_visible()  # Devi is held now: her pick is gone
+            page.get_by_role("option", name=re.compile(r"^Sari")).click()  # untick her
+            expect(page.get_by_text("No changes", exact=True)).to_be_visible()
+            members[1]["role"] = "admin,dispatcher"  # another administrator takes Devi's new role away
+            reconnect()
+            member_patches.clear()
+            page.get_by_role("option", name=re.compile(r"^Sari")).click()
+            page.get_by_role("button", name="Save people", exact=True).click()
+            expect(page.get_by_text("No changes", exact=True)).to_be_visible()
+            assert [p[0] for p in member_patches] == ["m-sari"], member_patches
+            shot("half-saved-picks")
+            members[1]["role"] = "admin,dispatcher"
+            members[3]["role"] = "member"
+
+            # One of two picks gone, then no editable person left: the picker stays, nothing is sent, Save is off,
+            # leaving asks and Undo works.
+            members_override[0] = [
+                {"id": "m-ratna", "role": "owner", "createdAt": "2026-10-01T03:00:00Z", "user": {"id": "ratna", "name": "Ratna Wibowo", "email": "ratna@noovoleum.example"}},
+                {"id": "m-devi", "role": "admin", "createdAt": "2026-10-01T03:00:00Z", "user": {"id": "devi", "name": "Devi Lestari", "email": "devi@nusantara.example"}},
+                {"id": "m-budi", "role": "member", "createdAt": "2026-10-01T03:00:00Z", "user": {"id": "budi", "name": "Budi Santoso", "email": "budi@nusantara.example"}},
+            ]
+            page.goto(origin + "/orgs/nusantara/roles/full_ops")
+            page.get_by_role("tab", name=re.compile(r"^People")).click()
+            page.get_by_role("option", name=re.compile("^Devi")).click()
+            page.get_by_role("option", name=re.compile(r"^Budi")).click()
+            expect(page.get_by_text("2 added, not saved yet", exact=True)).to_be_visible()
+            member_patches.clear()
+            members_override[0] = members_override[0][:2]  # Budi goes: one of the two picks is outside the list
+            reconnect()
+            expect(page.get_by_text("1 person you picked is no longer in this list. Undo to start again.", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Save people", exact=True)).to_be_disabled()
+            members_override[0] = members_override[0][:1]  # no editable person left at all
+            reconnect()
+            expect(page.get_by_text("2 people you picked are no longer in this list. Undo to start again.", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Save people", exact=True)).to_be_disabled()
+            page.get_by_role("main").get_by_role("link", name="Roles", exact=True).click()
+            leave = page.get_by_role("alertdialog", name="Leave without saving?")
+            expect(leave).to_be_visible()
+            leave.get_by_role("button", name="Stay", exact=True).click()
+            expect(leave).to_have_count(0)
+            shot("picks-with-nobody-left")
+            page.get_by_role("button", name="Undo", exact=True).click()
+            expect(page.get_by_text("Nobody holds this role yet.", exact=True)).to_be_visible()
+            assert member_patches == [], member_patches
             members_override[0] = None
 
             # Tenant role page: /v1/apps held back -> skeleton, no "No longer registered", no checkbox, then picker arrives.

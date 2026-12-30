@@ -16,7 +16,7 @@ import {
 } from "@noovoleum/ui"
 import { DataTable, RowMenu, type ColumnMeta } from "@noovoleum/ui/table"
 import { BUILTIN, fromMap, meAtom } from "../data"
-import { ApiError, appRolesQuery, changeMemberRoles, json, membersSource, orgMembersQuery, orgRolesQuery, path, rolesSource, useRefreshAccess, type AppRole, type OrgMember, type OrgRole } from "../directory-data"
+import { ApiError, appRolesQuery, changeMemberRoles, json, membersReadable, orgMembersQuery, orgRolesQuery, path, rolesSource, useRefreshAccess, type AppRole, type OrgMember, type OrgRole } from "../directory-data"
 import { AssignPicker, type PickItem } from "../components/assign-picker"
 import { ConfirmButton } from "../confirm"
 import { isOrgAdmin, orgRef, PageHeader, SectionHeader, useMe } from "../shell"
@@ -212,8 +212,9 @@ function useMembers(orgId: string) {
   // Being read again after a change: what is offered stays in place, but off.
   const unknown = !org && !query.isError && !!query.data && active === undefined
   const canEdit = mayEdit && (active === true || unknown)
-  const members = query.data?.items ?? []
-  const soleOwner = query.data?.more === false && members.filter((m) => isOwner(m.role)).length === 1
+  // Only a read that succeeded names people or counts them: a failed or refused re-read keeps nothing of the last one.
+  const members = query.isSuccess ? (query.data?.items ?? []) : []
+  const soleOwner = query.isSuccess && query.data?.more === false && members.filter((m) => isOwner(m.role)).length === 1
   // App roles are for holders of auth:org:manage only. Who may not read them gets no names and no counts from them.
   const mayReadAppRoles = pinned && me.orgManage === true
   const appRoles = useQuery({ ...appRolesQuery(orgId, me.user.id), enabled: mayReadAppRoles })
@@ -226,7 +227,7 @@ function useMembers(orgId: string) {
       canRemove: other && !isStaff(m.role) && (!isOwner(m.role) || (admin && isOwner(myRole) && !soleOwner)),
     }
   }
-  return { me, org, myRole, pinned, query, members, mayEdit, active, canEdit, checking: meWaiting || unknown, appRoles, appRoleState, rights }
+  return { me, org, myRole, pinned, query, members, mayEdit, active, canEdit, checking: meWaiting || unknown, readable: membersReadable(me, orgId), appRoles, appRoleState, rights }
 }
 
 const heldOf = (m: OrgMember, pinned: boolean, appRoles: readonly AppRole[] | undefined): Held[] => pinned
@@ -241,7 +242,7 @@ const roleGroup = (permissions: readonly string[]) => { const apps = appsOf(perm
  *  lose either: the picker comes back as it was. */
 export function MemberRoles({ orgId, memberId }: { orgId: string; memberId: string }) {
   const refresh = useRefreshAccess()
-  const { me, myRole, pinned, query, members, canEdit, checking, appRoles, rights } = useMembers(orgId)
+  const { me, myRole, pinned, query, members, canEdit, checking, readable, appRoles, rights } = useMembers(orgId)
   const custom = useQuery({ ...orgRolesQuery(me, orgId), enabled: canEdit && !pinned && rolesSource(me, orgId) !== undefined })
   const [picks, setPicks] = useState<ReadonlyMap<string, boolean>>(new Map())
   const [saving, setSaving] = useState(false)
@@ -262,9 +263,10 @@ export function MemberRoles({ orgId, memberId }: { orgId: string; memberId: stri
   for (const id of held) if (!items.some((i) => i.id === id)) items.push({ id, name: id, group: "Other roles" })
   const list = pinned ? appRoles : custom
   return <>
-    <PageHeader title={member ? memberName(member) : "Member"} description={member?.user.email} actions={back} />
-    <QueryState pending={query.isPending} pendingLabel="Loading this member" error={query.error} errorTitle="Could not load this member" onRetry={() => void query.refetch()} retrying={query.isFetching}>
-      {!member ? <EmptyState icon={Users} title="This person isn’t in the list" description={query.data?.more ? "Only the first 100 members can be opened here." : "They may have been removed from this organization."} />
+    <PageHeader title={readable && member ? memberName(member) : "Member"} description={readable ? member?.user.email : undefined} actions={back} />
+    {!readable ? <EmptyState icon={Users} title="You can’t see this organization’s members" description="Your access doesn’t include this organization’s member list." />
+    : <QueryState pending={query.isPending} pendingLabel="Loading this member" error={query.error} errorTitle="Could not load this member" onRetry={() => void query.refetch()} retrying={query.isFetching}>
+      {!member ? <EmptyState icon={Users} title="This person isn’t in the list" description={query.data?.more ? "Only the first 1,000 members can be opened here." : "They may have been removed from this organization."} />
         : !rights(member).canSetRole ? <EmptyState icon={Users} title="You can’t change this person’s roles" description={member.user.id === me.user.id ? "Another administrator has to change your own roles." : "Your access doesn’t include it."} />
         : <section className="grid max-w-3xl grid-cols-1 gap-3" aria-label="Roles">
             <SectionHeader title="Roles" description={pinned
@@ -273,7 +275,7 @@ export function MemberRoles({ orgId, memberId }: { orgId: string; memberId: stri
             {!pinned && custom.isError && <p role="alert" className="text-sm text-destructive">Could not load this organization’s custom roles, so only built-in roles are offered. {custom.error.message}</p>}
             {!pinned && rolesSource(me, orgId) === undefined && <p className="text-sm text-muted-foreground">Your access doesn’t include this organization’s custom roles, so only built-in roles are offered.</p>}
             <QueryState pending={list.isLoading} pendingLabel="Loading roles" error={pinned ? appRoles.error : null} errorTitle="Could not load the roles" onRetry={() => void list.refetch()} retrying={list.isFetching}>
-              {items.length === 0
+              {items.length === 0 && picks.size === 0
                 ? <EmptyState icon={KeyRound} title="No roles yet" description="Create one first, for example “Warden user”." action={<Button asChild><Link to="/orgs/$orgId/roles" params={{ orgId: orgRef(me, orgId) }}>Go to Roles</Link></Button>} />
                 : <AssignPicker noun={{ one: "role", many: "roles" }} items={items} held={held} disabled={checking} picks={[picks, setPicks]} saving={[saving, setSaving]}
                     save={async (add, remove) => {
@@ -283,7 +285,7 @@ export function MemberRoles({ orgId, memberId }: { orgId: string; memberId: stri
                     }} />}
             </QueryState>
           </section>}
-    </QueryState>
+    </QueryState>}
   </>
 }
 
@@ -291,7 +293,7 @@ export function Members({ orgId }: { orgId: string }) {
   const refresh = useRefreshAccess()
   const [addOpen, setAddOpen] = useState(false)
   const { me, myRole, pinned, query, members, mayEdit, active, canEdit, checking, appRoles, appRoleState, rights } = useMembers(orgId)
-  const readable = membersSource(me, orgId) !== undefined
+  const readable = membersReadable(me, orgId)
   // The server takes an add from an operator who may not read the list, so that person still gets the button.
   const canAdd = canEdit || (mayEdit && !readable)
   // Only editors pick roles, and not every editor may list them: the member list never waits on this read.
@@ -306,7 +308,7 @@ export function Members({ orgId }: { orgId: string }) {
   const roleNames = [...new Set(["admin", "member", ...(custom ?? []).map((r) => r.role)])]
   const showSince = members.some((m) => m.createdAt)
   // The whole list is known only when the server says there is no more: counts and an exact total wait for that.
-  const complete = query.data?.more === false
+  const complete = query.isSuccess && query.data?.more === false, more = query.isSuccess && query.data?.more === true
   const items = query.data?.items
   const appRolesKnown = appRoleState === "ready"
   // A chosen app-role filter is kept but not applied while the roles people hold cannot be read: every member shows.
@@ -343,6 +345,8 @@ export function Members({ orgId }: { orgId: string }) {
   const listVerified = query.isSuccess && query.fetchStatus === "idle" && !checking
   const target = removing ? members.find((m) => m.id === removing.id) : undefined
   const targetRight = target ? rights(target).canRemove : false
+  // Refused, not merely failed: whoever may no longer read the list is not shown a name from it here either.
+  const removalRefused = !readable || (query.error instanceof ApiError && query.error.status === 403)
   const removalGone = removing !== null && listVerified && !target
   const removalDenied = removing !== null && listVerified && !!target && !targetRight
   const removalAllowed = removing !== null && listVerified && !!target && targetRight
@@ -403,7 +407,7 @@ export function Members({ orgId }: { orgId: string }) {
           <HoverCardTrigger asChild>
             <Link to="/orgs/$orgId/members/$memberId" params={{ orgId: ref, memberId: member.id }}
               className="group/person flex min-h-11 min-w-0 items-center gap-2 rounded-md">
-              <Person name={member.user.name} email={member.user.email} you={member.user.id === me.user.id} className="min-w-0 flex-1" />
+              <Person name={member.user.name} email={member.user.email} picture={member.image} you={member.user.id === me.user.id} className="min-w-0 flex-1" />
               {/* A phone has no hover: the arrow says the row opens. */}
               <ChevronRight aria-hidden className="size-4 shrink-0 text-muted-foreground lg:hidden" />
             </Link>
@@ -469,7 +473,7 @@ export function Members({ orgId }: { orgId: string }) {
   return (
     <>
       <PageHeader title="Members" description={checking ? "Checking your access…" : "People in this organization and the roles they hold."}
-        count={complete && members.length > 0 ? members.length : undefined} actions={canAdd && (members.length > 0 || !readable) && addButton} />
+        count={readable && complete && members.length > 0 ? members.length : undefined} actions={canAdd && (members.length > 0 || !readable) && addButton} />
       {canAdd && addOpen && (
         <Dialog open onOpenChange={(open) => { if (!open) setAddOpen(false) }}>
           <AddMemberDialog orgId={orgId} roles={pinned ? null : roleNames} roleCounts={roleCounts} checking={checking} close={() => setAddOpen(false)} added={refresh} />
@@ -479,9 +483,10 @@ export function Members({ orgId }: { orgId: string }) {
         <AlertDialog open onOpenChange={(open) => { if (!open && !removingBusy) closeRemove() }}>
           <AlertDialogContent finalFocus={finalFocus}>
             <AlertDialogHeader>
-              <AlertDialogTitle className="[overflow-wrap:anywhere]">{removalGone ? "Remove member?" : `Remove ${removing.name}?`}</AlertDialogTitle>
+              <AlertDialogTitle className="[overflow-wrap:anywhere]">{removalGone || removalRefused ? "Remove member?" : `Remove ${removing.name}?`}</AlertDialogTitle>
               <AlertDialogDescription className="[overflow-wrap:anywhere]">
-                {!listVerified
+                {removalRefused ? "Your access doesn’t include this organization’s member list."
+                  : !listVerified
                   ? checking || query.fetchStatus === "fetching" ? `Checking whether ${removedName} can be removed…`
                     : `Could not check whether ${removedName} can be removed: the member list could not be read.`
                   : removalGone ? "That membership is no longer in this list."
@@ -545,7 +550,7 @@ export function Members({ orgId }: { orgId: string }) {
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[13px] text-muted-foreground">
               {complete && appRolesKnown
                 ? counts.map(([o, n]) => <span key={o.id} className="[overflow-wrap:anywhere]"><strong className="font-semibold text-foreground tabular-nums">{n}</strong> {o.label}{plural(o.label, n)}</span>)
-                : !complete ? <span>Only the first 100 members are shown and searched.</span> : null}
+                : more ? <span>Only the first 1,000 members are shown and searched.</span> : null}
               <div className="ml-auto flex items-center gap-1">
                 <Button type="button" variant="ghost" size="icon-sm" aria-label="Previous page" disabled={!table.getCanPreviousPage()} onClick={() => table.previousPage()}><ChevronLeft /></Button>
                 <span className="tabular-nums">{matched === 0 ? "0" : `${first}–${last}`}{complete && ` of ${matched}`}</span>

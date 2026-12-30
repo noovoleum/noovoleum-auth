@@ -1075,6 +1075,11 @@
     "class": "public-v1"
   },
   {
+    "method": "GET",
+    "path": "/v1/engine/orgs/:org/members",
+    "class": "public-v1"
+  },
+  {
     "method": "POST",
     "path": "/v1/engine/orgs/:org/members",
     "class": "public-v1"
@@ -1242,6 +1247,11 @@
   {
     "method": "PATCH",
     "path": "/v1/engine/users/:id",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/engine/users/:id/avatar",
     "class": "public-v1"
   },
   {

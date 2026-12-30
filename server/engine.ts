@@ -11,7 +11,7 @@ import { checkPin, hasFactor, hashPin, pinStands, storePin, validPin } from "./p
 import { easyPin, needsStrong } from "../shared/step-up.ts"
 import { assertPlatformOwners, chains, ELEVATION_DECIDE, ELEVATION_REQUEST, ManifestError, orgAccess, pathCeiling, platformOrgId, platformRoleGrants, ceiling, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, rolePermissions, tenantAdmin, PLATFORM_ROLES, roleTokens } from "./acl.ts"
 import { approvalOwnedWrite, platformOrgGrantable, TEMPLATE_MAX, tenantGrantable } from "../shared/grants.ts"
-import { cleanRedirect, endAgents, hashSecret, hasPassword, mailedCode, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
+import { cleanRedirect, endAgents, hashSecret, hasPassword, mailedCode, platformRosterReader, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { changelog } from "./changelog.ts"
 import { instanceAdmin, storedInstanceAdminDomains } from "./instance-admin.ts"
 import { issuer, listKeys, origin, signNotification } from "./keys.ts"
@@ -1163,6 +1163,28 @@ export const readOrg = async (c: Reader, id: string) => {
   return { ...item, pinned: id===await platformOrgId(c), eligible: (await chains([id],c)).get(id)?.eligible ?? false,
     members: members.slice(0,100), more_members: members.length>100, roles: roles.slice(0,100).map((r) => r.role) }
 }
+/** Who may read one organization's member list: its own members, holders of `auth:org:read`, and in the platform organization
+ *  only instance admins who hold a platform role (the rule of rosterGuard) — not its plain members. */
+async function mayReadRoster(c: Reader, userId: string, org: string) {
+  if (await platformCapability(userId, "auth:org:read", c)) return true
+  const role = (await c.query<{ role: string }>(`select role from member where "organizationId"=$1 and "userId"=$2`, [org, userId])).rows[0]?.role
+  return role !== undefined && (org !== await platformOrgId(c) || platformRosterReader(role, await instanceAdmin(userId, c)))
+}
+/** Whether somebody may read the member list of an organization this person belongs to: the rule of mayReadRoster, per membership. */
+async function sharesRoster(c: Reader, userId: string, person: string) {
+  for (const { org } of (await c.query<{ org: string }>(`select "organizationId" org from member where "userId"=$1`, [person])).rows)
+    if (await mayReadRoster(c, userId, org)) return true
+  return false
+}
+/** One organization's member list for the console: the people with their picture, and `more` when there are others.
+ *  ponytail: one read of up to 1,000 people; server search and paging come when an organization passes it. */
+async function readMembers(c: Reader, org: string) {
+  const rows = (await c.query<{ id: string; user_id: string; name: string; email: string; role: string; created_at: Date; at: Date | null }>(
+    `select m.id,u.id user_id,u.name,u.email,m.role,m."createdAt" created_at,v.updated_at at from member m join "user" u on u.id=m."userId"
+     left join user_avatar v on v.id=u.id where m."organizationId"=$1 order by u.name,u.id limit 1001`, [org])).rows
+  return { eligible: (await chains([org], c)).get(org)?.eligible ?? false, more: rows.length > 1000,
+    items: rows.slice(0, 1000).map(({ at, ...row }) => ({ ...row, ...(at ? { image: `/v1/engine/users/${row.user_id}/avatar?v=${at.getTime()}` } : {}) })) }
+}
 export const addMember = async (c: Reader, actor: string, org: string, b: Record<string,any>) => {
   if (Object.keys(b).some((k) => !["email","role"].includes(k)) || typeof b.email !== "string" || b.email.length > 254 || /[\u0000-\u001f\u007f]/.test(b.email)) return err(400,"invalid_request")
   const email = b.email.trim().toLowerCase()
@@ -1458,6 +1480,14 @@ export async function engine(r: Request) {
           return reply({ ok:true })
         })
       }
+      if (p[0] === "users" && p[2] === "avatar" && p.length === 3 && ID.test(p[1] ?? "") && r.method === "GET") return readSnapshot(async (c) => {
+        const id = p[1]!
+        const allowed = id === s.userId || await platformCapability(s.userId,"auth:user:read",c) || await sharesRoster(c, s.userId, id)
+        const png = allowed ? (await c.query<{ png: Buffer }>(`select png from user_avatar where id=$1`,[id])).rows[0]?.png : undefined
+        // No picture and no right give the same answer, so nobody learns whether an account exists.
+        if (!png) return err(404,"not_found")
+        return new Response(new Uint8Array(png), { headers: PICTURE })
+      })
       if (p[0] === "orgs" && p[2] === "avatar" && p.length === 3 && ID.test(p[1] ?? "")) {
         const org = p[1]!
         if (r.method === "GET") return readSnapshot(async (c) => {
@@ -2472,6 +2502,14 @@ export async function engine(r: Request) {
           return reply({ ok:true })
         })
       }
+      if (p[0] === "orgs" && p[2] === "members" && p.length === 3 && r.method === "GET") return readSnapshot(async (c) => {
+        const ref = p[1]
+        if (!ref || !ID.test(ref)) return err(400,"invalid_id")
+        const org = await recordId(c, "orgs", ref)
+        if (!org) return err(404,"not_found")
+        if (!await mayReadRoster(c, s.userId, org)) return err(403,"forbidden")
+        return reply(await readMembers(c, org))
+      })
       if (p[0] === "orgs" && p[2] === "members" && p.length === 3 && r.method === "POST") return transaction(async (c) => {
         const org = p[1]
         if (!org || !ID.test(org)) return err(400,"invalid_id")
