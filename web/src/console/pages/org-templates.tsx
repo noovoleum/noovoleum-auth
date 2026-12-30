@@ -137,12 +137,11 @@ function SameFeaturesCell({ template }: { template: Pick<TemplateRow, "name" | "
     </HoverCardTrigger>
     <HoverCardContent align="end" className="w-64 p-3 text-xs">
       <p className="mb-1.5 font-medium text-foreground">Same features as {template.name} now</p>
-      {/* ponytail: the first ten; a list of hundreds needs its own page. */}
-      <ul className="space-y-1.5">{template.organizations.slice(0, 10).map((o) => <li key={o.id} className="min-w-0">
+      {/* Every organization, in a list that scrolls as the picker's usage card does. */}
+      <ul className="max-h-72 space-y-1.5 overflow-y-auto">{template.organizations.map((o) => <li key={o.id} className="min-w-0">
         <Link to="/system/organizations/$id/apps" params={{ id: o.id }} className="touch:inline-flex touch:min-h-11 touch:items-center font-medium text-foreground underline underline-offset-4 hover:text-primary [overflow-wrap:anywhere]">{o.name}</Link>
         <div className="truncate text-muted-foreground">{o.slug}</div>
       </li>)}</ul>
-      {n > 10 && <p className="mt-2 text-muted-foreground">And {n - 10} more.</p>}
     </HoverCardContent>
   </HoverCard>
 }
@@ -181,7 +180,8 @@ export function OrgTemplatePage({ id }: { id: string | null }) {
   const [deletedElsewhere, setDeletedElsewhere] = useState(false)
   const trimmed = name.trim(), described = description.trim()
 
-  // Initialize from a fresh copy only; detect a concurrent version change without overwriting unsaved edits.
+  // Initialize from a fresh copy only; detect a concurrent version change without overwriting unsaved edits. Never from
+  // data that a failed read left behind.
   const take = (t: OrgTemplate) => {
     const permissions = t.permissions.filter((p) => registered.has(p))
     setSnapshot({ name: t.name, description: t.description, permissions, version: t.version })
@@ -191,14 +191,18 @@ export function OrgTemplatePage({ id }: { id: string | null }) {
     setConflict(null)
     setDeletedElsewhere(false)
   }
+  const CONFLICT = "Someone else changed this template while you were editing. Reloading shows the latest version and discards your changes."
+  // The version a reload took: the effect below must not raise the conflict again from an older closure while that lands.
+  const reloaded = useRef<number | null>(null)
   useEffect(() => {
-    if (isNew || !template || !ready || templates.fetchStatus !== "idle") return
+    if (isNew || !template || !ready || templates.isError || templates.fetchStatus !== "idle") return
     if (!snapshot) { take(template); return }
     if (template.version !== snapshot.version) {
+      if (reloaded.current === template.version) return
       if (trimmed === snapshot.name && described === snapshot.description && sortedKey(selected) === sortedKey(snapshot.permissions)) take(template)
-      else setConflict("Someone else changed this template while you were editing. Reload it to see the latest version before saving.")
+      else setConflict(CONFLICT)
     }
-  }, [isNew, template, ready, templates.fetchStatus, snapshot]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [isNew, template, ready, templates.isError, templates.fetchStatus, snapshot]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (isNew || !snapshot || templates.fetchStatus !== "idle" || templates.isError) return
     if (templates.isSuccess && !template) { setDeletedElsewhere(true); setConflict("This template was deleted elsewhere.") }
@@ -220,11 +224,14 @@ export function OrgTemplatePage({ id }: { id: string | null }) {
     else if (snapshot) { setName(snapshot.name); setDescription(snapshot.description); setSelected(new Set(snapshot.permissions)) }
   }
   const reload = async () => {
-    setError(null); setDeletedElsewhere(false)
-    // Without a copy, the effect below takes the fresh one whenever it arrives, so a stale closure cannot re-raise the conflict.
-    setSnapshot(null)
-    const res = await templates.refetch()
-    if (res.isSuccess && !res.data?.some((t: OrgTemplate) => t.id === id)) { setDeletedElsewhere(true); setConflict("This template was deleted elsewhere.") }
+    setError(null)
+    // The edit goes only when the fresh read has succeeded: after a failed one it is still here, and the conflict too.
+    const fresh = await templates.refetch()
+    if (!fresh.isSuccess) { setError("Could not read the template again. Your changes are still here."); return }
+    const latest = fresh.data?.find((t: OrgTemplate) => t.id === id)
+    if (!latest) { setDeletedElsewhere(true); setConflict("This template was deleted elsewhere."); return }
+    reloaded.current = latest.version
+    take(latest)
   }
   const save = async () => {
     if (busy || !canSave) return
@@ -249,7 +256,7 @@ export function OrgTemplatePage({ id }: { id: string | null }) {
       await cache.invalidateQueries({ queryKey: ["org-templates"] })
       if (isNew) void navigate({ to: "/system/organization-templates/$id", params: { id: targetId }, replace: true })
     } catch (e) {
-      if (e instanceof ApiError && e.code === "org_template_version") setConflict("Someone else changed this template while you were editing. Reload it to see the latest version before saving.")
+      if (e instanceof ApiError && e.code === "org_template_version") setConflict(CONFLICT)
       else setError(message(e))
       setBusy(false)
     }
@@ -278,10 +285,15 @@ export function OrgTemplatePage({ id }: { id: string | null }) {
     body = <><PageHeader title={isNew ? NEW_LABEL : "Template"} /><p role="alert">You don’t have access to this directory.</p></>
   } else if (isNew && !allowed) {
     body = <>{crumb}<PageHeader title={NEW_LABEL} /><p role="alert">Creating a template needs the Instance manager or Instance owner role.</p></>
+  } else if (!isNew && templates.isError && !snapshot) {
+    // Nothing to show yet. With a copy in hand, a failed read keeps the editor and says so beside the draft.
+    body = <>{crumb}<QueryState pending={false} error={templates.error} errorTitle="Could not load template" onRetry={() => void templates.refetch()} retrying={templates.isFetching}>{null}</QueryState></>
+  } else if (!isNew && template && catalogFailed && !snapshot) {
+    // The template is here but its features cannot be: said at once, not under a loading state that never ends.
+    body = <>{crumb}<PageHeader title={template.name} />
+      <p role="alert" className="text-sm text-destructive">Could not load the apps, so the features can’t be edited. Reload the page to try again.</p></>
   } else if (!isNew && (templates.isPending || (templates.isSuccess && !snapshot && (template || templates.isFetching)))) {
     body = <>{crumb}<QueryState pending pendingLabel="Loading template" error={null} errorTitle="Could not load template" onRetry={() => void templates.refetch()}>{null}</QueryState></>
-  } else if (!isNew && templates.isError) {
-    body = <>{crumb}<QueryState pending={false} error={templates.error} errorTitle="Could not load template" onRetry={() => void templates.refetch()} retrying={templates.isFetching}>{null}</QueryState></>
   } else if (!isNew && !template && !snapshot) {
     body = <>{crumb}<EmptyState icon={LayoutTemplate} title="Template not found" description="This template may have been deleted."
       action={<Button asChild variant="outline"><Link to={ORGANIZATION_TEMPLATES}>Back to templates</Link></Button>} /></>
@@ -293,7 +305,7 @@ export function OrgTemplatePage({ id }: { id: string | null }) {
         {crumb}
         <PageHeader title={heading} description={isNew ? "Pick what it allows in each app. It is copied onto an organization when somebody starts from it there." : undefined}
           actions={allowed && !isNew && template && !deletedElsewhere && (
-            <ConfirmButton mode="hold" label="Delete" variant="outline" className="text-tone-error hover:text-tone-error" disabled={stale || busy}
+            <ConfirmButton mode="hold" label="Delete" variant="outline" className="text-tone-error hover:text-tone-error" disabled={stale || busy || !!conflict}
               aria-label={`Delete ${template.name}`} description={`Delete ${template.name}. Organizations that already used it keep their apps and features.`} onConfirm={remove} />
           )} />
       </div>

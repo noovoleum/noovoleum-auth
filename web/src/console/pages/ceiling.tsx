@@ -100,8 +100,13 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
   const usage = useQuery(orgUsageQuery(orgId, me))
   // Templates to start from, and the template this organization has the same features as now. A failed read changes nothing else.
   const templates = useQuery({ ...orgTemplatesQuery(me.user.id), enabled: !!me.orgRead })
+  // The list as it stands: not while it is being read again, and not after that failed.
+  const listed = templates.isSuccess && !templates.isFetching ? templates.data ?? [] : []
   const [starting, setStarting] = useState(false)
-  const [chosen, setChosen] = useState<OrgTemplate | null>(null)
+  // The choice keeps the id and the version; the template is looked up in the current list, so one that is gone or
+  // changed under the dialog is no longer chosen.
+  const [choice, setChoice] = useState<{ id: string; version: number } | null>(null)
+  const chosen = choice ? listed.find((t) => t.id === choice.id && t.version === choice.version) ?? null : null
   const [savingTemplate, setSavingTemplate] = useState(false)
   const [templateName, setTemplateName] = useState("")
   const [templateDescription, setTemplateDescription] = useState("")
@@ -158,6 +163,8 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
     || vanishedStored.some((p) => stored.includes(p) !== draft.includes(p))
   )
   const canEdit = !!me.ceilingManage && !everything
+  // A load starts from the stored rows: it waits until they have arrived and are not being read again, and for an idle editor.
+  const ready = canEdit && loaded && !ceiling.waiting && !busy
 
   // Templates: counted over the registered features without those that administer Auth, which is also what a load touches.
   const features = useMemo(() => known.filter((p) => !administersAuth(p)), [known])
@@ -173,12 +180,13 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
     removed: features.filter((p) => !t.permissions.includes(p) && covers(selected, p)).length,
   })
   const load = (t: OrgTemplate) => {
-    setDraft(stored ? [...stored] : [])
+    if (!ready || !stored) return // never unknown rows for an empty draft
+    setDraft([...stored])
     toggleMany(templateChanges(t))
     setStarting(false)
   }
   // As with the usage above: not from an answer that is being read again or could not be.
-  const sameNow = (templates.isSuccess && !templates.isFetching ? templates.data : []).find((t) => t.organizations.some((o) => o.id === orgId))
+  const sameNow = listed.find((t) => t.organizations.some((o) => o.id === orgId))
   const { dialog: leaveDialog } = useUnsavedLeaveGuard(
     changed && canEdit,
     "You have unsaved changes to apps and features. Leaving will discard them.",
@@ -290,8 +298,8 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
   return <>
     {leaveDialog}
     <PageHeader title={APPS_AND_FEATURES} description="What this organization can use. No role there can allow more than this."
-      actions={canEdit && <div className="flex flex-wrap gap-2">
-        {!!templates.data?.length && <Button variant="outline" onClick={() => { setChosen(null); setStarting(true) }}>Start from template</Button>}
+      actions={canEdit && loaded && <div className="flex flex-wrap gap-2">
+        {listed.length > 0 && <Button variant="outline" onClick={() => { setChoice(null); setStarting(true) }}>Start from template</Button>}
         <Button variant="outline" onClick={() => { setTemplateName(""); setTemplateDescription(""); setTemplateError(null); setSavingTemplate(true) }}>Save as template</Button>
       </div>} />
     {sameNow && <p className="text-sm text-muted-foreground">Same features as the template <Link to="/system/organization-templates/$id" params={{ id: sameNow.id }} className="underline underline-offset-4 hover:text-foreground">{sameNow.name}</Link>.</p>}
@@ -351,29 +359,33 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
         </div>
       )}
     />}
-    {starting && <Dialog open onOpenChange={(open) => { if (!open) setStarting(false) }}><DialogContent>
+    {starting && canEdit && <Dialog open onOpenChange={(open) => { if (!open) setStarting(false) }}><DialogContent>
       <DialogHeader><DialogTitle>Start from template</DialogTitle>
         <DialogDescription>The template’s features are copied into this page. Nothing changes for the organization until you save.</DialogDescription></DialogHeader>
       <fieldset className="space-y-2">
         <legend className="sr-only">Templates</legend>
-        {(templates.data ?? []).map((t) => <label key={t.id} className="flex min-h-11 cursor-pointer items-start gap-3 rounded-lg border px-3 py-2 text-sm has-checked:border-primary">
-          <input type="radio" name="org-template" className="mt-1" checked={chosen?.id === t.id} onChange={() => setChosen(t)} />
+        {listed.map((t) => <label key={t.id} className="flex min-h-11 cursor-pointer items-start gap-3 rounded-lg border px-3 py-2 text-sm has-checked:border-primary">
+          <input type="radio" name="org-template" className="mt-1" checked={chosen?.id === t.id} onChange={() => setChoice({ id: t.id, version: t.version })} />
           <span className="min-w-0"><span className="font-medium [overflow-wrap:anywhere]">{t.name}</span>
             {t.description && <span className="block text-xs text-muted-foreground [overflow-wrap:anywhere]">{t.description}</span>}</span>
         </label>)}
       </fieldset>
-      {chosen && (sameAsStored(chosen)
-        ? <p role="status" className="text-sm text-muted-foreground">This organization already has exactly these features.</p>
-        : <p role="status" className="text-sm text-muted-foreground">
-          {(() => { const { added, removed } = againstScreen(chosen!); return <>+{added} added, −{removed} removed</> })()}
-          {draft !== null && " Your unsaved changes below will be replaced."}
-        </p>)}
+      {choice && (templates.isFetching || templates.isError
+        ? <p role="status" className="text-sm text-muted-foreground">The templates are being read again. Load is off until that is done.</p>
+        : !chosen
+          ? <p role="status" className="text-sm text-muted-foreground">That template is no longer in the list as it was chosen. Choose again.</p>
+          : sameAsStored(chosen)
+            ? <p role="status" className="text-sm text-muted-foreground">This organization already has exactly these features.</p>
+            : <p role="status" className="text-sm text-muted-foreground">
+              {(() => { const { added, removed } = againstScreen(chosen!); return <>+{added} added, −{removed} removed</> })()}
+              {draft !== null && " Your unsaved changes below will be replaced."}
+            </p>)}
       <DialogFooter>
         <Button variant="outline" onClick={() => setStarting(false)}>Cancel</Button>
-        <Button disabled={!chosen || sameAsStored(chosen!)} onClick={() => chosen && load(chosen)}>Load into editor</Button>
+        <Button disabled={!chosen || !ready || sameAsStored(chosen!)} onClick={() => chosen && load(chosen)}>Load into editor</Button>
       </DialogFooter>
     </DialogContent></Dialog>}
-    {savingTemplate && <Dialog open onOpenChange={(open) => { if (!open) setSavingTemplate(false) }}><DialogContent>
+    {savingTemplate && canEdit && <Dialog open onOpenChange={(open) => { if (!open && !templateBusy) setSavingTemplate(false) }}><DialogContent>
       <DialogHeader><DialogTitle>Save as template</DialogTitle>
         <DialogDescription>A named set of the features on screen now. It gives nobody access; it can be copied onto any organization later.</DialogDescription></DialogHeader>
       <form className="space-y-4" onSubmit={(event) => {
@@ -387,14 +399,17 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
           .catch((e: unknown) => setTemplateError(e instanceof Error ? e.message : "Could not save the template."))
           .finally(() => setTemplateBusy(false))
       }}>
-        <Field><FieldLabel htmlFor="template-name">Name</FieldLabel>
-          <Input id="template-name" value={templateName} onChange={(e) => { setTemplateError(null); setTemplateName(e.target.value) }} placeholder="Field partner" maxLength={80} autoComplete="off" required /></Field>
-        <Field><FieldLabel htmlFor="template-description">Description</FieldLabel>
-          <Input id="template-description" value={templateDescription} onChange={(e) => setTemplateDescription(e.target.value)} placeholder="What an organization gets from it" maxLength={200} autoComplete="off" /></Field>
+        {/* While it saves, nothing can be changed and the dialog stays: the answer belongs to what was sent. */}
+        <fieldset disabled={templateBusy} className="space-y-4">
+          <Field><FieldLabel htmlFor="template-name">Name</FieldLabel>
+            <Input id="template-name" value={templateName} onChange={(e) => { setTemplateError(null); setTemplateName(e.target.value) }} placeholder="Field partner" maxLength={80} autoComplete="off" required /></Field>
+          <Field><FieldLabel htmlFor="template-description">Description</FieldLabel>
+            <Input id="template-description" value={templateDescription} onChange={(e) => setTemplateDescription(e.target.value)} placeholder="What an organization gets from it" maxLength={200} autoComplete="off" /></Field>
+        </fieldset>
         <p className="text-sm text-muted-foreground">{count([...effectiveSelected].filter((p) => knownSet.has(p)).length, "registered feature")} on screen will be in it.</p>
         {templateError && <p role="alert" className="text-sm text-destructive">{templateError}</p>}
         <DialogFooter>
-          <Button type="button" variant="outline" onClick={() => setSavingTemplate(false)}>Cancel</Button>
+          <Button type="button" variant="outline" disabled={templateBusy} onClick={() => setSavingTemplate(false)}>Cancel</Button>
           <Button disabled={templateBusy || !templateName.trim() || ![...effectiveSelected].some((p) => knownSet.has(p))}>{templateBusy ? "Saving…" : "Save template"}</Button>
         </DialogFooter>
       </form>

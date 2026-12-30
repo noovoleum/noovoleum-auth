@@ -1249,7 +1249,9 @@ const ORG_TEMPLATE_MAX = 100
 const administers = (p: string) => /^(auth|platform|system):/.test(p)
 const featureKey = (xs: readonly string[]) => [...new Set(xs)].sort().join("\n")
 /** Every template by name, each with the organizations that allow exactly its registered features now: worked out while
- *  reading, stored nowhere. An organization with everything is left out: what it has grows with every app. */
+ *  reading, stored nowhere. An organization with everything is left out: what it has grows with every app. An empty set
+ *  matches nobody: a template of which nothing is registered any more, and an organization without one registered feature
+ *  (no rows, only what administers Auth, only names no app registers), would otherwise all "match" each other. */
 export const listOrgTemplates = async (c: Reader) => {
   const { rows } = await c.query<{ id: string; name: string; description: string; permissions: string[]; version: number; updated_at: Date }>(
     `select id::text,name,description,permissions,version,updated_at from org_template order by name,id`)
@@ -1267,7 +1269,7 @@ const templateNameTaken = (e: unknown) => { if ((e as { code?: string }).code ==
 export const saveOrgTemplate = async (c: Reader, actor: string, id: string, b: Record<string, any>) => {
   if (!UUID.test(id)) return err(400,"invalid_org_template")
   const name = typeof b.name === "string" ? b.name.trim() : "", description = b.description === undefined ? "" : typeof b.description === "string" ? b.description.trim() : null
-  if (!name || name.length>80 || description===null || description.length>200 || unsafeText(name) || unsafeText(description)
+  if (!name || name.length>80 || description===null || description.length>200 || unsafeText(b)
     || !Array.isArray(b.permissions) || !b.permissions.length || !b.permissions.every((p) => typeof p === "string" && p.length<=128 && !p.includes("*") && !administers(p))
     || !Number.isSafeInteger(b.version) || b.version<1 || Object.keys(b).some((k) => !["name","description","permissions","version"].includes(k))) return err(400,"invalid_org_template")
   if (!await platformCapability(actor,"auth:org.ceiling:manage",c)) return err(403,"forbidden")
