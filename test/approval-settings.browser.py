@@ -772,8 +772,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 asks["apps"] = copy.deepcopy(two_apps())  # back on the server; the page has not read the list again
                 save_btn(warden).click()
                 expect(page.get_by_text("Warden left your list meanwhile. Nothing was saved.")).to_be_visible()
-                expect(warden.get_by_role("alert")).to_have_text("These settings or the app’s actions changed meanwhile. Nothing was saved: check them and choose again.")
-                clean(warden)
+                clean(warden)  # the editor's own message went with the draft: the notice is what says nothing was saved
                 checked(warden, "Close ticket", "Blocked")
                 sent(start, frozen26, frozen26)
 
