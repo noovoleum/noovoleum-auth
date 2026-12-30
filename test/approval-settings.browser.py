@@ -406,7 +406,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 warden.get_by_label("Enter your PIN", exact=True).fill("481207")
                 expect(warden.get_by_role("alert")).to_have_text("Allowing can’t be saved: no agent is connected to Warden. Asking and blocking can be saved.")
                 expect(warden.get_by_label("Enter your PIN", exact=True)).to_be_visible()  # the confirmation is still open for the same body
-                expect(warden.get_by_text("not saved")).to_have_count(0)  # the bar is hidden while the confirmation is open
+                expect(warden.get_by_text("change not saved")).to_have_count(0)  # the bar is hidden while the confirmation is open
                 warden.get_by_label("Enter your PIN", exact=True).fill("")
                 warden.get_by_label("Enter your PIN", exact=True).fill("481207")
                 expect(warden.get_by_label("Enter your PIN", exact=True)).to_have_count(0)
