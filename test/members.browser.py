@@ -547,6 +547,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("Devi Lestari", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Add member", exact=True)).to_have_count(0)
             expect(actions("devi@nusantara.example")).to_have_count(0)
+            # A reader who may not read the custom roles still gets the ones people hold: from the rows, on the first load.
+            filter_budi = page.get_by_role("combobox", name="Filter by role", exact=True)
+            expect(filter_budi).to_contain_text("All roles")
+            expect(page.get_by_text("1 dispatcher", exact=True)).to_be_visible()
+            filter_budi.click()
+            page.get_by_role("option", name="dispatcher", exact=True).click()
+            expect(page.locator("tbody tr[data-slot=table-row]")).to_have_count(1)
+            filter_budi.click()
+            page.get_by_role("option", name="All roles", exact=True).click()
+            expect(page.locator("tbody tr[data-slot=table-row]")).to_have_count(4)
 
             # An admin neither changes nor removes an owner, and staff rows are never removed.
             rosters["nusantara"][:] = [*deepcopy(NUSANTARA), member("wulan", "owner,dispatcher"), member("tono", "platform_admin")]
@@ -1400,7 +1410,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert writes == [("DELETE", "nusantara/members/m-sari", None)], writes
             members_down[0] = False
             page.get_by_role("button", name="Retry", exact=True).click()
-            expect(page.get_by_text("Ratna Wibowo", exact=True)).to_be_visible()
+            expect(page.get_by_role("link", name=re.compile("^Ratna Wibowo"))).to_be_visible()
             rosters["nusantara"][:] = deepcopy(NUSANTARA)
             custom_roles[:] = [{"id": "r1", "role": "dispatcher", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"}]
             writes.clear()

@@ -327,7 +327,7 @@ export function Members({ orgId }: { orgId: string }) {
     }
     const ids = [...new Set(["owner", "admin", "member", ...(custom ?? []).map((r) => r.role), ...rows.flatMap((r) => r.roles.map((h) => h.id))])]
     return ids.map((id) => ({ id, label: id })).sort((a, b) => byRole(a.id, b.id))
-  }, [pinned, appRolesKnown, appRoles.data, custom])
+  }, [pinned, appRolesKnown, appRoles.data, custom, rows])
   const counts = complete && appRolesKnown
     ? options.map((o) => [o, rows.filter((r) => r.roles.some((h) => h.id === o.id)).length] as const).filter(([, n]) => n > 0)
     : []
@@ -338,34 +338,31 @@ export function Members({ orgId }: { orgId: string }) {
   const [removing, setRemoving] = useState<{ id: string; name: string; email: string } | null>(null)
   const [removingBusy, setRemovingBusy] = useState(false)
   const [removingError, setRemovingError] = useState<string | null>(null)
-  // Set when the server refused or no longer knew the membership: only Close until a new read has come in.
-  const [retiredAt, setRetiredAt] = useState<number | null>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   // The list was really read: a failed read is unverified, never proof that a person is gone or a right is lost.
   const listVerified = query.isSuccess && !query.isFetching && !checking
   const target = removing ? members.find((m) => m.id === removing.id) : undefined
   const targetRight = target ? rights(target).canRemove : false
-  const retired = retiredAt !== null && query.dataUpdatedAt <= retiredAt
   const removalGone = removing !== null && listVerified && !target
   const removalDenied = removing !== null && listVerified && !!target && !targetRight
-  const removalAllowed = removing !== null && listVerified && !!target && targetRight && !retired
-  const askRemove = (m: OrgMember) => { setRemovingError(null); setRetiredAt(null); setRemoving({ id: m.id, name: memberName(m), email: m.user.email ?? "" }) }
+  const removalAllowed = removing !== null && listVerified && !!target && targetRight
+  const askRemove = (m: OrgMember) => { removalDone.current = false; setRemovingError(null); setRemoving({ id: m.id, name: memberName(m), email: m.user.email ?? "" }) }
   // Where the focus goes when the question closes: the row's menu button if it is there and enabled, else the search
   // field, else the page heading. Never when the person has put the focus somewhere else meanwhile.
-  const placeFocus = (id: string | undefined) => requestAnimationFrame(() => {
-    const now = document.activeElement
-    if (now && now !== document.body) return
-    const menu = id ? document.getElementById(`member-menu-${id}`) : null
-    if (menu instanceof HTMLButtonElement && !menu.disabled && menu.offsetParent !== null) { menu.focus(); return }
-    if (searchRef.current && !searchRef.current.disabled && searchRef.current.offsetParent !== null) { searchRef.current.focus(); return }
+  // Set before the question closes on a removal, so the dialog's own final focus never returns to the row that is going.
+  const removalDone = useRef(false)
+  // Where the focus goes when the question closes: the row's menu button if it is there, enabled and visible, else the
+  // search field, else the page heading.
+  const finalFocus = () => {
+    const menu = !removalDone.current && removing ? document.getElementById(`member-menu-${removing.id}`) : null
+    if (menu instanceof HTMLButtonElement && !menu.disabled && menu.offsetParent !== null) return menu
+    const search = searchRef.current
+    if (search && !search.disabled && search.offsetParent !== null) return search
     const heading = document.querySelector<HTMLElement>("main h1")
-    if (heading) { heading.tabIndex = -1; heading.focus() }
-  })
-  const closeRemove = () => {
-    const id = removing?.id
-    setRemoving(null); setRemovingError(null); setRetiredAt(null)
-    placeFocus(id)
+    if (heading) heading.tabIndex = -1
+    return heading
   }
+  const closeRemove = () => { removalDone.current = false; setRemoving(null); setRemovingError(null) }
   const removeMember = async () => {
     // The same condition, asked again just before sending: it may have changed while the question was open.
     if (!removing || !removalAllowed) return
@@ -373,12 +370,19 @@ export function Members({ orgId }: { orgId: string }) {
     try {
       await json(membersPath(orgId, removing.id), { method: "DELETE" })
       toast.success(`${removing.name} removed`)
+      removalDone.current = true
       setRemoving(null)
       await refresh()
-      placeFocus(removing.id)
+      // The refresh may have taken the search field away too (the last member, a failed read): once the page has
+      // drawn again, the heading takes the focus if the document has it.
+      requestAnimationFrame(() => setTimeout(() => {
+        if (document.activeElement && document.activeElement !== document.body) return
+        const heading = document.querySelector<HTMLElement>("main h1")
+        if (heading) { heading.tabIndex = -1; heading.focus() }
+      }, 0))
     } catch (e) {
       setRemovingError(e instanceof ApiError && e.status === 404 ? "That membership no longer exists." : e instanceof Error ? e.message : "Could not remove the member.")
-      setRetiredAt(query.dataUpdatedAt)
+      // A refused or missing membership is only Close until a new read has come in.
       void query.refetch()
     } finally { setRemovingBusy(false) }
   }
@@ -470,7 +474,7 @@ export function Members({ orgId }: { orgId: string }) {
       )}
       {removing && (
         <AlertDialog open onOpenChange={(open) => { if (!open && !removingBusy) closeRemove() }}>
-          <AlertDialogContent>
+          <AlertDialogContent finalFocus={finalFocus}>
             <AlertDialogHeader>
               <AlertDialogTitle>{removalGone ? "Remove member?" : `Remove ${removing.name}?`}</AlertDialogTitle>
               <AlertDialogDescription>

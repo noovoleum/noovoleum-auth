@@ -228,6 +228,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 waiting.fulfill(json={"items": [], "next": None})
             held.clear()
             expect(page.get_by_label("Action prefix", exact=True)).to_be_focused()
+            page.goto(origin + "/audit")
+            expect(event_row("member.role")).to_be_visible()
 
             panel = page.get_by_role("complementary", name="Event")
             row = event_row("member.role")
