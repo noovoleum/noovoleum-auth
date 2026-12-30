@@ -226,11 +226,11 @@ function DataTable<TFeatures extends TableFeatures, TData extends RowData>({
 }
 
 /** A row's actions behind one button, opened to the end of the row. */
-function RowMenu({ label, children, disabled }: { label: string; children: ReactNode; disabled?: boolean }) {
+function RowMenu({ id, label, children, disabled }: { id?: string; label: string; children: ReactNode; disabled?: boolean }) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button type="button" variant="ghost" size="icon-sm" aria-label={label} disabled={disabled} className="text-muted-foreground">
+        <Button id={id} type="button" variant="ghost" size="icon-sm" aria-label={label} disabled={disabled} className="text-muted-foreground">
           <Ellipsis />
         </Button>
       </DropdownMenuTrigger>

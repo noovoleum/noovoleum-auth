@@ -28,10 +28,10 @@ function Person({ name, email, picture, you, className }: PersonProps) {
         <AvatarFallback className="bg-accent text-xs font-semibold text-accent-foreground">{initials(shown)}</AvatarFallback>
       </Avatar>
       <span data-slot="person-names" className="grid min-w-0 leading-[1.35]">
-        <b className="truncate text-sm font-[570] group-hover/person:underline group-hover/person:underline-offset-3">
+        <b className="truncate text-sm font-[570] group-hover/person:underline group-hover/person:underline-offset-3 max-lg:whitespace-normal max-lg:[overflow-wrap:anywhere]">
           {shown}{you && <span className="font-normal text-muted-foreground"> (you)</span>}
         </b>
-        {below && <span className="truncate text-[12.5px] font-normal text-[color-mix(in_srgb,var(--muted-foreground)_85%,var(--foreground))]">{below}</span>}
+        {below && <span className="truncate text-[12.5px] font-normal text-[color-mix(in_srgb,var(--muted-foreground)_85%,var(--foreground))] max-lg:whitespace-normal max-lg:[overflow-wrap:anywhere]">{below}</span>}
       </span>
     </span>
   )
