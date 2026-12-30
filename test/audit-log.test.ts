@@ -31,6 +31,9 @@ test("only a recorded grant gets the access tag; refused calls take precedence o
   }
   expect(tagFor(event("mcp.refused", { mcpTool: "example" }))).toBe("Blocked")
   expect(tagFor(event("mcp.call", { status: "started" }))).toBe("Agent")
+  // An approved change an agent made carries its tool, whatever the event is called.
+  expect(tagFor(event("member.role", { previousRole: "owner", role: "admin", mcpTool: "example" }))).toBe("Agent")
+  expect(tagFor(event("other.new_event", { mcpTool: "example" }))).toBe("Agent")
 })
 
 test("audit groups reject unknown keys and select exact evidence names", async () => {

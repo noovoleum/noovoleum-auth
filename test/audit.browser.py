@@ -162,6 +162,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(button("Agents")).to_be_visible()
             expect(page.get_by_role("button", name="Export CSV", exact=True)).to_be_visible()
             assert "limit=50" in requests[-1]
+            # A first load moves no focus: the page opens where the browser left it.
+            assert page.evaluate("!document.activeElement || document.activeElement === document.body"), page.evaluate("document.activeElement?.outerHTML?.slice(0, 120)")
             # Nothing is marked chosen until a row is tapped: the detail beside the list does not mark the first row.
             expect(page.locator('[data-audit-row][aria-current="true"]')).to_have_count(0)
             if phone:
@@ -172,10 +174,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # A failed keyset page keeps already-loaded rows visible and offers inline retry.
             state["fail"] = True
             page.get_by_role("button", name="Load more", exact=True).click()
-            expect(page.get_by_role("alert").filter(has_text="Couldn’t load more audit activity")).to_be_visible()
+            failed = page.get_by_role("alert").filter(has_text="Couldn’t load more audit activity")
+            expect(failed).to_be_visible()
             expect(event_row("member.role")).to_be_visible()
+            # The button that was pressed is gone with its page: the focus lands on Retry, never on the document.
+            expect(failed.get_by_role("button", name="Retry", exact=True)).to_be_focused()
             state["fail"] = False
-            page.get_by_role("alert").filter(has_text="Couldn’t load more audit activity").get_by_role("button", name="Retry", exact=True).click()
+            failed.get_by_role("button", name="Retry", exact=True).click()
 
             # Keyset load-more appends the cursor page instead of replacing the table.
             expect(event_row("app.registered")).to_be_visible()
@@ -203,6 +208,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 button("Back to list").click()
                 expect(row).to_be_focused()
 
+            # Apply reloads the list without touching the focus.
+            page.get_by_role("button", name="Apply", exact=True).focus()
+            apply()
+            expect(event_row("member.role")).to_be_visible()
+            assert page.evaluate("!document.activeElement?.matches('[data-audit-row]')"), page.evaluate("document.activeElement?.outerHTML?.slice(0, 120)")
             button("More filters").click()
             # Filters are applied as query parameters and can be cleared.
             page.get_by_label("Action prefix", exact=True).fill("member.")

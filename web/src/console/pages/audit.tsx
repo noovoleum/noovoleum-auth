@@ -254,15 +254,21 @@ function AuditLog({ orgId }: { orgId?: string }) {
   const rows = query.data?.pages.flatMap((p) => p.items) ?? []
   const selected = selection && rows.includes(selection) ? selection : undefined, shown = selected ?? rows[0]
   // Nothing is marked chosen until a row is: the first row only fills the detail beside the list.
-  const list = useRef<HTMLElement>(null), loaded = useRef(-1)
+  const list = useRef<HTMLElement>(null), retryMore = useRef<HTMLButtonElement>(null)
+  // Only a pressed Load more (or its Retry) moves the focus, and only if the button took the focus with it: never the first
+  // load, never Apply, never someone who has moved on.
+  const asked = useRef<number | null>(null)
+  const askMore = () => { asked.current = rows.length; void query.fetchNextPage() }
   useEffect(() => {
-    const before = loaded.current
-    loaded.current = rows.length
-    // Load more replaces its button on the last page: the focus lands on the first row that came in, never on the document.
-    if (before >= 0 && rows.length > before && (!document.activeElement || document.activeElement === document.body)) {
-      list.current?.querySelectorAll<HTMLElement>("button[data-audit-row]")[before]?.focus()
-    }
-  }, [rows.length])
+    const from = asked.current
+    if (from === null || query.isFetchingNextPage) return
+    asked.current = null
+    if (document.activeElement && document.activeElement !== document.body) return
+    const buttons = list.current?.querySelectorAll<HTMLElement>("button[data-audit-row]")
+    if (query.isFetchNextPageError) retryMore.current?.focus()
+    else if (rows.length > from) buttons?.[from]?.focus()
+    else buttons?.[rows.length - 1]?.focus()
+  }, [rows.length, query.isFetchingNextPage, query.isFetchNextPageError])
   const denied = query.error instanceof ApiError && query.error.status === 403
   const apply = (f: Filters) => {
     setSelection(undefined)
@@ -303,8 +309,8 @@ function AuditLog({ orgId }: { orgId?: string }) {
                 }} />
               </Fragment>
             })}
-            {query.isFetchNextPageError ? <div role="alert" className="flex items-center gap-3 py-3 text-sm">Couldn’t load more audit activity.<Button variant="outline" onClick={() => void query.fetchNextPage()}>Retry</Button></div>
-              : query.hasNextPage && <Button className="m-2.5" variant="outline" disabled={query.isFetchingNextPage} onClick={() => void query.fetchNextPage()}>{query.isFetchingNextPage ? "Loading…" : "Load more"}</Button>}
+            {query.isFetchNextPageError ? <div role="alert" className="flex items-center gap-3 py-3 text-sm">Couldn’t load more audit activity.<Button ref={retryMore} variant="outline" onClick={askMore}>Retry</Button></div>
+              : query.hasNextPage && <Button className="m-2.5" variant="outline" disabled={query.isFetchingNextPage} onClick={askMore}>{query.isFetchingNextPage ? "Loading…" : "Load more"}</Button>}
           </section>
           <aside aria-label="Event" className={cn("min-w-0 rounded-lg border bg-card p-4 [overflow-wrap:anywhere] lg:sticky lg:top-16 lg:max-h-[calc(100dvh-5rem)] lg:overflow-y-auto", !selected && "max-lg:hidden")}>
             <Button ref={back} className="mb-3 lg:hidden" variant="outline" onClick={() => {
