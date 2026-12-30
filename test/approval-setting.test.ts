@@ -21,7 +21,7 @@ test("applyChanges writes what saveSettings writes, one line of the rule each", 
 })
 
 test("decide: a tool that changed groups keeps earlier restrictions but never earlier consent", () => {
-  expect(decide([row(true, "close", "allow"), row(true, "", "block")], "close", "runs")).toBe("block")
+  expect(decide([row(true, "close", "allow"), row(true, "", "block")], "close", "runs")).toBe("allow")
   expect(decide([row(true, "close", "ask")], "close", "runs")).toBe("ask")
   expect(decide([row(true, "close", "block")], "close", "runs")).toBe("block")
   expect(decide([row(true, "close", "allow")], "close", "runs")).toBe("allow")

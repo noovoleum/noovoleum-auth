@@ -381,16 +381,22 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 asks["plan"] = [{"status": 403, "code": "step_up_required"}]
                 save_btn(warden).click()
                 expect(warden.get_by_role("button", name="Confirm with passkey", exact=True)).to_be_visible()
-                page.get_by_role("navigation", name="Apps").get_by_role("link", name="Field ⟨U+202E⟩work").click()
+                # On a phone the app list is a step behind the article, so the article's own way back to the list is the link that changes ?app=.
+                away = warden.get_by_role("link", name="Apps", exact=True) if phone else page.get_by_role("navigation", name="Apps").get_by_role("link", name="Field ⟨U+202E⟩work")
+                away.click()
                 expect(page.get_by_role("alertdialog")).to_contain_text("You have unsaved changes to the approval settings for Warden.")
                 expect(warden.get_by_role("button", name="Confirm with passkey", exact=True)).to_have_count(0)
                 page.get_by_role("button", name="Stay", exact=True).click()
                 expect(page).to_have_url(origin + "/approvals/settings?app=warden")
                 expect(warden.get_by_role("button", name="Confirm with passkey", exact=True)).to_be_visible()
-                page.get_by_role("navigation", name="Apps").get_by_role("link", name="Field ⟨U+202E⟩work").click()
+                away.click()
                 page.get_by_role("button", name="Discard and leave", exact=True).click()
-                expect(page).to_have_url(origin + "/approvals/settings?app=field")
-                expect(app("Field ⟨U+202E⟩work")).to_be_visible()
+                if phone:
+                    expect(page).to_have_url(origin + "/approvals/settings")
+                    expect(page.get_by_role("navigation", name="Apps")).to_be_visible()
+                else:
+                    expect(page).to_have_url(origin + "/approvals/settings?app=field")
+                    expect(app("Field ⟨U+202E⟩work")).to_be_visible()
 
                 # 15. A stored block in the other group is shown where the action is now; an action that always asks can be blocked.
                 state([R("close_ticket", True, "block")])
