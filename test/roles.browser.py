@@ -1105,10 +1105,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             refresh_role({"audit": ["read"]})
             assert check("ac:update").is_checked() and check("member:create").is_checked(), "refresh replaced draft"
             save_role = page.get_by_role("button", name="Save role", exact=True)
-            save_role.click()
+            with page.expect_response(lambda r: r.request.method == "PUT" and "/roles/assistant" in r.url) as put_response:
+                save_role.click()
+            put_response.value.finished()
+            assert tenant_updates[-1][2]["was"] == changed, "draft must keep its starting map"
             expect(page.get_by_text("Someone else changed this role", exact=False)).to_be_visible()
             assert check("ac:update").is_checked(), "role_changed"
-            assert tenant_updates[-1][2]["was"] == changed, "draft must keep its starting map"
             page.get_by_role("button", name="Reload role", exact=True).click()
             expect(check("member:create")).not_to_be_checked()
 
@@ -1502,8 +1504,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # A failed refresh of the role keeps the picker and its picks on the page: it still asks, and they are back after Retry.
             fail_tenant_roles_get[0] = True
             reconnect()
-            expect(page.get_by_text("The role could not be read again", exact=False)).to_be_visible()
-            expect(page.get_by_text("Could not load custom roles.", exact=True)).to_have_count(0)
+            page.get_by_text("The role could not be read again", exact=False).or_(page.get_by_text("Could not load custom roles.", exact=True)).wait_for()
+            assert page.get_by_text("The role could not be read again", exact=False).is_visible(), "background read failure must keep the draft and say so"
+            assert page.get_by_text("Could not load custom roles.", exact=True).count() == 0, "background read failure must keep the draft and say so"
             page.get_by_role("main").get_by_role("link", name="Roles", exact=True).click()
             expect(leave).to_be_visible()
             leave.get_by_role("button", name="Stay", exact=True).click()
