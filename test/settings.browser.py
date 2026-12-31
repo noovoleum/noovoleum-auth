@@ -174,6 +174,7 @@ def run(browser, origin, width, theme):
     # An owner changes the name; the slug is only shown.
     writes.clear()
     expect(page.locator("#org-slug")).to_have_count(0)
+    assert page.get_by_label("Name", exact=True).is_enabled(), "organization:update should enable Name"
     page.get_by_label("Name", exact=True).fill("Nusantara")
     save.click()
     expect(save).to_be_disabled()
