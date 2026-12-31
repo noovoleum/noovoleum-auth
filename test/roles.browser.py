@@ -380,6 +380,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     elif method == "DELETE":
                         tenant_roles.remove(current)
                         return r.fulfill(json={"ok": True})
+                    elif name == "assistant" and "team" in current["permission"]:
+                        assert body["was"] == current["permission"], "was must preserve the entire stored map"
                     elif body["was"] != current["permission"]:
                         return r.fulfill(status=409, json={"code": "role_changed"})
                     assert method == "PUT" and set(body) == {"permission", "was"}
@@ -1049,40 +1051,73 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         r.fulfill(json=ceilings[org])
             limit["blocked"] = ["nexus:box:edit"]
             original = deepcopy(me_state)
-            tenant.update(role="editor", may=["ac:read", "ac:update", "member:create", "audit:read"],
-                          permissions=["nexus:box:read", "sso:connection:read"])
             me_state.update(orgRead=False, orgManage=False)
-            stored = {"ac": ["read"], "audit": ["read"], "nexus:box": ["read", "command"], "team": ["update"],
-                      "invitation": ["cancel"], "retired:thing": ["view"], "member": ["create"], "sso:connection": ["read"]}
-            tenant_roles.append({"role": "assistant", "id": "ra", "permission": deepcopy(stored)})
+            tenant.update(role="editor", permissions=["nexus:box:read", "sso:connection:read"])
+            for right in ("member:create", "member:update"):
+                tenant["may"] = ["ac:read", right]
+                page.goto(role_list)
+                expect(page.get_by_text(re.compile("^\\d+ roles · 3 built-in$|You can’t see custom roles here")).first).to_be_visible()
+                assert page.get_by_role("link", name="dispatcher", exact=True).is_visible(), "custom role list: " + right
+
+            tenant["may"] = ["ac:read", "ac:update", "ac:delete", "member:create", "audit:read"]
+            tenant_roles.append({"role": "assistant", "id": "ra", "permission": {"audit": ["read"], "nexus:box": ["read"]}})
             page.goto(role_list + "/assistant")
             expect(check("ac:read")).to_have_count(0)
             expect(check("ac:update")).to_be_enabled()
             assert check("member:delete").is_disabled(), "unheld member permission"
             assert check("sso:connection:manage").is_disabled(), "unheld single sign-on permission"
             expect(page.get_by_text("Whoever manages single sign-on", exact=False)).to_be_visible()
-            expect(page.get_by_role("button", name="Delete assistant")).to_have_count(0)
             expect(auth.get_by_text("You don’t have this yourself", exact=False).first).to_be_visible()
             expect(check("nexus:box:edit")).to_be_disabled()
             shot("role-custom")
+
+            def refresh_role(permission):
+                tenant_roles[-1]["permission"] = permission
+                with page.expect_response("**/api/auth/organization/list-roles?*") as response:
+                    reconnect()
+                response.value.finished()
+                page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))")
+
+            changed = {"audit": ["read"], "member": ["create"], "nexus:box": ["read"]}
+            refresh_role(changed)
+            assert check("member:create").is_checked(), "clean editor must follow the latest role"
+            check("ac:update").click()
+            refresh_role({"audit": ["read"]})
+            assert check("ac:update").is_checked() and check("member:create").is_checked(), "refresh replaced draft"
+            save_role = page.get_by_role("button", name="Save role", exact=True)
+            save_role.click()
+            expect(page.get_by_text("Someone else changed this role", exact=False)).to_be_visible()
+            assert check("ac:update").is_checked(), "role_changed"
+            assert tenant_updates[-1][2]["was"] == changed, "draft must keep its starting map"
+            page.get_by_role("button", name="Reload role", exact=True).click()
+            expect(check("member:create")).not_to_be_checked()
+
+            stored = {"ac": ["read"], "audit": ["read"], "nexus:box": ["read", "command"], "team": ["update"],
+                      "invitation": ["cancel"], "retired:thing": ["view"], "member": ["create"], "sso:connection": ["read"]}
+            tenant_roles[-1]["permission"] = deepcopy(stored)
+            limit["blocked"] = ["nexus:box:command"]
+            page.reload()
+            expect(check("nexus:box:command")).to_be_checked()
+            assert check("nexus:box:command").is_disabled() and check("ac:update").is_disabled(), "stored grants must lock editor"
+            expect(check("team:update")).to_be_disabled()
+            assert not page.get_by_role("button", name="Delete assistant").is_visible(), "stored grants must block delete"
+            expect(page.get_by_text("This role includes access you don’t have", exact=False)).to_be_visible()
+            shot("role-beyond-access")
+            me_state.update(original)
+            page.reload()
             check("nexus:box:command").click()
             expect(check("nexus:box:command")).to_be_disabled()
-            save_role = page.get_by_role("button", name="Save role", exact=True)
             for p in ("team:update", "invitation:cancel", "retired:thing:view"):
                 expect(save_role).to_be_disabled()
                 check(p).click()
                 expect(check(p)).to_be_disabled()
             check("ac:update").click()
-            # A delegate cannot change a role whose old grants exceed their own, even to remove those grants.
-            tenant_update_error[0] = (403, "forbidden")
             save_role.click()
-            expect(page.get_by_role("alert").filter(has_text="You can’t change this role")).to_be_visible()
-            assert check("ac:update").is_checked() and not check("team:update").is_checked()
+            expect(page.get_by_role("region", name="Unsaved changes")).to_have_count(0)
+            assert tenant_updates[-1][0] == "PUT"
             assert tenant_updates[-1][2]["was"] == stored, "was must preserve the entire stored map"
             assert sorted(tenant_updates[-1][2]["permission"]["ac"]) == ["read", "update"]
-            page.get_by_role("region", name="Unsaved changes").get_by_role("button", name="Discard").click()
             tenant_roles.pop()
-            me_state.update(original)
             limit.pop("blocked")
             limit["permissions"].pop()
             APPS.pop()
@@ -1106,9 +1141,19 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("alert").filter(has_text="still uses this role")).to_be_visible()
             assert check("member:create").is_checked(), "role_in_use"
             shot("role_in_use")
+            page.evaluate("""() => {
+              window.falseDeletion = false
+              new MutationObserver(records => {
+                for (const record of records) for (const node of record.addedNodes) {
+                  if (node.textContent?.includes('This role was deleted elsewhere.')) window.falseDeletion = true
+                }
+              }).observe(document.body, {childList: true, subtree: true})
+            }""")
             hold(page.get_by_role("button", name="Delete editor", exact=True))
             expect(page).to_have_url(role_list)
             assert tenant_updates[-1] == ("DELETE", "editor", None)
+            expect(page.get_by_role("link", name="editor", exact=True)).to_have_count(0)
+            assert not page.evaluate("window.falseDeletion"), "successful delete reported as external deletion"
 
             # Tenant create page at /roles/-/new allows a role called "new", which opens with both tabs and can be deleted.
             page.get_by_role("link", name="New role", exact=True).click()

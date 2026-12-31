@@ -113,8 +113,6 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
   const builtin = roleId && Object.hasOwn(tenantRoles, roleId) ? roleId as BuiltIn : undefined
   const source = rolesSource(me, orgId)
   const checking = useAtomValue(meAtom).waiting
-  const canEdit = !builtin && may(org, isNew ? "ac:create" : "ac:update")
-  const canDelete = !builtin && may(org, "ac:delete")
   const canManagePeople = !builtin && (may(org, "member:update") || me.orgManage === true)
   const admin = isOrgAdmin(myRole)
   const roles = useQuery({ ...orgRolesQuery(me, orgId), enabled: !isNew && !builtin && source !== undefined })
@@ -144,21 +142,23 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
     setConflict(null)
     setDeletedElsewhere(false)
   }
-  useEffect(() => {
-    if (isNew || builtin || roles.fetchStatus !== "idle" || !roles.isSuccess) return
-    if (!snapshot && role) start(role)
-    if (snapshot && !role) {
-      setDeletedElsewhere(true)
-      setConflict("This role was deleted elsewhere.")
-    }
-  }, [isNew, builtin, role, roles.fetchStatus, roles.isSuccess, snapshot])
-
   const baseSet = useMemo(() => new Set(snapshot?.permissions ?? []), [snapshot])
   const added = useMemo(() => [...selected].filter((p) => !baseSet.has(p)).length, [selected, baseSet])
   const removed = useMemo(() => [...baseSet].filter((p) => !selected.has(p)).length, [selected, baseSet])
   const dirty = isNew ? name.trim().length > 0 || selected.size > 0 : snapshot !== null && (added > 0 || removed > 0)
+  useEffect(() => {
+    if (busy || isNew || builtin || roles.fetchStatus !== "idle" || !roles.isSuccess) return
+    if (role && (!snapshot || (!dirty && role.permission !== snapshot.was))) start(role)
+    if (snapshot && !role) {
+      setDeletedElsewhere(true)
+      setConflict("This role was deleted elsewhere.")
+    }
+  }, [busy, dirty, isNew, builtin, role, roles.fetchStatus, roles.isSuccess, snapshot])
 
-
+  // Delegation checks the old grants even on delete. Removing a grant from the draft cannot change that.
+  const exceedsAccess = !admin && snapshot?.permissions.some((p) => !held(p))
+  const canEdit = !builtin && !exceedsAccess && may(org, isNew ? "ac:create" : "ac:update")
+  const canDelete = !builtin && !exceedsAccess && may(org, "ac:delete")
   const trimmed = name.trim()
   const nameValid = !isNew || (ROLE_NAME_RE.test(trimmed) && !trimmed.startsWith("platform_") && !Object.hasOwn(tenantRoles, trimmed))
   const extraCounts = useMemo(
@@ -255,8 +255,8 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
       await json(rolePath(role.role), { method: "DELETE" })
       toast.success(`Role ${role.role} deleted`)
       allowLeave()
+      await navigate({ to: "/orgs/$orgId/roles", params: { orgId: slug }, replace: true })
       await refresh()
-      void navigate({ to: "/orgs/$orgId/roles", params: { orgId: slug }, replace: true })
     } catch (e) { failed(e) }
     finally { setBusy(false) }
   }
@@ -378,7 +378,7 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
               </Alert>
             )}
             {canEdit && ready && [...selected].some((p) => grantableSet.has(p) && (!available.has(p) || !held(p))) &&
-              <p role="alert" className="text-sm text-muted-foreground">Uncheck locked permissions before saving. If the role already exceeds your access, ask an owner or admin to change it.</p>}
+              <p role="alert" className="text-sm text-muted-foreground">Uncheck locked permissions before saving.</p>}
             {builtin && org?.eligible === false ? <p>This organization is inactive.</p> : catalogFailed ? null : !ready ? (
               <Skeleton className="h-32 w-full" aria-label="Loading permissions" />
             ) : (
@@ -427,6 +427,7 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
           />
         </div>
 
+        {exceedsAccess && <p className="text-sm text-muted-foreground">This role includes access you don’t have, so only an owner or admin can change it.</p>}
         {canDelete && role && !deletedElsewhere && <p className="text-xs text-muted-foreground">
           {holders.length > 0 && "People still hold this role. "}To delete it, first remove it from all members and pending invitations.
         </p>}

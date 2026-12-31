@@ -186,8 +186,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if role is None:
                     return refuse(r, 403, "USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION")
                 assert route == "list-roles", route
-                # Needs ac:read, which platform_* and custom roles never hold.
-                if not {"owner", "admin", "member"} & set(role.split(",")):
+                # The console stores ac:read with delegated member management.
+                if not {"owner", "admin", "member"} & set(role.split(",")) and not viewer.get("may"):
                     return refuse(r, 403, "YOU_ARE_NOT_ALLOWED_TO_LIST_A_ROLE")
                 if down[0]:
                     return r.fulfill(status=503, json={"message": "unavailable"})
@@ -362,6 +362,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if right == "member:create":
                     expect(actions(PEOPLE["sari"][1])).to_have_count(0)
                 else:
+                    assert actions(PEOPLE["sari"][1]).is_visible(), right
                     actions(PEOPLE["sari"][1]).click()
                     wanted = "Edit roles" if right == "member:update" else "Remove"
                     expect(page.get_by_role("menuitem")).to_have_text([wanted])

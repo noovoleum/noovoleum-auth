@@ -423,8 +423,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("heading", name="No permission")).to_be_visible()
             me["orgs"][0]["may"] = ["audit:read"]
             state["hold"] = True
-            with page.expect_request("**/v1/orgs/*/audit**"):
-                page.goto(org_url)
+            page.goto(org_url)
+            denied = page.get_by_role("heading", name="No permission")
+            expect(denied.or_(page.get_by_role("status", name="Loading audit activity"))).to_be_visible()
+            assert not denied.is_visible(), "audit:read should open the organization log"
             expect(page.get_by_role("status", name="Loading audit activity")).to_be_visible()
             state["hold"] = False
             assert held, "no pending audit request"

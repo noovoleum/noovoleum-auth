@@ -189,7 +189,8 @@ def run(browser, origin, width, theme):
 
     me["orgs"][0].update(role="editor", may=["organization:update"])
     page.goto(origin + "/orgs/nusantara/settings")
-    expect(page.get_by_label("Name", exact=True)).to_be_enabled()
+    heading("General")
+    assert page.get_by_label("Name", exact=True).is_enabled(), "organization:update should enable Name"
     expect(page.get_by_role("button", name="Upload", exact=True)).to_be_visible()
     expect(page.locator("#org-slug")).to_have_count(0)
     me["orgs"][0].pop("may")

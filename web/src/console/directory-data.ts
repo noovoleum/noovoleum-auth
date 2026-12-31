@@ -146,7 +146,7 @@ export const membersReadable = (me: Me, orgId: string) => {
 export const rolesSource = (me: Me, orgId: string): Source => {
   const org = me.orgs.find((o) => o.id === orgId)
   if (org && !org.pinned && (org.role.split(",").some((r) => ["owner", "admin", "member"].includes(r)) ||
-    org.may?.some((p) => ["ac:create", "ac:update", "ac:delete"].includes(p)))) return "native"
+    org.may?.some((p) => ["ac:create", "ac:update", "ac:delete", "member:create", "member:update"].includes(p)))) return "native"
   return directory(me)
 }
 
