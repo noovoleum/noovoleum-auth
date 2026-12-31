@@ -36,6 +36,8 @@ export const OrgAccess = Schema.Struct({
   pinned: Schema.optional(Schema.Boolean),
   /** The organization and every ancestor are active: the condition the member routes check before a change. */
   eligible: Schema.optional(Schema.Boolean),
+  /** Organization rights, never app token grants. */
+  may: Schema.optional(Schema.Array(Schema.String)),
   /** Effective permissions in this org across every registered app (`app:resource:action`). */
   permissions: Schema.Array(Schema.String),
 })
@@ -90,7 +92,8 @@ export const RegisterApp = Schema.Struct({
   permissions: Schema.Record(Schema.String, Schema.Struct({ actions: Schema.Array(Schema.String), description: Schema.optional(Schema.String) })),
   confirm_removals: Schema.optional(Schema.Array(Schema.String)), confirm_restores: Schema.optional(Schema.Array(Schema.String)),
 })
-export const Ceiling = Schema.Struct({ everything: Schema.Boolean, permissions: Schema.Array(Schema.String) })
+export const Ceiling = Schema.Struct({ everything: Schema.Boolean, permissions: Schema.Array(Schema.String),
+  blocked: Schema.optional(Schema.Array(Schema.String)) })
 export const SetCeiling = Schema.Struct({ permissions: PermissionMap })
 export const AuditEntry = Schema.Struct({
   at: Schema.String, actor: Schema.String, what: Schema.String, type: Schema.String, class: Schema.String, subject: Schema.String, detail: Schema.Unknown,

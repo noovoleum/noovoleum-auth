@@ -12,7 +12,7 @@ import { Api, CurrentClient, CurrentUser, Forbidden, InvalidRequest, Registratio
 import { auth, accessTokenTtl, emailFrom, refreshTokenTtl, seedResources, socialSignIn, ssoEnabled, ssoProvider, supportedClaims } from "./auth.ts"
 import { effectiveSsoDomains } from "./settings.ts"
 import { usernameOf } from "./identity.ts"
-import { ManifestError, getManifest, ceiling, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, requireSchema, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, orgMay, warnPlatformCeiling, roleTokens, ELEVATION_REQUEST, ELEVATION_DECIDE } from "./acl.ts"
+import { ManifestError, getManifest, ceiling, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, requireSchema, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, orgMay, orgPermissions, roleCeiling, warnPlatformCeiling, roleTokens, ELEVATION_REQUEST, ELEVATION_DECIDE } from "./acl.ts"
 import { instanceAdmin, requireInstanceAdminDomains } from "./instance-admin.ts"
 import { activeUser, asActor, discoveryPool, pool, readSnapshot, type Actor } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
@@ -122,7 +122,10 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
             `select o.id, o.slug, array(select a.slug from org_slug_alias a where a.org_id = o.id) aliases, (select updated_at from org_avatar v where v.id = o.id) at, o.name, m.role from member m join organization o on o.id = m."organizationId" where m."userId" = $1 order by o.name`, [user.id])
           const pin = await platformOrgId(c)
           const chain = await chains(rows.map((o) => o.id), c)
-          const orgs = rows.map(({ at, ...o }) => ({ ...o, image: image(`orgs/${o.id}`, at), pinned: o.id === pin, eligible: chain.get(o.id)?.eligible === true, permissions: [...new Set(entries.filter((e) => e.id === o.id).flatMap((e) => e.permissions))].sort() }))
+          const orgs = []
+          for (const { at, ...o } of rows) orgs.push({ ...o, image: image(`orgs/${o.id}`, at), pinned: o.id === pin,
+            eligible: chain.get(o.id)?.eligible === true, may: await orgPermissions(user.id, o.id, c),
+            permissions: [...new Set(entries.filter((e) => e.id === o.id).flatMap((e) => e.permissions))].sort() })
           const platform = orgs.find((o) => o.id === pin)
           const instanceRoles = platform && await instanceAdmin(user.id, c) ? roleTokens(platform.role) : []
           const permissions = new Set(await platformPermissions(user.id, c, entries))
@@ -205,11 +208,11 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
           // The organization's members, and platform staff who read organizations. Manage implies read: saving replaces the whole ceiling.
           const readable = (await c.query(`select 1 from member where "organizationId"=$1 and "userId"=$2`, [params.orgId, me.id])).rowCount
             || (await platformPermissions(me.id, c)).some((p) => p === "auth:org:read" || p === "auth:org.ceiling:manage")
-          return readable ? await ceiling(params.orgId, c) : null
+          return readable ? await roleCeiling(params.orgId, c) : null
         }))
         // The same answer for an organization that does not exist.
         if (!c) return yield* new Forbidden({ message: "Organization members or platform organization readers only" })
-        return { everything: c.everything, permissions: flat(c.rows) }
+        return { everything: c.everything, permissions: flat(c.rows), blocked: c.blocked }
       }),
     setCeiling: ({ params, payload }) =>
       Effect.gen(function*() {
