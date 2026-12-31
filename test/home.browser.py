@@ -1,10 +1,11 @@
 """Home against the built SPA with synthetic HTTP fixtures (no live accounts or secrets).
 
 Covers, for an instance owner, an organization admin and a member at 1440 and 390 in both themes: the app tiles by last
-use and "Show all", what waits for this person (and what does not), what needs fixing, the newest activity each may
-read, the passkey line, nothing waiting, no apps, one part failing while the others stay, and that a member never asks
-for the audit log, the applications or the access requests. R-home P6..P9 are each one assertion of their own, so a
-removal check can find its rule by name in the red output. Screenshots are synthetic-fixture renders, from the window.
+use and "Show all", what waits for this person (all counted, five shown; their own request left out), what needs
+fixing, the newest activity each may read, the passkey line, nothing waiting, agents switched off, no apps, one part
+failing while the others stay, and that a member never asks for the audit log, the applications or the access requests.
+R-home P6..P10 are each one assertion of their own, so a removal check can find its rule by name in the red output.
+Screenshots are synthetic-fixture renders, from the window.
 """
 import json
 import os
@@ -67,8 +68,10 @@ ORDER = ["Warden", "Nexus", "Field Tool", "Alpha", "Beta", "Delta", "Gamma", "Ze
 def proposals(extra=0):
     now = datetime.now(timezone.utc)
     at = lambda minutes: (now + timedelta(minutes=minutes)).isoformat(timespec="seconds").replace("+00:00", "Z")
-    ask = lambda i, app, agent, title, minutes, status="open": {"id": i, "app": app, "app_name": app.capitalize(), "tool": "run", "title": title, "agent": agent,
-                                                               "status": status, "created_at": at(-30), "expires_at": at(minutes), "finished_at": None, "locked": False}
+
+    def ask(i, app, agent, title, minutes, status="open"):
+        return {"id": i, "app": app, "app_name": app.capitalize(), "tool": "run", "title": title, "agent": agent, "status": status,
+                "created_at": at(-30), "expires_at": at(minutes), "finished_at": None, "locked": False}
     return [ask("p1", "warden", "Claude Code", "Assign ticket #4812 to Field Crew B", 12), ask("p2", "nexus", "Cursor", "Restart telemetry stream on box #104", 24),
             ask("p3", "nexus", None, "Export monthly report from Nexus", -5, "done"),
             *[ask(f"x{i}", "zeta", "Codex", f"Renew token number {i}", 40 + i) for i in range(extra)]]
@@ -77,9 +80,11 @@ def proposals(extra=0):
 def elevations():
     now = datetime.now(timezone.utc)
     at = lambda minutes: (now + timedelta(minutes=minutes)).isoformat(timespec="seconds").replace("+00:00", "Z")
-    row = lambda i, who, by, roles, minutes, status="pending", can_approve=True: {"id": i, "subject": {"id": who.split()[0].lower(), "name": who, "email": f"{who.split()[0].lower()}@nusantara.example"},
-        "requester": by, "roles": roles, "status": status, "created_at": at(-20), "decision_deadline": at(minutes), "decided_by": None, "decided_at": None, "self_approved": None,
-        "closed_by": None, "closed_at": None, "can_approve": can_approve, "can_deny": can_approve, "can_cancel": False}
+
+    def row(i, who, by, roles, minutes, status="pending", can_approve=True):
+        return {"id": i, "subject": {"id": who.split()[0].lower(), "name": who, "email": f"{who.split()[0].lower()}@nusantara.example"},
+                "requester": by, "roles": roles, "status": status, "created_at": at(-20), "decision_deadline": at(minutes), "decided_by": None,
+                "decided_at": None, "self_approved": None, "closed_by": None, "closed_at": None, "can_approve": can_approve, "can_deny": can_approve, "can_cancel": False}
     return {"can_request": True, "items": [
         row("e1", "Sinta Wijaya", {"id": "devi", "name": "Devi Lestari"}, ["platform_auditor"], 18),
         # The person's own request: the server would even let them approve it, but it does not wait for them.
@@ -89,8 +94,9 @@ def elevations():
 
 
 def clients():
-    c = lambda app, name, **extra: {"app": app, "client_id": f"c-{app}", "audience": f"https://api.{app}.example", "disabled": False, "display_name": name,
-                                    "registry_error": None, "registry_stale": False, "registry_diff": None, **extra}
+    def c(app, name, **extra):
+        return {"app": app, "client_id": f"c-{app}", "audience": f"https://api.{app}.example", "disabled": False, "redirects": [], "display_name": name,
+                "registry_error": None, "registry_stale": False, "registry_diff": None, **extra}
     return {"items": [
         c("nexus", "Nexus", registry_diff={"current_version": 1, "candidate_version": 2, "base_etag": "b1", "display_name_changed": False, "added": ["nexus:box:scan"], "changed": ["nexus:box:read"],
                                             "changed_descriptions": [{"permission": "nexus:box:read", "current": "Read boxes", "candidate": "Read boxes differently"}], "removed": ["nexus:box:write"], "restores": []}),
@@ -165,11 +171,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             def tiles():
                 return page.get_by_role("list", name="Your apps").get_by_role("listitem")
 
-            def names():
-                return [t.split("\n")[0] for t in tiles().all_inner_texts()]
+            def titles():
+                # The name of each tile, in order: an assertion on it waits for the list to settle.
+                return tiles().locator("span.font-medium")
 
             def waiting():
                 return page.get_by_role("list", name="Waiting for you").get_by_role("listitem")
+
+            def needs_you():
+                return heading(re.compile("^Needs you"))
 
             def top(locator):
                 return locator.bounding_box()["y"]
@@ -181,7 +191,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(heading(re.compile("^Needs fixing"))).to_be_visible()
             fixing = page.get_by_role("list", name="Applications that need fixing").get_by_role("listitem")
             expect(fixing).to_have_count(3)
-            expect(fixing.nth(0)).to_contain_text("Review")
+            expect(fixing.nth(0).get_by_text("Review", exact=True)).to_be_visible()
             expect(fixing.nth(0).get_by_role("link", name="Nexus", exact=True)).to_have_attribute("href", "/applications/clients/nexus?q=")
             expect(fixing.nth(0)).to_contain_text("New permissions wait for review: 1 added, 1 changed, 1 removed, 1 description changed.")
             expect(fixing.nth(1)).to_contain_text("Not answering")
@@ -192,7 +202,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(fixing.get_by_role("button")).to_have_count(0)  # no action here
             expect(page.get_by_role("link", name="Applications →", exact=True)).to_have_attribute("href", "/applications?q=")
             expect(heading(re.compile("^Your apps"))).to_contain_text("8")
-            expect(names()).to_equal(ORDER[:6])
+            expect(titles()).to_have_text(ORDER[:6])
             expect(page.get_by_text("Showing 6 of 8", exact=True)).to_be_visible()
             expect(tiles().filter(has_text="Warden")).to_contain_text("Used 4 min ago")
             expect(tiles().filter(has_text="Warden").get_by_role("link")).to_have_attribute("href", "https://warden.example")
@@ -209,14 +219,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # R-home P9: the person's own request is not counted as waiting for them, whoever may approve it.
             assert waiting().filter(has_text="Budi Santoso").count() == 0, "R-home P9: the person's own access request waits for them"
             assert page.get_by_role("button", name="Approve", exact=True).count() == 0, "R-home P4: a yes is offered before what would run is on screen"
-            expect(heading(re.compile("^Needs you"))).to_contain_text("3")
+            expect(needs_you()).to_contain_text("3")
             expect(waiting()).to_have_count(3)  # soonest first: 12 min, 18 min, 24 min
             expect(waiting().nth(0)).to_contain_text("Assign ticket #4812 to Field Crew B")
             expect(waiting().nth(0)).to_contain_text("Warden · Claude Code")
-            expect(waiting().nth(0).get_by_role("link", name="Review", exact=True)).to_have_attribute("href", "/approvals?id=p1")
+            expect(waiting().nth(0).get_by_role("link", name="Review Assign ticket #4812 to Field Crew B", exact=True)).to_have_attribute("href", "/approvals?id=p1")
             expect(waiting().nth(1)).to_contain_text("Sinta Wijaya requests Auditor")
-            expect(waiting().nth(1).get_by_role("link", name="Review", exact=True)).to_have_attribute("href", "/system/staff")
-            expect(waiting().nth(2).get_by_role("link", name="Review", exact=True)).to_have_attribute("href", "/approvals?id=p2")
+            expect(waiting().nth(1).get_by_role("link", name="Review access request for Sinta Wijaya", exact=True)).to_have_attribute("href", "/system/staff")
+            expect(waiting().nth(2).get_by_role("link", name="Review Restart telemetry stream on box #104", exact=True)).to_have_attribute("href", "/approvals?id=p2")
             expect(waiting().filter(has_text="Export monthly report")).to_have_count(0)  # decided: not waiting
             expect(page.get_by_role("link", name="All approvals →", exact=True)).to_have_attribute("href", "/approvals")
             expect(heading("Recent activity across Auth")).to_be_visible()
@@ -226,70 +236,87 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(activity.nth(0)).to_contain_text("19 min ago")
             expect(page.get_by_role("link", name="Open audit log →", exact=True)).to_have_attribute("href", "/audit")
             if phone:  # one column: needs fixing, needs you, apps, activity
-                assert top(heading(re.compile("^Needs fixing"))) < top(heading(re.compile("^Needs you"))) < top(heading(re.compile("^Your apps"))) < top(heading("Recent activity across Auth")), "phone order"
+                assert top(heading(re.compile("^Needs fixing"))) < top(needs_you()) < top(heading(re.compile("^Your apps"))) < top(heading("Recent activity across Auth")), "phone order"
             else:  # apps and activity left, needs you right, fixing above
                 assert top(heading(re.compile("^Needs fixing"))) < top(heading(re.compile("^Your apps"))) and top(heading("Recent activity across Auth")) > top(heading(re.compile("^Your apps")))
-                assert heading(re.compile("^Needs you")).bounding_box()["x"] > heading(re.compile("^Your apps")).bounding_box()["x"] + 300
+                assert needs_you().bounding_box()["x"] > heading(re.compile("^Your apps")).bounding_box()["x"] + 300
             shot("owner")
             # "Show all" on the same page, with the search field of today; fewer again.
             page.get_by_role("button", name="Show all 8", exact=True).click()
             expect(page.get_by_role("searchbox", name="Search your apps")).to_be_visible()
-            expect(names()).to_equal(ORDER)
+            expect(titles()).to_have_text(ORDER)
             page.get_by_role("button", name="Show fewer", exact=True).click()
             expect(page.get_by_role("searchbox", name="Search your apps")).to_have_count(0)
-            expect(names()).to_equal(ORDER[:6])
+            expect(titles()).to_have_text(ORDER[:6])
             page.get_by_role("button", name="Show all 8", exact=True).click()
             page.get_by_role("searchbox", name="Search your apps").fill("gam")
-            expect(names()).to_equal(["Gamma"])
+            expect(titles()).to_have_text(["Gamma"])
             page.get_by_role("searchbox", name="Search your apps").fill("zz")
             expect(heading("No matching apps")).to_be_visible()
             page.get_by_role("button", name="Clear search", exact=True).click()
-            expect(names()).to_equal(ORDER)
-            # At most five waiting, then "All approvals".
+            expect(titles()).to_have_text(ORDER)
+            # Every request is counted (six), five are shown.
             state["proposals"] = proposals(extra=3)
             page.reload()
             expect(waiting()).to_have_count(5)
-            expect(heading(re.compile("^Needs you"))).to_contain_text("5")
-            expect(page.get_by_role("link", name="All approvals →", exact=True)).to_be_visible()
-            # 2. One part fails: the others stay, and Retry brings it back.
+            assert needs_you().inner_text().split()[-1] == "6", "R-home P10: the count is taken after the cut"
+            # 2. One part fails: the others stay, nothing is counted while it is unknown, and Retry brings it back.
             state["proposals"] = proposals()
             state["proposals_status"] = 500
             page.reload()
             alert = page.get_by_role("alert").filter(has_text="Could not load approvals")
             expect(alert).to_be_visible()
             expect(alert.get_by_role("button", name="Retry", exact=True)).to_be_visible()
-            expect(names()).to_equal(ORDER[:6])
+            expect(titles()).to_have_text(ORDER[:6])
             expect(activity).to_have_count(6)
             expect(waiting()).to_have_count(1)  # the access request still shows
+            expect(needs_you()).to_have_text("Needs you")  # how many wait is not known: no count
+            expect(page.get_by_role("link", name="All approvals →", exact=True)).to_have_count(0)
             state["proposals_status"] = 200
             alert.get_by_role("button", name="Retry", exact=True).click()
             expect(alert).to_have_count(0)
             expect(waiting()).to_have_count(3)
-            # 3. A member: apps and the quiet line only, the passkey line, and nothing else is even asked for. The asks
-            #    come first, each its own assertion: a removal check finds its rule by name in the red output.
-            state.update(me=MEMBER, proposals_status=404)  # agents switched off: the query answers null
+            expect(needs_you()).to_contain_text("3")
+            # Agents switched off for the owner: the section stays for the access request, and "All approvals" leads
+            # nowhere now, so it is not offered.
+            state["proposals_status"] = 404
+            page.reload()
+            expect(waiting()).to_have_count(1)
+            expect(needs_you()).to_contain_text("1")
+            expect(page.get_by_role("link", name="Review access request for Sinta Wijaya", exact=True)).to_have_attribute("href", "/system/staff")
+            expect(page.get_by_role("link", name="All approvals →", exact=True)).to_have_count(0)
+            state["proposals_status"] = 200
+            # 3. A member with agents switched off (the query answers null): apps and the passkey line only, and nothing
+            #    else is even asked for. The asks come first, each its own assertion: a removal check finds its rule by name.
+            state.update(me=MEMBER, proposals_status=404)
             asked.clear()
             page.goto(origin + "/")
             expect(heading("Home")).to_be_visible()
-            expect(names()).to_equal(ORDER[:6])
+            expect(titles()).to_have_text(ORDER[:6])
             page.wait_for_load_state("networkidle")
             assert not any("audit" in a for a in asked), "R-home P6: a member asked for the audit log"
             assert not any(a.startswith("/v1/engine/apps") for a in asked), "R-home P7: a member asked for the applications"
             assert not any(a.startswith("/v1/engine/elevation-requests") for a in asked), "R-home P8: a member asked for the access requests"
             assert any(a == "/v1/me/apps/overview" for a in asked), asked
-            expect(page.get_by_text("Nothing waiting for your decision.", exact=True)).to_be_visible()
+            expect(needs_you()).to_have_count(0)  # no approvals to read and no access requests: the whole section is missing
+            expect(page.get_by_text("Nothing waiting for your decision.", exact=True)).to_have_count(0)
             expect(page.get_by_text("No passkey on your account yet. Add one to sign in without email codes and confirm approvals faster.", exact=True)).to_be_visible()
             expect(page.get_by_role("link", name="Add passkey", exact=True)).to_have_attribute("href", "/account/security")
             expect(page.get_by_role("button", name="Later", exact=True)).to_have_count(0)
-            expect(page.get_by_text("No passkey on your account yet.", exact=True)).to_have_count(1)
             for part in ("Needs fixing", "Recent activity"):
                 expect(heading(re.compile("^" + part))).to_have_count(0)
             expect(page.get_by_role("link", name="All approvals →", exact=True)).to_have_count(0)
+            # 4. The same member with agents on and nothing waiting: the section is back, as one quiet line.
+            state.update(proposals_status=200, proposals=[])
+            page.reload()
+            expect(needs_you()).to_have_text("Needs you")
+            expect(page.get_by_text("Nothing waiting for your decision.", exact=True)).to_be_visible()
+            expect(page.get_by_role("link", name="All approvals →", exact=True)).to_have_count(0)
             if phone:  # the passkey line first, then needs you, then the apps
-                assert top(page.get_by_text("No passkey on your account yet.", exact=True)) < top(heading(re.compile("^Needs you"))) < top(heading(re.compile("^Your apps"))), "phone order: passkey line, needs you, apps"
+                assert top(page.get_by_text("No passkey on your account yet.", exact=True)) < top(needs_you()) < top(heading(re.compile("^Your apps"))), "phone order: passkey line, needs you, apps"
             shot("member")
-            # 4. An organization admin: the organization's log, nothing of applications or access requests, nothing waiting.
-            state.update(me=ADMIN, proposals=[], proposals_status=200, elevations={"can_request": False, "items": []})
+            # 5. An organization admin: the organization's log, nothing of applications or access requests, nothing waiting.
+            state.update(me=ADMIN, elevations={"can_request": False, "items": []})
             asked.clear()
             page.goto(origin + "/")
             expect(heading("Home")).to_be_visible()
@@ -304,7 +331,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("link", name="Open audit log →", exact=True)).to_have_attribute("href", "/orgs/nusantara/audit")
             expect(page.get_by_text("Nothing waiting for your decision.", exact=True)).to_be_visible()
             shot("admin")
-            # 5. Nobody's apps: today's empty state with its three actions.
+            # 6. Nobody's apps: today's empty state with its three actions.
             state.update(apps=[])
             page.reload()
             expect(heading("No accessible apps yet")).to_be_visible()
@@ -315,7 +342,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             state.update(me=me("member", orgs=False, passkey=False))
             page.reload()
             expect(page.get_by_role("link", name="Account settings", exact=True)).to_have_attribute("href", "/account/security")
-            expect(page.get_by_text("No accessible apps yet", exact=True)).to_be_visible()
             assert not errors, errors
             context.close()
-            print(f"PASS home {width}px {theme}: tiles and Show all, needs you (own request left out, five at most), needs fixing, activity by right, one part failing, member asks for nothing else, no apps")
+            print(f"PASS home {width}px {theme}: tiles and Show all, needs you (all counted, own request left out), agents off, needs fixing, activity by right, one part failing, member asks for nothing else, no apps")

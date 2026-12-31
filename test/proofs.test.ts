@@ -794,16 +794,24 @@ test("Home: last_used is this person's newest use of an app's own client, and no
       await copy(agents, { clientId: agent, createdAt: new Date(Date.now() - 30_000).toISOString() }); made.push(agents)
       await holds("R-home P4 last_used: only the app's own client", async () => (await nexusOf(jar))?.last_used, newest!.createdAt.toISOString())
     } finally { await qa(`delete from "oauthRefreshToken" where id=$1`, [agents]); made.splice(made.indexOf(agents), 1); await qa(`delete from "oauthClient" where "clientId"=$1`, [agent]) }
-    // The administrator's view of this person (engine.ts, user detail) reads the same list without the time. An instance
-    // role in the pinned organization is what reads users; the fixture's own role there is put back afterwards.
+    // The administrator's view of this person (engine.ts, user detail) reads the same list without the time. Reading users
+    // takes an instance role and the platform organization's ceiling allowing it: both are set here and put back after,
+    // as "v3 system directory uses scoped authority" does.
     const pin = (await q<{ org_id: string }>(`select org_id from noov_platform where one`))[0]!.org_id
     const [seat] = await q<{ id: string; role: string }>(`select id,role from member where "organizationId"=$1 and "userId"=$2`, [pin, ids["owner@noov.test"]])
-    await qa(`update member set role='platform_admin' where id=$1`, [seat!.id])
+    const ceiling = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
     try {
+      await qa(`update member set role='platform_admin' where id=$1`, [seat!.id])
+      await cli("ceiling", "noovoleum", JSON.stringify({ "auth:user": ["read"] }))
       const admin = await signIn(host, "owner@noov.test")
-      const detail = await (await req(host, `/v1/engine/users/${staff}`, { jar: admin })).json() as { apps: Record<string, unknown>[] }
+      const r = await req(host, `/v1/engine/users/${staff}`, { jar: admin })
+      expect(r.status).toBe(200)
+      const detail = await r.json() as { apps: Record<string, unknown>[] }
       await holds("R-home P5 last_used: absent from the administrator's view", () => [detail.apps?.map((a) => a.id), detail.apps?.map((a) => "last_used" in a)], [["nexus"], [false]])
-    } finally { await qa(`update member set role=$1 where id=$2`, [seat!.role, seat!.id]) }
+    } finally {
+      await qa(`update member set role=$1 where id=$2`, [seat!.role, seat!.id])
+      await cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(ceiling, (r) => r.resource)).map(([key, rows]) => [key, rows!.map((r) => r.action)]))))
+    }
   } finally {
     await qa(`delete from "oauthRefreshToken" where id=any($1::text[])`, [made])
   }

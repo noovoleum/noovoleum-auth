@@ -94,13 +94,16 @@ function YourApps({ className }: { className?: string }) {
   </section>
 }
 
-/** What only this person can decide, soonest deadline first, at most five. Approving waits for the page that shows what
- *  would run (mcp-gateway.md P4): here is a way there, nothing more. */
+/** What only this person can decide, soonest deadline first: all of it is counted, five are shown. Approving waits for the
+ *  page that shows what would run (mcp-gateway.md P4): here is a way there, nothing more. With agents switched off (the
+ *  query answers null) that part is missing, and with no access requests to read for either, so is the whole section;
+ *  "All approvals" leads to a page that exists only while agents are on. */
 function NeedsYou({ className }: { className?: string }) {
   const me = useMe()
   const proposals = useQuery(proposalsQuery(me.user.id))
   const canSee = me.platformRead === true
   const elevations = useQuery({ ...elevationsQuery(me.user.id), enabled: canSee })
+  if (proposals.data === null && !canSee) return null
   const now = Date.now()
   const review = (go: ReactNode) => <Button asChild size="sm" variant="outline">{go}</Button>
   const row = (key: string, title: string, meta: ReactNode, timeLeft: string, go: ReactNode) =>
@@ -111,16 +114,18 @@ function NeedsYou({ className }: { className?: string }) {
     </li>
   // A request the person may not decide is not theirs to review: one they made, or one about themselves.
   const mine = (r: Elevation) => r.status === "pending" && r.can_approve && Date.parse(r.decision_deadline) > now && r.requester.id !== me.user.id && r.subject.id !== me.user.id
-  const asks = [
+  const all = [
     ...(proposals.data ? waiting(proposals.data).map((p) => ({ at: p.expires_at, row: row(`p:${p.id}`, plain(p.title),
       <><bdi>{plain(p.app_name)}</bdi> · <bdi>{plain(p.agent ?? "An agent")}</bdi></>, left(p), <Link to="/approvals" search={{ id: p.id }} aria-label={`Review ${plain(p.title)}`}>Review</Link>) })) : []),
     ...(canSee ? (elevations.data?.items ?? []).filter(mine).map((r) => ({ at: r.decision_deadline, row: row(`e:${r.id}`,
       `${r.subject.name} requests ${r.roles.map((role) => INSTANCE_ROLE[role] ?? role).join(", ")}`, `Requested by ${r.requester.name}`,
       `${countdown(r.decision_deadline, now).text} left`, <Link to="/system/staff" aria-label={`Review access request for ${r.subject.name}`}>Review</Link>) })) : []),
-  ].sort((a, b) => a.at.localeCompare(b.at)).slice(0, FIVE)
+  ].sort((a, b) => a.at.localeCompare(b.at))
+  const asks = all.slice(0, FIVE)
+  // While either read is loading or has failed, how many wait is not known: no count, no quiet line.
   const settled = proposals.isSuccess && (!canSee || elevations.isSuccess)
   return <section aria-labelledby="needs-h" className={cn("space-y-3", className)}>
-    <SectionHeader id="needs-h" title={<>Needs you {asks.length > 0 && count(asks.length)}</>} actions={asks.length > 0 && <Link to="/approvals" search={{ id: undefined }} className="text-sm text-muted-foreground hover:text-foreground">All approvals →</Link>} />
+    <SectionHeader id="needs-h" title={<>Needs you {settled && all.length > 0 && count(all.length)}</>} actions={proposals.data && all.length > 0 && <Link to="/approvals" search={{ id: undefined }} className="text-sm text-muted-foreground hover:text-foreground">All approvals →</Link>} />
     {proposals.isPending && <QueryState pending pendingLabel="Loading approvals" error={null} errorTitle="" onRetry={() => {}}>{null}</QueryState>}
     {proposals.isError && <QueryState pending={false} error={proposals.error} errorTitle="Could not load approvals" onRetry={() => void proposals.refetch()} retrying={proposals.isFetching}>{null}</QueryState>}
     {canSee && elevations.isPending && <QueryState pending pendingLabel="Loading access requests" error={null} errorTitle="" onRetry={() => {}}>{null}</QueryState>}
@@ -132,8 +137,8 @@ function NeedsYou({ className }: { className?: string }) {
 
 type Issue = { app: Client; badge: string; error?: boolean; text: string }
 const diffText = (d: NonNullable<Client["registry_diff"]>) => {
-  const n = (total: number, word: string) => (total > 0 ? `${total} ${total === 1 ? word.replace(/s$/, "") : word}` : "")
-  return `${[n(d.added.length, "added"), n(d.changed.length, "changed"), n(d.removed.length, "removed"), n(d.restores.length, "restored"), n(d.changed_descriptions?.length ?? 0, "descriptions changed"), d.display_name_changed ? "a new name" : ""].filter(Boolean).join(", ") || "a new version"}.`
+  const n = (total: number, one: string, many = one) => (total > 0 ? `${total} ${total === 1 ? one : many}` : "")
+  return `${[n(d.added.length, "added"), n(d.changed.length, "changed"), n(d.removed.length, "removed"), n(d.restores.length, "restored"), n(d.changed_descriptions?.length ?? 0, "description changed", "descriptions changed"), d.display_name_changed ? "a new name" : ""].filter(Boolean).join(", ") || "a new version"}.`
 }
 const issuesOf = (c: Client): Issue[] => [
   ...(c.registry_error != null ? [{ app: c, badge: "Not answering", error: true, text: "Its permission list could not be read." }] : []),
