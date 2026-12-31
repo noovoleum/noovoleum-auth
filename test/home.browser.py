@@ -280,7 +280,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_text("Access through Nusantara Energi", exact=True)).to_be_visible()
                 page.mouse.move(0, 0)
                 expect(page.get_by_text("Access through Nusantara Energi", exact=True)).to_have_count(0)  # gone before the tiles are counted again
-            expect(waiting().nth(0)).to_contain_text("Assign ticket #4812 to Field Crew B")  # the list is in
+            expect(waiting().get_by_role("link", name="Review access request for Sinta Wijaya", exact=True)).to_be_visible()  # the list is in
             # Each rule its own assertion, before the counts, so that a removal check finds its rule and not a count.
             assert waiting().filter(has_text="Budi Santoso").count() == 0, "R-home P9: the person's own request waits for them although can_approve is false"
             assert waiting().filter(has_text="Eko Prasetyo").count() == 1, "R-home P9: the person's own request does not wait for them although can_approve is true"
@@ -401,9 +401,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             state.update(me={**OWNER, "elevationDecide": False}, proposals=proposals(), elevations=elevations(), proposals_status=200)
             fresh_asks()
             page.goto(origin + "/")
-            expect(waiting()).to_have_count(2)  # the two agent asks
+            expect(waiting().get_by_role("link", name="Review Restart telemetry stream on box #104", exact=True)).to_be_visible()  # the list is in
             assert not any(a.startswith("/v1/engine/elevation-requests") for a in asked), "R-home P13: access requests were read without elevationDecide"
             assert waiting().filter(has_text="Eko Prasetyo").count() == 0, "R-home P13: an access request is shown without elevationDecide"
+            expect(waiting()).to_have_count(2)  # the two agent asks
             state["proposals_status"] = 404
             page.reload()
             expect(needs_you()).to_have_count(0)
