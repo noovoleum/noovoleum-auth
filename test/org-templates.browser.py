@@ -595,7 +595,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 dialog.get_by_label("Warden only", exact=True).check()
                 expect(dialog.get_by_text("+1 added, −1 removed", exact=True)).to_be_visible()
                 if phone:
-                    assert dialog.get_by_role("button", name="Load into editor", exact=True).bounding_box()["height"] >= 44
+                    # The layout height: the dialog may still be zooming in, which makes the box on screen smaller.
+                    assert dialog.get_by_role("button", name="Load into editor", exact=True).evaluate("e => e.offsetHeight") >= 44
                 dialog.get_by_role("button", name="Load into editor", exact=True).click()
                 expect(bar()).to_contain_text("1 added, 1 removed")
                 expect(bar()).to_contain_text("Taking away 1 feature affects 1 role (1 person)")
