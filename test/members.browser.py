@@ -816,6 +816,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page).to_have_url(origin + "/orgs/nusantara/roles")
             expect(failed).to_be_visible()
             expect(dispatcher_link).to_have_count(0)
+            dismiss_toasts()
             down[0], hold_next[0] = False, "roles"
             visit("/orgs/nusantara/roles/-/new")
             page.get_by_label("Name", exact=True).fill("packer")
