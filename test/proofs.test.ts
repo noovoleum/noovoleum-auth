@@ -18239,6 +18239,82 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
       await cli("ceiling", "noovoleum", JSON.stringify(savedCeiling))
     }
   }, 120_000)
+  test("an app role deleted and made anew keeps its id but not its uid; a member change with the old uid is refused", async () => {
+    const host = new URL(ORIGIN).host, suffix = randomBytes(5).toString("hex"), id = `p27_role_${suffix}`, gone = `p27_gone_${suffix}`
+    const pin = await ORG("noovoleum")
+    const savedCeiling: Record<string, string[]> = {}
+    for (const x of await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])) (savedCeiling[x.resource] ??= []).push(x.action)
+    const call = async (jar: Jar, path: string, method = "GET", body?: unknown) => {
+      const r = await req(host, `/v1/engine/orgs/${pin}${path}`, { method, jar, headers: { ...json(0), origin: ORIGIN }, ...(body !== undefined && { body: JSON.stringify(body) }) })
+      return { status: r.status, body: await r.json() as any }
+    }
+    const operatorEmail = `p27-op-${suffix}@noov.test`, memberEmail = `p27-m-${suffix}@noov.test`
+    const operator = await cli("user", operatorEmail, "P27 Operator"), staffUser = await cli("user", memberEmail, "P27 Staff")
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), pin, operator])
+    const operatorJar = await signIn(A_HOST, operatorEmail)
+    try {
+      await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
+      const save = (body: unknown) => call(operatorJar, `/templates/${id}`, "PUT", body)
+      expect((await save({ name: "P27 role", permissions: ["nexus:box:read"], version: 1 })).status).toBe(200)
+      const uidOf = async () => ((await call(operatorJar, "/templates")).body.items as { id: string; uid: string }[]).find((t) => t.id === id)!.uid
+      const first = await uidOf()
+      expect(first).toMatch(/^[0-9a-f-]{36}$/)
+      expect((await call(operatorJar, `/templates/${id}`, "DELETE")).status).toBe(200)
+      expect((await save({ name: "P27 role", permissions: ["nexus:box:command"], version: 1 })).status).toBe(200)
+      const second = await uidOf()
+      expect(second).not.toBe(first)
+      const roleRow = async () => (await q<{ permissions: string[]; version: number }>(`select permissions,version from acl_template where org_id=$1 and id=$2`, [pin, id]))[0]!
+      const roleAudits = async () => (await q<{ n: number }>(`select count(*)::int n from acl_audit where what in ('role.create','role.update') and detail->>'role'=$1`, [`template_${id}`]))[0]!.n
+      const rowBefore = await roleRow(), auditsBefore = await roleAudits()
+      // A save that names the old incarnation is refused before the version check, with nothing written or audited.
+      expect(await save({ name: "P27 role", permissions: ["nexus:box:read"], version: 2, uid: first })).toMatchObject({ status: 409, body: { code: "template_changed" } })
+      expect(await roleRow()).toEqual(rowBefore)
+      expect(await roleAudits()).toBe(auditsBefore)
+      const missing = `p27_missing_${suffix}`
+      expect(await call(operatorJar, `/templates/${missing}`, "PUT", { name: "P27 missing", permissions: ["nexus:box:read"], version: 1, uid: second })).toMatchObject({ status: 409, body: { code: "template_changed" } })
+      expect(await q(`select 1 from acl_template where org_id=$1 and id=$2`, [pin, missing])).toEqual([])
+      // The right incarnation is saved; deleting stays by name.
+      expect((await save({ name: "P27 role", permissions: ["nexus:box:read"], version: 2, uid: second })).status).toBe(200)
+      expect(await roleRow()).toMatchObject({ version: 2 })
+      const memberId = (await call(operatorJar, "/members", "POST", { email: memberEmail, role: "member" })).body.id as string
+      const change = (body: unknown) => call(operatorJar, `/members/${memberId}/roles`, "PATCH", body)
+      const tenant = await ORG("cendana"), tenantMember = (await q<{ id: string }>(`select id from member where "organizationId"=$1 and "userId"=$2`, [tenant, ids["staff@cendana.test"]!]))[0]!.id
+      expect((await req(host, `/v1/engine/orgs/${tenant}/members/${tenantMember}/roles`, { method: "PATCH", jar: operatorJar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ add: ["member"], uids: { member: second } }) })).status).toBe(400)
+      const audits = async () => (await q<{ n: number }>(`select count(*)::int n from acl_audit where what='member.app_roles' and detail->>'userId'=$1`, [staffUser]))[0]!.n
+      const events = async () => (await q<{ n: number }>(`select count(*)::int n from event_outbox where class='audit' and type='org.member.app_roles_changed' and data->>'user_id'=$1`, [staffUser]))[0]!.n
+      const before = [await audits(), await events()]
+      // The old uid no longer names this role: refused under the lock, nothing written or audited.
+      expect(await change({ add: [id], uids: { [id]: first } })).toMatchObject({ status: 409, body: { code: "template_changed" } })
+      expect(await q(`select 1 from acl_attachment where org_id=$1 and template_id=$2 and member_id=$3`, [pin, id, memberId])).toEqual([])
+      expect([await audits(), await events()]).toEqual(before)
+      // A malformed uids map is refused; without the field everything is as before.
+      for (const uids of [[first], { [id]: 1 }, {}]) expect((await change({ add: [id], uids })).status).toBe(400)
+      expect((await change({ add: [id] })).status).toBe(200)
+      expect(await q(`select 1 from acl_attachment where org_id=$1 and template_id=$2 and member_id=$3`, [pin, id, memberId])).toHaveLength(1)
+      // Removing alone with a stale uid is refused and removes nothing.
+      const beforeStale = [await audits(), await events()]
+      expect(await change({ remove: [id], uids: { [id]: first } })).toMatchObject({ status: 409, body: { code: "template_changed" } })
+      expect(await q(`select 1 from acl_attachment where org_id=$1 and template_id=$2 and member_id=$3`, [pin, id, memberId])).toHaveLength(1)
+      expect([await audits(), await events()]).toEqual(beforeStale)
+      // Adding the uid of a role deleted meanwhile answers 409, not an unexplained invalid_role.
+      expect((await call(operatorJar, `/templates/${gone}`, "PUT", { name: "P27 gone", permissions: ["nexus:box:read"], version: 1 })).status).toBe(200)
+      const goneUid = ((await call(operatorJar, "/templates")).body.items as { id: string; uid: string }[]).find((t) => t.id === gone)!.uid
+      expect((await call(operatorJar, `/templates/${gone}`, "DELETE")).status).toBe(200)
+      const beforeGone = [await audits(), await events()]
+      expect(await change({ add: [gone], uids: { [gone]: goneUid } })).toMatchObject({ status: 409, body: { code: "template_changed" } })
+      expect(await q(`select 1 from acl_attachment where org_id=$1 and template_id=$2 and member_id=$3`, [pin, gone, memberId])).toEqual([])
+      expect([await audits(), await events()]).toEqual(beforeGone)
+      // The current uid is accepted, for adding and for taking away.
+      expect((await change({ remove: [id], uids: { [id]: second } })).status).toBe(200)
+      expect(await q(`select 1 from acl_attachment where org_id=$1 and template_id=$2 and member_id=$3`, [pin, id, memberId])).toEqual([])
+      expect((await change({ add: [id], uids: { [id]: second } })).status).toBe(200)
+      expect(await q(`select 1 from acl_attachment where org_id=$1 and template_id=$2 and member_id=$3`, [pin, id, memberId])).toHaveLength(1)
+    } finally {
+      await qa(`delete from acl_template where org_id=$1 and id=any($2)`, [pin, [id, gone]])
+      await qa(`delete from member where "organizationId"=$1 and "userId"=any($2)`, [pin, [operator, staffUser]])
+      await cli("ceiling", "noovoleum", JSON.stringify(savedCeiling))
+    }
+  }, 120_000)
 })
 
 // ---- MCP: Auth's admin actions for a client that acts as the person (contract/designs/auth-mcp.md) ---------------------
@@ -18250,6 +18326,70 @@ describe("Organization permissions", () => {
     expect(storedPermissions('{"audit":["read"],"ac":0}')).toBeNull()
     expect(storedPermissions('{"audit":["read"]}')).toEqual({ audit: ["read"] })
   })
+
+  test("a role whose stored map cannot be read grants nothing and names nobody in the token", async () => {
+    const host = new URL(ORIGIN).host, tag = randomBytes(4).toString("hex"), slug = `badmap-${tag}`
+    const ownerEmail = `badmap-owner-${tag}@noov.test`, holderEmail = `badmap-holder-${tag}@noov.test`
+    await cli("user", ownerEmail, "Bad Map Owner")
+    const org = await cli("org", slug, "Bad map", ownerEmail)
+    const holder = await cli("user", holderEmail, "Bad Map Holder")
+    let appName = ""
+    try {
+      await cli("ceiling", slug, JSON.stringify({ "*": ["*"] }))
+      const role = (name: string, raw: string) => qaRepair(`insert into "organizationRole"(id,"organizationId",role,permission,"createdAt","appliesToDescendants") values($1,$2,$3,$4,now(),false)`,
+        [randomUUID(), org, name, raw])
+      await role("good", JSON.stringify({ "nexus:box": ["read"] }))
+      await role("empty", "{}")
+      await role("bad", "{}")
+      await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'good,empty,bad',now())`, [randomUUID(), org, holder])
+      const jar = await signIn(A_HOST, holderEmail)
+      const me = async () => {
+        const r = await req(host, "/v1/me", { jar })
+        return { status: r.status, body: await r.json() as { orgs: { id: string; permissions: string[]; may?: string[] }[] } }
+      }
+      const claims = async () => (decodeJwt((await login(jar, nexus)).access_token) as { orgs: { id: string; roles: string[]; permissions: string[] }[] }).orgs.find((o) => o.id === org)!
+      for (const [label, raw] of [["broken", "{"], ["list", '["warden:run:read"]'], ["mixed", '{"warden:run":["read"],"ac":0}']] as const) {
+        await qaRepair(`update "organizationRole" set permission=$2 where "organizationId"=$1 and role='bad'`, [org, raw])
+        const page = await me()
+        expect([label, page.status]).toEqual([label, 200])
+        const entry = page.body.orgs.find((o) => o.id === org)!
+        expect([label, entry.permissions, entry.may]).toEqual([label, ["nexus:box:read"], ["ac:read"]])
+        const claim = await claims()
+        expect([label, claim.roles, claim.permissions]).toEqual([label, ["empty", "good"], ["nexus:box:read"]])
+        const wardenUrl = await authorize(A_HOST, jar, warden, pkce().challenge)
+        expect([label, wardenUrl.searchParams.get("code"), wardenUrl.searchParams.get("error_description")]).toEqual([label, null, "no_app_access"])
+      }
+      // A valid map is unchanged: the name is in the token and the grant counts.
+      await qaRepair(`update "organizationRole" set permission=$2 where "organizationId"=$1 and role='bad'`, [org, JSON.stringify({ "warden:run": ["read"] })])
+      const valid = await me()
+      expect(valid.body.orgs.find((o) => o.id === org)!.permissions).toEqual(["nexus:box:read", "warden:run:read"])
+      expect((await claims()).roles).toEqual(["bad", "empty", "good"])
+      expect((await authorize(A_HOST, jar, warden, pkce().challenge)).searchParams.get("code")).toBeTruthy()
+      // A catalog save with a removal while such a row exists: an unreadable role grants nothing and does not stop it.
+      appName = `badcat${tag}`
+      const a = JSON.parse(await cli("app", "create", appName, "--audience", `https://${appName}.test`))
+      const tok = (await token({ id: a.client_id, secret: a.client_secret }, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })).body.access_token
+      const headers = { ...json(0), authorization: `Bearer ${tok}` }
+      const manifest = (v: number, permissions: Record<string, string[]>) => ({ manifest_version: v, display_name: appName,
+        permissions: Object.fromEntries(Object.entries(permissions).map(([r, actions]) => [r, { actions }])) })
+      let r = await req(host, `/v1/apps/${appName}`, { method: "PUT", headers: { ...headers, "if-none-match": "*" }, body: JSON.stringify(manifest(1, { box: ["read", "write"] })) })
+      expect(r.status).toBe(200)
+      await qaRepair(`update "organizationRole" set permission=$2 where "organizationId"=$1 and role='bad'`, [org, JSON.stringify({ [`${appName}:box`]: 0, ac: ["read"] })])
+      r = await req(host, `/v1/apps/${appName}`, { method: "PUT", headers: { ...headers, "if-match": r.headers.get("etag")! },
+        body: JSON.stringify({ ...manifest(2, { box: ["write"] }), confirm_removals: [`${appName}:box:read`] }) })
+      expect(r.status).toBe(200)
+      expect(await q(`select 1 from acl_permission where app=$1 and action='read'`, [appName])).toEqual([])
+      await qaRepair(`update "organizationRole" set permission='{' where "organizationId"=$1 and role='bad'`, [org])
+      r = await req(host, `/v1/apps/${appName}`, { method: "PUT", headers: { ...headers, "if-match": r.headers.get("etag")! },
+        body: JSON.stringify({ ...manifest(3, { bin: ["read"] }), confirm_removals: [`${appName}:box:write`] }) })
+      expect(r.status).toBe(200)
+    } finally {
+      await qaRepair(`delete from "organizationRole" where "organizationId"=$1`, [org])
+      await qaRepair(`delete from member where "organizationId"=$1`, [org])
+      await qa(`delete from acl_org_ceiling where org_id=$1`, [org])
+      await qa(`update organization set deleted_at=now() where id=$1`, [org])
+    }
+  }, 120_000)
 
   test("delegation checks the member, existing grants, replacements and linked app roles", async () => {
     const host = new URL(ORIGIN).host, tag = randomBytes(4).toString("hex"), pin = await ORG("noovoleum")
