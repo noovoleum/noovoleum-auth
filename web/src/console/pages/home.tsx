@@ -125,7 +125,7 @@ function NeedsYou({ className }: { className?: string }) {
   const proposals = useQuery(proposalsQuery(me.user.id))
   // Access requests need both: the read, and the decide right whose loss ends the page that shows them (approvals.tsx).
   const canSee = me.platformRead === true && me.elevationDecide === true
-  // Read again every quarter of an hour, here only: a decision elsewhere, or a deadline, changes what waits.
+  // Read again every fifteen seconds, here only: a decision elsewhere, or a deadline, changes what waits.
   const elevations = useQuery({ ...elevationsQuery(me.user.id), enabled: canSee, refetchInterval: 15_000 })
   const now = useClock()
   if (proposals.data === null && !canSee) return null

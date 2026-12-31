@@ -360,7 +360,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             launcher = page.get_by_role("navigation", name="Noovoleum apps")
             expect(launcher.locator("[aria-current=true]")).to_contain_text("Auth")
             assert launcher.get_by_role("link").evaluate_all("links => links.map(l => l.getAttribute('href'))") == ["https://nexus.example", "https://warden.example"]
-            expect(launcher.get_by_role("link", name="Home", exact=True)).to_be_visible()  # the sidebar's Home is another link
+            expect(page.get_by_role("dialog", name="Noovoleum apps").get_by_role("link", name="Home", exact=True)).to_be_visible()  # at the foot of the selector, outside its list; the sidebar's Home is another link
             shot("app-selector")
             page.keyboard.press("Escape")
             expect(launcher).to_have_count(0)
