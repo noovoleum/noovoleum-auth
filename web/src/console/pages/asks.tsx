@@ -17,7 +17,7 @@ import { useIsMobile } from "@/hooks/use-mobile"
 import { applyChanges, decide, kindIn, orgAllowReason, personalAnswer, type Asks, type Choice, type ChoiceChange, type SavedChoice, type SettingChange } from "../../../../shared/approval-setting.ts"
 import { idUnlessSame } from "../components/grant-picker"
 import { ApiError, json } from "../directory-data"
-import { isOrgAdmin, useCurrentOrg, useMe } from "../shell"
+import { findOrg, isOrgAdmin, useCurrentOrg, useMe } from "../shell"
 import { AccessIcon, ConfirmIdentity, type Proof } from "./access"
 import { ApprovalsHeader, plain } from "./proposals"
 import { useUnsavedLeaveGuard } from "./role-parts"
@@ -384,7 +384,10 @@ function Editor({ app, side, org, live, retryActions, onEditing, onRefused }: { 
 }
 
 export function AsksPage({ app, side: requested, org: orgParam }: { app?: string; side?: "organization"; org?: string }) {
-  const me = useMe(), navigate = useNavigate(), { org } = useCurrentOrg()
+  const me = useMe(), navigate = useNavigate(), current = useCurrentOrg()
+  // The named organization comes from the route's own search until it is committed, so a new location cannot pair with
+  // the old search and read another organization's limits in between.
+  const org = orgParam !== undefined ? findOrg(me, orgParam) : current.org
   const mayManage = !!org && org.eligible === true && (!!me.orgManage || (!org.pinned && isOrgAdmin(org.role)))
   const side: Side = requested === "organization" && mayManage ? "organization" : "personal"
   const organization = side === "organization"
