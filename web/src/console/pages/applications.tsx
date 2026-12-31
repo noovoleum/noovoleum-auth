@@ -90,7 +90,7 @@ const appError = (e: unknown, fallback: string) => e instanceof AppRequestError 
 const APP_DRAFT_REFUSALS = [
   "invalid_audience", "invalid_url", "resource_disabled", "conflict",
   "invalid_display_name", "invalid_scopes", "scope_policy_unset", "invalid_redirects",
-  "unsafe_registry", "invalid_request", "not_found",
+  "redirects_changed", "unsafe_registry", "invalid_request", "not_found",
 ] as const
 /** A create's nameable refusals, taken over by the register form when the confirmation dialog's retry hits one. */
 const APP_CREATE_REFUSALS = [
@@ -135,6 +135,7 @@ const detailError = (e: unknown, fallback: string) => {
     if (e.code === "invalid_scopes") return "Choose only the editable user scopes listed here."
     if (e.code === "scope_policy_unset") return "This client does not have an editable scope policy."
     if (e.code === "invalid_redirects") return "Use up to 32 exact HTTPS redirect URIs without credentials or fragments."
+    if (e.code === "redirects_changed") return "Somebody else changed the redirect URIs of this client. Nothing was saved."
     if (e.code === "unsafe_registry") return PULL_ERRORS.unsafe_registry!
   }
   return appError(e, fallback)
@@ -1385,6 +1386,9 @@ function Permissions({ client, canEdit, patchApp }: { client: Client; canEdit: b
 function Redirects({ client, canEdit, patchApp, onDirty }: { client: Client; canEdit: boolean; patchApp: PatchApp; onDirty: (dirty: boolean) => void }) {
   const cache = useQueryClient()
   const [draft, setDraft] = useState<string | null>(null)
+  // The list the draft started from: `was` sends it so a save never overwrites a change made after this page read it.
+  const [was, setWas] = useState<string[] | null>(null)
+  const [conflict, setConflict] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState("")
   const id = useId()
@@ -1405,12 +1409,15 @@ function Redirects({ client, canEdit, patchApp, onDirty }: { client: Client; can
     const invalid = checkRedirects(redirects)
     if (invalid) { setError(invalid); return }
     setSaving(true)
-    setError("")
-    const onRedirectError = (e: unknown) => setError(detailError(e, "Could not confirm the update. Check the saved redirect URIs before trying again."))
+    setError(""); setConflict(false)
+    const onRedirectError = (e: unknown) => {
+      if (e instanceof AppRequestError && e.code === "redirects_changed") { setConflict(true); setError(""); return }
+      setError(detailError(e, "Could not confirm the update. Check the saved redirect URIs before trying again."))
+    }
     // ConfirmUserAction refreshes the detail before calling this: do not overwrite fresh data with the captured client.
-    const onRedirectSaved = () => setDraft(null)
+    const onRedirectSaved = () => { setDraft(null); setWas(null); setConflict(false) }
     try {
-      const applied = await patchApp({ redirects }, {
+      const applied = await patchApp({ redirects, was: was ?? values }, {
         title: `Update redirect URIs for ${client.display_name ?? client.app}`,
         description: redirects.length ? `Saves ${redirects.length} authorized redirect URI${redirects.length === 1 ? "" : "s"} for this client.` : "Clears all redirect URIs and disables redirect-based sign-in for this client.",
         onSuccess: onRedirectSaved,
@@ -1425,6 +1432,12 @@ function Redirects({ client, canEdit, patchApp, onDirty }: { client: Client; can
     } catch (e) { onRedirectError(e) }
     finally { setSaving(false) }
   }
+  // Load the list as it stands now: the draft becomes it and the notice goes.
+  const loadCurrent = async () => {
+    await cache.invalidateQueries({ queryKey: [...registryKey, client.app] })
+    const current = cache.getQueryData<Client>([...registryKey, client.app])?.redirects ?? values
+    setDraft(current.join("\n")); setWas([...current]); setConflict(false); setError("")
+  }
   return <section id="redirects" className="overflow-hidden rounded-lg border bg-card" aria-labelledby={`${id}-title`}>
     <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3">
       <div className="min-w-0">
@@ -1434,15 +1447,19 @@ function Redirects({ client, canEdit, patchApp, onDirty }: { client: Client; can
         </div>
         <p className="mt-0.5 text-xs text-muted-foreground">Exact HTTPS callback addresses allowed after sign-in.</p>
       </div>
-      {canEdit && draft === null && <Button type="button" variant="outline" size="sm" onClick={() => { setError(""); setDraft(values.join("\n")) }}>Edit redirect URIs</Button>}
+      {canEdit && draft === null && <Button type="button" variant="outline" size="sm" onClick={() => { setError(""); setConflict(false); setWas([...values]); setDraft(values.join("\n")) }}>Edit redirect URIs</Button>}
     </div>
     <div className="p-4">
+      {conflict && <div role="alert" className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-tone-warning/40 bg-tone-warning/10 px-3 py-2 text-sm">
+        <span>Somebody else changed the redirect URIs of this client. Nothing was saved.</span>
+        <Button type="button" variant="outline" size="sm" onClick={() => void loadCurrent()}>Load the current redirect URIs</Button>
+      </div>}
       {canEdit && draft !== null ? <form onSubmit={save} className="space-y-3">
         <Label htmlFor={id}>Allowed callback URLs (one per line)</Label>
         <Textarea id={id} className="min-h-24 font-mono text-xs" value={draft} disabled={saving} onChange={(event) => { setDraft(event.target.value); setError("") }} aria-invalid={!!error} aria-describedby={`${id}-help${error ? ` ${id}-error` : ""}`} />
         <p id={`${id}-help`} className="text-xs text-muted-foreground">One exact HTTPS URL per line. Removing an address stops sign-ins that use it immediately. An empty list turns off redirect-based sign-in for this client.</p>
         {error && <p id={`${id}-error`} role="alert" className="text-sm text-destructive">{error}</p>}
-        <div className="flex flex-wrap justify-end gap-2"><Button type="button" variant="outline" size="sm" disabled={saving} onClick={() => { setDraft(null); void cache.invalidateQueries({ queryKey: [...registryKey, client.app] }) }}>Cancel</Button>{removing.length
+        <div className="flex flex-wrap justify-end gap-2"><Button type="button" variant="outline" size="sm" disabled={saving} onClick={() => { setDraft(null); setWas(null); setConflict(false); void cache.invalidateQueries({ queryKey: [...registryKey, client.app] }) }}>Cancel</Button>{removing.length
           ? <ConfirmButton key={JSON.stringify([removing, redirectLines(draft)])} mode="hold" destructive size="sm" disabled={saving} label="Save redirects"
               description={`Removes ${removing.length} redirect URI${removing.length > 1 ? "s" : ""}. Sign-ins to ${removing.length > 1 ? "them" : "it"} stop working.`} onConfirm={submit} />
           : <Button size="sm" disabled={saving}>{saving ? "Saving…" : "Save redirects"}</Button>}</div>

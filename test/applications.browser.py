@@ -70,7 +70,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             writes = []
             pending_registration = []
             register_probes = []
-            flags = {"load_error": False, "uncertain": False, "rotation_refresh_status": 0, "disable_replies": [503, 409], "agent_replies": [409, 503]}
+            flags = {"load_error": False, "uncertain": False, "rotation_refresh_status": 0, "disable_replies": [503, 409], "agent_replies": [409, 503], "redirects_conflict": False}
             rotation_refreshes = []
             registry_pulls = []
             rotation_failure = {(1440, "light"): 503, (1440, "dark"): 401, (390, "light"): 403, (390, "dark"): 404}[width, theme]
@@ -123,12 +123,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     if method == "PATCH":
                         if not payload.get("code"):
                             return r.fulfill(status=403, json={"code": "step_up_required"})
+                        if flags.get("redirects_conflict") and "was" in payload:
+                            flags["redirects_conflict"] = False
+                            apps[app]["redirects"] = ["https://partner.example/other/callback"]
+                            return r.fulfill(status=409, content_type="application/problem+json", body=json.dumps({"code": "redirects_changed"}))
                         if app == "partner-portal/agent-clients/fixture-agent-created":
                             assert payload == {"name": "Noovoleum test CLI", "redirects": ["http://[::1]:4545/oauth/callback"], "method": "totp", "code": "000000"}
                             apps["partner-portal"]["agent_clients"][0]["redirects"] = payload["redirects"]
                             return r.fulfill(json={"ok": True})
                         assert payload.get("method") in ("totp", "email") and len(str(payload.get("code", ""))) == 6, payload
-                        fields = {k: v for k, v in payload.items() if k not in ("method", "code")}
+                        fields = {k: v for k, v in payload.items() if k not in ("method", "code", "was")}
                         apps[app].update({k: v for k, v in fields.items() if k != "display_name"})
                         if "display_name" in fields:
                             apps[app]["display_name_override"] = fields["display_name"]
@@ -876,7 +880,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             redir_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
             expect(redir_step_up).to_have_count(0)
             expect(page.get_by_text("https://partner.example/new/callback", exact=True)).to_be_visible()
-            assert writes[-1] == ("PATCH", "partner-portal", {"redirects": ["https://partner.example/new/callback"], "method": "totp", "code": "000000"})
+            assert writes[-1] == ("PATCH", "partner-portal", {"redirects": ["https://partner.example/new/callback"], "was": ["https://partner.example/auth/callback", "https://partner.example/integrations/identity/oidc/callback/long-path", "https://partner.example/extra"], "method": "totp", "code": "000000"})
             # Old addresses redirect to the merged OAuth tab while keeping ?q=.
             page.goto(origin + "/applications/clients/partner-portal/oauth?q=54f636a2")
             expect(page).to_have_url(origin + "/applications/clients/partner-portal?q=54f636a2")
@@ -937,6 +941,26 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             leave.get_by_role("button", name="Discard and leave", exact=True).click()
             expect(page.get_by_role("heading", name="Branding and addresses", exact=True)).to_be_visible()
             assert len(writes) == n, writes[n:]
+            # A stale `was` (another person changed the list meanwhile): nothing is saved, the draft stays, the notice
+            # says so and offers to load the current URIs.
+            page.get_by_role("navigation", name="Application sections").get_by_role("link", name="OAuth", exact=True).click()
+            edit = page.get_by_role("button", name="Edit redirect URIs", exact=True)
+            edit.click()
+            redirect_box = page.get_by_label("Allowed callback URLs (one per line)", exact=True)
+            redirect_box.fill("https://partner.example/conflict")
+            flags["redirects_conflict"] = True
+            hold(page.get_by_role("button", name="Save redirects", exact=True))
+            expect(redir_step_up).to_be_visible()
+            redir_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
+            expect(redir_step_up).to_have_count(0)
+            notice = page.get_by_role("alert").filter(has_text="Somebody else changed the redirect URIs of this client. Nothing was saved.")
+            expect(notice).to_be_visible()
+            expect(redirect_box).to_have_value("https://partner.example/conflict")
+            assert writes[-1][2]["was"] == ["https://partner.example/new/callback"], writes[-1]
+            notice.get_by_role("button", name="Load the current redirect URIs", exact=True).click()
+            expect(redirect_box).to_have_value("https://partner.example/other/callback")
+            expect(notice).to_have_count(0)
+            page.get_by_role("button", name="Cancel", exact=True).click()
             page.get_by_role("navigation", name="Application sections").get_by_role("link", name="Permissions", exact=True).click()
             expect(page.get_by_role("heading", name="Permission source", exact=True)).to_be_visible()
             check_facts_and_tabs("https://api.partner-portal.noovoleum.example", "portal.partner.example")

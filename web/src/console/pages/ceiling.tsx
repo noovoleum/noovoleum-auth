@@ -120,6 +120,9 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
   // As stored: with what is not shown here, and with each `*`, which also covers what an app adds later.
   // Null while clean so the very first render after load already reflects `stored` without an effect flash.
   const [draft, setDraft] = useState<string[] | null>(null)
+  // The list the draft started from: what `was` sends, so a save never overwrites a change made after this page read it.
+  const [loadedWas, setLoadedWas] = useState<string[] | null>(null)
+  const [conflict, setConflict] = useState(false)
   const [busy, setBusy] = useState(false)
   const loaded = AsyncResult.isSuccess(apps) && AsyncResult.isSuccess(ceiling)
   const everything = AsyncResult.isSuccess(ceiling) && ceiling.value.everything
@@ -145,9 +148,11 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
     const [gone, kept] = [rows.filter((r) => covers([r], p)), rows.filter((r) => !covers([r], p))]
     return [...new Set([...kept, ...known.filter((k) => k !== p && covers(gone, k))])]
   }
-  const toggle = (p: string, on: boolean) => setDraft((prev) => applyToggle(prev ?? (stored ? [...stored] : []), p, on))
-  const toggleMany = (changes: ReadonlyArray<{ permission: string; on: boolean }>) =>
-    setDraft((prev) => changes.reduce((acc, c) => applyToggle(acc, c.permission, c.on), prev ?? (stored ? [...stored] : [])))
+  const toggle = (p: string, on: boolean) => { setLoadedWas((w: string[] | null) => w ?? (stored ? [...stored] : null)); setDraft((prev: string[] | null) => applyToggle(prev ?? (stored ? [...stored] : []), p, on)) }
+  const toggleMany = (changes: ReadonlyArray<{ permission: string; on: boolean }>) => {
+    setLoadedWas((w: string[] | null) => w ?? (stored ? [...stored] : null))
+    setDraft((prev: string[] | null) => changes.reduce((acc, c) => applyToggle(acc, c.permission, c.on), prev ?? (stored ? [...stored] : [])))
+  }
 
   const vanishedStored = useMemo(
     () => (stored ?? []).filter((p) => !administersAuth(p) && !p.includes("*") && !knownSet.has(p)),
@@ -184,6 +189,7 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
   })
   const load = (t: OrgTemplate) => {
     if (!ready || !stored) return // never unknown rows for an empty draft
+    setLoadedWas((w: string[] | null) => w ?? [...stored])
     setDraft([...stored])
     toggleMany(templateChanges(t))
     setStarting(false)
@@ -218,12 +224,12 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
   const addedCount = draft !== null && stored ? known.filter((p) => !covers(stored, p) && covers(draft, p)).length : 0
   const removedCount = taken.length + (draft !== null && stored ? vanishedStored.filter((p) => stored.includes(p) && !draft.includes(p)).length : 0)
   const submit = async () => {
-    setBusy(true)
-    const done = await save({ params: { orgId }, payload: { permissions: toMap(selected) } })
+    setBusy(true); setConflict(false)
+    const done = await save({ params: { orgId }, payload: { permissions: toMap(selected), was: loadedWas ?? stored } })
     setBusy(false)
     if (done._tag === "Success") {
       toast.success("Apps and features saved. Members get the change within 5 minutes.")
-      setDraft(null)
+      setDraft(null); setLoadedWas(null)
       // Drop every organization's cached/in-flight usage so pre-save numbers never answer for the new limit, and the
       // templates' "same features now", which this save may have changed.
       void cache.resetQueries({ predicate: (q) => q.queryKey[0] === "org" && q.queryKey[2] === "usage" })
@@ -232,8 +238,11 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
       return
     }
     const error = Option.getOrUndefined(Cause.findErrorOption(done.cause))
+    if (error?._tag === "Conflict" && error.code === "ceiling_changed") { setConflict(true); return }
     toast.error(error?._tag === "Forbidden" ? error.message : "Could not save apps and features")
   }
+  // Load the list as it stands now: the draft is dropped and the notice goes.
+  const loadCurrent = () => { refresh(); setDraft(null); setLoadedWas(null); setConflict(false) }
 
   // One entry per role (this org, below it, or subtree custom role from above), named with its organization when it is
   // another one, and linked only where a page for it exists (an app role has one in the platform organization only).
@@ -307,6 +316,10 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
       </div>} />
     {sameNow && <p className="text-sm text-muted-foreground">Same features as the template <Link to="/system/organization-templates/$id" params={{ id: sameNow.id }} className="underline underline-offset-4 hover:text-foreground">{sameNow.name}</Link>.</p>}
     {everything && <Alert><AlertDescription>This organization has everything, including apps added later.</AlertDescription></Alert>}
+    {conflict && <Alert variant="destructive"><AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+      <span>Somebody else changed the apps and features of this organization. Nothing was saved.</span>
+      <Button type="button" variant="outline" size="sm" onClick={loadCurrent}>Load the current list</Button>
+    </AlertDescription></Alert>}
     {!me.ceilingManage && <p className="text-sm text-muted-foreground">You can view this. Changing it needs the Instance manager or Instance owner role.</p>}
     {usage.isError && !usage.isFetching && <div role="alert" className="flex flex-wrap items-center gap-3 text-sm">
       <span>Could not load who uses these features.</span><Button variant="outline" size="sm" onClick={() => void usage.refetch()}>Retry</Button>
@@ -339,7 +352,7 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
       selectedCount={selected.length}
       canSave={loaded && !ceiling.waiting}
       busy={busy}
-      onDiscard={() => setDraft(null)}
+      onDiscard={() => { setDraft(null); setLoadedWas(null); setConflict(false) }}
       onSave={() => void submit()}
       saveLabel="Save"
       reach={reach}

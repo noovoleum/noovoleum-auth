@@ -148,6 +148,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 def ceiling(r):
                     if r.request.method == "PUT":
                         ceiling_saves.append(r.request.post_data_json)
+                        if state.get("ceiling_conflict") and "was" in ceiling_saves[-1]:
+                            state["ceiling_conflict"] = False
+                            state["ceiling"] = {"everything": False, "permissions": ["nexus:box:read", "warden:device:decommission"]}
+                            return r.fulfill(status=409, json={"_tag": "Conflict", "message": "Somebody else changed the apps and features of this organization. Nothing was saved.", "code": "ceiling_changed"})
                         state["ceiling"] = {"everything": False, "permissions": sorted(f"{res}:{a}" for res, acts in ceiling_saves[-1]["permissions"].items() for a in acts)}
                         return r.fulfill(json=state["ceiling"])
                     if state.get("ceiling_hold"):
@@ -569,7 +573,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 state["ceiling_hold"] = True
                 bar().get_by_role("button", name="Save", exact=True).click()
                 expect(bar()).to_have_count(0)
-                assert ceiling_saves[-1] == {"permissions": {"nexus:box": ["read"]}}, ceiling_saves[-1]
+                assert ceiling_saves[-1] == {"permissions": {"nexus:box": ["read"]}, "was": ["nexus:box:read", "warden:device:commissioning", "warden:device:decommission"]}, ceiling_saves[-1]
                 start.click()
                 dialog.get_by_label("Warden only", exact=True).check()
                 # Counted against what the page still holds from before the save; Load is off until the limit has landed.
@@ -598,7 +602,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(bar()).to_contain_text("box_reader (1 person) loses Box: read")
                 bar().get_by_role("button", name="Save", exact=True).click()
                 expect(bar()).to_have_count(0)
-                assert ceiling_saves[-1] == {"permissions": {"auth:org": ["read"], "warden:device": ["commissioning"]}}, ceiling_saves[-1]
+                assert ceiling_saves[-1] == {"permissions": {"auth:org": ["read"], "warden:device": ["commissioning"]}, "was": ["*:read"]}, ceiling_saves[-1]
                 page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
                 # Save as template: the registered features on screen, with a name and a description.
                 state["ceiling"] = {"everything": False, "permissions": ["nexus:box:read", "auth:org:read", "legacy:old:thing"]}
@@ -647,6 +651,24 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(start).to_have_count(0)
                 expect(save_as).to_be_visible()
                 state["list_fail"] = False
+                # A stale `was` (another person changed the list meanwhile): nothing is saved, the draft stays, the notice
+                # says so and offers to load the current list.
+                state["ceiling"] = {"everything": False, "permissions": ["nexus:box:read"]}
+                page.goto(apps_page)
+                page.get_by_role("checkbox", name="warden:device:commissioning", exact=True).click()
+                expect(bar()).to_contain_text("1 added")
+                state["ceiling_conflict"] = True
+                bar().get_by_role("button", name="Save", exact=True).click()
+                notice = page.get_by_role("alert").filter(has_text="Somebody else changed the apps and features of this organization. Nothing was saved.")
+                expect(notice).to_be_visible()
+                assert ceiling_saves[-1] == {"permissions": {"nexus:box": ["read"], "warden:device": ["commissioning"]}, "was": ["nexus:box:read"]}, ceiling_saves[-1]
+                expect(page.get_by_role("checkbox", name="warden:device:commissioning", exact=True)).to_be_checked()  # the draft stays
+                expect(bar()).to_contain_text("1 added")
+                notice.get_by_role("button", name="Load the current list", exact=True).click()
+                expect(notice).to_have_count(0)
+                expect(page.get_by_role("checkbox", name="warden:device:decommission", exact=True)).to_be_checked()  # the current list
+                expect(page.get_by_role("checkbox", name="warden:device:commissioning", exact=True)).not_to_be_checked()
+                expect(bar()).to_have_count(0)
                 # Who may only read, and an organization with everything: no buttons.
                 state["manage"] = False
                 page.goto(apps_page)

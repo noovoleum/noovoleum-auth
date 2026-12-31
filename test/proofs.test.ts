@@ -20995,6 +20995,83 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
 
 })
 
+// ---- leftovers 2: a stale whole-list save is refused, without writing or auditing anything -------------------------------
+test("a ceiling PUT with a stale was is refused under the lock and writes or audits nothing", async () => {
+  const host = new URL(ORIGIN).host
+  const pin = await ORG("noovoleum"), org = await ORG("cendana")
+  const savedPlatform = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+  const savedOrg = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [org])
+  const table = (rows: readonly { resource: string; action: string }[]) => { const m: Record<string, string[]> = {}; for (const r of rows) (m[r.resource] ??= []).push(r.action); return JSON.stringify(m) }
+  const tag = randomBytes(4).toString("hex"), email = `leftovers-ceiling-${tag}@noov.test`
+  const uid = await cli("user", email, "Ceiling Writer"), member = randomUUID()
+  try {
+    await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [member, pin, uid])
+    const jar = await signIn(host, email)
+    const stored = async () => (await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1 order by resource,action`, [org])).map((r) => `${r.resource}:${r.action}`)
+    const audit = async () => Number((await q<{ id: string }>(`select coalesce(max(id),0)::text id from acl_audit`))[0]!.id)
+    const put = async (body: object) => {
+      const r = await req(host, `/v1/orgs/${org}/ceiling`, { method: "PUT", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
+      return { status: r.status, body: await r.json() as { code?: string; _tag?: string } }
+    }
+    const before = await stored(), max = await audit()
+    const staleWas = before.includes("nexus:box:command") ? before.filter((p) => p !== "nexus:box:command") : [...before, "nexus:box:command"]
+    const stale = await put({ permissions: { "nexus:box": ["command"] }, was: staleWas })
+    expect([stale.status, stale.body.code]).toEqual([409, "ceiling_changed"])
+    expect([await stored(), await audit()]).toEqual([before, max])
+    // The loaded list as a set, in any order, is accepted; then a save without `was` works as before.
+    const wanted = { "nexus:box": ["command"], "warden:run": ["read"] }
+    const right = await put({ permissions: wanted, was: [...before].reverse() })
+    expect([right.status, right.body.code]).toEqual([200, undefined])
+    expect(await stored()).toEqual(["nexus:box:command", "warden:run:read"])
+    const noWas = await put({ permissions: { "nexus:box": ["read"] } })
+    expect([noWas.status, noWas.body.code]).toEqual([200, undefined])
+    expect(await stored()).toEqual(["nexus:box:read"])
+  } finally {
+    await qa(`delete from member where id=$1`, [member]).catch(() => {})
+    await cli("ceiling", "noovoleum", table(savedPlatform)).catch(() => {})
+    await cli("ceiling", "cendana", table(savedOrg)).catch(() => {})
+  }
+}, 120_000)
+
+test("an application PATCH with a stale was is refused under the lock and writes or audits nothing", async () => {
+  const host = new URL(ORIGIN).host
+  const pin = await ORG("noovoleum")
+  const savedPlatform = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+  const table = (rows: readonly { resource: string; action: string }[]) => { const m: Record<string, string[]> = {}; for (const r of rows) (m[r.resource] ??= []).push(r.action); return JSON.stringify(m) }
+  const tag = randomBytes(4).toString("hex"), email = `leftovers-redirects-${tag}@noov.test`, app = `lred${tag}`
+  const uid = await cli("user", email, "Redirects Writer"), member = randomUUID()
+  try {
+    await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [member, pin, uid])
+    const created = JSON.parse(await cli("app", "create", app, "--audience", `https://${app}.test/api`, "--redirect", `https://${app}.test/cb`)) as { client_id: string }
+    const jar = await signIn(host, email)
+    const patch = async (body: object) => {
+      const r = await req(host, `/v1/engine/apps/${app}`, { method: "PATCH", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
+      return { status: r.status, body: await r.json() as { code?: string } }
+    }
+    const stored = async () => JSON.parse((await q<{ redirects: string }>(`select "redirectUris"::text redirects from "oauthClient" where "clientId"=$1`, [created.client_id]))[0]!.redirects) as string[]
+    const updatedAt = async () => (await q<{ at: string }>(`select "updatedAt"::text at from "oauthClient" where "clientId"=$1`, [created.client_id]))[0]!.at
+    const audit = async () => Number((await q<{ id: string }>(`select coalesce(max(id),0)::text id from acl_audit`))[0]!.id)
+    const before = await stored(), at = await updatedAt(), max = await audit()
+    // A stale `was` after a real proof: nothing is written or audited.
+    const stale = await patch({ redirects: ["https://stale.test/cb"], was: ["https://someone-else.test/cb"], ...await proofOf(uid) })
+    expect([stale.status, stale.body.code]).toEqual([409, "redirects_changed"])
+    expect([await stored(), await updatedAt(), await audit()]).toEqual([before, at, max])
+    // The loaded list as a set, in any order, is accepted; then a save without `was` works as before.
+    const right = await patch({ redirects: ["https://two.test/cb", "https://one.test/cb"], was: [...before].reverse(), ...await proofOf(uid) })
+    expect([right.status, right.body.code]).toEqual([200, undefined])
+    expect(await stored()).toEqual(["https://two.test/cb", "https://one.test/cb"])
+    const noWas = await patch({ redirects: ["https://none.test/cb"], ...await proofOf(uid) })
+    expect([noWas.status, noWas.body.code]).toEqual([200, undefined])
+    expect(await stored()).toEqual(["https://none.test/cb"])
+  } finally {
+    await qa(`delete from member where id=$1`, [member]).catch(() => {})
+    await qa(`delete from acl_app where app=$1`, [app]).catch(() => {})
+    await cli("ceiling", "noovoleum", table(savedPlatform)).catch(() => {})
+  }
+}, 120_000)
+
 describe("Application usage read", () => {
   test("counts and short lists respect org ceilings, role grants, user status, and per-kind read rights", async () => {
     const host = new URL(ORIGIN).host
