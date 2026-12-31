@@ -33,9 +33,10 @@ export async function appOverview(user: string, c: Reader, own = false) {
 }
 
 /** When `user` last used each of these apps: the newest refresh token of this person through the app's OWN client
- *  (`acl_app.client_id`). Every sign-in to the app and every renewal writes such a row, so an open tab that renews
- *  counts; revoked and spent rows count too, as they still say when it was used. Rows of agents and automations belong
- *  to other clients and never count. */
+ *  (`acl_app.client_id`). Such a row is written when a refresh token is issued or rotated (a sign-in that is granted
+ *  offline access, not every sign-in or renewal), and a row may be deleted when its grant is invalidated, so the time is
+ *  the newest recorded issue, not every use. Revoked and spent rows still count, as they say when it was. Rows of agents
+ *  and automations belong to other clients and never count. */
 export async function lastUsed(user: string, apps: readonly string[], c: Reader) {
   const used = new Map<string, string | null>()
   if (!apps.length) return used

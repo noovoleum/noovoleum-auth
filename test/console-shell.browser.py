@@ -209,7 +209,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("heading", name="Home", exact=True)).to_be_visible()
             expect_org("Nusantara Energi")
             nav = open_sidebar()
-            org_items = ["Overview", "Members", "Roles", "Audit log", "General", "Single sign-on", "Developer", "Instance settings"]
+            org_items = ["Home", "Overview", "Members", "Roles", "Audit log", "General", "Single sign-on", "Developer", "Instance settings"]  # Home leads, from the Personal group
             expect(nav.get_by_role("link")).to_have_text(org_items)
             # The version, at the foot. The build behind it is for instance admins, so here it is not a link (system suite: it is).
             built = os.environ.get("VITE_CREATED")  # the build's, when the suite runs beside it
@@ -360,7 +360,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             launcher = page.get_by_role("navigation", name="Noovoleum apps")
             expect(launcher.locator("[aria-current=true]")).to_contain_text("Auth")
             assert launcher.get_by_role("link").evaluate_all("links => links.map(l => l.getAttribute('href'))") == ["https://nexus.example", "https://warden.example"]
-            expect(page.get_by_role("link", name="Home", exact=True)).to_be_visible()
+            expect(launcher.get_by_role("link", name="Home", exact=True)).to_be_visible()  # the sidebar's Home is another link
             shot("app-selector")
             page.keyboard.press("Escape")
             expect(launcher).to_have_count(0)

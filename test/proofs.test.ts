@@ -769,31 +769,32 @@ test("Home: last_used is this person's newest use of an app's own client, and no
   await login(jar, nexus)
   const [real] = await q<{ id: string; createdAt: Date }>(`select id,"createdAt" from "oauthRefreshToken" where "userId"=$1 and "clientId"=$2 order by "createdAt" desc limit 1`, [staff, nexus.id])
   await holds("R-home P1 last_used: a sign-in sets it", async () => (await nexusOf(jar))?.last_used, real!.createdAt.toISOString())
-  // The sign-in's own row moves into the past; the copies below are dated around it.
+  // The sign-in's own row moves into the past, and is put back at the end; the copies below are dated around it.
+  const realAt = real!.createdAt
   await qa(`update "oauthRefreshToken" set "createdAt"=now()-interval '2 hours' where id=$1`, [real!.id])
   // More rows, each a copy of the real one: an older one, a newer revoked one, and two newer ones that must not count.
+  // Every copy's id is declared here, before the first insert, so the cleanup removes them all whatever happens.
   const copy = (id: string, change: Record<string, unknown>) => qa(
     `insert into "oauthRefreshToken" select (jsonb_populate_record(t, jsonb_build_object('id',$2::text,'token',$2::text,'sessionId',null,'authorizationCodeId',null) || $3::jsonb)).*
      from "oauthRefreshToken" t where t.id=$1`, [real!.id, id, JSON.stringify(change)])
-  const older = randomUUID(), revoked = randomUUID(), theirs = randomUUID(), agents = randomUUID()
-  const made: string[] = []
+  const older = randomUUID(), revoked = randomUUID(), theirs = randomUUID(), agents = randomUUID(), agent = randomUUID()
+  const made = [older, revoked, theirs, agents]
   try {
-    await copy(older, { createdAt: new Date(Date.now() - 86_400_000).toISOString() }); made.push(older)
-    await copy(revoked, { createdAt: new Date(Date.now() - 3_600_000).toISOString(), revoked: new Date().toISOString() }); made.push(revoked)
+    await copy(older, { createdAt: new Date(Date.now() - 86_400_000).toISOString() })
+    await copy(revoked, { createdAt: new Date(Date.now() - 3_600_000).toISOString(), revoked: new Date().toISOString() })
     const [newest] = await q<{ createdAt: Date }>(`select "createdAt" from "oauthRefreshToken" where id=$1`, [revoked])
     await holds("R-home P2 last_used: the newest of several rows, a revoked one counts", async () => (await nexusOf(jar))?.last_used, newest!.createdAt.toISOString())
     // Newer than every row of this person, so they would win if they counted.
-    await copy(theirs, { userId: other, createdAt: new Date(Date.now() - 60_000).toISOString() }); made.push(theirs)
+    await copy(theirs, { userId: other, createdAt: new Date(Date.now() - 60_000).toISOString() })
     await holds("R-home P3 last_used: only this person's rows", async () => (await nexusOf(jar))?.last_used, newest!.createdAt.toISOString())
     // An agent client of the same app, as provisionAgentClient writes it (engine.ts), with a newer row of this person.
-    const agent = randomUUID()
     await qa(`insert into "oauthClient"(id,"clientId","clientSecret","userId",name,"redirectUris","postLogoutRedirectUris",scopes,"clientCredentialsScopes","grantTypes","responseTypes","tokenEndpointAuthMethod","requirePKCE","skipConsent","enableEndSession",disabled,"applicationType","dpopBoundAccessTokens",metadata,"createdAt","updatedAt")
       values($1,$1,null,$2,'Home proof agent','["http://127.0.0.1/cb"]','[]',$4,'[]','["authorization_code","refresh_token"]','["code"]','none',true,true,true,false,'native',false,$3,now(),now())`,
       [agent, staff, JSON.stringify({ noovAgentClient: "nexus" }), JSON.stringify(["openid", "profile", "email", "offline_access"])])
     try {
-      await copy(agents, { clientId: agent, createdAt: new Date(Date.now() - 30_000).toISOString() }); made.push(agents)
+      await copy(agents, { clientId: agent, createdAt: new Date(Date.now() - 30_000).toISOString() })
       await holds("R-home P4 last_used: only the app's own client", async () => (await nexusOf(jar))?.last_used, newest!.createdAt.toISOString())
-    } finally { await qa(`delete from "oauthRefreshToken" where id=$1`, [agents]); made.splice(made.indexOf(agents), 1); await qa(`delete from "oauthClient" where "clientId"=$1`, [agent]) }
+    } finally { await qa(`delete from "oauthRefreshToken" where id=$1`, [agents]); await qa(`delete from "oauthClient" where "clientId"=$1`, [agent]) }  // a token goes before its client
     // The administrator's view of this person (engine.ts, user detail) reads the same list without the time. Reading users
     // takes an instance role and the platform organization's ceiling allowing it: both are set here and put back after,
     // as "v3 system directory uses scoped authority" does.
@@ -813,7 +814,11 @@ test("Home: last_used is this person's newest use of an app's own client, and no
       await cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(ceiling, (r) => r.resource)).map(([key, rows]) => [key, rows!.map((r) => r.action)]))))
     }
   } finally {
+    // Every copy, whether or not it was inserted; the agent's client, should the inner cleanup not have run; and the
+    // real row's own time.
     await qa(`delete from "oauthRefreshToken" where id=any($1::text[])`, [made])
+    await qa(`delete from "oauthClient" where "clientId"=$1`, [agent])
+    await qa(`update "oauthRefreshToken" set "createdAt"=$2 where id=$1`, [real!.id, realAt])
   }
 })
 

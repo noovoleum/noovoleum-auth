@@ -4,7 +4,7 @@ import { Link, Navigate, Outlet, useNavigate, useParams, useLocation, type LinkP
 import { useAtomValue } from "@effect/atom-react"
 import { useQuery } from "@tanstack/react-query"
 import { AsyncResult, Atom } from "effect/reactivity"
-import { AppWindow, ArrowLeft, Boxes, BookOpen, Building2, FileCode2, Fingerprint, Gauge, History, KeyRound, LayoutGrid, LayoutTemplate, Lock, MonitorSmartphone, Palette, Plug, ScrollText, ServerCog, Settings, ShieldCheck, UserCog, UserRound, Users, type LucideIcon } from "lucide-react"
+import { AppWindow, ArrowLeft, Boxes, BookOpen, Building2, FileCode2, Fingerprint, Gauge, History, House, KeyRound, LayoutTemplate, Lock, MonitorSmartphone, Palette, Plug, ScrollText, ServerCog, Settings, ShieldCheck, UserCog, UserRound, Users, type LucideIcon } from "lucide-react"
 import {
   AppShell, CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList, type Crumb,
   type NavGroup, ScopeSelector, type ShellAccount, type ShellApp, Skeleton,
@@ -59,7 +59,9 @@ export function useCurrentOrg(): { org: Org | undefined; inUrl: boolean; member:
 }
 const outsideOrg = (id: string): Org => ({ id, slug: id, name: "Organization", role: "", permissions: [] })
 export const isOrgAdmin = (role: string) => role.split(",").some((r) => r === "owner" || r === "admin")
-export const canReadOrgAudit = (me: Me, org: Org) => isOrgAdmin(org.role) || !!me.auditRead
+/** The organization's log: a platform audit reader, or its owner or admin while the organization (with its ancestors) is
+ *  active and it is not the pinned one, as the server decides (acl.ts tenantAdmin). */
+export const canReadOrgAudit = (me: Me, org: Org) => !!me.auditRead || (isOrgAdmin(org.role) && !org.pinned && org.eligible !== false)
 const staffLabel = (me: Me) => me.platformOwner ? INSTANCE_ROLE.platform_owner! : me.platformDeveloper ? INSTANCE_ROLE.platform_developer! : null
 
 export function Shell() {
@@ -123,7 +125,7 @@ export const developerEntries = (me: Me | undefined): Entry[] => [
 ]
 
 const personalEntries: Entry[] = [
-  { title: "Home", icon: LayoutGrid, at: "/", exact: true, link: { to: "/" }, show: true, keywords: ["my apps", "apps", "approvals"] },
+  { title: "Home", icon: House, at: "/", exact: true, link: { to: "/" }, show: true, keywords: ["my apps", "apps", "approvals"] },
 ]
 /** There only while Auth has an MCP address; without one the server answers 404, which the query gives as null. */
 const approvalsEntry: Entry = { title: "Approvals", icon: ShieldCheck, at: "/approvals", link: { to: "/approvals", search: { id: undefined } }, show: true, keywords: ["agents", "proposals"] }
@@ -316,9 +318,10 @@ function Frame() {
             items={me.orgs.map((o) => ({ id: o.id, name: o.name, image: o.image, detail: role(o), keywords: [o.slug] }))}
             current={org && { id: org.id, name: orgName!, image: org.image, detail: member ? role(org) : me.orgRead ? "Viewing as instance admin" : "Not a member" }} />
         )}
-        // Home is in the app selector; Account settings are in the account menu.
+        // The Personal group always holds Home; Approvals, with its count, follows while agents are on (proposals.data).
+        // Account settings are in the account menu.
         nav={platform ? [backNav(me, left.app), { name: PLATFORM, items: toNav(inPlatform, pathname) }] : account ? [backNav(me, left.app), { name: ACCOUNT, items: toNav(inAccount, pathname) }] : [
-          ...(proposals.data ? [{ name: "Personal", items: toNav([approvalsEntry], pathname).map((n) => ({ ...n, count: waiting(proposals.data!).length })) }] : []),
+          { name: "Personal", items: [...toNav(personalEntries, pathname), ...(proposals.data ? toNav([approvalsEntry], pathname).map((n) => ({ ...n, count: waiting(proposals.data!).length })) : [])] },
           { name: "Organization", items: toNav(inOrg.filter((e) => !e.settings), pathname) },
           { name: "Settings", label: "Settings", items: toNav(inOrg.filter((e) => e.settings), pathname) },
           { name: "More", bottom: true, items: [

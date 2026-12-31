@@ -3,12 +3,12 @@
 // part reads what its own page reads, under the same query key, and loads and fails on its own; a part a person may not
 // see is not drawn and never asked for. Nothing is decided here (contract/designs/mcp-gateway.md P4): "Review" goes to
 // the page that shows everything that would run.
-import { useState, type ReactNode } from "react"
+import { useEffect, useState, type ReactNode } from "react"
 import { Link } from "@tanstack/react-router"
 import { useQuery } from "@tanstack/react-query"
 import { Badge, Button, EmptyRow, EmptyState, HoverCard, HoverCardContent, HoverCardTrigger, Input, QueryState, cn } from "@noovoleum/ui"
 import { ArrowUpRight, Fingerprint, LayoutGrid, Plus, SearchX } from "lucide-react"
-import { PageHeader, SectionHeader, canReadOrgAudit, useCurrentOrg, useMe } from "../shell"
+import { PageHeader, canReadOrgAudit, useCurrentOrg, useMe } from "../shell"
 import { INSTANCE_ROLE, json } from "../directory-data"
 import { proposalsQuery, waiting } from "../proposals-data"
 import { passkeySupported } from "../sign-in"
@@ -23,6 +23,7 @@ import type { PersonalApp } from "../../../../shared/api.ts"
 type App = typeof PersonalApp.Type
 const SIX = 6, FIVE = 5 // tiles before "Show all", rows before "All approvals"
 
+const day = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric" })
 /** How long ago, in words. */
 const ago = (iso: string, now = Date.now()) => {
   const s = Math.max(0, Math.round((now - Date.parse(iso)) / 1000))
@@ -30,16 +31,27 @@ const ago = (iso: string, now = Date.now()) => {
   if (s < 3600) return `${Math.floor(s / 60)} min ago`
   if (s < 86_400) return `${Math.floor(s / 3600)} hr ago`
   if (s < 2 * 86_400) return "yesterday"
-  return new Date(iso).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })
+  return day.format(new Date(iso))
 }
-/** "Used 4 min ago", never "Opened": a renewal by an open tab counts too. */
-const used = (last: string | null | undefined) => (last ? `Used ${ago(last)}` : "Not used yet")
+/** "Used 4 min ago": the time is the newest refresh token the server issued to this person through the app's own client
+ *  (server/my-apps.ts lastUsed), which not every sign-in writes, so no time is no recorded use; never "Opened". */
+const used = (last: string | null | undefined) => (last ? `Used ${ago(last)}` : "No recorded use")
 /** Latest used first; the ones never used follow by name. */
 const byUse = (apps: readonly App[]) => [...apps].sort((a, b) =>
   (Number.isNaN(Date.parse(a.last_used ?? "")) ? 1 : 0) - (Number.isNaN(Date.parse(b.last_used ?? "")) ? 1 : 0)
   || (Date.parse(b.last_used ?? "") || 0) - (Date.parse(a.last_used ?? "") || 0) || a.title.localeCompare(b.title) || a.id.localeCompare(b.id))
 
 const count = (n: number) => <span className="text-sm font-normal text-muted-foreground tabular-nums">{n}</span>
+
+/** A part's heading with its link on the same line. SectionHeader's `basis-72` would push the link under the heading in
+ *  a column this narrow; that stays as it is on the pages that have it. */
+function Part({ id, title, actions }: { id: string; title: ReactNode; actions?: ReactNode }) {
+  return <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
+    <h2 id={id} className="min-w-0 text-base font-semibold [overflow-wrap:anywhere]">{title}</h2>
+    {actions && <div className="shrink-0">{actions}</div>}
+  </div>
+}
+const partLink = "text-sm text-muted-foreground hover:text-foreground"
 
 function NoApps() {
   const me = useMe()
@@ -55,12 +67,14 @@ function NoApps() {
 
 const tileClass = "flex min-h-16 w-full items-center gap-3 rounded-lg border bg-card p-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
 
-/** One app: a click opens it as "Open app" does. Without a launch link it is shown, not clickable, and says so. */
+/** One app: a click opens it as "Open app" does. Without a launch link it is shown, not clickable, and says so under
+ *  its name, where the time of last use stands. */
 function Tile({ app }: { app: App }) {
   const body = <>
     <AccessIcon app={app} />
-    <span className="min-w-0 flex-1 [overflow-wrap:anywhere]"><span className="block text-sm font-medium">{app.title}</span><span className="block text-xs text-muted-foreground">{used(app.last_used)}</span></span>
-    {app.href ? <ArrowUpRight aria-hidden className="size-4 shrink-0 text-muted-foreground" /> : <span className="text-xs text-muted-foreground">No launch link</span>}
+    <span className="min-w-0 flex-1 [overflow-wrap:anywhere]"><span className="block text-sm font-medium">{app.title}</span><span className="block text-xs text-muted-foreground">{used(app.last_used)}</span>
+      {!app.href && <span className="block text-xs text-muted-foreground">No launch link</span>}</span>
+    {app.href && <ArrowUpRight aria-hidden className="size-4 shrink-0 text-muted-foreground" />}
   </>
   return <li><HoverCard openDelay={200}><HoverCardTrigger asChild>
     {app.href ? <a href={app.href} referrerPolicy="no-referrer" className={cn(tileClass, "hover:bg-muted/60")}>{body}</a> : <div tabIndex={0} className={tileClass}>{body}</div>}
@@ -78,7 +92,7 @@ function YourApps({ className }: { className?: string }) {
   const matching = apps.filter((a) => `${a.title} ${a.id}`.toLowerCase().includes(needle))
   const shown = all || needle ? matching : matching.slice(0, SIX)
   return <section aria-labelledby="apps-h" className={cn("space-y-3", className)}>
-    <SectionHeader id="apps-h" title={<>Your apps {query.data && count(apps.length)}</>} actions={<span className="text-sm text-muted-foreground">Latest used first</span>} />
+    <Part id="apps-h" title={<>Your apps {query.isSuccess && count(apps.length)}</>} actions={<span className={partLink}>Latest used first</span>} />
     {all && <Input type="search" aria-label="Search your apps" placeholder="Search apps" maxLength={100} value={search} onChange={(e) => setSearch(e.target.value)} className="sm:max-w-xs" />}
     <QueryState pending={query.isPending} pendingLabel="Loading apps" error={query.error} errorTitle="Could not load your apps" onRetry={() => void query.refetch()} retrying={query.isFetching}>
       {query.data && !apps.length ? <NoApps />
@@ -94,17 +108,27 @@ function YourApps({ className }: { className?: string }) {
   </section>
 }
 
-/** What only this person can decide, soonest deadline first: all of it is counted, five are shown. Approving waits for the
- *  page that shows what would run (mcp-gateway.md P4): here is a way there, nothing more. With agents switched off (the
- *  query answers null) that part is missing, and with no access requests to read for either, so is the whole section;
+/** The time, once a second, so that a row leaves the list when its deadline passes (as Countdown in approvals.tsx does). */
+function useClock() {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer) }, [])
+  return now
+}
+
+/** What this person may decide, soonest deadline first: all of it is counted, five are shown. Approving waits for the
+ *  page that shows what would run (mcp-gateway.md P4): here is a way there, nothing more. Rows come only from a read that
+ *  succeeded, so a failed refresh shows an error instead of stale rows pushing others out. With agents switched off (the
+ *  query answers null) that part is missing, and with no right to read access requests either, so is the whole section;
  *  "All approvals" leads to a page that exists only while agents are on. */
 function NeedsYou({ className }: { className?: string }) {
   const me = useMe()
   const proposals = useQuery(proposalsQuery(me.user.id))
-  const canSee = me.platformRead === true
-  const elevations = useQuery({ ...elevationsQuery(me.user.id), enabled: canSee })
+  // Access requests need both: the read, and the decide right whose loss ends the page that shows them (approvals.tsx).
+  const canSee = me.platformRead === true && me.elevationDecide === true
+  // Read again every quarter of an hour, here only: a decision elsewhere, or a deadline, changes what waits.
+  const elevations = useQuery({ ...elevationsQuery(me.user.id), enabled: canSee, refetchInterval: 15_000 })
+  const now = useClock()
   if (proposals.data === null && !canSee) return null
-  const now = Date.now()
   const review = (go: ReactNode) => <Button asChild size="sm" variant="outline">{go}</Button>
   const row = (key: string, title: string, meta: ReactNode, timeLeft: string, go: ReactNode) =>
     <li key={key} className="space-y-1.5 px-4 py-3">
@@ -112,37 +136,41 @@ function NeedsYou({ className }: { className?: string }) {
       <p className="text-[13px] text-muted-foreground [overflow-wrap:anywhere]">{meta}</p>
       {review(go)}
     </li>
-  // A request the person may not decide is not theirs to review: one they made, or one about themselves.
-  const mine = (r: Elevation) => r.status === "pending" && r.can_approve && Date.parse(r.decision_deadline) > now && r.requester.id !== me.user.id && r.subject.id !== me.user.id
+  // The server's can_approve is the rule: it already refuses a person their own request where that must not be.
+  const mine = (r: Elevation) => r.status === "pending" && r.can_approve && Date.parse(r.decision_deadline) > now
   const all = [
-    ...(proposals.data ? waiting(proposals.data).map((p) => ({ at: p.expires_at, row: row(`p:${p.id}`, plain(p.title),
+    ...(proposals.isSuccess && proposals.data ? waiting(proposals.data).map((p) => ({ kind: "proposal" as const, at: p.expires_at, row: row(`p:${p.id}`, plain(p.title),
       <><bdi>{plain(p.app_name)}</bdi> · <bdi>{plain(p.agent ?? "An agent")}</bdi></>, left(p), <Link to="/approvals" search={{ id: p.id }} aria-label={`Review ${plain(p.title)}`}>Review</Link>) })) : []),
-    ...(canSee ? (elevations.data?.items ?? []).filter(mine).map((r) => ({ at: r.decision_deadline, row: row(`e:${r.id}`,
-      `${r.subject.name} requests ${r.roles.map((role) => INSTANCE_ROLE[role] ?? role).join(", ")}`, `Requested by ${r.requester.name}`,
+    ...(canSee && elevations.isSuccess ? (elevations.data?.items ?? []).filter(mine).map((r) => ({ kind: "elevation" as const, at: r.decision_deadline, row: row(`e:${r.id}`,
+      `${r.roles.map((role) => INSTANCE_ROLE[role] ?? role).join(", ")} for ${r.subject.name}`, `Requested by ${r.requester.name}`,
       `${countdown(r.decision_deadline, now).text} left`, <Link to="/system/staff" aria-label={`Review access request for ${r.subject.name}`}>Review</Link>) })) : []),
   ].sort((a, b) => a.at.localeCompare(b.at))
   const asks = all.slice(0, FIVE)
+  // "All approvals" lists agents only: access requests beyond the five get their own way to the page that lists them.
+  const hiddenRequests = all.slice(FIVE).filter((a) => a.kind === "elevation").length
   // While either read is loading or has failed, how many wait is not known: no count, no quiet line.
   const settled = proposals.isSuccess && (!canSee || elevations.isSuccess)
   return <section aria-labelledby="needs-h" className={cn("space-y-3", className)}>
-    <SectionHeader id="needs-h" title={<>Needs you {settled && all.length > 0 && count(all.length)}</>} actions={proposals.data && all.length > 0 && <Link to="/approvals" search={{ id: undefined }} className="text-sm text-muted-foreground hover:text-foreground">All approvals →</Link>} />
+    <Part id="needs-h" title={<>Needs you {settled && all.length > 0 && count(all.length)}</>} actions={proposals.isSuccess && proposals.data && all.length > 0 && <Link to="/approvals" search={{ id: undefined }} className={partLink}>All approvals →</Link>} />
     {proposals.isPending && <QueryState pending pendingLabel="Loading approvals" error={null} errorTitle="" onRetry={() => {}}>{null}</QueryState>}
     {proposals.isError && <QueryState pending={false} error={proposals.error} errorTitle="Could not load approvals" onRetry={() => void proposals.refetch()} retrying={proposals.isFetching}>{null}</QueryState>}
     {canSee && elevations.isPending && <QueryState pending pendingLabel="Loading access requests" error={null} errorTitle="" onRetry={() => {}}>{null}</QueryState>}
     {canSee && elevations.isError && <QueryState pending={false} error={elevations.error} errorTitle="Could not load access requests" onRetry={() => void elevations.refetch()} retrying={elevations.isFetching}>{null}</QueryState>}
     {asks.length ? <ul aria-label="Waiting for you" className="divide-y overflow-hidden rounded-lg border bg-card">{asks.map((a) => a.row)}</ul>
       : settled ? <EmptyRow>Nothing waiting for your decision.</EmptyRow> : null}
+    {hiddenRequests > 0 && <Link to="/system/staff" className={cn(partLink, "block")}>{hiddenRequests} more access request{hiddenRequests === 1 ? "" : "s"}</Link>}
   </section>
 }
 
 type Issue = { app: Client; badge: string; error?: boolean; text: string }
 const diffText = (d: NonNullable<Client["registry_diff"]>) => {
   const n = (total: number, one: string, many = one) => (total > 0 ? `${total} ${total === 1 ? one : many}` : "")
-  return `${[n(d.added.length, "added"), n(d.changed.length, "changed"), n(d.removed.length, "removed"), n(d.restores.length, "restored"), n(d.changed_descriptions?.length ?? 0, "description changed", "descriptions changed"), d.display_name_changed ? "a new name" : ""].filter(Boolean).join(", ") || "a new version"}.`
+  // `changed` and `changed_descriptions` are the same permissions (acl.ts manifestDiff): counted once, as what changed.
+  return `${[n(d.added.length, "added"), n(d.removed.length, "removed"), n(d.restores.length, "restored"), n(d.changed_descriptions?.length ?? d.changed.length, "description changed", "descriptions changed"), d.display_name_changed ? "a new name" : ""].filter(Boolean).join(", ") || "a new version"}.`
 }
 const issuesOf = (c: Client): Issue[] => [
   ...(c.registry_error != null ? [{ app: c, badge: "Not answering", error: true, text: "Its permission list could not be read." }] : []),
-  ...(!isEmptyDiff(c.registry_diff) ? [{ app: c, badge: "Review", text: `New permissions wait for review: ${diffText(c.registry_diff!)}` }] : []),
+  ...(!isEmptyDiff(c.registry_diff) ? [{ app: c, badge: "Review", text: `Changes wait for review: ${diffText(c.registry_diff!)}` }] : []),
   ...(c.rotation_pending ? [{ app: c, badge: "Old secret", text: "The old client secret still works." }] : []),
 ]
 
@@ -156,12 +184,12 @@ function NeedsFixing({ className }: { className?: string }) {
   const issues = apps.data.items.flatMap(issuesOf)
   if (!issues.length) return null
   return <section aria-labelledby="fixing-h" className={cn("space-y-3", className)}>
-    <SectionHeader id="fixing-h" title={<>Needs fixing {count(issues.length)}</>} actions={<Link to="/applications" search={{ q: "" }} className="text-sm text-muted-foreground hover:text-foreground">Applications →</Link>} />
+    <Part id="fixing-h" title={<>Needs fixing {count(issues.length)}</>} actions={<Link to="/applications" search={{ q: "" }} className={partLink}>Applications →</Link>} />
     <ul aria-label="Applications that need fixing" className="divide-y overflow-hidden rounded-lg border bg-card">
       {issues.map(({ app, badge, error, text }) => <li key={`${app.app}:${badge}`} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2.5 text-sm">
         <Badge variant="outline" className={cn("rounded-md", error ? "border-destructive/50 text-destructive" : "border-tone-warning/50 text-tone-warning")}>{badge}</Badge>
         <Link to="/applications/clients/$app" params={{ app: app.app }} search={{ q: "" }} className="font-medium [overflow-wrap:anywhere]">{app.display_name ?? app.app}</Link>
-        <span className="min-w-0 flex-1 basis-40 text-muted-foreground [overflow-wrap:anywhere]">{text}</span>
+        <span className="min-w-0 basis-full text-muted-foreground [overflow-wrap:anywhere] sm:flex-1 sm:basis-40">{text}</span>
       </li>)}
     </ul>
   </section>
@@ -177,9 +205,9 @@ function Activity({ className }: { className?: string }) {
     queryFn: ({ signal }) => json<{ items: Event[]; next: string | null }>(`${base}?limit=6`, { signal }) })
   if (!base) return null
   return <section aria-labelledby="activity-h" className={cn("space-y-3", className)}>
-    <SectionHeader id="activity-h" title={all ? "Recent activity across Auth" : `Recent activity in ${org!.name}`}
-      actions={all ? <Link to="/audit" className="text-sm text-muted-foreground hover:text-foreground">Open audit log →</Link>
-        : <Link to="/orgs/$orgId/audit" params={{ orgId: org!.slug }} className="text-sm text-muted-foreground hover:text-foreground">Open audit log →</Link>} />
+    <Part id="activity-h" title={all ? "Recent activity across Auth" : `Recent activity in ${org!.name}`}
+      actions={all ? <Link to="/audit" className={partLink}>Open audit log →</Link>
+        : <Link to="/orgs/$orgId/audit" params={{ orgId: org!.slug }} className={partLink}>Open audit log →</Link>} />
     <QueryState pending={query.isPending} pendingLabel="Loading activity" error={query.error} errorTitle="Could not load activity" onRetry={() => void query.refetch()} retrying={query.isFetching}>
       {query.data?.items.length ? <ul aria-label="Recent activity" className="divide-y overflow-hidden rounded-lg border bg-card">
         {query.data.items.map((row, i) => { const { actor, action, target, suffix } = describeEvent(row); return <li key={`${row.at}:${i}`} className="flex items-center gap-3 px-4 py-2.5 text-sm">

@@ -85,8 +85,9 @@ export const RegisteredApp = Schema.Struct({
 const LauncherApp = Schema.Struct({ id: Schema.String, title: Schema.String, href: Schema.String })
 export const PersonalApp = Schema.Struct({ id: Schema.String, title: Schema.String, href: Schema.NullOr(Schema.String),
   icon: Schema.NullOr(Schema.String), organizations: Schema.Array(Schema.Struct({ id: Schema.String, name: Schema.String })),
-  /** When this person last used the app (ISO): the newest sign-in or renewal through the app's own client. Only on the
-   *  person's own list; an administrator's view of somebody else carries no such field. */
+  /** When this person last used the app (ISO): the newest refresh token issued to them through the app's own client,
+   *  which not every sign-in writes. Only on the person's own list; an administrator's view of somebody else carries no
+   *  such field. */
   last_used: Schema.optional(Schema.NullOr(Schema.String)) })
 export const RegisterApp = Schema.Struct({
   manifest_version: Schema.Number, display_name: Schema.String,
