@@ -18256,7 +18256,7 @@ describe("Organization permissions", () => {
       } finally { await dup.query("rollback"); dup.release() }
       // The child allows both actions, its parent only one. Check the projection against actual role writes.
       const childOwner = randomUUID()
-      await member(childOwner, lead.id, "owner", child)
+      await member(childOwner, lead.id, "member", child)
       await qa(`update acl_org_ceiling set resource='nexus:box',action='read' where org_id=$1`, [org])
       await qa(`update acl_org_ceiling set resource='nexus:box' where org_id=$1`, [child])
       const limit = await (await send(lead.jar, `/v1/orgs/${child}/ceiling`)).json()
