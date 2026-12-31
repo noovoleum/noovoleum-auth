@@ -68,9 +68,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             apps = {name: {"app": name, "client_id": f"54f636a{i}-a98d-4255-93e6-b46fe36cb892", "audience": f"https://api.{name}.example", "disabled": name == "reporting-export", "scopes": ["openid", "offline_access", "profile", "email"], "machine_scopes": ["apps:register", "decisions"], "grant_types": ["authorization_code", "refresh_token", "client_credentials"], "token_auth_method": "client_secret_basic", "require_pkce": True, "skip_consent": True, "redirects": ["https://partner.example/auth/callback", "https://partner.example/integrations/identity/oidc/callback/long-path"]}
                     for i, name in enumerate(("dispatch-console", "inventory-sync", "partner-portal", "reporting-export"))}
             writes = []
+            parked_redirects = []
             pending_registration = []
             register_probes = []
-            flags = {"load_error": False, "uncertain": False, "rotation_refresh_status": 0, "disable_replies": [503, 409], "agent_replies": [409, 503]}
+            flags = {"load_error": False, "uncertain": False, "rotation_refresh_status": 0, "disable_replies": [503, 409], "agent_replies": [409, 503], "redirects_conflict": False, "redirects_get_hold": False, "redirects_get_fail": False}
             rotation_refreshes = []
             registry_pulls = []
             rotation_failure = {(1440, "light"): 503, (1440, "dark"): 401, (390, "light"): 403, (390, "dark"): 404}[width, theme]
@@ -123,12 +124,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     if method == "PATCH":
                         if not payload.get("code"):
                             return r.fulfill(status=403, json={"code": "step_up_required"})
+                        if flags.get("redirects_conflict") and "was" in payload:
+                            flags["redirects_conflict"] = False
+                            apps[app]["redirects"] = ["https://partner.example/other/callback"]
+                            return r.fulfill(status=409, content_type="application/problem+json", body=json.dumps({"code": "redirects_changed"}))
                         if app == "partner-portal/agent-clients/fixture-agent-created":
                             assert payload == {"name": "Noovoleum test CLI", "redirects": ["http://[::1]:4545/oauth/callback"], "method": "totp", "code": "000000"}
                             apps["partner-portal"]["agent_clients"][0]["redirects"] = payload["redirects"]
                             return r.fulfill(json={"ok": True})
                         assert payload.get("method") in ("totp", "email") and len(str(payload.get("code", ""))) == 6, payload
-                        fields = {k: v for k, v in payload.items() if k not in ("method", "code")}
+                        fields = {k: v for k, v in payload.items() if k not in ("method", "code", "was")}
                         apps[app].update({k: v for k, v in fields.items() if k != "display_name"})
                         if "display_name" in fields:
                             apps[app]["display_name_override"] = fields["display_name"]
@@ -225,6 +230,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return
                 if not authority["appRead"]:
                     return r.fulfill(status=403, json={"error": "forbidden"})
+                if app == "partner-portal" and flags["redirects_get_fail"]:
+                    return r.fulfill(status=503, json={"error": "fixture_unavailable"})
+                if app == "partner-portal" and flags["redirects_get_hold"]:
+                    flags["redirects_get_hold"] = False
+                    parked_redirects.append(r)
+                    return
                 if app == "partner-portal" and (status := flags["rotation_refresh_status"]):
                     rotation_refreshes.append(status)
                     return r.fulfill(status=status, json={"error": "fixture_refresh_failure"})
@@ -876,7 +887,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             redir_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
             expect(redir_step_up).to_have_count(0)
             expect(page.get_by_text("https://partner.example/new/callback", exact=True)).to_be_visible()
-            assert writes[-1] == ("PATCH", "partner-portal", {"redirects": ["https://partner.example/new/callback"], "method": "totp", "code": "000000"})
+            assert writes[-1] == ("PATCH", "partner-portal", {"redirects": ["https://partner.example/new/callback"], "was": ["https://partner.example/auth/callback", "https://partner.example/integrations/identity/oidc/callback/long-path", "https://partner.example/extra"], "method": "totp", "code": "000000"})
             # Old addresses redirect to the merged OAuth tab while keeping ?q=.
             page.goto(origin + "/applications/clients/partner-portal/oauth?q=54f636a2")
             expect(page).to_have_url(origin + "/applications/clients/partner-portal?q=54f636a2")
@@ -937,6 +948,108 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             leave.get_by_role("button", name="Discard and leave", exact=True).click()
             expect(page.get_by_role("heading", name="Branding and addresses", exact=True)).to_be_visible()
             assert len(writes) == n, writes[n:]
+            # A stale `was` (another person changed the list meanwhile): nothing is saved, the draft stays, the notice
+            # says so and offers to load the current URIs.
+            page.get_by_role("navigation", name="Application sections").get_by_role("link", name="OAuth", exact=True).click()
+            edit = page.get_by_role("button", name="Edit redirect URIs", exact=True)
+            edit.click()
+            redirect_box = page.get_by_label("Allowed callback URLs (one per line)", exact=True)
+            redirect_box.fill("https://partner.example/conflict")
+            flags["redirects_conflict"] = True
+            hold(page.get_by_role("button", name="Save redirects", exact=True))
+            expect(redir_step_up).to_be_visible()
+            # The detail read the 409 starts is held back: its answer is the old list [A].
+            flags["redirects_get_hold"] = True
+            redir_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
+            expect(redir_step_up).to_have_count(0)
+            notice = page.get_by_role("alert").filter(has_text="Somebody else changed the redirect URIs of this client. Nothing was saved.")
+            expect(notice).to_be_visible()
+            expect(redirect_box).to_have_value("https://partner.example/conflict")
+            assert writes[-1][2]["was"] == ["https://partner.example/new/callback"], writes[-1]
+            expect(page.get_by_role("button", name="Save redirects", exact=True)).to_be_disabled()  # it would only be refused again
+            shot("redirects-conflict-notice")
+            for _ in range(100):
+                if parked_redirects:
+                    break
+                page.wait_for_timeout(50)
+            assert parked_redirects, "the detail read after the 409 did not start"
+            old_read = parked_redirects.pop(0)
+            # Load answers the current list [A, B]; the old [A] released after it changes nothing.
+            apps["partner-portal"]["redirects"] = ["https://partner.example/other/callback", "https://partner.example/extra"]
+            notice.get_by_role("button", name="Load the current redirect URIs", exact=True).click()
+            expect(redirect_box).to_have_value("https://partner.example/other/callback\nhttps://partner.example/extra")
+            expect(notice).to_have_count(0)
+            shot("redirects-conflict-loaded")
+            try:
+                old_read.fulfill(json={**apps["partner-portal"], "redirects": ["https://partner.example/other/callback"]})
+            except Exception:
+                pass  # the Load cancelled it
+            # A read that answers the old list [A] after Load does not move the baseline: deleting B is still a removal.
+            apps["partner-portal"]["redirects"] = ["https://partner.example/other/callback"]
+            with page.expect_request(detail_url):
+                page.evaluate(reconnect)
+            redir_section = page.locator("#redirects")
+            expect(redir_section.get_by_text("1", exact=True)).to_be_visible()  # the list now says [A]
+            redirect_box.fill("https://partner.example/other/callback")  # delete B
+            save_redir = page.get_by_role("button", name="Save redirects", exact=True)
+            expect(save_redir).to_have_attribute("title", "Press and hold to confirm")
+            expect(page.get_by_text("Press and hold to confirm. Removes 1 redirect URI. Sign-ins to it stop working.", exact=True)).to_be_visible()
+            app_tabs = page.get_by_role("navigation", name="Application sections")
+            leave = page.get_by_role("alertdialog", name="Leave without saving?")
+            app_tabs.get_by_role("link", name="General", exact=True).click()
+            expect(leave).to_contain_text("You have unsaved changes to this application.")
+            leave.get_by_role("button", name="Stay", exact=True).click()
+            expect(leave).to_have_count(0)
+            expect(redirect_box).to_have_value("https://partner.example/other/callback")
+            page.get_by_role("button", name="Cancel", exact=True).click()
+            # A refused Load keeps the draft and the notice; the same action works again, held and then answered.
+            edit = page.get_by_role("button", name="Edit redirect URIs", exact=True)
+            expect(edit).to_be_visible()
+            edit.click()
+            redirect_box = page.get_by_label("Allowed callback URLs (one per line)", exact=True)
+            redirect_box.fill("https://partner.example/conflict-2")
+            flags["redirects_conflict"] = True
+            hold(page.get_by_role("button", name="Save redirects", exact=True))
+            expect(redir_step_up).to_be_visible()
+            redir_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
+            expect(redir_step_up).to_have_count(0)
+            expect(notice).to_be_visible()
+            expect(redirect_box).to_have_value("https://partner.example/conflict-2")
+            flags["redirects_get_fail"] = True
+            notice.get_by_role("button", name="Load the current redirect URIs", exact=True).click()
+            expect(notice.get_by_text("Could not load the current list. Try again.", exact=True)).to_be_visible()
+            expect(notice.get_by_role("button", name="Load the current redirect URIs", exact=True)).to_be_enabled()
+            expect(redirect_box).to_have_value("https://partner.example/conflict-2")
+            expect(redirect_box).to_be_enabled()
+            expect(page.get_by_role("button", name="Save redirects", exact=True)).to_be_disabled()
+            flags["redirects_get_fail"] = False
+            # Load with the answer held: the box, Save and Cancel are disabled, the draft stays, then the current list arrives.
+            flags["redirects_get_hold"] = True
+            notice.get_by_role("button", name="Load the current redirect URIs", exact=True).click()
+            expect(notice.get_by_role("button", name="Loading…", exact=True)).to_be_disabled()
+            expect(redirect_box).to_have_value("https://partner.example/conflict-2")
+            expect(redirect_box).to_be_disabled()
+            expect(page.get_by_role("button", name="Cancel", exact=True)).to_be_disabled()
+            expect(page.get_by_role("button", name="Save redirects", exact=True)).to_be_disabled()
+            for _ in range(100):
+                if parked_redirects:
+                    break
+                page.wait_for_timeout(50)
+            assert parked_redirects, "the client read did not start"
+            parked_redirects.pop(0).fulfill(json=apps["partner-portal"])
+            expect(redirect_box).to_have_value("https://partner.example/other/callback")
+            expect(notice).to_have_count(0)
+            expect(redirect_box).to_be_enabled()
+            expect(page.get_by_role("button", name="Cancel", exact=True)).to_be_enabled()
+            # The next save sends the list Load brought as `was`.
+            redirect_box.fill("https://partner.example/other/callback\nhttps://partner.example/extra")
+            page.get_by_role("button", name="Save redirects", exact=True).click()
+            expect(redir_step_up).to_be_visible()
+            redir_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
+            expect(redir_step_up).to_have_count(0)
+            expect(redirect_box).to_have_count(0)  # saved: the editor closed
+            assert writes[-1] == ("PATCH", "partner-portal", {"redirects": ["https://partner.example/other/callback", "https://partner.example/extra"], "was": ["https://partner.example/other/callback"], "method": "totp", "code": "000000"}), writes[-1]
+            apps["partner-portal"]["redirects"] = ["https://partner.example/new/callback"]  # back for the later steps
             page.get_by_role("navigation", name="Application sections").get_by_role("link", name="Permissions", exact=True).click()
             expect(page.get_by_role("heading", name="Permission source", exact=True)).to_be_visible()
             check_facts_and_tabs("https://api.partner-portal.noovoleum.example", "portal.partner.example")
@@ -1312,7 +1425,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(board.get_by_role("heading", name="Colors", exact=True)).to_be_visible()
             page.goto(origin + "/applications/clients/partner-portal")
             expect(page.get_by_text("You don’t have permission to view applications.")).to_be_visible()
-            assert len(writes) == (37 if theme == "light" else 36), writes  # +7: agent client confirmations; +6: step-up preflight+confirm on audience, launch URL, scopes, add-only redirects, replace redirects; +4: preflight on rotate/register, preflight+confirm on revoke-old
+            assert len(writes) == (43 if theme == "light" else 42), writes  # +7: agent client confirmations; +6: step-up preflight+confirm on audience, launch URL, scopes, add-only redirects, replace redirects; +6: preflight+confirm on two stale `was` cases and the save after Load; +4: preflight on rotate/register, preflight+confirm on revoke-old
             assert not errors, errors
             page.close()
             print(f"PASS console {width}px {theme}: My apps, directories, scopes, registration and rotation clipboard, redirects and read-only access")

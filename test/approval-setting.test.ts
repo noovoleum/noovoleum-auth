@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { applyChanges, decide, type Choice, type SavedChoice } from "../shared/approval-setting.ts"
+import { applyChanges, decide, kindIn, type Choice, type SavedChoice } from "../shared/approval-setting.ts"
 
 const row = (reads: boolean, tool: string, setting: Choice): SavedChoice => ({ tool, reads, setting })
 /** Rows as a set keyed by group and tool: order does not matter, what they say does. */
@@ -38,4 +38,26 @@ test("decide: a tool that changed groups keeps earlier restrictions but never ea
   expect(decide([], "list", "reads")).toBe("allow")
   expect(decide([], "close", "asks")).toBe("ask")
   expect(decide([row(false, "close", "allow")], "close", "always")).toBe("ask")
+})
+
+test("P16: an action two connections see differently stands in both groups, each with its own decision", () => {
+  const both = { kind: "runs" as const, kinds: ["reads", "runs"] as const }
+  expect([kindIn(both, true), kindIn(both, false)]).toEqual(["reads", "runs"])
+  expect([kindIn({ kind: "runs", kinds: ["reads", "always"] }, true), kindIn({ kind: "runs", kinds: ["reads", "always"] }, false)]).toEqual(["reads", "always"])
+  expect([kindIn({ kind: "reads" }, true), kindIn({ kind: "reads" }, false)]).toEqual(["reads", null])
+  expect([kindIn({ kind: "runs" }, true), kindIn({ kind: "runs" }, false)]).toEqual([null, "runs"])
+  // The changes group takes the least strict kind seen: runs, else asks, else always.
+  expect(kindIn({ kind: "runs", kinds: ["runs", "always"] }, false)).toBe("runs")
+  expect(kindIn({ kind: "asks", kinds: ["asks", "always"] }, false)).toBe("asks")
+  expect(kindIn({ kind: "runs", kinds: ["runs", "asks", "always"] }, false)).toBe("runs")
+  // Blocking Changes decides there; the Reads group still allows what it decides for its own kind.
+  expect(decide([row(false, "", "block")], "close", kindIn(both, true)!)).toBe("allow")
+  expect(decide([row(false, "", "block")], "close", kindIn(both, false)!)).toBe("block")
+  // A connection that always asks still asks whatever is stored: an allow for the runs connection is not a yes for it.
+  expect(decide([], "close", kindIn({ kind: "runs", kinds: ["reads", "always"] }, false)!)).toBe("ask")
+  expect(decide([row(false, "close", "allow")], "close", kindIn({ kind: "runs", kinds: ["runs", "always"] }, false)!)).toBe("allow")
+  expect(decide([row(false, "close", "allow")], "close", "always")).toBe("ask")
+  expect(decide([row(false, "close", "allow")], "close", kindIn({ kind: "asks", kinds: ["asks", "always"] }, false)!)).toBe("allow")
+  // One single row in either group still holds both (P12 `prior`).
+  expect(decide([row(false, "close", "block")], "close", "reads")).toBe("block")
 })
