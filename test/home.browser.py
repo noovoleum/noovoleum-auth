@@ -418,6 +418,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(heading("Recent activity in Nusantara Energi")).to_be_visible()
             expect(activity.nth(0)).to_contain_text("Ratna Wibowo changed the role of Budi Santoso to dispatcher")
             expect(page.get_by_role("link", name="Open audit log →", exact=True)).to_have_attribute("href", "/orgs/nusantara/audit")
+            same_line(heading("Recent activity in Nusantara Energi"), page.get_by_role("link", name="Open audit log →", exact=True))  # the long name wraps, the link stays on its line
             expect(page.get_by_text("Nothing waiting for your decision.", exact=True)).to_be_visible()
             shot("admin")
             # The same admin of an inactive organization, then of the pinned one, without auditRead: the server refuses

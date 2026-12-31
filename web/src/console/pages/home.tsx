@@ -43,10 +43,11 @@ const byUse = (apps: readonly App[]) => [...apps].sort((a, b) =>
 
 const count = (n: number) => <span className="text-sm font-normal text-muted-foreground tabular-nums">{n}</span>
 
-/** A part's heading with its link on the same line. SectionHeader's `basis-72` would push the link under the heading in
- *  a column this narrow; that stays as it is on the pages that have it. */
+/** A part's heading with its link on the same line, whatever the width: the heading wraps, the link never moves under
+ *  it. SectionHeader's `basis-72` would push the link under the heading in a column this narrow; that stays as it is on
+ *  the pages that have it. */
 function Part({ id, title, actions }: { id: string; title: ReactNode; actions?: ReactNode }) {
-  return <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
+  return <div className="flex items-center justify-between gap-x-3">
     <h2 id={id} className="min-w-0 text-base font-semibold [overflow-wrap:anywhere]">{title}</h2>
     {actions && <div className="shrink-0">{actions}</div>}
   </div>
