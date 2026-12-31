@@ -148,7 +148,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             errors = []
             page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
             asked = []  # every /v1 request, for the member's "nothing asked for"
-            page.on("request", lambda r: asked.append(urlsplit(r.url).path + ("?" + urlsplit(r.url).query if urlsplit(r.url).query else "")) if "/v1/" in r.url else None)
+            page.on("request", lambda r: asked.append(urlsplit(r.url).path + ("?" + urlsplit(r.url).query if urlsplit(r.url).query else "")) if r.resource_type in ("fetch", "xhr") else None)  # every read, whatever its address: "/null?limit=6" would show here too
             state = {"me": OWNER, "apps": apps(), "proposals": proposals(), "proposals_status": 200, "elevations": elevations(), "clients": clients()}
 
             def fixture(pattern, body, status=200):
@@ -210,17 +210,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.wait_for_load_state("networkidle")
                 asked.clear()
 
-            def open_sidebar():
+            def open_sidebar(settled=True):  # settled: wait for the drawer's slide, which after a jump of the clock takes as long as the jump
                 if phone:
                     page.get_by_role("button", name="Toggle sidebar", exact=True).click()
                     expect(page.get_by_role("dialog", name="Sidebar")).to_be_visible()
-                    page.wait_for_function("!document.querySelector('[data-starting-style],[data-ending-style]') && document.getAnimations().every(a => a.playState !== 'running')")  # it slides in
+                    if settled:
+                        page.wait_for_function("!document.querySelector('[data-starting-style],[data-ending-style]') && document.getAnimations().every(a => a.playState !== 'running')")  # it slides in
                     return page.get_by_role("dialog", name="Sidebar")
                 return page.locator("[data-slot=app-sidebar]")
 
-            def close_sidebar():
+            def close_sidebar(settled=True):
                 if phone:
                     page.keyboard.press("Escape")
+                    if not settled:  # the drawer's way out takes as long as the jump: the clock is moved past it
+                        page.clock.fast_forward(60_000)
+                        CLOCK["ahead"] += timedelta(minutes=1)
                     expect(page.get_by_role("dialog", name="Sidebar")).to_have_count(0)
 
             def same_line(a, b):
@@ -271,7 +275,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(field.get_by_role("link")).to_have_count(0)
             expect(field.locator("time, a, button")).to_have_count(0)
             expect(field).to_contain_text("Used ")  # a date, days later
-            expect(field).to_contain_text(re.compile(r"Used \d{1,2} [A-Z][a-z]{2} \d{4}"))
+            expect(field).to_contain_text(re.compile(r"Used \d{1,2} [A-Z][a-z]{2,3} \d{4}"))  # "Dec" or "Sept"
             no_link = field.get_by_text("No launch link", exact=True)
             expect(no_link).to_be_visible()  # under the time, where the small print of the tile stands
             assert top(no_link) > top(field.get_by_text(re.compile("^Used "))), "No launch link beside the time"
@@ -379,7 +383,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(heading("Home")).to_be_visible()
             expect(titles()).to_have_text(ORDER[:6])
             page.wait_for_load_state("networkidle")
-            assert not any("audit" in a for a in asked), "R-home P6: a member asked for the audit log"
+            assert not any("audit" in a or a.startswith("/null") for a in asked), "R-home P6: a member asked for the audit log"
             assert not any(a.startswith("/v1/engine/apps") for a in asked), "R-home P7: a member asked for the applications"
             assert not any(a.startswith("/v1/engine/elevation-requests") for a in asked), "R-home P8: a member asked for the access requests"
             assert any(a == "/v1/me/apps/overview" for a in asked), asked
@@ -411,7 +415,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(heading("Home")).to_be_visible()
             page.wait_for_load_state("networkidle")
             assert any(a.startswith("/v1/orgs/nusantara/audit?limit=6") for a in asked), asked
-            assert not any(a.startswith("/v1/audit") for a in asked), "R-home P6: the whole installation's log was asked for without auditRead"
+            assert not any(a.startswith("/v1/audit") or a.startswith("/null") for a in asked), "R-home P6: the whole installation's log was asked for without auditRead"
             assert not any(a.startswith("/v1/engine/apps") for a in asked), "R-home P7: the applications were asked for without the right to read them"
             assert not any(a.startswith("/v1/engine/elevation-requests") for a in asked), "R-home P8: the access requests were asked for without platformRead"
             expect(heading(re.compile("^Needs fixing"))).to_have_count(0)
@@ -430,7 +434,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(heading("Home")).to_be_visible()
                 expect(titles()).to_have_text(ORDER[:6])
                 page.wait_for_load_state("networkidle")
-                assert not any("audit" in a for a in asked), rule
+                assert not any("audit" in a or a.startswith("/null") for a in asked), rule
                 expect(heading(re.compile("^Recent activity"))).to_have_count(0)
                 nav = open_sidebar()
                 expect(nav.get_by_role("link", name="Audit log", exact=True)).to_have_count(0)
@@ -455,30 +459,49 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             state.update(me=me("member", orgs=False, passkey=False))
             page.reload()
             expect(page.get_by_role("link", name="Account settings", exact=True)).to_have_attribute("href", "/account/security")
-            # 7. Last, with the clock moved: a refresh that fails, time passing, a failed refresh of the apps. After a jump
-            #    the page's transitions take as long as the jump, so nothing that waits for one comes after this.
+            # 7. Last, with the clock moved: a read made again, a refresh that fails, time passing, a failed refresh of the
+            #    apps. After a jump the page's transitions take as long as the jump, so the drawer is not waited for and
+            #    nothing else that waits for one comes after this.
             state.update(me=OWNER, apps=apps(), elevations=elevations(), proposals=proposals(extra=3), proposals_status=200, apps_status=200)
             page.goto(origin + "/")
             expect(waiting()).to_have_count(5)
-            # 7a. A refresh that fails: the rows of that read go, with the count; the others stay; Retry brings them back.
+            expect(needs_you()).to_contain_text("7")
+            nav = open_sidebar(settled=False)
+            expect(nav.get_by_role("link", name="Approvals 5", exact=True)).to_have_attribute("href", "/approvals")  # the five agent asks that are open
+            close_sidebar(settled=False)
+            # 7a. The access requests are read again every fifteen seconds: a request the answer no longer lists, though
+            #     it is open and long before its deadline, leaves the list and the count.
+            state["elevations"] = {**elevations(), "items": elevations()["items"][1:]}  # without Sinta Wijaya's
+            page.clock.fast_forward(60_000)
+            CLOCK["ahead"] += timedelta(minutes=1)
+            expect(waiting().filter(has_text="Sinta Wijaya")).to_have_count(0)
+            assert needs_you().inner_text().split()[-1] == "6", "R-home P16: the access requests are not read again: the count still has the request the answer lost"
+            expect(waiting()).to_have_count(5)
+            # 7b. A refresh that fails: the rows of that read go, with the count here and in the sidebar; the others stay;
+            #     Retry brings them back.
             state["proposals_status"] = 500
-            page.clock.fast_forward(60_000)  # past the fifteen seconds at which the reads are made again
+            page.clock.fast_forward(60_000)
             CLOCK["ahead"] += timedelta(minutes=1)
             alert = page.get_by_role("alert").filter(has_text="Could not load approvals")
             expect(alert).to_be_visible()
-            expect(waiting()).to_have_count(2)  # the access requests: stale agent rows do not push them out
-            expect(waiting().filter(has_text="Sinta Wijaya")).to_have_count(1)
+            expect(waiting()).to_have_count(1)  # the access request: stale agent rows do not push it out
             expect(needs_you()).to_have_text("Needs you")  # how many wait is not known: no count
+            nav = open_sidebar(settled=False)
+            expect(nav.get_by_role("link", name="Approvals", exact=True)).to_be_visible()  # the link stays, without a count
+            close_sidebar(settled=False)
             expect(page.get_by_role("link", name="All approvals →", exact=True)).to_have_count(0)
             expect(page.get_by_role("link", name=re.compile(r"^\d+ more access requests?$"))).to_have_count(0)
-            state["proposals_status"], state["proposals"] = 200, proposals(extra=3)
+            state["proposals_status"], state["proposals"], state["elevations"] = 200, proposals(extra=3), elevations()
             alert.get_by_role("button", name="Retry", exact=True).click()
             expect(alert).to_have_count(0)
             expect(waiting()).to_have_count(5)
             expect(needs_you()).to_contain_text("7")
+            nav = open_sidebar(settled=False)
+            expect(nav.get_by_role("link", name="Approvals 5", exact=True)).to_be_visible()  # the count is back with the read
+            close_sidebar(settled=False)
             # The two beyond the five: one agent ask and one access request, which has its way to the page that lists them.
             expect(page.get_by_role("link", name="1 more access request", exact=True)).to_have_attribute("href", "/system/staff")
-            # 7b. Time passes: a row whose deadline passes leaves the list and the count, agent or access request alike.
+            # 7c. Time passes: a row whose deadline passes leaves the list and the count, agent or access request alike.
             page.clock.fast_forward(19 * 60_000)
             CLOCK["ahead"] += timedelta(minutes=19)
             expect(waiting()).to_have_count(5)  # p2, x0, x1, x2, e6
@@ -486,7 +509,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(waiting().filter(has_text="Sinta Wijaya")).to_have_count(0)
             assert needs_you().inner_text().split()[-1] == "5", needs_you().inner_text()
             expect(page.get_by_role("link", name=re.compile(r"^\d+ more access requests?$"))).to_have_count(0)
-            # 7c. The same for the apps: a refresh that fails drops the answer and the count, and Retry brings them back.
+            # 7d. The same for the apps: a refresh that fails drops the answer and the count, and Retry brings them back.
             state["apps_status"] = 500
             context.set_offline(True)  # reconnecting reads a stale answer again
             context.set_offline(False)

@@ -321,7 +321,7 @@ function Frame() {
         // The Personal group always holds Home; Approvals, with its count, follows while agents are on (proposals.data).
         // Account settings are in the account menu.
         nav={platform ? [backNav(me, left.app), { name: PLATFORM, items: toNav(inPlatform, pathname) }] : account ? [backNav(me, left.app), { name: ACCOUNT, items: toNav(inAccount, pathname) }] : [
-          { name: "Personal", items: [...toNav(personalEntries, pathname), ...(proposals.data ? toNav([approvalsEntry], pathname).map((n) => ({ ...n, count: waiting(proposals.data!).length })) : [])] },
+          { name: "Personal", items: [...toNav(personalEntries, pathname), ...(proposals.data ? toNav([approvalsEntry], pathname).map((n) => ({ ...n, count: proposals.isSuccess ? waiting(proposals.data!).length : undefined })) : [])] },  // the count only from a read that succeeded, as on Home
           { name: "Organization", items: toNav(inOrg.filter((e) => !e.settings), pathname) },
           { name: "Settings", label: "Settings", items: toNav(inOrg.filter((e) => e.settings), pathname) },
           { name: "More", bottom: true, items: [
