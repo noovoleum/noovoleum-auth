@@ -330,6 +330,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             state["proposals"] = proposals(extra=3)
             page.reload()
             expect(waiting()).to_have_count(5)
+            expect(waiting().get_by_role("link", name="Review access request for Sinta Wijaya", exact=True)).to_be_visible()  # both reads are in: the count is known
             assert needs_you().inner_text().split()[-1] == "7", "R-home P10: the count is taken after the cut"
             expect(waiting().filter(has_text="Eko Prasetyo")).to_have_count(0)
             more = page.get_by_role("link", name="1 more access request", exact=True)
