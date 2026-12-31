@@ -21451,6 +21451,67 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     }
   }), 120_000)
 
+  test("organization limits: live save rejects a concurrent row even without a client version", () => at(async () => {
+    const org = await office("North", "admin")
+    try {
+      const admin = (await q(`select id from "user" where email=$1`, [other]))[0].id
+      await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'admin',now())`, [randomUUID(), org, admin])
+      // Different actions: the original from:null still matches. Only the server's before/after comparison sees the race.
+      const changes = [{ tool: "ticket_show", reads: true, from: null, to: "block" }]
+      const r = await changedWhileWaiting("select revision from acl_revision where one for update", () => limits(org, A, { changes }),
+        `insert into mcp_limit(org_id,app,reads,tool,setting,"by") values($1,$2,false,'ticket_close','ask',$3)`, [org, A, admin])
+      expect([r.status, r.data.code], "concurrent limit rejected").toEqual([409, "setting_changed"])
+      expect(await q(`select tool,setting,"by" from mcp_limit where org_id=$1`, [org])).toEqual([{ tool: "ticket_close", setting: "ask", by: admin }])
+      expect(await q(`select 1 from acl_audit where what='mcp.ask_changed' and detail->>'orgId'=$1`, [org])).toEqual([])
+    } finally { await dropOffice(org) }
+  }))
+
+  test("organization limits: live sweep cancels a proposal with no remaining organization", () => at(async () => {
+    await fresh(); await steps.reset(); await none()
+    const t = (await connect([aEdit])).access_token
+    try {
+      const id = await tried(t, "ticket_rename", {})
+      expect(await status(id)).toBe("open")
+      await rule(pin, "block", "ticket_rename", false)
+      await sh([process.execPath, "-e", `await import("./server/mcp.ts"); const { sweepProposals } = await import("./server/proposals.ts"); await sweepProposals(); process.exit(0)`], { ...extra, DATABASE_URL: appUrl(), RUN_MIGRATIONS: "0" })
+      expect(await newest(id), "sweep ends blocked proposal").toMatchObject({ status: "cancelled", arguments: null })
+    } finally { await qa(`delete from mcp_limit where org_id=$1 and app=$2`, [pin, A]); await none() }
+  }))
+
+  test("organization limits: live call waiting at dispatch observes a new block", () => at(async () => {
+    await fresh(); await steps.reset()
+    const t = (await connect([aView])).access_token
+    // Let the request pass the connection gate. Hold the list answer until we own the lock the call itself needs.
+    const listed = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    onList = async () => { listed.resolve(); await release.promise }
+    const pending = call(t, A, "ticket_show")
+    try {
+      await listed.promise
+      seen = []
+      const r = await changedWhileWaiting("select revision from acl_revision where one for update", () => { release.resolve(); return pending },
+        `insert into mcp_limit(org_id,app,reads,tool,setting) values($1,$2,true,'ticket_show','block')`, [pin, A])
+      expect([r.error, seen.length], "waiting call never sent").toEqual(["blocked", 0])
+    } finally {
+      release.resolve(); onList = async () => {}; await pending
+      await qa(`delete from mcp_limit where org_id=$1 and app=$2`, [pin, A])
+    }
+  }))
+
+  test("organization limits: live personal block outranks an organization ask", () => at(async () => {
+    await fresh(); await steps.reset(); await none(); seen = []
+    const t = (await connect([aView])).access_token
+    try {
+      await rule(pin, "ask")
+      expect(await save([{ tool: "ticket_show", reads: true, from: null, to: "block" }])).toEqual([200, "ok"])
+      expect((await call(t, A, "ticket_show")).error, "personal block wins").toBe("blocked")
+      expect(await proposals()).toEqual([])
+      expect(seen.filter((s) => s.method === "tools/call")).toEqual([])
+    } finally {
+      await qa(`delete from mcp_setting where user_id=$1 and app=$2`, [me, A])
+      await qa(`delete from mcp_limit where org_id=$1 and app=$2`, [pin, A]); await none()
+    }
+  }))
+
   for (const scope of ["personal", "organization"]) test(`organization limits: ${scope} group replaces existing restrictions`, () => at(async () => {
     await fresh(); await steps.reset(); await none()
     const org = await office("North", "admin")
