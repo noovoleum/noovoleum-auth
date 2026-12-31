@@ -161,12 +161,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 def org_fixture(org):
                     return org_fx["data"].setdefault(org, {"apps": [], "tools": {}, "plan": [], "get_status": 200, "post": 0})
 
-                def org_state(org, choices=None, tools=None, plan=None, apps=None, version="v1", slug="warden", get_status=200, post=0):
+                def org_state(org, choices=None, tools=None, plan=None, apps=None, version="v1", slug="warden", get_status=200, post=0, post_code="unavailable"):
                     """The organization's own answer: its apps, the app's list and the scripted saves for one case."""
                     d = org_fixture(org)
                     d["apps"] = copy.deepcopy(apps) if apps is not None else [{"app": slug, "name": "Auth" if slug == "auth" else "Warden", "version": version, "choices": copy.deepcopy(choices or [])}]
                     d["tools"] = {slug: copy.deepcopy(tools) if tools is not None else {"connected": True, "error": None, "tools": AUTH if slug == "auth" else WARDEN}}
-                    d["plan"], d["get_status"], d["post"] = copy.deepcopy(list(plan or [])), get_status, post
+                    d["plan"], d["get_status"], d["post"], d["post_code"] = copy.deepcopy(list(plan or [])), get_status, post, post_code
                     return d
 
                 def org_choose(r):
@@ -180,7 +180,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     if r.request.method == "POST":
                         org_fx["posts"].append((org, slug))
                         if d["post"]:
-                            return r.fulfill(status=d["post"], json={"code": "unavailable"})
+                            return r.fulfill(status=d["post"], json={"code": d.get("post_code", "unavailable")})
                         return r.fulfill(json=d["tools"].get(slug, {"connected": True, "error": None, "tools": []}))
                     body = r.request.post_data_json
                     org_fx["saves"].append((org, slug, body))
@@ -1211,6 +1211,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 checked(warden, "Close ticket", "Always ask")
                 expect(radio(warden, "Close ticket", "Blocked")).to_be_enabled()
                 expect(warden.get_by_text("Set by Northstar Ops", exact=True)).to_be_visible()
+                expect(rg(warden, "Close ticket")).to_have_attribute("aria-describedby", warden.get_by_text("Set by Northstar Ops", exact=True).get_attribute("id"))
                 expect(warden.get_by_role("link", name="Northstar Ops", exact=True)).to_be_visible()
                 shot("personal-ask")
                 radio(warden, "Close ticket", "Blocked").click()
@@ -1413,6 +1414,25 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 shot("org-denied-save", full=False)
                 warden.get_by_role("button", name="Discard", exact=True).click()
                 clean(warden)
+
+                # A 403 too_much_access is not a refusal of the right: it gets its own true sentence.
+                org_fx["data"]["north"]["plan"] = [{"body": {"changes": [{"tool": "close_ticket", "reads": False, "from": None, "to": "block"}], "version": "v1"},
+                                                     "status": 403, "code": "too_much_access"}]
+                radio(warden, "Close ticket", "Blocked").click()
+                save_btn(warden).click()
+                expect(warden.get_by_role("alert")).to_have_text("This app’s access is too large to fit in one token, so its actions can’t be checked.")
+                expect(warden.get_by_text("You don’t have permission to change the limits", exact=False)).to_have_count(0)
+                warden.get_by_role("button", name="Discard", exact=True).click()
+                clean(warden)
+
+                # A 403 on the Organization side's actions request is said plainly and asks nothing of the list.
+                state([])
+                as_me(orgs=[org_row("north", "Northstar Ops", "owner")])
+                org_state("north", [], post=403, post_code="forbidden")
+                open_org("north")
+                expect(page.get_by_text("You don’t have permission to change the limits for Northstar Ops.", exact=True)).to_be_visible()
+                expect(page.get_by_role("button", name="Try again", exact=True)).to_have_count(0)
+                shot("org-actions-denied")
 
                 state([])
                 as_me(orgs=[org_row("north", "Northstar Ops", "owner")])

@@ -31,11 +31,14 @@ type Actions = { connected: boolean; error: string | null; tools: Action[] }
 type Draft = ChoiceChange
 /** What the person started from, taken at the first change: the rows and their version, the app's list (and whether it answered),
  *  the organization limits that reach the person (and the organizations they cover), and the choices so far. */
-type Edit = { name: string; rows: Stored[]; version: string; tools: Action[]; answered: boolean; listError: boolean; orgs?: string[]; limits?: Limit[]; changes: Draft[] }
+type Edit = { name: string; rows: Stored[]; version: string; tools: Action[]; answered: boolean; listError: boolean; listRefusal?: string; orgs?: string[]; limits?: Limit[]; changes: Draft[] }
 /** What the editor draws: the frozen edit while there is one, the queries otherwise. */
-type View = { app: string; name: string; rows: Stored[]; version: string; tools: Action[]; answered: boolean; reading: boolean; listError: boolean; orgs?: string[]; limits?: Limit[]; changes: Draft[] }
+type View = { app: string; name: string; rows: Stored[]; version: string; tools: Action[]; answered: boolean; reading: boolean; listError: boolean; listRefusal?: string; orgs?: string[]; limits?: Limit[]; changes: Draft[] }
 type Side = "personal" | "organization"
 type NamedOrg = { orgId: string; name: string; canManage: boolean }
+
+const permissionText = (name: string) => `You don’t have permission to change the limits for ${plain(name)}.`
+const TOO_MUCH = "This app’s access is too large to fit in one token, so its actions can’t be checked."
 
 const RANK: Record<Choice, number> = { allow: 0, ask: 1, block: 2 }
 const strictest = (a: Choice, b: Choice): Choice => RANK[a] >= RANK[b] ? a : b
@@ -101,8 +104,8 @@ function storedFor(rows: readonly Stored[], reads: boolean, tool: string): Choic
 }
 
 /** One choice of three for a single action, drawn as a small bar of icons. A radio group: one tab stop, arrow keys move and choose, each has its name. */
-function ChoiceRadio({ copy, label, value, onValue, disabled, why }: { copy: Copy; label: string; value: string; onValue: (value: Choice) => void; disabled: boolean; why?: Partial<Record<Choice, string>> }) {
-  return <RadioGroup aria-label={label} value={value} onValueChange={(v) => onValue(v as Choice)} disabled={disabled} className="flex w-fit shrink-0 gap-0.5 rounded-lg bg-foreground/6 p-0.5">
+function ChoiceRadio({ copy, label, value, onValue, disabled, why, describedBy }: { copy: Copy; label: string; value: string; onValue: (value: Choice) => void; disabled: boolean; why?: Partial<Record<Choice, string>>; describedBy?: string }) {
+  return <RadioGroup aria-label={label} aria-describedby={describedBy} value={value} onValueChange={(v) => onValue(v as Choice)} disabled={disabled} className="flex w-fit shrink-0 gap-0.5 rounded-lg bg-foreground/6 p-0.5">
     {CHOICES.map((v) => {
       const Icon = copy.icons[v], reason = why?.[v]
       return <RadioOption key={v} value={v} disabled={disabled || !!reason} aria-label={copy.words[v]} title={reason ?? copy.words[v]} className={cn(copy.checked[v], "touch:size-11")}>
@@ -156,7 +159,7 @@ function Editor({ app, side, org, live, retryActions, onEditing, onRefused }: { 
   useEffect(() => () => onEditing(null), [onEditing])
   if (!view) return null // the app is gone and nothing is being edited; no hook may stand below this line
 
-  const { rows, version, tools, answered, reading, listError, orgs, changes: draft } = view
+  const { rows, version, tools, answered, reading, listError, listRefusal, orgs, changes: draft } = view
   const limits = view.limits
   const preview = applyChanges(rows, draft, organization)
   const named = new Set(tools.map((t) => t.tool))
@@ -183,17 +186,15 @@ function Editor({ app, side, org, live, retryActions, onEditing, onRefused }: { 
     const sets = limits.map((l) => ({ ...l, setting: decide(l.choices, tool, reads ? "reads" : "runs") })).filter((l) => l.setting !== "allow")
     if (!sets.length) return { floor: "allow", label: [], note: [] }
     const answer = personalAnswer(orgs, sets.map((l) => ({ id: l.orgId, setting: l.setting, covers: l.covers })), "allow")
-    const kept = new Set(answer.kept)
-    const blockers = sets.filter((l) => l.setting === "block"), askers = sets.filter((l) => l.setting === "ask" && l.covers.some((id) => kept.has(id)))
+    const blockers = sets.filter((l) => l.setting === "block"), askers = sets.filter((l) => answer.asks.includes(l.orgId))
     const floor: Choice = answer.choice
     const toNamed = (l: Limit) => ({ orgId: l.orgId, name: l.name, canManage: l.canManage && me.orgs.some((o: { id: string }) => o.id === l.orgId) })
-    return { floor, label: (floor === "block" ? blockers : floor === "ask" ? askers : []).map(toNamed),
+    return { floor, label: (floor === "block" ? blockers : askers).map(toNamed),
       note: floor !== "block" ? blockers.map(toNamed) : [] }
   }
   const shownValue = (reads: boolean, t: Action, own: Choice | null): Choice | null => {
     const { floor } = limitInfo(reads, t.tool)
-    if (floor === "allow") return own
-    return own === null ? floor : strictest(own, floor)
+    return own === null ? (floor === "allow" ? null : floor) : strictest(own, floor)
   }
   const shownNext = (reads: boolean, t: Action) => shownValue(reads, t, valueOf(reads, t))
   const twin = (t: Action) => t.title !== t.tool && new Set(everyRow.filter((x) => x.title === t.title).map((x) => x.tool)).size > 1
@@ -211,7 +212,7 @@ function Editor({ app, side, org, live, retryActions, onEditing, onRefused }: { 
   const change = (next: Draft[]) => {
     if (!next.length) { setEdit(null); return }
     setEdit((old) => old ? { ...old, changes: next }
-      : view && { name: view.name, rows: view.rows, version: view.version, tools: view.tools, answered: view.answered, listError: view.listError, orgs: view.orgs, limits: view.limits, changes: next })
+      : view && { name: view.name, rows: view.rows, version: view.version, tools: view.tools, answered: view.answered, listError: view.listError, listRefusal: view.listRefusal, orgs: view.orgs, limits: view.limits, changes: next })
   }
   const keep = (next: Draft[]) => change(sameRows(applyChanges(rows, next, organization), rows) ? [] : next)
   const setGroup = (reads: boolean, to: Choice) => {
@@ -256,7 +257,7 @@ function Editor({ app, side, org, live, retryActions, onEditing, onRefused }: { 
         setEdit(null); setConfirming(""); setStrong(false); onRefused(name)
         retryActions(); await reread()
       } else if (organization && e instanceof ApiError && e.status === 403) {
-        setError(`You don’t have permission to change the limits for ${plain(org?.name ?? "this organization")}.`)
+        setError(code === "too_much_access" ? TOO_MUCH : code === "forbidden" ? permissionText(org?.name ?? "this organization") : e.message)
         setAttempt((n) => n + 1); await reread()
       } else {
         setError(code === "app_not_connected" ? `${organization ? "Members choose" : "Allowing"} can’t be saved: no agent is connected to ${name}. Asking and blocking can be saved.`
@@ -299,10 +300,10 @@ function Editor({ app, side, org, live, retryActions, onEditing, onRefused }: { 
     {organization && <p className="mt-1 text-xs text-muted-foreground">The list shows the actions your own access here lets you see; a group choice covers the rest.</p>}
     <Input type="search" aria-label="Find an action" placeholder="Find an action" value={q} maxLength={100} onChange={(e) => setQ(e.target.value)} className="mt-3 w-full" />
     {listError && <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2 text-sm text-muted-foreground">
-      <p role="status">{name} didn’t answer, so some actions may be missing.</p>
-      <span title={dirty ? "Save or discard first" : undefined}>
+      <p role="status">{listRefusal ?? `${name} didn’t answer, so some actions may be missing.`}</p>
+      {!listRefusal && <span title={dirty ? "Save or discard first" : undefined}>
         <Button size="sm" variant="outline" className="touch:h-11" disabled={reading || dirty} onClick={retryActions}>Try again</Button>
-      </span></div>}
+      </span>}</div>}
     {!reading && !listError && !answered && <p role="status" className="mt-2 text-sm text-muted-foreground">Connect an agent to {name} to see its actions. A saved choice can still be made stricter.</p>}
     {([true, false] as const).map((reads) => {
       const all = groupRows(reads), rule = preview.find((r) => r.reads === reads && !r.tool)?.setting ?? null
@@ -332,11 +333,12 @@ function Editor({ app, side, org, live, retryActions, onEditing, onRefused }: { 
               onValue={(to) => setGroup(reads, to)} />
           </span>
         </div>
-        <ul className="divide-y divide-border/60">{shownRows.map((t) => {
+        <ul className="divide-y divide-border/60">{shownRows.map((t, i) => {
           const ownNow = before(reads, t), ownNext = valueOf(reads, t)
           const next = shownNext(reads, t), changed = ownNow !== ownNext
           const limit = organization ? null : limitInfo(reads, t.tool)
           const setBy = limit?.label.length ? `Set by ${limit.label.slice(0, 2).map((l) => plain(l.name)).join(", ")}${limit.label.length > 2 ? ` +${limit.label.length - 2}` : ""}` : ""
+          const setById = setBy ? `${ids}setby-${reads ? "reads" : "changes"}-${i}` : undefined
           const why: Partial<Record<Choice, string>> = {}
           const allowWhy = organization ? orgAllowWhy(reads, t) : personalAllowWhy(t)
           if (allowWhy) why.allow = allowWhy
@@ -348,13 +350,13 @@ function Editor({ app, side, org, live, retryActions, onEditing, onRefused }: { 
                 <span className="min-w-0 [overflow-wrap:anywhere]">{plain(t.title)}</span>
                 {t.kind === "always" && <span title="This action always asks first" className="inline-flex items-center gap-1 text-xs text-muted-foreground"><Lock aria-hidden className="size-3.5" />Always asks</span>}
                 {!organization && next === null && <span className="text-xs text-muted-foreground">Not set</span>}
-                {limit && limit.label.length > 0 && <span className="inline-flex min-w-0 flex-wrap items-center gap-1 text-xs text-tone-info"><Lock aria-hidden className="size-3.5" />Set by <OrgNames entries={limit.label} app={app} /></span>}
+                {limit && limit.label.length > 0 && <span id={setById} className="inline-flex min-w-0 flex-wrap items-center gap-1 text-xs text-tone-info"><Lock aria-hidden className="size-3.5" />Set by <OrgNames entries={limit.label} app={app} /></span>}
                 {limit && limit.note.length > 0 && <span className="inline-flex min-w-0 flex-wrap items-center gap-1 text-xs text-tone-info"><Lock aria-hidden className="size-3.5" />Blocked in <OrgNames entries={limit.note} app={app} /></span>}
                 {changed && <span className="text-xs text-tone-warning">Not saved</span>}
               </div>
               {twin(t) && <span className="block font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">{plain(t.tool)}</span>}
             </div>
-            <ChoiceRadio copy={copy} label={labelOf(t)} value={next ?? "none"} disabled={heldGroup} why={why} onValue={(to) => setOne(reads, t.tool, to)} />
+            <ChoiceRadio copy={copy} label={labelOf(t)} value={next ?? "none"} disabled={heldGroup} why={why} describedBy={setById} onValue={(to) => setOne(reads, t.tool, to)} />
           </li>
         })}</ul>
       </section>
@@ -401,8 +403,10 @@ export function AsksPage({ app, side: requested, org: orgParam }: { app?: string
   const held = !!app && editing === app
   const actions = useQuery({ ...actionsQuery(me.user.id, side, org?.id, app ?? ""), enabled: !!app && !blocked })
   const answered = !actions.isPending && !actions.isError && !!actions.data?.connected && !actions.data.error
+  const actionsRefusal = actions.error instanceof ApiError && actions.error.status === 403
+    ? actions.error.code === "too_much_access" ? TOO_MUCH : organization ? permissionText(org?.name ?? "this organization") : "" : ""
   const live: Omit<View, "changes"> | null = chosen ? { app: chosen.app, name: chosen.name, rows: chosen.choices, version: chosen.version, tools: answered ? actions.data?.tools ?? [] : [], answered,
-    reading: actions.isFetching, listError: !!actions.error || !!actions.data?.error, orgs: organization ? undefined : chosen.orgs, limits: organization ? undefined : chosen.limits } : null
+    reading: actions.isFetching, listError: !!actions.error || !!actions.data?.error, listRefusal: actionsRefusal || undefined, orgs: organization ? undefined : chosen.orgs, limits: organization ? undefined : chosen.limits } : null
   // The address is the only source: without ?app= (or with one not in the list) a wide screen goes to the first app's address, and a
   // phone with several apps shows the list.
   const listed = narrow && several && !chosen && !held
@@ -417,7 +421,7 @@ export function AsksPage({ app, side: requested, org: orgParam }: { app?: string
   </>
   if (query.data && !chosen && !held && !listed && first) return <Navigate to="/approvals/settings" search={{ app: first, ...kept }} replace />
   const queryError = organization && query.error instanceof ApiError && query.error.status === 403
-    ? new Error(`You don’t have permission to change the limits for ${plain(org?.name ?? "this organization")}.`) : query.error
+    ? new Error(query.error.code === "too_much_access" ? TOO_MUCH : permissionText(org?.name ?? "this organization")) : query.error
   return <>
     <ApprovalsHeader />
     {mayManage && <div role="group" aria-label="Whose settings" className="mb-4 inline-flex w-fit rounded-lg bg-foreground/6 p-0.5 max-sm:flex max-sm:w-full">
