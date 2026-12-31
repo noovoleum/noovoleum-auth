@@ -35,11 +35,11 @@ EMAIL = "ratna@noovoleum.example"
 CODE = "481207"
 ORG = {"id": "noovoleum", "slug": "noovoleum", "name": "Noovoleum", "role": "platform_owner", "permissions": []}
 ROLE_DESCRIPTIONS = [
-    ("Instance owner", "Everything, and the only role that can change instance owners."),
-    ("Instance manager", "Organizations and what each one has, users, applications, sessions and the audit log; not instance owners, security settings, signing keys or the audit export."),
-    ("Security manager", "Security settings, the System page, sessions and the audit log with PII; not creating orgs or users, and no granting roles."),
-    ("Auditor", "Every read except audit PII and secret or recovery material; no write, test or retry action."),
-    ("Support", "Reads users and orgs, resends invitations, ends sessions; no changes to roles, features, applications or settings."),
+    ("Instance owner", "Everything, including changing instance owners."),
+    ("Instance manager", "Manages organizations, their apps and features, users, applications and sessions. Reads the audit log, but can’t export it or change security settings."),
+    ("Security manager", "Manages security settings, the system and sessions. Can read and export the audit log with personal data, but can’t create users or give roles."),
+    ("Auditor", "Reads instance records and settings, excluding personal data in the audit log. Can’t change, test or retry anything."),
+    ("Support", "Reads users and organizations, resends invitations and ends sessions. Can’t change roles or settings."),
 ]
 
 

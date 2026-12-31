@@ -1126,6 +1126,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(check("team:update")).to_be_disabled()
             assert not page.get_by_role("button", name="Delete assistant").is_visible(), "stored grants must block delete"
             expect(page.get_by_text("This role includes access you don’t have", exact=False)).to_be_visible()
+            assert page.get_by_text("before saving", exact=False).count() == 0, "nothing to save for someone who cannot edit"
             shot("role-beyond-access")
             me_state.update(original)
             page.reload()

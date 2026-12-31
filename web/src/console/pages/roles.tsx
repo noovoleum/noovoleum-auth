@@ -374,7 +374,7 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
                 )}
               </Field>
             )}
-            {extraCounts.total > 0 && (
+            {canEdit && extraCounts.total > 0 && (
               <Alert>
                 <AlertDescription>{extraNoticeText(extraCounts.unregistered, extraCounts.disallowed)}</AlertDescription>
               </Alert>
