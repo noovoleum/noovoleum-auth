@@ -18263,7 +18263,7 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
       expect((await save({ name: "P27 role", permissions: ["nexus:box:command"], version: 1 })).status).toBe(200)
       const second = await uidOf()
       expect(second).not.toBe(first)
-      const roleRow = async () => (await q<{ permission: string; version: number }>(`select permission,version from acl_template where org_id=$1 and id=$2`, [pin, id]))[0]!
+      const roleRow = async () => (await q<{ permissions: string[]; version: number }>(`select permissions,version from acl_template where org_id=$1 and id=$2`, [pin, id]))[0]!
       const roleAudits = async () => (await q<{ n: number }>(`select count(*)::int n from acl_audit where what in ('role.create','role.update') and detail->>'role'=$1`, [`template_${id}`]))[0]!.n
       const rowBefore = await roleRow(), auditsBefore = await roleAudits()
       // A save that names the old incarnation is refused before the version check, with nothing written or audited.
