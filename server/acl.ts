@@ -126,6 +126,7 @@ export async function migrate(backfillAudit = false) {
     await client.query("begin")
     await client.query(`
     -- 17: older servers can still read and write this schema. A conflicting name now fails at the database too.
+    -- 18: older servers can still read and write this schema: four new columns on session, all nullable.
     lock table "organizationRole" in share row exclusive mode;
     do $$ begin
       if exists (select 1 from "organizationRole" group by "organizationId", role having count(*) > 1) then
