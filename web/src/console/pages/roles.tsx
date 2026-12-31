@@ -73,7 +73,8 @@ function TenantRoles({ orgId }: { orgId: string }) {
   const people = (name: string): RolePerson[] | undefined => members.isSuccess
     ? members.data.items.filter((m) => holds(m.role, name)).map((m) => ({ id: m.id, name: nameOf(m), email: m.user.email, image: m.image }))
     : undefined
-  const unavailable = org?.eligible === false ? "Organization inactive" : ready ? undefined : catalogFailed ? "Could not load access" : "Loading access…"
+  const eligible = org ? org.eligible : members.data?.eligible
+  const unavailable = eligible === false ? "Organization inactive" : ready ? undefined : catalogFailed ? "Could not load access" : "Loading access…"
   const builtins = Object.keys(tenantRoles) as BuiltIn[]
   const rows: RoleListRow[] = [
     ...builtins.map((name) => ({ key: name, name, builtin: name, monoName: true, people: people(name), peopleMore: members.data?.more,
@@ -92,7 +93,7 @@ function TenantRoles({ orgId }: { orgId: string }) {
       {ready && <p>{had.length ? `This organization has ${new Intl.ListFormat("en").format(had)}.` : "This organization has no apps yet."}{" "}
         {me.orgRead ? <Link className="underline underline-offset-4" to="/system/organizations/$id/apps" params={{ id: orgId }}>Apps and features</Link> : "To add more, contact Noovoleum."}</p>}
     </div>
-    <RolesTable orgId={orgId} rows={rows} apps={appList} known={registered} stale={stale} />
+    <RolesTable orgId={orgId} rows={rows} apps={appList} known={registered} stale={stale} access={unavailable} />
     {!readable ? <EmptyState icon={KeyRound} title="You can’t see custom roles here" description="Your access doesn’t include this organization’s custom roles." /> :
       <QueryState pending={roles.isPending} pendingLabel="Loading roles" error={roles.error} errorTitle="Could not load custom roles."
         onRetry={() => void roles.refetch()} retrying={roles.isFetching}>
@@ -113,13 +114,14 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
   const builtin = roleId && Object.hasOwn(tenantRoles, roleId) ? roleId as BuiltIn : undefined
   const source = rolesSource(me, orgId)
   const checking = useAtomValue(meAtom).waiting
-  const canManagePeople = !builtin && (may(org, "member:update") || me.orgManage === true)
+  const members = useQuery({ ...orgMembersQuery(me, orgId), enabled: !isNew && membersReadable(me, orgId) })
+  const eligible = org ? org.eligible : members.data?.eligible
+  const canManagePeople = !builtin && eligible === true && (may(org, "member:update") || me.orgManage === true)
   const admin = isOrgAdmin(myRole)
   const roles = useQuery({ ...orgRolesQuery(me, orgId), enabled: !isNew && !builtin && source !== undefined })
-  const members = useQuery({ ...orgMembersQuery(me, orgId), enabled: !isNew && membersReadable(me, orgId) })
   const { appList, allApps, registered, grantableSet, ready, catalogFailed, available } = useRoleCatalog(orgId)
   const role = !isNew && !builtin ? roles.data?.find((r) => r.role === roleId) ?? roles.data?.find((r) => r.id === roleId) : undefined
-  const stale = checking || (!isNew && !builtin && roles.fetchStatus !== "idle")
+  const stale = checking || (!isNew && !builtin && (roles.fetchStatus !== "idle" || roles.isError))
   const held = (p: string) => admin || (localRight(p) ? may(org, p) : org?.permissions.includes(p) === true)
 
   const nameId = useId()
@@ -133,6 +135,7 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
   // Kept here and not in the picker: a failed refresh takes the picker off the page, not what was picked.
   const picks = useState<ReadonlyMap<string, boolean>>(new Map())
   const saving = useState(false)
+  const readFailed = !isNew && !builtin && roles.isError && !conflict
 
   // Keep the original map intact, including hidden, obsolete and repeated actions. A refetch is not a new draft.
   const start = (r: OrgRole) => {
@@ -181,8 +184,7 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
 
   const canSetMemberRole = (m: OrgMember) => {
     if (!canManagePeople || m.user.id === me.user.id || isStaff(m.role)) return false
-    const active = org ? org.eligible !== false : members.data?.eligible !== false
-    if (!active) return false
+    if (eligible !== true) return false
     if (isOwner(m.role)) return isOwner(myRole)
     return !tokens(m.role).includes("admin") || admin || !!me.orgManage
   }
@@ -306,7 +308,7 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
       {crumb}
       <QueryState pending pendingLabel="Loading role" error={null} errorTitle="Could not load custom roles." onRetry={() => void roles.refetch()}>{null}</QueryState>
     </>
-  } else if (!isNew && !builtin && roles.isError && !conflict) {
+  } else if (!isNew && !builtin && roles.isError && !conflict && !snapshot) {
     body = <>
       {crumb}
       <QueryState pending={false} error={roles.error} errorTitle="Could not load custom roles." onRetry={() => void roles.refetch()} retrying={roles.isFetching}>{null}</QueryState>
@@ -335,7 +337,7 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
           {builtin === "admin" && " Only an owner can make another owner."}
         </p>}
         {catalogFailed && (
-          <p role="alert" className="text-sm text-destructive">Could not load the apps, so permissions can’t be edited. Reload the page to try again.</p>
+          <p role="alert" className="text-sm text-destructive">Could not load the apps, so permissions {canEdit ? "can’t be edited" : "can’t be shown"}. Reload the page to try again.</p>
         )}
         {conflict && (
           <Alert variant="destructive">
@@ -379,7 +381,7 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
             )}
             {canEdit && ready && [...selected].some((p) => grantableSet.has(p) && (!available.has(p) || !held(p))) &&
               <p role="alert" className="text-sm text-muted-foreground">Uncheck locked permissions before saving.</p>}
-            {builtin && org?.eligible === false ? <p>This organization is inactive.</p> : catalogFailed ? null : !ready ? (
+            {builtin && eligible === false ? <p>This organization is inactive.</p> : catalogFailed ? null : !ready ? (
               <Skeleton className="h-32 w-full" aria-label="Loading permissions" />
             ) : (
               <PermissionPicker
@@ -427,6 +429,14 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
           />
         </div>
 
+        {readFailed && (
+          <Alert>
+            <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+              <span>The role could not be read again. Your changes are still here.</span>
+              <Button type="button" variant="outline" size="sm" disabled={roles.isFetching} onClick={() => void roles.refetch()}>Retry</Button>
+            </AlertDescription>
+          </Alert>
+        )}
         {exceedsAccess && <p className="text-sm text-muted-foreground">This role includes access you don’t have, so only an owner or admin can change it.</p>}
         {canDelete && role && !deletedElsewhere && <p className="text-xs text-muted-foreground">
           {holders.length > 0 && "People still hold this role. "}To delete it, first remove it from all members and pending invitations.
@@ -467,7 +477,7 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
             </TabsContent>
             <TabsContent value="people" keepMounted className="space-y-3 pt-4">
               {builtin ? <p className="text-sm text-muted-foreground">
-                {builtin === "member" ? "Everyone in this organization is a member." : <>Manage this role on <Link className="underline" to="/orgs/$orgId/members" params={{ orgId: slug }}>Members</Link>.</>}
+                {builtin === "member" ? "Everyone in this organization is a member." : <>{builtin === "owner" ? "Owners" : "Admins"} are changed on <Link className="underline" to="/orgs/$orgId/members" params={{ orgId: slug }}>Members</Link>.</>}
               </p> : <p className="text-sm text-muted-foreground">{canManagePeople && "Choose who holds this role. "}Changes reach members within 5 minutes.</p>}
               {!membersReadable(me, orgId) ? (
                 <p className="text-sm text-muted-foreground">Your access doesn’t include this organization’s member list.</p>

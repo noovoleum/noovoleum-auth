@@ -306,6 +306,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             parked_apps = []
             ceiling_mode = ["ok"]
             parked_ceilings = []
+            org_eligible = [True]
 
             def check(permission):
                 return page.get_by_role("checkbox", name=permission, exact=True)
@@ -391,7 +392,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     if fail_members_get[0]:
                         return r.fulfill(status=503, json={"code": "unavailable"})
                     cur_members = members_override[0] if members_override[0] is not None else members
-                    return r.fulfill(json={"eligible": True, "more": len(cur_members) > 1000, "items": [
+                    return r.fulfill(json={"eligible": org_eligible[0], "more": len(cur_members) > 1000, "items": [
                         {"id": m["id"], "user_id": m["user"]["id"], "name": m["user"]["name"], "email": m["user"]["email"],
                          "role": m["role"], "created_at": m["createdAt"], **({"image": m["image"]} if m.get("image") else {})}
                         for m in cur_members[:1000]]})
@@ -445,7 +446,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return r.fulfill(json={
                         "id": org, "name": "Noovoleum" if org == "noovoleum" else "Nusantara Energi", "slug": org,
                         "kind": "platform" if org == "noovoleum" else "partner", "status": "active",
-                        "pinned": org == "noovoleum", "eligible": True, "more_members": False,
+                        "pinned": org == "noovoleum", "eligible": org_eligible[0], "more_members": False,
                         "roles": [r["role"] for r in tenant_roles] if org == "nusantara" else [],
                         "members": [{**m["user"], "member_id": m["id"], "role": m["role"]} for m in members],
                     })
@@ -952,6 +953,23 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(role_search).to_be_visible()
             app_roles[:] = [x for x in app_roles if not x["id"].startswith("extra_")]
 
+            # App-role rows wait for the catalog too instead of calling permissions unregistered.
+            for mode, key in [(apps_mode, "apps"), (ceiling_mode, "limit")]:
+                for state in ("hold", "fail"):
+                    mode[0] = state
+                    page.goto(origin + "/orgs/noovoleum/roles")
+                    row = page.locator("tbody tr", has_text="Portal staff")
+                    expect(row.get_by_text("Loading access…" if state == "hold" else "Could not load access", exact=True).filter(visible=True)).to_be_visible()
+                    expect(page.get_by_text("no longer registered", exact=False)).to_have_count(0)
+                    expect(page.get_by_text("Unavailable", exact=False)).to_have_count(0)
+                    shot(f"platform-roles-{key}-{state}")
+                    mode[0] = "ok"
+                    while parked_apps:
+                        parked_apps.pop().fulfill(json=APPS)
+                    while parked_ceilings:
+                        r_c, org_c = parked_ceilings.pop()
+                        r_c.fulfill(json=ceilings[org_c])
+
             # 3. Ordinary (tenant) organization: built-in rows stay, /v1/apps & ceiling held/failed, M9/m4 plain refusal,
             #    truncated 1,000-member list (no exact count, "—" for 0, no number in delete), role named "new",
             #    People unsaved leave guard, changed-meanwhile refusal, and M2 deleted elsewhere.
@@ -994,6 +1012,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     mode[0] = state
                     page.reload()
                     expect(owner_row.get_by_text("Loading access…" if state == "hold" else "Could not load access", exact=True).filter(visible=True)).to_be_visible()
+                    assert full.get_by_text("Loading access…" if state == "hold" else "Could not load access", exact=True).filter(visible=True).is_visible(), "custom role access waits for the catalog"
                     shot(f"roles-{key}-{state}")
                     mode[0] = "ok"
                     while parked_apps:
@@ -1154,6 +1173,68 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert tenant_updates[-1] == ("DELETE", "editor", None)
             expect(page.get_by_role("link", name="editor", exact=True)).to_have_count(0)
             assert not page.evaluate("window.falseDeletion"), "successful delete reported as external deletion"
+
+            # ac:create alone offers a new role; ac:delete alone offers Delete on an existing role.
+            me_state["orgs"][1]["may"] = ["ac:read", "ac:create"]
+            page.goto(role_list)
+            expect(page.get_by_role("link", name="New role", exact=True)).to_be_visible()
+            page.goto(role_list + "/-/new")
+            expect(page.get_by_label("Name", exact=True)).to_be_enabled()
+            page.goto(role_list + "/full_ops")
+            expect(page.get_by_role("button", name="Delete full_ops", exact=True)).to_have_count(0)
+            expect(check("nexus:box:read")).to_be_disabled()
+            me_state["orgs"][1]["may"] = ["ac:read", "ac:delete"]
+            page.goto(role_list)
+            expect(page.get_by_role("link", name="New role", exact=True)).to_have_count(0)
+            page.goto(role_list + "/full_ops")
+            expect(page.get_by_role("button", name="Delete full_ops", exact=True)).to_be_visible()
+            expect(check("nexus:box:read")).to_be_disabled()
+            shot("role-delete-only")
+            # member:* alone stores the hidden ac:read the provider needs to list a custom role.
+            me_state["orgs"][1]["may"] = ["ac:read", "ac:create"]
+            page.goto(role_list + "/-/new")
+            page.get_by_label("Name", exact=True).fill("inviter")
+            check("member:create").click()
+            save_role.click()
+            expect(page).to_have_url(role_list)
+            assert tenant_updates[-1] == ("PUT", "inviter", {"was": None, "permission": {"ac": ["read"], "member": ["create"]}}), "ac:read stored with member:*"
+            tenant_roles[:] = [r for r in tenant_roles if r["role"] != "inviter"]
+            me_state["orgs"][1].pop("may")
+
+            # An instance admin outside an inactive organization sees it inactive on the list and built-in pages.
+            saved_me = deepcopy(me_state)
+            me_state["orgs"] = [o for o in me_state["orgs"] if o["id"] != "nusantara"]
+            me_state.update(orgRead=True, orgManage=True)
+            org_eligible[0] = False
+            page.goto(role_list)
+            owner_out = page.locator("tbody tr").filter(has=page.get_by_role("link", name="owner", exact=True))
+            expect(owner_out.get_by_text("Organization inactive", exact=True).filter(visible=True)).to_be_visible()
+            for role in ("owner", "admin"):
+                with page.expect_response("**/v1/engine/orgs/nusantara/members*"):
+                    page.goto(role_list + "/" + role)
+                expect(page.get_by_text("Read-only.", exact=True)).to_be_visible()
+                page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+                assert page.get_by_text("This organization is inactive.", exact=True).is_visible(), "inactive organization must show as inactive outside it"
+                expect(page.get_by_role("checkbox")).to_have_count(0)
+            page.goto(role_list + "/dispatcher?tab=people")
+            expect(page.get_by_role("heading", name="dispatcher", exact=True)).to_be_visible()
+            assert page.get_by_text("Choose who holds this role.", exact=False).to_have_count(0), "inactive organization cannot change people"
+            # Unknown is not active: while the member list is still being read, nobody is offered.
+            org_eligible[0] = True
+            parked_members = []
+            page.route("**/v1/engine/orgs/nusantara/members", lambda r: parked_members.append(r), times=1)
+            page.goto(role_list + "/dispatcher?tab=people")
+            expect(page.get_by_role("heading", name="dispatcher", exact=True)).to_be_visible()
+            assert page.get_by_text("Choose who holds this role.", exact=False).to_have_count(0), "unknown organization activity is not active"
+            assert page.get_by_role("combobox", name="Search people", exact=True).to_have_count(0), "unknown organization activity is not active"
+            while parked_members:
+                parked_members.pop().fulfill(json={"eligible": True, "more": False, "items": [
+                    {"id": m["id"], "user_id": m["user"]["id"], "name": m["user"]["name"], "email": m["user"]["email"],
+                     "role": m["role"], "created_at": m["createdAt"]} for m in members[:1000]]})
+            expect(page.get_by_role("combobox", name="Search people", exact=True)).to_be_visible()
+            me_state.clear()
+            me_state.update(saved_me)
+            page.goto(role_list)
 
             # Tenant create page at /roles/-/new allows a role called "new", which opens with both tabs and can be deleted.
             page.get_by_role("link", name="New role", exact=True).click()
@@ -1417,10 +1498,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(leave).to_be_visible()
             leave.get_by_role("button", name="Stay", exact=True).click()
             expect(leave).to_have_count(0)
-            # A failed refresh of the role takes the picker off the page, not the picks: it still asks, and they are back after Retry.
+            # A failed refresh of the role keeps the picker and its picks on the page: it still asks, and they are back after Retry.
             fail_tenant_roles_get[0] = True
             reconnect()
-            expect(page.get_by_text("Could not load custom roles.", exact=True)).to_be_visible()
+            expect(page.get_by_text("The role could not be read again", exact=False)).to_be_visible()
+            expect(page.get_by_text("Could not load custom roles.", exact=True)).to_have_count(0)
             page.get_by_role("main").get_by_role("link", name="Roles", exact=True).click()
             expect(leave).to_be_visible()
             leave.get_by_role("button", name="Stay", exact=True).click()
@@ -1431,13 +1513,32 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("button", name="Undo", exact=True).click()
             page.get_by_role("tab", name=re.compile(r"^Permissions")).click()
 
+            # A background read failure keeps the permissions draft, says so, and holds Save until a read succeeds.
+            page.goto(role_list + "/dispatcher")
+            expect(page.get_by_role("heading", name="dispatcher", exact=True)).to_be_visible()
+            check("nexus:box:edit").click()
+            expect(save_role).to_be_enabled()
+            fail_tenant_roles_get[0] = True
+            reconnect()
+            page.get_by_text("The role could not be read again", exact=False).or_(page.get_by_text("Could not load custom roles.", exact=True)).wait_for()
+            assert page.get_by_text("The role could not be read again", exact=False).is_visible(), "background read failure must keep the draft and say so"
+            assert check("nexus:box:edit").is_checked(), "background read failure lost draft"
+            expect(save_role).to_be_disabled()
+            shot("role-read-failed")
+            fail_tenant_roles_get[0] = False
+            page.get_by_role("button", name="Retry", exact=True).click()
+            expect(page.get_by_text("The role could not be read again", exact=False)).to_have_count(0)
+            expect(save_role).to_be_enabled()
+            expect(check("nexus:box:edit")).to_be_checked()
+            page.get_by_role("region", name="Unsaved changes").get_by_role("button", name="Discard", exact=True).click()
+
             # Tenant leave dialog still appears on roles.isError!
             page.get_by_role("checkbox", name="nexus:box:edit", exact=True).click()
             page.get_by_role("tab", name=re.compile(r"^People")).click()
             sari_opt.click()
             fail_tenant_roles_get[0] = True
             page.get_by_role("button", name="Save people", exact=True).click()
-            expect(page.get_by_text("Could not load custom roles.", exact=True)).to_be_visible()
+            expect(page.get_by_text("The role could not be read again", exact=False)).to_be_visible()
             page.get_by_role("main").get_by_role("link", name="Roles", exact=True).click()
             expect(leave).to_be_visible()
             leave.get_by_role("button", name="Stay", exact=True).click()

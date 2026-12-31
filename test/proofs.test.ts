@@ -18207,7 +18207,7 @@ describe("Organization permissions", () => {
       const strong = { "nexus:box": ["command"] }, read = { "nexus:box": ["read"] }
       const delegated = { member: ["create", "update", "delete"], ac: ["create", "read", "update", "delete"], audit: ["read"], organization: ["update"] }
       await role("editor", delegated)
-      const rights = async (jar: Jar, id = org) => (await (await send(jar, "/v1/me")).json()).orgs
+      const rights = async (jar: Jar, id: string = org) => (await (await send(jar, "/v1/me")).json()).orgs
         .find((o: { id: string }) => o.id === id).may.sort()
       const allRights = Object.entries(delegated).flatMap(([r, actions]) => actions.map((a) => `${r}:${a}`)).sort()
       expect(await rights(lead.jar)).toEqual(allRights)
@@ -18216,6 +18216,27 @@ describe("Organization permissions", () => {
       await edit({ member: ["delete"], audit: ["read"] })
       expect(await rights(editor.jar)).toEqual(["ac:read", "audit:read", "member:delete"])
       await edit(delegated)
+      // Two custom roles join; a doubled row and an unreadable map leave only the implicit ac:read.
+      const combo = await person("Combo"), comboMember = randomUUID()
+      await role("one", { audit: ["read"], member: ["create"] })
+      await role("two", { organization: ["update"] })
+      await role("broken", { audit: ["read"] })
+      await qaRepair(`update "organizationRole" set permission='{not json' where "organizationId"=$1 and role='broken'`, [org])
+      await member(comboMember, combo.id, "one,two")
+      expect(await rights(combo.jar)).toEqual(["ac:read", "audit:read", "member:create", "organization:update"])
+      await set(comboMember, "broken")
+      expect(await rights(combo.jar)).toEqual(["ac:read"])
+      await set(comboMember, "one,two")
+      const dup = await db.connect()
+      try {
+        await dup.query("begin")
+        await dup.query("select set_config('noov.actor', 'test:fixture', true)")
+        await dup.query("drop index organization_role_org_name_key")
+        await dup.query(`insert into "organizationRole"(id,"organizationId",role,permission,"createdAt","appliesToDescendants") values($1,$2,'one',$3,now(),false)`,
+          [randomUUID(), org, JSON.stringify({ member: ["delete"] })])
+        const { orgPermissions } = await import("../server/acl.ts")
+        expect(await orgPermissions(combo.id, org, dup)).toEqual(["ac:read"])
+      } finally { await dup.query("rollback"); dup.release() }
       // The child allows both actions, its parent only one. Check the projection against actual role writes.
       const childOwner = randomUUID()
       await member(childOwner, lead.id, "owner", child)
@@ -18229,6 +18250,14 @@ describe("Organization permissions", () => {
       for (const [permission, expected] of [[strong, 403], [read, 200]] as const) {
         expect(await status(send(lead.jar, `/v1/engine/orgs/${child}/roles/desk`, "PUT", { permission, was: null }))).toBe(expected)
       }
+      // A child allowing everything under a narrower parent discloses only grants a role could store.
+      await qa(`update acl_org_ceiling set resource='nexus:box',action='read' where org_id=$1`, [org])
+      await qa(`update acl_org_ceiling set resource='*',action='*' where org_id=$1`, [child])
+      const wide = await (await send(lead.jar, `/v1/orgs/${child}/ceiling`)).json()
+      expect(wide.permissions).toEqual(["*:*"])
+      expect(wide.blocked).toContain("nexus:box:command")
+      expect(wide.blocked.every((p: string) => !p.startsWith("auth:"))).toBe(true)
+      expect(await status(send(lead.jar, `/v1/engine/orgs/${child}/roles/authy`, "PUT", { permission: { "auth:platform": ["read"] }, was: null }))).toBe(403)
       await qa(`delete from member where id=$1`, [childOwner])
       await qa(`update acl_org_ceiling set resource='*',action='*' where org_id=any($1)`, [[org, child]])
       await role("weak", { ac: ["read"] })

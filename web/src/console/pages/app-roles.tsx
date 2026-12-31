@@ -53,6 +53,7 @@ export function PlatformRoles({ orgId }: { orgId: string }) {
   // A fresh installation allows this organization only what administers Auth.
   const noneAllowed = ready && !grantable.some((a) => a.permissions.some(within))
   const stale = roles.fetchStatus !== "idle"
+  const access = AsyncResult.isFailure(apps) || AsyncResult.isFailure(ceiling) ? "Could not load access" : ready ? undefined : "Loading access…"
   const newDisabled = !ready || noneAllowed || stale
   const newButton = newDisabled
     ? <Button disabled><Plus aria-hidden />New role</Button>
@@ -97,7 +98,7 @@ export function PlatformRoles({ orgId }: { orgId: string }) {
       Instance owners and managers can also manage single sign-on for every other organization.
       {me.platformRead && staff.isSuccess && staff.data.more && " Counts cover only the first 200 instance admins."}
     </div>
-    <RolesTable orgId={orgId} rows={[...instance, ...(allowed && roles.isSuccess ? tableRows : [])]} apps={grantable} known={registered} stale={stale} />
+    <RolesTable orgId={orgId} rows={[...instance, ...(allowed && roles.isSuccess ? tableRows : [])]} apps={grantable} known={registered} stale={stale} access={access} />
     <section className="grid gap-3" aria-label="Roles">
       {!allowed ? <p className="text-sm text-muted-foreground">Your access doesn’t include managing roles here.</p> : <>
         {(AsyncResult.isFailure(apps) || AsyncResult.isFailure(ceiling)) && <p role="alert" className="text-sm text-destructive">Could not load the apps, so roles can’t be created or edited. Reload the page to try again.</p>}

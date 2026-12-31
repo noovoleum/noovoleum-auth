@@ -193,6 +193,11 @@ def run(browser, origin, width, theme):
     assert page.get_by_label("Name", exact=True).is_enabled(), "organization:update should enable Name"
     expect(page.get_by_role("button", name="Upload", exact=True)).to_be_visible()
     expect(page.locator("#org-slug")).to_have_count(0)
+    writes.clear()
+    page.get_by_label("Name", exact=True).fill("Nusantara Baru")
+    save.click()
+    expect(save).to_be_disabled()
+    assert writes == [("POST", "/api/auth/organization/update", {"organizationId": OID, "data": {"name": "Nusantara Baru"}})], writes
     me["orgs"][0].pop("may")
 
     # An instance admin changes the slug too, and the address follows it.

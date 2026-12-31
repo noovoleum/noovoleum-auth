@@ -242,7 +242,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return answer(r, "save", {"ok": True})
                 if parts[-1] == "roles":
                     assert method == "PATCH" and set(body) == {"add", "remove"} and body["add"] + body["remove"], writes[-1]
-                    if not operator and not tenant:
+                    if not operator and not tenant and "member:update" not in (viewer.get("may") or []):
                         return refuse(r, 403, "forbidden")
                     if org in closed:
                         return refuse(r, 409, "inactive_org")
@@ -254,6 +254,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         return answer(r, "patch", {"ok": True}, apply_app_roles)
                     held, mine = target["role"].split(","), (role_in(org) or "").split(",")
                     if target["user"]["id"] == viewer["id"] or any(t.startswith("platform_") for t in held) or ("owner" in held + body["add"] and "owner" not in mine):
+                        return refuse(r, 403, "protected_member")
+                    if not operator and not tenant and any(t not in ("member",) and t not in mine for t in held + body["add"]):
                         return refuse(r, 403, "protected_member")
                     role = ",".join([t for t in held if t not in body["remove"]] + [t for t in body["add"] if t not in held]) or "member"
                     return answer(r, "patch", {"ok": True}, lambda: target.__setitem__("role", role))
@@ -352,6 +354,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if screenshots:
                     page.screenshot(path=f"{screenshots}/members-{name}-{width}-{theme}.png", animations="disabled")
 
+            def dismiss_toasts():
+                # "Saved" lies over the bar at the end for a few seconds: close it before the bar is used again.
+                page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
+                expect(page.locator("[data-slot=toast]")).to_have_count(0)
+
             for right in ("member:create", "member:update", "member:delete"):
                 sign_in_as("budi", may=[right])
                 page.goto(origin + "/orgs/nusantara/members")
@@ -361,11 +368,38 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     expect(actions(PEOPLE[protected][1])).to_have_count(0)
                 if right == "member:create":
                     expect(actions(PEOPLE["sari"][1])).to_have_count(0)
+                    page.get_by_role("button", name="Add member", exact=True).click()
+                    dialog = page.get_by_role("dialog", name="Add member")
+                    expect(dialog).to_be_visible()
+                    dialog.get_by_label("Role", exact=True).click()
+                    expect(page.get_by_role("option", name="admin", exact=True)).to_have_count(0)
+                    expect(page.get_by_role("option", name="member", exact=True)).to_be_visible()
+                    page.keyboard.press("Escape")
+                    dialog.get_by_role("button", name="Cancel", exact=True).click()
+                    expect(dialog).to_have_count(0)
+                elif right == "member:update":
+                    assert actions(PEOPLE["sari"][1]).is_visible(), right
+                    actions(PEOPLE["sari"][1]).click()
+                    expect(page.get_by_role("menuitem")).to_have_text(["Edit roles"])
+                    page.get_by_role("menuitem", name="Edit roles", exact=True).click()
+                    expect(page.get_by_role("heading", name="Sari Wulandari", exact=True)).to_be_visible()
+                    expect(page.get_by_role("combobox", name="Search roles", exact=True)).to_be_visible()
+                    # A role the delegate cannot give is refused as protected, in plain words.
+                    custom_roles.append({"id": "r_w", "role": "warden_ops", "permission": {"warden:device": ["commissioning"]}, "createdAt": "2026-11-22T11:30:00Z"})
+                    next(m for m in rosters["nusantara"] if m["id"] == "m-sari")["role"] = "member,warden_ops"
+                    page.reload()
+                    page.get_by_role("combobox", name="Search roles", exact=True).fill("warden_ops")
+                    page.get_by_role("option", name=re.compile("^warden_ops")).click()
+                    page.get_by_role("button", name="Save roles", exact=True).click()
+                    expect(page.get_by_text("You can’t change this membership. Ask an owner to check the person’s existing access and the roles you chose.", exact=True)).to_be_visible()
+                    next(m for m in rosters["nusantara"] if m["id"] == "m-sari")["role"] = "member"
+                    custom_roles.pop()
+                    page.goto(origin + "/orgs/nusantara/roles/dispatcher?tab=people")
+                    expect(page.get_by_role("combobox", name="Search people", exact=True)).to_be_visible()
                 else:
                     assert actions(PEOPLE["sari"][1]).is_visible(), right
                     actions(PEOPLE["sari"][1]).click()
-                    wanted = "Edit roles" if right == "member:update" else "Remove"
-                    expect(page.get_by_role("menuitem")).to_have_text([wanted])
+                    expect(page.get_by_role("menuitem")).to_have_text(["Remove"])
                     page.keyboard.press("Escape")
             sign_in_as("ratna")
             page.goto(origin + "/orgs/nusantara/members")
@@ -770,6 +804,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             release()
             expect(page).to_have_url(origin + "/orgs/nusantara/roles")
             expect(dispatcher_link).to_be_visible()
+            dismiss_toasts()
             # After a failed read the next save does not bring the old copy back either.
             failed = page.get_by_text("Could not load custom roles.")
             down[0] = True
@@ -1074,11 +1109,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             def inside(perm, ceiling_):
                 res, _, act = perm.rpartition(":")
                 return ceiling_["everything"] or perm in ceiling_["permissions"] or f"{res}:*" in ceiling_["permissions"] or f"*:{act}" in ceiling_["permissions"]
-
-            def dismiss_toasts():
-                # "Saved" lies over the bar at the end for a few seconds: close it before the bar is used again.
-                page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
-                expect(page.locator("[data-slot=toast]")).to_have_count(0)
 
             def wait_parked_usage(count=1):
                 for _ in range(100):

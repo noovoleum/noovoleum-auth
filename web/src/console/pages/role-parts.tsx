@@ -136,7 +136,7 @@ function InstanceAccess({ id }: { id: string }) {
   return <div className="grid justify-items-start gap-1 text-[13px] text-muted-foreground">
     <span>{PLATFORM_DESCRIPTION[id]}</span>
     <HoverCard openDelay={200}>
-      <HoverCardTrigger asChild><button type="button" className="border-b border-dotted hover:text-foreground">{permissions.length} permissions</button></HoverCardTrigger>
+      <HoverCardTrigger asChild><button type="button" className="rounded-sm border-b border-dotted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">{permissions.length} permissions</button></HoverCardTrigger>
       <HoverCardContent className="max-h-72 overflow-y-auto p-3 text-xs"><ul>
         {permissions.map((p) => {
           const [resource, action] = splitPermission(p)
@@ -147,17 +147,19 @@ function InstanceAccess({ id }: { id: string }) {
   </div>
 }
 
-function RoleAccessCell({ row, apps, names, known }: {
+function RoleAccessCell({ row, apps, names, known, access }: {
   row: RoleListRow
   apps: readonly PickerApp[]
   names: ReadonlyMap<string, AppNameInfo>
   known: ReadonlySet<string>
+  access?: string
 }) {
   const { permissions, builtin, instance, unavailable } = row
   if (instance) return <InstanceAccess id={instance} />
   if (builtin === "member") return <span className="text-muted-foreground">No permissions on its own.</span>
   if (unavailable) return <span className="text-muted-foreground">{unavailable}</span>
   if (!permissions) return <span className="text-muted-foreground">Only members of this organization can see its permissions.</span>
+  if (access) return <span className="text-muted-foreground">{access}</span>
   if (!permissions.length) return <span className="text-muted-foreground">No permissions</span>
   const auth = permissions.filter((p) => authPermissions.includes(p))
   const words: WordChip[] = []
@@ -261,13 +263,14 @@ function RolePeopleCell({ people, count, more }: { people?: readonly RolePerson[
   )
 }
 
-function summary(row: RoleListRow, names: ReadonlyMap<string, AppNameInfo>, grantable: ReadonlySet<string>) {
+function summary(row: RoleListRow, names: ReadonlyMap<string, AppNameInfo>, grantable: ReadonlySet<string>, access?: string) {
   if (row.instance) return PLATFORM_DESCRIPTION[row.instance]
   if (row.unavailable) return row.unavailable
   if (row.builtin === "member") return "Nothing on its own"
   if (row.builtin === "admin") return "Everything but making owners"
   if (row.builtin === "owner") return "Everything available here"
   if (!row.permissions) return "Permissions unavailable"
+  if (access) return access
   const counts = new Map<string, number>()
   for (const p of row.permissions) {
     const id = p.split(":")[0]!
@@ -291,12 +294,14 @@ export function RolesTable({
   apps,
   known,
   stale,
+  access,
 }: {
   orgId: string
   rows: readonly RoleListRow[]
   apps: readonly PickerApp[]
   known: ReadonlySet<string>
   stale: boolean
+  access?: string
 }) {
   const me = useMe()
   const navigate = useNavigate()
@@ -323,10 +328,10 @@ export function RolesTable({
     const words = needle.split(/\s+/).filter(Boolean)
     return rows.filter((r) => {
       const appTexts = [...new Set((r.permissions ?? []).map((p) => names.get(p.split(":")[0]!)?.text ?? p.split(":")[0]!))]
-      const hay = [r.name, summary(r, names, grantable), r.instance || r.builtin ? "built-in" : "", ...(r.permissions ?? []), ...appTexts].join(" ").toLowerCase()
+      const hay = [r.name, summary(r, names, grantable, access), r.instance || r.builtin ? "built-in" : "", ...(r.permissions ?? []), ...appTexts].join(" ").toLowerCase()
       return words.every((w) => hay.includes(w))
     })
-  }, [rows, needle, names, grantable])
+  }, [rows, needle, names, grantable, access])
 
   const go = useCallback(
     (roleKey: string, tab: "permissions" | "people") => {
@@ -383,8 +388,8 @@ export function RolesTable({
           meta: { className: "whitespace-normal", phone: "secondary" },
           cell: ({ row }) => (
             <>
-              <div className="max-lg:hidden"><RoleAccessCell row={row.original} apps={apps} names={names} known={known} /></div>
-              <div className="truncate text-xs lg:hidden">{summary(row.original, names, grantable)}</div>
+              <div className="max-lg:hidden"><RoleAccessCell row={row.original} apps={apps} names={names} known={known} access={access} /></div>
+              <div className="truncate text-xs lg:hidden">{summary(row.original, names, grantable, access)}</div>
             </>
           ),
         }),
@@ -430,7 +435,7 @@ export function RolesTable({
           },
         }),
       ]),
-    [apps, names, known, grantable, stale, slug, go, me.platformRead, me.userRead, navigate],
+    [apps, names, known, grantable, stale, slug, go, me.platformRead, me.userRead, navigate, access],
   )
 
   const table = useTable({

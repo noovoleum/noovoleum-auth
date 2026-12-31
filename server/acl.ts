@@ -1135,7 +1135,7 @@ async function roleLimits(orgId: string, c: Reader) {
 export async function roleCeiling(orgId: string, c: Reader) {
   const { own, within } = await roleLimits(orgId, c)
   const { rows } = await c.query<{ resource: string; action: string }>(`select resource, action from acl_permission`)
-  const blocked = rows.filter(({ resource: r, action: a }) => own.allowed(r, a) && !within(r, a))
+  const blocked = rows.filter(({ resource: r, action: a }) => tenantGrantable(`${r}:${a}`) && own.allowed(r, a) && !within(r, a))
     .map(({ resource, action }) => `${resource}:${action}`).sort()
   return { ...own, blocked }
 }
