@@ -254,8 +254,11 @@ owns. Our own endpoints and our own link flow keep the same rules, each with a p
   boundary change, after its own validation, instead of refusing it (`:2396–2399`, `:2415–2418`). The linked-account
   conflict looks at the identity fields only, so the plugin does not decide who may reassign that authority. The
   design does: a rotation keeps its links only as an update through our endpoint by someone who can
-  manage the connection, with step-up and the confirm gesture, the same gate as creating or replacing a
-  connection. By someone without that authority, through the stock route (which is refused), or together with a
+  manage the connection, with step-up and the confirm gesture, and who is an active owner of that organization
+  or holds `auth:org:manage` on the instance. This extra requirement also applies to disabling OIDC PKCE under
+  links (`409 owner_required` before confirmation and checked again under lock). Order and repeated certificates
+  do not change the signing set. Update, challenge, verification and deletion check the same row and organization
+  under lock (`409 sso_provider_changed` if replaced). By someone without that authority, through the stock route (which is refused), or together with a
   change of identity fields under links, it is not an update of this connection at all: that is a deletion and a
   new registration. The rule rests on one assumption, which is what a connection means: an IdP still trusted, at the
   approved endpoints and with the approved keys, does not give a subject to another person. Granting

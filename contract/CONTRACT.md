@@ -98,11 +98,29 @@ org; no other org's ceiling may contain them.
 6. **Roles.**
    - A member can hold several roles; what they may do is all of them together. One change names the roles
      it adds and removes. Nobody changes their own, and only an owner adds, changes or removes
-     an owner. The provider's own organization routes hold the same rules and take an active owner or admin.
-   - Role identity is the role row id, not its name.
-   - Rename updates every member reference in the same transaction.
-   - Deleting a role is rejected while it is assigned. Deleted role names are tombstoned, so they are
-     never re-bound to old memberships.
+     an owner. The provider's member, invitation and role writes still require an active owner or admin.
+   - In an active non-platform organization, active members can also hold local permissions through custom
+     roles. `member:create` adds an existing account, `member:update` changes its roles and `member:delete`
+     removes it. `organization:update` changes the name and picture, not the slug. `audit:read` gives the
+     organization view of its audit log (including the subtree), not export. `ac:read` permits listing roles
+     through the provider and counts as held by every member for delegation. None of these or the following
+     `ac` permissions passes to descendants or app tokens. SSO permissions remain catalog grants (§3.5).
+   - `PUT /v1/engine/orgs/:org/roles/:role` takes `{permission, was}`. Both fields are required maps of
+     resources to lists of actions, except `was: null` means create (`ac:create`). Otherwise `ac:update`
+     replaces the grants only if the previous sets match (`409 role_changed`). Empty lists and duplicates
+     do not count. Returns `{id}`. No rename. `DELETE` at the same path takes `ac:delete` and returns `{ok:true}`.
+     A missing target returns 404. A member or pending invitation carrying the name blocks creation or deletion
+     (`409 role_name_in_use` or `role_in_use`). Creation rejects existing names and a 101st role (`409 role_exists`
+     or `too_many_roles`). These are same-origin session writes. Invitations, teams and organization deletion
+     are not delegable. App grants must be registered, grantable here and within every ceiling on the path.
+   - Delegates other than owners and admins cannot change themselves, owners or admins, grant those roles,
+     or grant or change a role scoped to descendants. They must hold **all** grants given or changed, including
+     the old grants and the affected member's linked app roles, even grants currently outside the ceiling.
+     Only effective permissions in this organization count, including linked app roles and both scopes here.
+     Instance managers retain their separate authority.
+   - Migration 17 adds a unique index on organization and role name. Resolve duplicate names before migration;
+     the migration stops rather than choosing a row. Version 16 servers accept this schema and can still write
+     unique names. Complete the rollout before delegating access; old servers do not enforce the new rules.
    - Platform roles (CONSOLE §0) are `platform_owner`, `platform_admin`, `platform_security`,
      `platform_auditor` and `platform_support`. They are not Better Auth predefined roles. The
      `platform_` prefix is reserved: role creation, rename, member assignment and invitation

@@ -8,11 +8,11 @@ import { createServer } from "node:http"
 import { fileURLToPath } from "node:url"
 import { getMigrations } from "better-auth/db/migration"
 import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata, verifyOAuthQueryParams } from "@better-auth/oauth-provider"
-import { Api, CurrentClient, CurrentUser, Forbidden, InvalidRequest, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
+import { Api, Conflict, CurrentClient, CurrentUser, Forbidden, InvalidRequest, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
 import { auth, accessTokenTtl, emailFrom, refreshTokenTtl, seedResources, socialSignIn, ssoEnabled, ssoProvider, supportedClaims } from "./auth.ts"
 import { effectiveSsoDomains } from "./settings.ts"
 import { usernameOf } from "./identity.ts"
-import { ManifestError, getManifest, ceiling, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, requireSchema, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling, roleTokens, ELEVATION_REQUEST, ELEVATION_DECIDE } from "./acl.ts"
+import { ManifestError, getManifest, ceiling, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, requireSchema, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, orgMay, warnPlatformCeiling, roleTokens, ELEVATION_REQUEST, ELEVATION_DECIDE } from "./acl.ts"
 import { instanceAdmin, requireInstanceAdminDomains } from "./instance-admin.ts"
 import { activeUser, asActor, discoveryPool, pool, readSnapshot, type Actor } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
@@ -214,9 +214,10 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
     setCeiling: ({ params, payload }) =>
       Effect.gen(function*() {
         const me = yield* requireCapability("auth:org.ceiling:manage")
-        const refused = yield* db(() => asActor({ actor: `user:${me.id}`, op: "orgs.ceiling.set", userId: me.id },
-          () => setCeiling(params.orgId, payload.permissions as Record<string, string[]>, `user:${me.id}`, { userId: me.id, email: me.email })))
-        if (refused) return yield* new Forbidden({ message: refused })
+        const outcome = yield* db(() => asActor({ actor: `user:${me.id}`, op: "orgs.ceiling.set", userId: me.id },
+          () => setCeiling(params.orgId, payload.permissions as Record<string, string[]>, `user:${me.id}`, { userId: me.id, email: me.email }, payload.was)))
+        if (outcome?.conflict) return yield* new Conflict({ message: "Somebody else changed the apps and features of this organization. Nothing was saved.", code: outcome.conflict })
+        if (outcome?.refused) return yield* new Forbidden({ message: outcome.refused })
         const c = yield* db(() => ceiling(params.orgId))
         return { everything: c.everything, permissions: flat(c.rows) }
       }),
@@ -239,17 +240,16 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
         const me = yield* CurrentUser
         const filters = yield* filterInput(query)
         const page = yield* db(() => readSnapshot(async (c) => {
-          // Same authority as the org's member/role management (tenant owner/admin), or platform audit readers.
-          const admin = await tenantAdmin(me.id, params.orgId, c)
-          if (!admin && !await platformCapability(me.id, "auth:audit:read", c)) return null
-          // Instance staff with pii read keep the stored view; a tenant owner or admin gets the organization view.
-          const view: AuditView = await platformCapability(me.id, "auth:audit.pii:read", c) ? "full" : admin ? "organization" : "none"
+          const local = await orgMay(me.id, params.orgId, "audit:read", c)
+          if (!local && !await platformCapability(me.id, "auth:audit:read", c)) return null
+          // Only an independent platform grant can disclose the stored values.
+          const view: AuditView = await platformCapability(me.id, "auth:audit.pii:read", c) ? "full" : local ? "organization" : "none"
           const selected = await selectAuditPage(c, filters, params.orgId, view)
           if (selected.kind === "invalid") return selected
           if (selected.kind !== "page") throw new Error("unexpected audit selection")
           return { kind: "ok" as const, items: presentAudits(selected.items, view), next: selected.next }
         }))
-        if (!page) return yield* new Forbidden({ message: "Organization owner, admin or platform audit reader only" })
+        if (!page) return yield* new Forbidden({ message: "Organization or platform audit permission required" })
         if (page.kind === "invalid") return yield* new InvalidRequest({ message: page.error.message, code: page.error.code })
         return page
       }),

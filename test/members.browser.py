@@ -1220,7 +1220,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_text("0 roles", exact=True)).to_have_count(0)
             release_usage()  # post-save usage answer lands
             # A wildcard nobody touched stays one: it also covers what the app adds later.
-            assert saved == [{"permissions": {"auth:org": ["read"], "nexus:box": ["read"], "warden:device": ["*"]}}], saved
+            assert saved == [{"permissions": {"auth:org": ["read"], "nexus:box": ["read"], "warden:device": ["*"]}, "was": ["auth:org:read", "warden:device:*"]}], saved
             saved.clear()
             expect(page.get_by_label("Notifications").get_by_text("Apps and features saved.", exact=False)).to_be_visible()
             dismiss_toasts()
@@ -1255,7 +1255,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             save.click()
             expect(bar).to_have_count(0)  # saved: bar is gone
             # Saving replaces the whole ceiling, so what this page does not show has to go back with it.
-            assert saved == [{"permissions": {"auth:org": ["read"], "nexus:box": ["read"], "warden:device": ["commissioning"]}}], saved
+            assert saved == [{"permissions": {"auth:org": ["read"], "nexus:box": ["read"], "warden:device": ["commissioning"]}, "was": ["auth:org:read", "nexus:box:read", "warden:device:*"]}], saved
             expect(page.get_by_label("Notifications").get_by_text("Apps and features saved.", exact=False)).to_be_visible()
             dismiss_toasts()
             # A limit counts for the organizations below too: the role in Brantika is named with its organization.

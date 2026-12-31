@@ -44,6 +44,8 @@ export const confirmationRoutes: Row[] = [
   { operation: "DELETE /v1/engine/orgs/:org/members/:member", rule: "session" },
   { operation: "PATCH /v1/engine/orgs/:org/members/:member", rule: "session" },
   { operation: "PATCH /v1/engine/orgs/:org/members/:member/roles", rule: "session" },
+  { operation: "DELETE /v1/engine/orgs/:org/roles/:role", rule: "session" },
+  { operation: "PUT /v1/engine/orgs/:org/roles/:role", rule: "session" },
   { operation: "DELETE /v1/engine/orgs/:org/templates/:id", rule: "session" },
   { operation: "PUT /v1/engine/orgs/:org/templates/:id", rule: "session" },
   { operation: "DELETE /v1/engine/orgs/:org/templates/:id/members/:member", rule: "session" },

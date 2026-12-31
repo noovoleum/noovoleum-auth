@@ -1115,6 +1115,16 @@
     "class": "public-v1"
   },
   {
+    "method": "DELETE",
+    "path": "/v1/engine/orgs/:org/roles/:role",
+    "class": "public-v1"
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/engine/orgs/:org/roles/:role",
+    "class": "public-v1"
+  },
+  {
     "method": "GET",
     "path": "/v1/engine/orgs/:org/templates",
     "class": "public-v1"

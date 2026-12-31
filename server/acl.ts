@@ -16,20 +16,23 @@ import { approvalOwnedWrite, platformOrgGrantable, tenantGrantable } from "../sh
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
-export const MIGRATION_VERSION = 16
+export const MIGRATION_VERSION = 17
 
 // Better Auth checks role writes against ac.statements and authorizes builtin roles via role.statements.
 // Both are plain objects held by reference, so we mutate them in place when the catalog changes (no redeploy).
 // ponytail: relies on Better Auth 1.7.x internals; version pinned, acl-smoke.mjs guards it.
-const statements: Perms = { ...defaultStatements } as unknown as Perms
+const audit = ["read"]
+const statements: Perms = { ...defaultStatements, audit } as unknown as Perms
 export const ac = createAccessControl(statements as never)
 const appGrants: Perms = {}
 export const roles = {
-  owner: ac.newRole(Object.assign(appGrants, ownerAc.statements) as never),
-  admin: ac.newRole({ ...adminAc.statements } as never),
+  owner: ac.newRole(Object.assign(appGrants, ownerAc.statements, { audit }) as never),
+  admin: ac.newRole({ ...adminAc.statements, audit } as never),
   member: ac.newRole({ ...memberAc.statements } as never),
 }
-const builtin = new Set(Object.keys(defaultStatements))
+const builtin = new Set(Object.keys(statements))
+const ORG_PERMISSIONS = new Set(["organization:update", "member:create", "member:update", "member:delete",
+  "ac:create", "ac:read", "ac:update", "ac:delete", "audit:read"])
 /** Canonical stored member roles: comma-separated exact tokens. Input validation rejects whitespace before storage. */
 // Stored roles use exact comma splitting: admission never repairs whitespace or case, and readers never trim tokens.
 export const roleTokens = (role: string) => role.split(",").filter(Boolean)
@@ -132,6 +135,14 @@ export async function migrate(backfillAudit = false) {
   try {
     await client.query("begin")
     await client.query(`
+    -- 17: older servers can still read and write this schema. A conflicting name now fails at the database too.
+    lock table "organizationRole" in share row exclusive mode;
+    do $$ begin
+      if exists (select 1 from "organizationRole" group by "organizationId", role having count(*) > 1) then
+        raise exception 'Duplicate role names within an organization. Resolve duplicates before migrating.';
+      end if;
+    end $$;
+    create unique index if not exists organization_role_org_name_key on "organizationRole"("organizationId", role);
     create table if not exists acl_app (app text primary key, audience text unique not null, updated_at timestamptz not null default now());
     create table if not exists acl_permission (app text not null references acl_app on delete cascade, resource text not null, action text not null, primary key (resource, action));
     create table if not exists acl_org_ceiling (org_id text not null, resource text not null, action text not null, primary key (org_id, resource, action));
@@ -1075,20 +1086,25 @@ export async function replaceCeiling(c: Reader, orgId: string, permissions: Perm
   await writeAudit(c, actor, "ceiling", { orgId, permissions }, attribution)
 }
 
-/** Returns why it was refused, or nothing. A person (`attribution`) can never take from the platform org what its admins act
- *  by: that would lock all of them out at once. The operator CLI can. */
-export async function setCeiling(orgId: string, permissions: Perms, actor: string, attribution?: { userId: string; email: string }) {
+/** Returns why it was refused, or a conflict when `was` (the list the page loaded) is no longer the stored list, or nothing.
+ *  A person (`attribution`) can never take from the platform org what its admins act by: that would lock all of them out at
+ *  once. The operator CLI can. The comparison is under the write lock, after the capability check, and writes nothing. */
+export async function setCeiling(orgId: string, permissions: Perms, actor: string, attribution?: { userId: string; email: string }, was?: readonly string[]): Promise<{ refused?: string; conflict?: "ceiling_changed" } | undefined> {
   const c = await pool.connect()
   try {
     await c.query("begin")
     await c.query(`select revision from acl_revision where one for update`)
-    if (attribution && !await platformCapability(attribution.userId,"auth:org.ceiling:manage",c)) { await c.query("rollback");return "Current ceiling capability required" }
+    if (attribution && !await platformCapability(attribution.userId,"auth:org.ceiling:manage",c)) { await c.query("rollback");return { refused: "Current ceiling capability required" } }
+    if (was !== undefined) {
+      const now = (await ceiling(orgId, c)).rows.map((r: { resource: string; action: string }) => `${r.resource}:${r.action}`)
+      if (!sameSet(now, was)) { await c.query("rollback"); return { conflict: "ceiling_changed" as const } }
+    }
     const before = attribution && orgId === await platformOrgId(c) ? await ceiling(orgId, c) : undefined
     await replaceCeiling(c, orgId, permissions, actor, attribution)
     const after = before && await ceiling(orgId, c)
     if (before && after && PLATFORM_ROLES.platform_owner!.some((p) => before.allowed(...split(p)) && !after.allowed(...split(p)))) {
       await c.query("rollback")
-      return "This would remove access from the people who run Auth"
+      return { refused: "This would remove access from the people who run Auth" }
     }
     await c.query("commit")
   } catch (e) {
@@ -1099,6 +1115,12 @@ export async function setCeiling(orgId: string, permissions: Perms, actor: strin
   }
 }
 
+/** Two lists of names are the same set: order and repeats do not matter. */
+export const sameSet = (a: readonly string[], b: readonly string[]) => {
+  const x = new Set(a), y = new Set(b)
+  return x.size === y.size && [...x].every((v) => y.has(v))
+}
+
 export async function ceiling(orgId: string, c: Reader = pool) {
   const { rows } = await c.query<{ resource: string; action: string }>(`select resource, action from acl_org_ceiling where org_id = $1`, [orgId])
   const allowed = (r: string, a: string) => rows.some((x) => (x.resource === "*" || x.resource === r) && (x.action === "*" || x.action === a))
@@ -1107,23 +1129,50 @@ export async function ceiling(orgId: string, c: Reader = pool) {
 
 const split = (p: string) => [p.slice(0, p.lastIndexOf(":")), p.slice(p.lastIndexOf(":") + 1)] as const
 
-/** Role writes: only registered permissions, only within the org ceiling. Better Auth blocks self-escalation itself.
- *  Called from guards.ts beforeHook (the single hooks.before). */
+/** A permission map is compared as sets of actions per resource, including when the previous set is no longer grantable. */
+export function permissionMap(value: unknown): Perms | null {
+  if (!object(value)) return null
+  const entries: [string, string[]][] = []
+  for (const resource of Object.keys(value).sort()) {
+    const actions = value[resource]
+    if (!Array.isArray(actions) || actions.some((x) => typeof x !== "string")) return null
+    if (actions.length) entries.push([resource, [...new Set(actions)].sort()])
+  }
+  return Object.fromEntries(entries)
+}
+
+/** Unlike the usage summaries, delegation needs the entire map or a refusal, never a partial list. */
+export function storedPermissions(raw: string): Perms | null {
+  try { return permissionMap(JSON.parse(raw)) } catch { return null }
+}
+
+/** The provider and the engine accept the same grants. Only catalog permissions are subject to ceilings. */
+export async function roleRefusal(orgId: string, perm: Perms, c: Reader) {
+  const catalog = await loadCatalog(c)
+  const path = (await chains([orgId], c)).get(orgId)?.path ?? [orgId]
+  const ceilings = await Promise.all(path.map((id) => ceiling(id, c)))
+  for (const [r, actions] of Object.entries(perm)) for (const a of actions) {
+    const p = `${r}:${a}`
+    if (builtin.has(r)) {
+      if (!ORG_PERMISSIONS.has(p)) return "forbidden"
+    } else {
+      if (!Object.hasOwn(catalog, r) || !catalog[r]!.includes(a)) return "unregistered_permission"
+      if (!tenantGrantable(p) || !ceilings.every((x) => x.allowed(r, a))) return "forbidden"
+    }
+  }
+}
+
 export async function roleGuard(ctx: any) {
   if (!["/organization/create-role", "/organization/update-role"].includes(ctx.path)) return
-  await loadCatalog()
   // Exactly the field the provider saves: a decoy in the other place must not be what gets checked.
-  const perm: Perms = (ctx.path === "/organization/create-role" ? ctx.body?.permission : ctx.body?.data?.permission) ?? {}
-  const unknown = Object.entries(perm).flatMap(([r, acts]) =>
-    Object.hasOwn(statements, r) ? acts.filter((a) => !statements[r]!.includes(a)).map((a) => `${r}:${a}`) : [r])
-  if (unknown.length) throw new APIError("BAD_REQUEST", { message: `unregistered permission: ${unknown.join(", ")}` })
+  const perm = permissionMap((ctx.path === "/organization/create-role" ? ctx.body?.permission : ctx.body?.data?.permission) ?? {})
+  if (!perm) throw new APIError("BAD_REQUEST", { message: "Invalid permission map" })
   const session = await getSessionFromCtx(ctx)
   const orgId: string | undefined = ctx.body?.organizationId ?? session?.session.activeOrganizationId ?? undefined
   if (!orgId) return
-  // Every ceiling on the path counts (§4.4), and what administers Auth is never in a custom role, whatever the ceiling says.
-  const ceilings = await Promise.all(((await chains([orgId])).get(orgId)?.path ?? [orgId]).map((id) => ceiling(id)))
-  const over = Object.entries(perm).flatMap(([r, acts]) => (builtin.has(r) ? [] : acts.filter((a) => /^(auth|platform|system):/.test(r) || !ceilings.every((x) => x.allowed(r, a))).map((a) => `${r}:${a}`)))
-  if (over.length) throw new APIError("FORBIDDEN", { message: `outside org ceiling: ${over.join(", ")}` })
+  const refusal = await roleRefusal(orgId, perm, pool)
+  if (refusal === "unregistered_permission") throw new APIError("BAD_REQUEST", { message: "unregistered permission" })
+  if (refusal) throw new APIError("FORBIDDEN", { message: "outside org ceiling" })
   let role: unknown = ctx.body?.role ?? ctx.body?.roleName
   if (role === undefined && typeof ctx.body?.roleId === "string") {
     const { rows: [row] } = await pool.query<{ role: string }>(
@@ -1140,16 +1189,77 @@ export async function roleGuard(ctx: any) {
   }, session ? { userId: session.user.id, email: session.user.email } : undefined, false)
 }
 
-/** Tenant owner/admin of an eligible, non-platform org. Platform-org authority is platform_* roles only. */
+/** Organization administration belongs only to active people in an eligible, non-platform organization. */
+async function tenantRoles(userId: string, orgId: string, c: Reader) {
+  if (orgId === await platformOrgId(c) || !(await chains([orgId], c)).get(orgId)?.eligible || !await activeUser(userId, c)) return []
+  const [m] = (await c.query<{ role: string }>(`select role from member where "organizationId"=$1 and "userId"=$2`, [orgId, userId])).rows
+  return m ? roleTokens(m.role) : []
+}
+const administers = (names: string[]) => names.includes("owner") || names.includes("admin")
 export async function tenantAdmin(userId: string, orgId: string, c: Reader) {
-  if (orgId === await platformOrgId(c) || !(await chains([orgId], c)).get(orgId)?.eligible || !(await activeUser(userId, c))) return false
-  const m = (await c.query<{ role: string }>(`select role from member where "organizationId"=$1 and "userId"=$2`, [orgId, userId])).rows[0]
-  return !!m && roleTokens(m.role).some((r) => r === "owner" || r === "admin")
+  return administers(await tenantRoles(userId, orgId, c))
+}
+
+type CustomRole = { role: string; permission: string; sub: boolean | null }
+const customRoles = async (org: string, names: string[], c: Reader) =>
+  (await c.query<CustomRole>(`select role, permission, "appliesToDescendants" sub from "organizationRole" where "organizationId" = $1 and role = any($2)`, [org, names])).rows
+
+/** Unlike app grants these rights apply only at the membership itself, regardless of the role's scope. */
+export async function orgMay(userId: string, orgId: string, permission: string, c: Reader) {
+  if (!ORG_PERMISSIONS.has(permission)) return false
+  const names = await tenantRoles(userId, orgId, c)
+  if (!names.length) return false
+  if (administers(names) || permission === "ac:read") return true
+  const rows = await customRoles(orgId, names, c)
+  if (new Set(rows.map((r) => r.role)).size !== rows.length) return false
+  const [resource, action] = split(permission)
+  return rows.some((r) => storedPermissions(r.permission)?.[resource]?.includes(action))
+}
+
+/** Compare raw grants (including ones outside today's ceiling) with what the editor can actually use here.
+ *  Extra grants are the proposed replacement or a member's linked app roles. */
+export async function mayGive(userId: string, orgId: string, names: string[], c: Reader, extra: string[] = []) {
+  const mine = await tenantRoles(userId, orgId, c)
+  if (!mine.length || (names.includes("owner") && !mine.includes("owner"))) return false
+  if (administers(mine)) return true
+  if (names.includes("admin")) return false
+  const custom = [...new Set(names.filter((n) => n !== "member"))]
+  const rows = await customRoles(orgId, custom, c)
+  if (rows.length !== custom.length || new Set(rows.map((r) => r.role)).size !== custom.length) return false
+  const needed = new Set(extra)
+  for (const row of rows) {
+    if (row.sub) return false
+    const grants = storedPermissions(row.permission)
+    if (!grants) return false
+    for (const [r, acts] of Object.entries(grants)) for (const act of acts) {
+      if (act.includes(":")) return false
+      needed.add(`${r}:${act}`)
+    }
+  }
+  let effective: Set<string> | undefined
+  for (const p of needed) {
+    if (ORG_PERMISSIONS.has(p)) {
+      if (!await orgMay(userId, orgId, p, c)) return false
+    } else {
+      effective ??= new Set((await orgAccess(userId, null, c)).filter((o) => o.id === orgId).flatMap((o) => o.permissions))
+      if (!effective.has(p)) return false
+    }
+  }
+  return true
+}
+
+export async function mayChange(userId: string, orgId: string, memberId: string, c: Reader) {
+  if (await tenantAdmin(userId, orgId, c)) return true
+  const [member] = (await c.query(`select role,"userId" from member where id=$1 and "organizationId"=$2`, [memberId, orgId])).rows
+  if (!member || member.userId === userId) return false
+  const linked = await c.query<{ permissions: string[] }>(`select t.permissions from acl_attachment a
+    join acl_template t on t.org_id=a.org_id and t.id=a.template_id where a.org_id=$1 and a.member_id=$2`, [orgId, memberId])
+  return mayGive(userId, orgId, roleTokens(member.role), c, linked.rows.flatMap((t) => t.permissions))
 }
 
 /** Org kinds (§3.4); `platform` is set only by the bootstrap pin. */
 export const ORG_KINDS = ["platform", "partner", "pool", "self_serve", "unit"]
-const ROLE_NAME = /^[a-z][a-z0-9_-]{0,63}$/
+export const ROLE_NAME = /^[a-z][a-z0-9_-]{0,63}$/
 export type OrgEntry = { id: string; slug: string; name: string; kind: string; parent_id: string | null; path: string[]; scope: "org" | "subtree"; roles: string[]; permissions: string[] }
 
 /** Root-first ancestor path per org in ONE query (depth cap 8). eligible = rooted within the cap, acyclic, and every org on
@@ -1238,8 +1348,8 @@ export async function orgAccess(userId: string, audiences: string[] | null, c?: 
       if (held.length && await instanceAdmin(userId, c)) for (const n of held) grant(n, PLATFORM_ROLES[n]!.filter((p) => known.has(p) && prefixes.some((x) => p.startsWith(x)) && allowed(p)))
       for (const t of platformRoleGrants(linked, apps.map((a) => a.app), known, allowed)) grant(`template_${t.id}`, t.permissions)
     } else {
-      const { rows: dyn } = await c.query<{ role: string; permission: string; sub: boolean | null }>(
-        `select role, permission, "appliesToDescendants" sub from "organizationRole" where "organizationId" = $1 and role = any($2)`, [m.id, names])
+      const dyn = await customRoles(m.id, names, c)
+      if (new Set(dyn.map((r) => r.role)).size !== dyn.length) continue
       for (const n of names) {
         const st = ({ owner: ownerAc, admin: adminAc, member: memberAc } as Record<string, { statements: Record<string, readonly string[]> }>)[n]?.statements
         if (st) {
