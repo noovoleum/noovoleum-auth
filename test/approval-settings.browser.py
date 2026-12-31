@@ -1184,6 +1184,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 open_org("ghost")
                 expect(page.get_by_text("This organization cannot be opened here.", exact=True)).to_be_visible()
                 expect(page.get_by_role("group", name="Whose settings")).to_have_count(0)
+                expect(page.get_by_role("banner").get_by_text("Northstar Ops", exact=False)).to_have_count(0)
                 assert org_fx["calls"] == [], org_fx["calls"]
                 shot("org-unknown")
                 page.get_by_role("link", name="Personal", exact=True).click()
@@ -1420,19 +1421,41 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                                                      "status": 403, "code": "too_much_access"}]
                 radio(warden, "Close ticket", "Blocked").click()
                 save_btn(warden).click()
-                expect(warden.get_by_role("alert")).to_have_text("This app’s access is too large to fit in one token, so its actions can’t be checked.")
+                expect(warden.get_by_role("alert")).to_have_text("Your access to this app is too large to fit in one token, so its actions can’t be checked. Asking and blocking still work.")
                 expect(warden.get_by_text("You don’t have permission to change the limits", exact=False)).to_have_count(0)
+                warden.get_by_role("button", name="Discard", exact=True).click()
+                clean(warden)
+
+                # The personal side says the same for too_much_access.
+                state([R("close_ticket", False, "ask")])
+                open_app()
+                warden = app()
+                radio(warden, "Close ticket", "Always allow").click()
+                expect(warden.get_by_text("1 change not saved")).to_be_visible()
+                asks["plan"] = [{"body": {"changes": [{"tool": "close_ticket", "reads": False, "from": "ask", "to": "allow"}], "version": "v1"},
+                                "status": 403, "code": "too_much_access"}]
+                save_btn(warden).click()
+                expect(warden.get_by_role("alert")).to_have_text("Your access to this app is too large to fit in one token, so its actions can’t be checked. Asking and blocking still work.")
+                expect(warden.get_by_text("You don’t have access to this action.", exact=True)).to_have_count(0)
                 warden.get_by_role("button", name="Discard", exact=True).click()
                 clean(warden)
 
                 # A 403 on the Organization side's actions request is said plainly and asks nothing of the list.
                 state([])
                 as_me(orgs=[org_row("north", "Northstar Ops", "owner")])
-                org_state("north", [], post=403, post_code="forbidden")
+                org_state("north", [R("", False, "block"), R("close_ticket", False, "block")], post=403, post_code="forbidden")
                 open_org("north")
                 expect(page.get_by_text("You don’t have permission to change the limits for Northstar Ops.", exact=True)).to_be_visible()
                 expect(page.get_by_role("button", name="Try again", exact=True)).to_have_count(0)
+                warden = app()
+                expect(radio(warden, "close_ticket", "Members choose")).to_have_attribute("title", "You don’t have permission to change the limits for Northstar Ops.")
                 shot("org-actions-denied")
+
+                # A failed actions request says the app didn't answer, not that no agent is connected.
+                state([R("", False, "block"), R("close_ticket", False, "block")], post=503)
+                open_app()
+                warden = app()
+                expect(radio(warden, "close_ticket", "Members choose")).to_have_attribute("title", "Warden didn’t answer")
 
                 state([])
                 as_me(orgs=[org_row("north", "Northstar Ops", "owner")])
@@ -1456,6 +1479,18 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 clean(warden)
                 expect(warden.get_by_text("Connect an agent to Warden to see its actions. A saved choice can still be made stricter.")).to_be_visible()
                 assert org_fx["saves"][-2][2] == ga, org_fx["saves"][-2]
+
+                # No agent and one stored row, no group rule: "Members choose" drops it and the row still shows Members choose.
+                state([])
+                as_me(orgs=[org_row("north", "Northstar Ops", "owner")])
+                org_state("north", [R("close_ticket", False, "block")], tools={"connected": False, "error": None, "tools": []})
+                open_org("north")
+                warden = app()
+                radio(warden, "close_ticket", "Members choose").click()
+                expect(warden.get_by_text("1 change not saved")).to_be_visible()
+                checked(warden, "close_ticket", "Members choose")
+                warden.get_by_role("button", name="Discard", exact=True).click()
+                clean(warden)
 
                 # Without a group rule, "Members choose" removes a draft and needs no list.
                 state([])

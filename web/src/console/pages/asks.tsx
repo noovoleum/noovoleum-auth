@@ -38,7 +38,7 @@ type Side = "personal" | "organization"
 type NamedOrg = { orgId: string; name: string; canManage: boolean }
 
 const permissionText = (name: string) => `You don’t have permission to change the limits for ${plain(name)}.`
-const TOO_MUCH = "This app’s access is too large to fit in one token, so its actions can’t be checked."
+const TOO_MUCH = "Your access to this app is too large to fit in one token, so its actions can’t be checked. Asking and blocking still work."
 
 const RANK: Record<Choice, number> = { allow: 0, ask: 1, block: 2 }
 const strictest = (a: Choice, b: Choice): Choice => RANK[a] >= RANK[b] ? a : b
@@ -256,8 +256,11 @@ function Editor({ app, side, org, live, retryActions, onEditing, onRefused }: { 
         // page says it, not this editor, which goes when the app has left the list.
         setEdit(null); setConfirming(""); setStrong(false); onRefused(name)
         retryActions(); await reread()
+      } else if (code === "too_much_access") {
+        setError(TOO_MUCH)
+        setAttempt((n) => n + 1); await reread()
       } else if (organization && e instanceof ApiError && e.status === 403) {
-        setError(code === "too_much_access" ? TOO_MUCH : code === "forbidden" ? permissionText(org?.name ?? "this organization") : e.message)
+        setError(code === "forbidden" ? permissionText(org?.name ?? "this organization") : e.message)
         setAttempt((n) => n + 1); await reread()
       } else {
         setError(code === "app_not_connected" ? `${organization ? "Members choose" : "Allowing"} can’t be saved: no agent is connected to ${name}. Asking and blocking can be saved.`
@@ -267,12 +270,16 @@ function Editor({ app, side, org, live, retryActions, onEditing, onRefused }: { 
     } finally { pending.current = false; setBusy(false) }
   }
 
-  const personalAllowWhy = (t: Action) => !answered ? `Connect an agent to ${name} to allow this`
+  const allowProblem = listError ? (listRefusal ?? `${name} didn’t answer`) : undefined
+  const personalAllowWhy = (t: Action) => allowProblem ?? (!answered ? `Connect an agent to ${name} to allow this`
     : t.kind === "always" ? "This action always asks first"
-    : !named.has(t.tool) ? `${name} no longer offers this action` : undefined
+    : !named.has(t.tool) ? `${name} no longer offers this action` : undefined)
   // On the Organization side "Members choose" for a single action is an exception only when a group rule is stored, and the
   // server checks the live list for it. Without a group rule it removes a limit or a draft and needs no list.
-  const orgAllowWhy = (reads: boolean, t: Action) => orgAllowReason(rows.some((r) => r.reads === reads && !r.tool), answered, named.has(t.tool), name)
+  const orgAllowWhy = (reads: boolean, t: Action) => {
+    const why = orgAllowReason(rows.some((r) => r.reads === reads && !r.tool), answered, named.has(t.tool), name)
+    return why && (allowProblem ?? why)
+  }
   const id = idUnlessSame(app, view.name)
   const needle = q.trim().toLowerCase()
   const held = busy || reading
@@ -316,7 +323,8 @@ function Editor({ app, side, org, live, retryActions, onEditing, onRefused }: { 
       const allowNames = tools.filter((t) => { const k = kindIn(t, reads); return k !== null && k !== "always" }).map((t) => t.tool)
       const why: Partial<Record<Choice, string>> = {}
       if (!organization) {
-        if (!answered) why.allow = `Connect an agent to ${name} to allow this`
+        if (allowProblem) why.allow = allowProblem
+        else if (!answered) why.allow = `Connect an agent to ${name} to allow this`
         else if (!allowNames.length) why.allow = "No action here can be allowed"
       }
       const heldGroup = held || draft.some((c) => c.reads === reads && !c.tool)
