@@ -12,6 +12,7 @@ import { pathToFileURL } from "node:url"
 import { inflateRawSync } from "node:zlib"
 import { DEFAULT_MAX_SAML_METADATA_SIZE } from "@better-auth/sso"
 import { samlIdp } from "./saml-idp.fixture.ts"
+import { applyChanges } from "../shared/approval-setting.ts"
 
 // External mode accepts only an owned, empty, loopback-forwarded disposable fixture descriptor.
 const externalFixture = process.env.PROOFS_PG_FIXTURE
@@ -20625,6 +20626,179 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect((await change({ tool: "10.0.0.1", from: null, to: true }))[0]).toBe(400)
   }), 180_000)
 
+  // The page shows what a save will do with applyChanges (shared/approval-setting.ts) before it is sent. This pins that function to
+  // the real route: for each kind of change the rows the route stores and what applyChanges gives are the rows written out here.
+  // It brings its own connection, and runs before the last test, which takes this person's sessions away.
+  test("applyChanges writes exactly the rows a save stores", () => at(async () => {
+    await fresh(); await none()
+    // A passkey proof, not an authenticator code: a code would wait out real 30-second periods, and one spent proof leaves a
+    // ten-minute confirmation window for the row comparisons that follow.
+    const passkey = async () => withPasskey(await softPasskey(me))
+    const agent = await connect([aView, aEdit], passkey)
+    type Row = { tool: string; reads: boolean; setting: "allow" | "ask" | "block" }
+    type Change = { tool: string; reads: boolean; from: Row["setting"] | null; to: Row["setting"]; shown?: string[]; always?: string[] }
+    const sorted = (rows: readonly Row[]) => [...rows].sort((a, b) => Number(b.reads) - Number(a.reads) || a.tool.localeCompare(b.tool)).map(({ tool, reads, setting }) => ({ tool, reads, setting }))
+    const stored = async () => sorted((await q(`select tool,reads,setting from mcp_setting where user_id=$1 and app=$2`, [me, A])) as Row[])
+    const version = async () => ((await (await req(host, "/v1/mcp/asks", { jar })).json()) as { app: string; version: string }[]).find((a) => a.app === A)!.version
+    const seed = async (rows: readonly Row[]) => {
+      await qa(`delete from mcp_setting where user_id=$1`, [me])
+      for (const r of rows) await qa(`insert into mcp_setting(user_id,app,reads,tool,setting) values($1,$2,$3,$4,$5)`, [me, A, r.reads, r.tool, r.setting])
+    }
+    const put = async (changes: Change[], opts: { version?: string | null; proof?: object } = {}) => {
+      const v = opts.version === null ? null : opts.version ?? await version()
+      const r = await req(host, `/v1/mcp/asks/${A}`, { method: "PUT", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ changes, ...(v !== null && { version: v }), ...opts.proof }) })
+      return { status: r.status, body: await r.json() as { ok?: boolean; code?: string; choices?: Row[]; version?: string } }
+    }
+    const cases: { before: Row[]; sent: Change[]; applied?: Change[]; after: Row[]; stricter?: boolean }[] = [
+      // One action, stricter than the group rule it sits under.
+      { before: [{ tool: "", reads: false, setting: "block" }, { tool: "ticket_close", reads: false, setting: "block" }],
+        sent: [{ tool: "ticket_close", reads: false, from: "block", to: "ask" }],
+        after: [{ tool: "", reads: false, setting: "block" }, { tool: "ticket_close", reads: false, setting: "ask" }] },
+      // A tool that moved to the other group: the old row goes, the new one is written.
+      { before: [{ tool: "ticket_show", reads: true, setting: "allow" }],
+        sent: [{ tool: "ticket_show", reads: false, from: null, to: "block" }], stricter: true,
+        after: [{ tool: "ticket_show", reads: false, setting: "block" }] },
+      // A group to block: its rule and its allows go, its other single rows take the choice, the other group is untouched.
+      { before: [{ tool: "", reads: false, setting: "ask" }, { tool: "ticket_close", reads: false, setting: "allow" }, { tool: "ticket_delete", reads: false, setting: "block" },
+        { tool: "ticket_show", reads: true, setting: "allow" }],
+        sent: [{ tool: "", reads: false, from: "ask", to: "block" }], stricter: true,
+        after: [{ tool: "", reads: false, setting: "block" }, { tool: "ticket_delete", reads: false, setting: "block" }, { tool: "ticket_show", reads: true, setting: "allow" }] },
+      // A group to ask: the same, from a block.
+      { before: [{ tool: "", reads: false, setting: "block" }],
+        sent: [{ tool: "", reads: false, from: "block", to: "ask" }],
+        after: [{ tool: "", reads: false, setting: "ask" }] },
+      // A group to allow lifts only what it names: its rule and its allows go, a row that asks or blocks stays unless shown names
+      // it, and that name's single row in the other group goes. The wire list names one the app cannot allow and repeats one.
+      { before: [{ tool: "", reads: true, setting: "block" }, { tool: "ticket_show", reads: true, setting: "block" }, { tool: "ticket_rename", reads: true, setting: "ask" },
+        { tool: "ticket_show", reads: false, setting: "block" }, { tool: "ticket_close", reads: false, setting: "block" }],
+        sent: [{ tool: "", reads: true, from: "block", to: "allow", shown: ["ticket_show", "ticket_delete", "ticket_show"] }],
+        applied: [{ tool: "", reads: true, from: "block", to: "allow", shown: ["ticket_show"] }],
+        after: [{ tool: "ticket_rename", reads: true, setting: "ask" }, { tool: "ticket_show", reads: true, setting: "allow" }, { tool: "ticket_close", reads: false, setting: "block" }] },
+      // Both groups with a moved action, in both orders: the last write owns the row.
+      { before: [{ tool: "", reads: true, setting: "block" }],
+        sent: [{ tool: "", reads: true, from: "block", to: "allow", shown: ["ticket_show"] }, { tool: "ticket_show", reads: false, from: null, to: "block" }],
+        after: [{ tool: "ticket_show", reads: false, setting: "block" }] },
+      { before: [{ tool: "", reads: true, setting: "block" }],
+        sent: [{ tool: "ticket_show", reads: false, from: null, to: "block" }, { tool: "", reads: true, from: "block", to: "allow", shown: ["ticket_show"] }],
+        after: [{ tool: "ticket_show", reads: true, setting: "allow" }] },
+    ]
+    const counter = async () => Number((await q<{ value: string }>(`select value from verification where identifier=$1`, [`noov:step-up-attempt:${me}`]))[0]?.value ?? 0)
+    const noWindow = () => { delete jar["__Host-noov.confirm.strong"]; delete jar["__Host-noov.confirm.pin"] }
+    // A refusal is decided before a proof is spent: with both confirmation cookies cleared, the stale request answers 409 with no
+    // proof and 409 again with the real one, the rows and the attempt counter keep their values, and that same proof then works on
+    // the corrected request.
+    const refusal = async (bad: Change[], at: string, good: Change[]) => {
+      noWindow()
+      const proof = await passkey(), rows = await stored(), was = await counter()
+      const bare = await put(bad, { version: at })
+      expect([bare.status, bare.body.code]).toEqual([409, "setting_changed"])
+      const proved = await put(bad, { version: at, proof })
+      expect([proved.status, proved.body.code]).toEqual([409, "setting_changed"])
+      expect([await stored(), await counter()]).toEqual([rows, was])
+      const fixed = await put(good, { proof })
+      expect([fixed.status, fixed.body.code ?? "ok"]).toEqual([200, "ok"])
+    }
+    try {
+      // One confirmation window covers the row comparisons: the first locked save spends the proof and leaves its cookie, and the
+      // rest go out with no proof at all.
+      const window = await passkey()
+      for (const [i, c] of cases.entries()) {
+        await seed(c.before)
+        const out = await put(c.sent, c.stricter ? {} : i === 0 ? { proof: window } : {})
+        expect([out.status, out.body.code ?? "ok"]).toEqual([200, "ok"])
+        expect(sorted(out.body.choices ?? [])).toEqual(sorted(c.after))
+        expect(out.body.version).toBe(await version())
+        expect(await stored()).toEqual(sorted(c.after))
+        expect(sorted(applyChanges(c.before, c.applied ?? c.sent))).toEqual(sorted(c.after))
+      }
+      // A block on an action that moved to Changes is not named by a group allow to allow: it stays, and the agent's call is
+      // still blocked.
+      await seed([{ tool: "ticket_close", reads: true, setting: "block" }])
+      const moved = await put([{ tool: "", reads: true, from: null, to: "allow", shown: ["ticket_show"] }], {})
+      expect([moved.status, moved.body.code ?? "ok"]).toEqual([200, "ok"])
+      const movedAfter = sorted([{ tool: "ticket_close", reads: true, setting: "block" as const }, { tool: "ticket_show", reads: true, setting: "allow" as const }])
+      expect(await stored()).toEqual(movedAfter)
+      expect(sorted(applyChanges([{ tool: "ticket_close", reads: true, setting: "block" }], [{ tool: "", reads: true, to: "allow", shown: ["ticket_show"] }]))).toEqual(movedAfter)
+      expect((await call(agent.access_token, A, "ticket_close")).error).toBe("blocked")
+      // A version that is not the stored rows.
+      await seed([{ tool: "ticket_close", reads: false, setting: "block" }])
+      const stale = await version()
+      const twoBlocks: Row[] = [{ tool: "ticket_close", reads: false, setting: "block" }, { tool: "ticket_rename", reads: false, setting: "block" }]
+      await seed(twoBlocks)
+      const lift: Change[] = [{ tool: "ticket_close", reads: false, from: "block", to: "ask" }]
+      await refusal(lift, stale, lift)
+      expect(await stored()).toEqual(sorted([{ tool: "ticket_close", reads: false, setting: "ask" }, { tool: "ticket_rename", reads: false, setting: "block" }]))
+      // A group allow that leaves out actions the page did not show, here the two that always ask: the group's block over them
+      // would go unseen. Named, they are taken, and never stored as an allow.
+      await seed([{ tool: "", reads: false, setting: "block" }])
+      const short: Change[] = [{ tool: "", reads: false, from: "block", to: "allow", shown: ["ticket_close", "ticket_rename"] }]
+      const full: Change[] = [{ tool: "", reads: false, from: "block", to: "allow", shown: ["ticket_close", "ticket_rename"], always: ["ticket_delete", "ticket_unclear"] }]
+      await refusal(short, await version(), full)
+      expect(await stored()).toEqual(sorted([{ tool: "ticket_close", reads: false, setting: "allow" }, { tool: "ticket_rename", reads: false, setting: "allow" }]))
+      // The full list but for one ordinary action: completeness covers what can be allowed too, not only what always asks.
+      await seed([{ tool: "", reads: false, setting: "block" }])
+      const partial: Change[] = [{ tool: "", reads: false, from: "block", to: "allow", shown: ["ticket_close"], always: ["ticket_delete", "ticket_unclear"] }]
+      await refusal(partial, await version(), full)
+      expect(await stored()).toEqual(sorted([{ tool: "ticket_close", reads: false, setting: "allow" }, { tool: "ticket_rename", reads: false, setting: "allow" }]))
+      // A blocked action that always asks, named in `always` only: the app lets it run between the first request and the proved
+      // one. That name is no longer one it may not allow, so the proved request answers 409, the block stays and nothing is an
+      // allow; the same proof still works on the request that names it among what it allows.
+      await seed([{ tool: "ticket_delete", reads: false, setting: "block" }])
+      const atAlways = await version()
+      const namedAlways: Change[] = [{ tool: "", reads: false, from: null, to: "allow", shown: ["ticket_close", "ticket_rename"], always: ["ticket_delete", "ticket_unclear"] }]
+      const namesIt: Change[] = [{ tool: "", reads: false, from: null, to: "allow", shown: ["ticket_close", "ticket_rename", "ticket_delete"], always: ["ticket_unclear"] }]
+      noWindow()
+      const alwaysProof = await passkey()
+      const asked = await put(namedAlways, { version: atAlways })
+      expect([asked.status, asked.body.code]).toEqual([403, "step_up_required"])
+      onList = async (id) => Response.json({ jsonrpc: "2.0", id, result: { resultType: "complete",
+        tools: toolsIn(A).map((t) => t.name === "ticket_delete" ? { ...t, annotations: { destructiveHint: false } } : t) } })
+      try {
+        const changed = await put(namedAlways, { version: atAlways, proof: alwaysProof })
+        expect([changed.status, changed.body.code]).toEqual([409, "setting_changed"])
+        expect(await stored()).toEqual(sorted([{ tool: "ticket_delete", reads: false, setting: "block" }]))
+        const corrected = await put(namesIt, { proof: alwaysProof })
+        expect([corrected.status, corrected.body.code ?? "ok"]).toEqual([200, "ok"])
+        expect(await stored()).toEqual(sorted([{ tool: "ticket_close", reads: false, setting: "allow" }, { tool: "ticket_rename", reads: false, setting: "allow" },
+          { tool: "ticket_delete", reads: false, setting: "allow" }]))
+      } finally { onList = async () => {} }
+      // An action the app no longer lets the person allow: a single one, and a shown list that is empty after the filter.
+      const allowClose: Change[] = [{ tool: "ticket_close", reads: false, from: null, to: "allow" }]
+      await seed([])
+      await refusal([{ tool: "ticket_gone", reads: false, from: null, to: "allow" }], await version(), allowClose)
+      expect(await stored()).toEqual(sorted([{ tool: "ticket_close", reads: false, setting: "allow" }]))
+      await seed([])
+      await refusal([{ tool: "", reads: false, from: null, to: "allow", shown: ["ticket_gone"] }], await version(), allowClose)
+      expect(await stored()).toEqual(sorted([{ tool: "ticket_close", reads: false, setting: "allow" }]))
+      // Without a version the answer is 400, as before.
+      const malformed = await put([{ tool: "ticket_gone", reads: false, from: null, to: "allow" }], { version: null })
+      expect([malformed.status, malformed.body.code]).toEqual([400, "invalid_request"])
+      // The version again under the lock: the app's list is read after the first check and before the proof, and a row that
+      // appears while that read is answered is seen there. Checking the proof may count an attempt; spending must not happen, so
+      // the same proof still works on the corrected request.
+      await seed([{ tool: "ticket_close", reads: false, setting: "block" }])
+      const at = await version()
+      onList = async () => { onList = async () => {}; await qa(`insert into mcp_setting(user_id,app,reads,tool,setting) values($1,$2,false,'ticket_rename','block')`, [me, A]) }
+      noWindow()
+      const lateProof = await passkey()
+      const late = await put([{ tool: "ticket_close", reads: false, from: "block", to: "allow" }], { version: at, proof: lateProof })
+      expect([late.status, late.body.code]).toEqual([409, "setting_changed"])
+      expect(await stored()).toEqual(sorted([{ tool: "ticket_close", reads: false, setting: "block" }, { tool: "ticket_rename", reads: false, setting: "block" }]))
+      const afterLate = await put([{ tool: "ticket_close", reads: false, from: "block", to: "allow" }], { proof: lateProof })
+      expect([afterLate.status, afterLate.body.code ?? "ok"]).toEqual([200, "ok"])
+      // A console that sends no version is answered as before. The older one sends booleans, and turning off "every change" there
+      // restores the defaults: the whole group goes, a single block with it.
+      await seed([{ tool: "ticket_close", reads: false, setting: "block" }])
+      const old = await put([{ tool: "ticket_close", reads: false, from: "block", to: "ask" }], { version: null })
+      expect([old.status, old.body.code ?? "ok"]).toEqual([200, "ok"])
+      expect(await stored()).toEqual(sorted([{ tool: "ticket_close", reads: false, setting: "ask" }]))
+      await seed([{ tool: "", reads: false, setting: "ask" }, { tool: "ticket_close", reads: false, setting: "block" }])
+      const restore = await put([{ tool: "", from: true, to: false }] as never, { version: null })
+      expect([restore.status, restore.body.code ?? "ok"]).toEqual([200, "ok"])
+      expect(await stored()).toEqual([])
+    } finally { onList = async () => {}; await qa(`delete from mcp_setting where user_id=$1`, [me]) }
+  }), 300_000)
+
   // Rule 18: app agents outlive the sign-in. The last tests here, because they end this person's sessions and then the person.
   type Tokens = { access_token: string; refresh_token: string }
   const inBrowser = async <T,>(who: Jar, f: () => Promise<T>) => { const was = jar; jar = who; try { return await f() } finally { jar = was } }
@@ -20856,6 +21030,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       await qa(`delete from member where "userId"=$1`, [bossId])
     }
   }), 300_000)
+
 })
 
 describe("Application usage read", () => {

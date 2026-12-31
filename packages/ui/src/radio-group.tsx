@@ -34,4 +34,19 @@ function RadioGroupItem({ className, ...props }: Omit<React.ComponentProps<typeo
   )
 }
 
-export { RadioGroup, RadioGroupItem }
+/** A radio drawn as a segment of a small bar: its own content in place of the dot, for a choice shown as an icon. */
+function RadioOption({ className, children, ...props }: Omit<React.ComponentProps<typeof Radio>, "className"> & { className?: string; children?: React.ReactNode }) {
+  return (
+    <Radio
+      className={cn(
+        "relative inline-flex aspect-square size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-30 data-checked:bg-foreground/12",
+        className
+      )}
+      {...props}
+    >
+      {children}
+    </Radio>
+  )
+}
+
+export { RadioGroup, RadioGroupItem, RadioOption }

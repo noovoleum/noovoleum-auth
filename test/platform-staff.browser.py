@@ -195,7 +195,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     expect(box).to_have_attribute("aria-describedby", desc.get_attribute("id"))
                 if phone:
                     for label in form.locator("label").all():
-                        assert label.bounding_box()["height"] >= 44, ("staff-roles", label.inner_text(), label.bounding_box())
+                        assert label.evaluate("e => e.offsetHeight") >= 44, ("staff-roles", label.inner_text(), label.bounding_box())
                 shot("staff-roles")
                 expect(form.get_by_text("Instance owner and Security manager can’t be held together while there are two or more owners.", exact=False)).to_be_visible()
                 form.get_by_role("checkbox", name="Security manager").click()

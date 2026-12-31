@@ -146,7 +146,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             def tall(locator, name):
                 if phone:
-                    h = locator.bounding_box()["height"]
+                    h = locator.evaluate("e => e.offsetHeight")  # not the box: a dialog may still be zooming in
                     assert h >= 44, f"{name}: {h}px"
 
             def verify_copy(button, value):
