@@ -485,11 +485,13 @@ export function UnsavedBar({
   )
 }
 
-/** Asks before leaving a page with unsaved changes. Switching tabs on the same path is never blocked. */
-export function useUnsavedLeaveGuard(dirty: boolean, message = "You have unsaved changes to this role. Leaving will discard them.") {
+/** Asks before leaving a page with unsaved changes. Switching tabs on the same path is never blocked, unless `search` says a change
+ *  of the address is a different page too. */
+export function useUnsavedLeaveGuard(dirty: boolean, message = "You have unsaved changes to this role. Leaving will discard them.", options?: { search?: boolean }) {
   const bypassRef = useRef(false)
   const blocker = useBlocker({
-    shouldBlockFn: ({ current, next }) => dirty && !bypassRef.current && current.pathname !== next.pathname,
+    shouldBlockFn: ({ current, next }) => dirty && !bypassRef.current
+      && (current.pathname !== next.pathname || (!!options?.search && JSON.stringify(current.search) !== JSON.stringify(next.search))),
     withResolver: true,
     enableBeforeUnload: () => dirty && !bypassRef.current,
   })
@@ -512,5 +514,5 @@ export function useUnsavedLeaveGuard(dirty: boolean, message = "You have unsaved
       </AlertDialogContent>
     </AlertDialog>
   ) : null
-  return { allowLeave, dialog }
+  return { allowLeave, dialog, blocked: blocker.status === "blocked" }
 }
