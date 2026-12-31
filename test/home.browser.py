@@ -184,8 +184,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             def shot(name):
                 page.wait_for_function("!document.querySelector('[data-starting-style],[data-ending-style]') && document.getAnimations().every(a => a.playState !== 'running')")
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), f"{name}: horizontal overflow"
-                if screenshots:  # the window, never the whole page
-                    page.screenshot(path=f"{screenshots}/home-{name}-{width}-{theme}.png", animations="disabled")
+                if screenshots:  # the window, never the whole page; animations are left alone: disabling them for a picture left later transitions stuck
+                    page.screenshot(path=f"{screenshots}/home-{name}-{width}-{theme}.png", animations="allow")
 
             def heading(name):
                 return page.get_by_role("heading", name=name, exact=True)
