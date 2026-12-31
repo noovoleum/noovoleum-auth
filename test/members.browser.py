@@ -173,10 +173,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             def me(r):
                 name, email = PEOPLE[viewer["id"]]
-                caps = {**CAPS, **{k: v for k, v in viewer.items() if k != "id"}}
+                caps = {**CAPS, **{k: v for k, v in viewer.items() if k not in ("id", "may")}}
                 staff = [p for cap, p in PLATFORM_PERMISSIONS.items() if caps[cap]]
                 orgs = [{"id": o, "slug": slugs[o], "name": NAMES[o], "role": role_in(o), "permissions": staff if o == "noovoleum" else [] if o in closed else ["nexus:box:read"],
-                         "pinned": o == "noovoleum", "eligible": o not in closed} for o in sorted(rosters, key=NAMES.get) if role_in(o)]
+                         "pinned": o == "noovoleum", "eligible": o not in closed, **({"may": viewer["may"]} if "may" in viewer else {})} for o in sorted(rosters, key=NAMES.get) if role_in(o)]
                 answer(r, "me", {"user": {"id": viewer["id"], "name": name, "email": email, "platformAdmin": caps["platformRead"]}, "orgs": orgs, **caps})
 
             def native(r):
@@ -186,8 +186,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if role is None:
                     return refuse(r, 403, "USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION")
                 assert route == "list-roles", route
-                # Needs ac:read, which platform_* and custom roles never hold.
-                if not {"owner", "admin", "member"} & set(role.split(",")):
+                # The console stores ac:read with delegated member management.
+                if not {"owner", "admin", "member"} & set(role.split(",")) and not viewer.get("may"):
                     return refuse(r, 403, "YOU_ARE_NOT_ALLOWED_TO_LIST_A_ROLE")
                 if down[0]:
                     return r.fulfill(status=503, json={"message": "unavailable"})
@@ -242,7 +242,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return answer(r, "save", {"ok": True})
                 if parts[-1] == "roles":
                     assert method == "PATCH" and set(body) == {"add", "remove"} and body["add"] + body["remove"], writes[-1]
-                    if not operator and not tenant:
+                    if not operator and not tenant and "member:update" not in (viewer.get("may") or []):
                         return refuse(r, 403, "forbidden")
                     if org in closed:
                         return refuse(r, 409, "inactive_org")
@@ -254,6 +254,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         return answer(r, "patch", {"ok": True}, apply_app_roles)
                     held, mine = target["role"].split(","), (role_in(org) or "").split(",")
                     if target["user"]["id"] == viewer["id"] or any(t.startswith("platform_") for t in held) or ("owner" in held + body["add"] and "owner" not in mine):
+                        return refuse(r, 403, "protected_member")
+                    if not operator and not tenant and any(t not in ("member",) and t not in mine for t in held + body["add"]):
                         return refuse(r, 403, "protected_member")
                     role = ",".join([t for t in held if t not in body["remove"]] + [t for t in body["add"] if t not in held]) or "member"
                     return answer(r, "patch", {"ok": True}, lambda: target.__setitem__("role", role))
@@ -290,6 +292,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             fixture("**/v1/apps", [{"app": "warden", "audience": "https://warden.example", "updatedAt": "2026-11-20T00:00:00Z", "permissions": ["warden:device:commissioning", "warden:device:decommission"]}])
             fixture("**/v1/orgs/*/ceiling", {"everything": False, "permissions": []})
             fixture("**/v1/engine/orgs?*", {"items": [], "next": None})
+            fixture("**/v1/engine/staff", {"items": [], "more": False})
             page.route("**/v1/me", me)
             page.route("**/api/auth/organization/*?organizationId=*", native)
             page.route("**/v1/engine/orgs/**", engine)
@@ -351,6 +354,55 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if screenshots:
                     page.screenshot(path=f"{screenshots}/members-{name}-{width}-{theme}.png", animations="disabled")
 
+            def dismiss_toasts():
+                # "Saved" lies over the bar at the end for a few seconds: close it before the bar is used again.
+                page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
+                expect(page.locator("[data-slot=toast]")).to_have_count(0)
+
+            for right in ("member:create", "member:update", "member:delete"):
+                sign_in_as("budi", may=[right])
+                page.goto(origin + "/orgs/nusantara/members")
+                expect(person_link("Sari Wulandari")).to_be_visible()
+                assert page.get_by_role("button", name="Add member", exact=True).is_visible() == (right == "member:create"), right
+                for protected in ("ratna", "devi", "budi"):
+                    expect(actions(PEOPLE[protected][1])).to_have_count(0)
+                if right == "member:create":
+                    expect(actions(PEOPLE["sari"][1])).to_have_count(0)
+                    page.get_by_role("button", name="Add member", exact=True).click()
+                    dialog = page.get_by_role("dialog", name="Add member")
+                    expect(dialog).to_be_visible()
+                    dialog.get_by_label("Role", exact=True).click()
+                    expect(page.get_by_role("option", name="admin", exact=True)).to_have_count(0)
+                    expect(page.get_by_role("option", name="member", exact=True)).to_be_visible()
+                    page.keyboard.press("Escape")
+                    dialog.get_by_role("button", name="Cancel", exact=True).click()
+                    expect(dialog).to_have_count(0)
+                elif right == "member:update":
+                    assert actions(PEOPLE["sari"][1]).is_visible(), right
+                    actions(PEOPLE["sari"][1]).click()
+                    expect(page.get_by_role("menuitem")).to_have_text(["Edit roles"])
+                    page.get_by_role("menuitem", name="Edit roles", exact=True).click()
+                    expect(page.get_by_role("heading", name="Sari Wulandari", exact=True)).to_be_visible()
+                    expect(page.get_by_role("combobox", name="Search roles", exact=True)).to_be_visible()
+                    # A role the delegate cannot give is refused as protected, in plain words.
+                    custom_roles.append({"id": "r_w", "role": "warden_ops", "permission": {"warden:device": ["commissioning"]}, "createdAt": "2026-11-22T11:30:00Z"})
+                    next(m for m in rosters["nusantara"] if m["id"] == "m-sari")["role"] = "member,warden_ops"
+                    page.reload()
+                    page.get_by_role("combobox", name="Search roles", exact=True).fill("warden_ops")
+                    page.get_by_role("option", name=re.compile("^warden_ops")).click()
+                    page.get_by_role("button", name="Save roles", exact=True).click()
+                    expect(page.get_by_text("You can’t change this membership. Ask an owner to check the person’s existing access and the roles you chose.", exact=True)).to_be_visible()
+                    next(m for m in rosters["nusantara"] if m["id"] == "m-sari")["role"] = "member"
+                    custom_roles.pop()
+                    page.goto(origin + "/orgs/nusantara/roles/dispatcher?tab=people")
+                    expect(page.get_by_role("combobox", name="Search people", exact=True)).to_be_visible()
+                else:
+                    assert actions(PEOPLE["sari"][1]).is_visible(), right
+                    actions(PEOPLE["sari"][1]).click()
+                    expect(page.get_by_role("menuitem")).to_have_text(["Remove"])
+                    page.keyboard.press("Escape")
+            writes.clear()
+            sign_in_as("ratna")
             page.goto(origin + "/orgs/nusantara/members")
             expect(page.get_by_role("heading", name="Members", exact=True)).to_be_visible()
             expect(page.get_by_text("Budi Santoso", exact=True)).to_be_visible()
@@ -504,7 +556,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("platform-org")
             page.goto(origin + "/orgs/noovoleum/roles")
             expect(page.get_by_text("Your access doesn’t include managing roles here.", exact=True)).to_be_visible()
-            expect(page.get_by_role("main").get_by_text(re.compile("Auth roles|Instance owner|Auditor"))).to_have_count(0)  # who runs Auth is not this page's subject
+            expect(page.locator("tbody tr").get_by_text("Instance owner", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="New role", exact=True)).to_have_count(0)
             expect(page.locator("p[role=alert], [data-slot=card-content][role=alert]")).to_have_count(0)
             shot("roles-not-readable")
@@ -598,6 +650,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             visit("/orgs/noovoleum/roles")
             expect(page.get_by_role("link", name="Warden user", exact=True)).to_be_visible()
             shot("platform-roles")
+            dismiss_toasts()
             page.get_by_role("button", name="Actions for Warden user", exact=True).click()
             page.get_by_role("menuitem", name="People", exact=True).click()
             expect(page).to_have_url(re.compile(r"/orgs/noovoleum/roles/warden_user\?tab=people$"))
@@ -725,9 +778,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     park_create[0] = False
                     parked_creates.append(r)
                     return
-                r.fulfill(json=None)
+                r.fulfill(json={"id": "r1"})
 
-            page.route("**/api/auth/organization/create-role", handle_create_role)
+            page.route("**/v1/engine/orgs/nusantara/roles/*", handle_create_role)
 
             def create_role(name):
                 page.get_by_role("link", name="New role", exact=True).click()
@@ -745,7 +798,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert parked_creates, "create-role was never sent"
             expect(page.get_by_role("button", name="Saving…", exact=True)).to_be_disabled()
             expect(page.get_by_label("Name", exact=True)).to_be_disabled()
-            parked_creates.pop().fulfill(json=None)
+            parked_creates.pop().fulfill(json={"id": "r2"})
             wait_parked("the roles")
             page.wait_for_timeout(200)
             expect(page.get_by_role("status", name="Loading roles", exact=True)).to_be_visible()
@@ -753,6 +806,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             release()
             expect(page).to_have_url(origin + "/orgs/nusantara/roles")
             expect(dispatcher_link).to_be_visible()
+            dismiss_toasts()
             # After a failed read the next save does not bring the old copy back either.
             failed = page.get_by_text("Could not load custom roles.")
             down[0] = True
@@ -762,6 +816,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page).to_have_url(origin + "/orgs/nusantara/roles")
             expect(failed).to_be_visible()
             expect(dispatcher_link).to_have_count(0)
+            dismiss_toasts()
             down[0], hold_next[0] = False, "roles"
             visit("/orgs/nusantara/roles/-/new")
             page.get_by_label("Name", exact=True).fill("packer")
@@ -773,7 +828,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             release()
             expect(page).to_have_url(origin + "/orgs/nusantara/roles")
             expect(dispatcher_link).to_be_visible()
-            page.unroute("**/api/auth/organization/create-role", handle_create_role)
+            page.unroute("**/v1/engine/orgs/nusantara/roles/*", handle_create_role)
             # Nor does leaving the page via browser back before the new copy is in, and going forward again.
             rosters["brantika"].append(member("ratna", "owner"))
             page.goto(origin + "/orgs/brantika/roles")
@@ -788,9 +843,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if park_after_update[0]:
                     park_after_update[0] = False
                     hold_next[0] = "roles"
-                r.fulfill(json=None)
+                r.fulfill(json={"id": "r1"})
 
-            page.route("**/api/auth/organization/update-role", handle_update_role)
+            page.route("**/v1/engine/orgs/nusantara/roles/dispatcher", handle_update_role)
             page.get_by_role("button", name="Save role", exact=True).click()
             wait_parked("the roles")
             page.go_back()
@@ -803,7 +858,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("button", name="dispatcher", exact=True)).to_be_disabled()
             release()
             expect(dispatcher_link).to_be_visible()
-            page.unroute("**/api/auth/organization/update-role", handle_update_role)
+            page.unroute("**/v1/engine/orgs/nusantara/roles/dispatcher", handle_update_role)
             rosters["brantika"].pop()
 
             # A platform operator who is not a member works through the engine: the same list, and never on owners.
@@ -1057,11 +1112,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             def inside(perm, ceiling_):
                 res, _, act = perm.rpartition(":")
                 return ceiling_["everything"] or perm in ceiling_["permissions"] or f"{res}:*" in ceiling_["permissions"] or f"*:{act}" in ceiling_["permissions"]
-
-            def dismiss_toasts():
-                # "Saved" lies over the bar at the end for a few seconds: close it before the bar is used again.
-                page.evaluate("document.querySelectorAll('[data-slot=toast] button[aria-label=Close]').forEach(b => b.click())")
-                expect(page.locator("[data-slot=toast]")).to_have_count(0)
 
             def wait_parked_usage(count=1):
                 for _ in range(100):

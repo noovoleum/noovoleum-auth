@@ -53,18 +53,8 @@ export const rolePermissions = (raw: string | null | undefined): string[] => {
 }
 
 // ---- platform org + platform roles (CONSOLE §0, M7/B1) -------------------------------------------------------------
-/** Platform roles are code constants: their exact permission strings, never organizationRole rows. */
-export const ELEVATION_REQUEST = "auth:remote.elevation:request"
-export const ELEVATION_DECIDE = "auth:remote.elevation:decide"
-export const PLATFORM_ROLES: Record<string, string[]> = {
-  platform_owner: [], // derived below; never maintain a second permission list
-  platform_developer: ["auth:developer.docs:read", "auth:developer.design:read"],
-  platform_admin: ["auth:platform:read", "auth:org:read", "auth:org:manage", "auth:org.ceiling:manage", "auth:user:read", "auth:user:manage", "auth:app:read", "auth:app:manage", "auth:session:read", "auth:session:revoke", "auth:audit:read"],
-  platform_security: ["auth:platform:read", "auth:settings:read", "auth:settings:manage", "auth:system:read", "auth:system:manage", "auth:session:read", "auth:session:revoke", "auth:audit:read", "auth:audit:export", "auth:audit.pii:read"],
-  platform_auditor: ["auth:platform:read", "auth:org:read", "auth:user:read", "auth:app:read", "auth:session:read", "auth:audit:read", "auth:settings:read", "auth:system:read"],
-  platform_support: ["auth:user:read", "auth:org:read", "auth:invitation:resend", "auth:session:revoke"],
-}
-PLATFORM_ROLES.platform_owner = [...new Set(["auth:platform.staff:manage", ELEVATION_REQUEST, ELEVATION_DECIDE, ...Object.values(PLATFORM_ROLES).flat()])].sort()
+import { ELEVATION_REQUEST, ELEVATION_DECIDE, PLATFORM_ROLES } from "../shared/platform-roles.ts"
+export { ELEVATION_REQUEST, ELEVATION_DECIDE, PLATFORM_ROLES }
 /** CONSOLE §1: the application precheck uses the same SQL usability predicate as the deferred database trigger;
  *  the trigger remains the final serialized authority at commit. */
 export async function assertPlatformOwners(c: Reader) {
@@ -1152,18 +1142,32 @@ export function storedPermissions(raw: string): Perms | null {
   try { return permissionMap(JSON.parse(raw)) } catch { return null }
 }
 
+async function roleLimits(orgId: string, c: Reader) {
+  const path = (await chains([orgId], c)).get(orgId)?.path ?? [orgId]
+  const limits = await Promise.all(path.map((id) => ceiling(id, c)))
+  return { own: limits.at(-1)!, within: (r: string, a: string) => limits.every((x) => x.allowed(r, a)) }
+}
+
+/** The local limit stays editable as stored. Only disclose which registered grants a higher limit rules out. */
+export async function roleCeiling(orgId: string, c: Reader) {
+  const { own, within } = await roleLimits(orgId, c)
+  const { rows } = await c.query<{ resource: string; action: string }>(`select resource, action from acl_permission`)
+  const blocked = rows.filter(({ resource: r, action: a }) => tenantGrantable(`${r}:${a}`) && own.allowed(r, a) && !within(r, a))
+    .map(({ resource, action }) => `${resource}:${action}`).sort()
+  return { ...own, blocked }
+}
+
 /** The provider and the engine accept the same grants. Only catalog permissions are subject to ceilings. */
 export async function roleRefusal(orgId: string, perm: Perms, c: Reader) {
   const catalog = await loadCatalog(c)
-  const path = (await chains([orgId], c)).get(orgId)?.path ?? [orgId]
-  const ceilings = await Promise.all(path.map((id) => ceiling(id, c)))
+  const { within } = await roleLimits(orgId, c)
   for (const [r, actions] of Object.entries(perm)) for (const a of actions) {
     const p = `${r}:${a}`
     if (builtin.has(r)) {
       if (!ORG_PERMISSIONS.has(p)) return "forbidden"
     } else {
       if (!Object.hasOwn(catalog, r) || !catalog[r]!.includes(a)) return "unregistered_permission"
-      if (!tenantGrantable(p) || !ceilings.every((x) => x.allowed(r, a))) return "forbidden"
+      if (!tenantGrantable(p) || !within(r, a)) return "forbidden"
     }
   }
 }
@@ -1211,15 +1215,21 @@ const customRoles = async (org: string, names: string[], c: Reader) =>
   (await c.query<CustomRole>(`select role, permission, "appliesToDescendants" sub from "organizationRole" where "organizationId" = $1 and role = any($2)`, [org, names])).rows
 
 /** Unlike app grants these rights apply only at the membership itself, regardless of the role's scope. */
-export async function orgMay(userId: string, orgId: string, permission: string, c: Reader) {
-  if (!ORG_PERMISSIONS.has(permission)) return false
+export async function orgPermissions(userId: string, orgId: string, c: Reader): Promise<string[]> {
   const names = await tenantRoles(userId, orgId, c)
-  if (!names.length) return false
-  if (administers(names) || permission === "ac:read") return true
+  if (!names.length) return []
+  if (administers(names)) return [...ORG_PERMISSIONS]
   const rows = await customRoles(orgId, names, c)
-  if (new Set(rows.map((r) => r.role)).size !== rows.length) return false
-  const [resource, action] = split(permission)
-  return rows.some((r) => storedPermissions(r.permission)?.[resource]?.includes(action))
+  if (new Set(rows.map((r) => r.role)).size !== rows.length) return ["ac:read"]
+  const grants = rows.map((r) => storedPermissions(r.permission))
+  return [...ORG_PERMISSIONS].filter((p) => {
+    const [resource, action] = split(p)
+    return p === "ac:read" || grants.some((map) => map?.[resource]?.includes(action))
+  })
+}
+
+export async function orgMay(userId: string, orgId: string, permission: string, c: Reader) {
+  return (await orgPermissions(userId, orgId, c)).includes(permission)
 }
 
 /** Compare raw grants (including ones outside today's ceiling) with what the editor can actually use here.
