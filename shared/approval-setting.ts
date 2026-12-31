@@ -21,13 +21,15 @@ export type SettingChange = ChoiceChange & { from: Choice | null; always?: strin
 export type SeenKind = { kind: Asks; kinds?: readonly Asks[] }
 
 /** P16. The kind an action has in one group, or null when it was not seen there: one connection that reads it and another that
- *  changes it puts it in both groups; a connection that always asks keeps it from being allowed in its group. */
+ *  changes it puts it in both groups. In the changes group the least strict kind wins: runs if one connection runs it, else asks
+ *  if one asks, else always. The page never shows more asking than there is, and a connection that always asks still asks
+ *  whatever is stored (decide keeps it asking). */
 export function kindIn(t: SeenKind, reads: boolean): Asks | null {
   const kinds = t.kinds?.length ? t.kinds : [t.kind]
   if (reads) return kinds.includes("reads") ? "reads" : null
   const rest = kinds.filter((k) => k !== "reads")
   if (!rest.length) return null
-  return rest.includes("always") ? "always" : rest.includes("runs") ? "runs" : "asks"
+  return rest.includes("runs") ? "runs" : rest.includes("asks") ? "asks" : "always"
 }
 
 /** P12. A tool that changed groups keeps earlier restrictions but never earlier consent. */

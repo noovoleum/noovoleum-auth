@@ -2073,8 +2073,13 @@ export async function engine(r: Request) {
           const nextLaunchUrl = "launch_url" in b ? launchUrl(b.launch_url) : undefined
           if ("disabled" in b && typeof b.disabled !== "boolean") return err(400,"invalid_request")
           const nextRedirects = "redirects" in b ? redirects(b.redirects) : undefined
-          // The list the page had loaded: compared as a set under the write lock, after the rights check, before anything is written.
-          const nextWas = "was" in b ? redirects(b.was) : undefined
+          // `was` is the list the page had loaded, compared with what is stored as it is. Not a new list: an address today's
+          // rule refuses (or writes differently) must not stop a page from replacing it.
+          let nextWas: string[] | undefined
+          if ("was" in b) {
+            if (!Array.isArray(b.was) || b.was.length > 1000 || !b.was.every((s: unknown) => typeof s === "string" && s.length <= 2048)) return err(400, "invalid_request")
+            nextWas = b.was as string[]
+          }
           if ("registry_url" in b && b.registry_url !== null) { if (typeof b.registry_url !== "string") return err(400,"invalid_request"); registryTarget(b.registry_url) }
           const verify = await stepUp(s.userId,s.id,"auth:app:manage", action)
           return transaction(async (c) => {

@@ -1006,6 +1006,24 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 checked(reads, "Close ticket", "Blocked")
                 checked(reads, "Rename ticket", "Blocked")
 
+                # 33. One action chosen in both groups: the later choice replaces the draft of the same tool in BOTH groups,
+                #     so one change goes out, and both rows show what decide gives.
+                both_close = READS + [{"tool": "close_ticket", "title": "Close ticket", "kind": "runs", "kinds": ["reads", "runs"]}]
+                state([], tools={"connected": True, "error": None, "tools": both_close})
+                open_app()
+                warden = app()
+                reads, changes = warden.get_by_role("region", name="Reads"), warden.get_by_role("region", name="Changes")
+                radio(changes, "Close ticket", "Blocked").click()
+                expect(warden.get_by_text("1 change not saved")).to_be_visible()
+                radio(reads, "Close ticket", "Always ask").click()
+                expect(warden.get_by_text("1 change not saved")).to_be_visible()  # replaced, not added
+                asks["plan"] = [{"body": {"changes": [{"tool": "close_ticket", "reads": True, "from": None, "to": "ask"}], "version": "v1"},
+                                 "choices": [R("close_ticket", True, "ask")], "version": "v2"}]
+                save_btn(warden).click()
+                clean(warden)
+                checked(changes, "Close ticket", "Always ask")
+                checked(reads, "Close ticket", "Always ask")
+
                 assert not asks["plan"], ("scripted answers left over", asks["plan"])
                 assert not errors, errors
                 context.close()

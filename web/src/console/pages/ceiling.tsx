@@ -189,7 +189,8 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
   })
   const load = (t: OrgTemplate) => {
     if (!ready || !stored) return // never unknown rows for an empty draft
-    setLoadedWas((w: string[] | null) => w ?? [...stored])
+    // The draft starts again from what is stored now, so `was` must too: a list read again in between is not a conflict.
+    setLoadedWas([...stored])
     setDraft([...stored])
     toggleMany(templateChanges(t))
     setStarting(false)

@@ -20558,34 +20558,46 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await fresh(); await none(); await steps.reset()
     await qa(`delete from mcp_setting where user_id=$1`, [me])
     const passkey = async () => withPasskey(await softPasskey(me))
-    const reader = await connect([aView], passkey), changer = await connect([aView, aEdit], passkey)
-    const readTools = toolsIn(A).map((t) => t.name === "ticket_show" || t.name === "ticket_rename" ? { ...t, annotations: read } : t)
-    const changeTools = toolsIn(A).map((t) => t.name === "ticket_show" ? { ...t, annotations: { destructiveHint: false } }
-      : t.name === "ticket_rename" ? { ...t, annotations: {}, _meta: {} } : t)
-    // The app answers differently per connection: one granted only the read sees it as a read, the other sees the change.
-    onList = async (id) => Response.json({ jsonrpc: "2.0", id, result: { resultType: "complete",
-      tools: JSON.stringify(seen.at(-1)!.claims.orgs).includes(aEdit) ? changeTools : readTools } })
+    const reader = await connect([aView], passkey), runner = await connect([aEdit], passkey), changer = await connect([aView, aEdit], passkey)
+    const of = (name: string) => toolsIn(A).find((t) => t.name === name)!
+    const runs = { annotations: { destructiveHint: false } }, always = { annotations: {}, _meta: { "com.noovoleum/undoable": false } }
+    // Each connection sees the same actions in its own group: the read-only connection reads what it may read, the runner runs
+    // what it may run, and the connection with both may still always ask for some of them.
+    const readTools = [{ ...of("ticket_show"), annotations: read }, { ...of("ticket_unclear"), annotations: read }]
+    const runnerTools = [{ ...of("ticket_show"), ...runs }, { ...of("ticket_close") }, { ...of("ticket_rename"), ...runs }]
+    const changeTools = [{ ...of("ticket_show"), ...runs }, { ...of("ticket_close") }, { ...of("ticket_rename"), ...always }, { ...of("ticket_unclear"), ...always }]
+    onList = async (id) => {
+      const orgs = JSON.stringify(seen.at(-1)!.claims.orgs)
+      const tools = orgs.includes(aEdit) ? (orgs.includes(aView) ? changeTools : runnerTools) : readTools
+      return Response.json({ jsonrpc: "2.0", id, result: { resultType: "complete", tools } })
+    }
     const version = async () => ((await (await req(host, "/v1/mcp/asks", { jar })).json()) as { app: string; version: string }[]).find((a) => a.app === A)!.version
-    const put = async (changes: object[], at?: string) => {
-      const r = await req(host, `/v1/mcp/asks/${A}`, { method: "PUT", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ changes, ...(at !== undefined && { version: at }) }) })
+    const put = async (changes: object[], at?: string, more: object = {}) => {
+      const r = await req(host, `/v1/mcp/asks/${A}`, { method: "PUT", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ changes, ...(at !== undefined && { version: at }), ...more }) })
       return [r.status, (await r.json() as { code?: string }).code ?? "ok"] as [number, string]
     }
     try {
       const page = await (await req(host, `/v1/mcp/asks/${A}`, { method: "POST", jar, headers: { origin: ORIGIN } })).json() as { connected: boolean; tools: { tool: string; title: string; kind: string; kinds?: string[] }[] }
       const tool = (name: string) => page.tools.find((t) => t.tool === name)!
-      // The answer says both groups were seen: reads and changes, and reads and always; agreeing connections keep the one field off.
+      // The answer names every kind seen, and shows the least strict in each group: reads+runs, runs+always, reads+always.
       expect(tool("ticket_show")).toMatchObject({ kind: "runs", kinds: ["reads", "runs"] })
-      expect(tool("ticket_rename")).toMatchObject({ kind: "runs", kinds: ["reads", "always"] })
+      expect(tool("ticket_rename")).toMatchObject({ kind: "runs", kinds: ["runs", "always"] })
+      expect(tool("ticket_unclear")).toMatchObject({ kind: "runs", kinds: ["reads", "always"] })
       expect(tool("ticket_close").kinds).toBeUndefined()
-      // An action one connection reads and another always asks is never allowed as a change.
-      expect(await put([{ tool: "ticket_rename", reads: false, from: null, to: "allow" }], await version())).toEqual([409, "setting_changed"])
-      // Blocking Changes: the read connection still runs it, the connection that changes it is blocked.
+      // An action one connection reads and another always asks ([reads, always]) is never allowed as a change.
+      expect(await put([{ tool: "ticket_unclear", reads: false, from: null, to: "allow" }], await version())).toEqual([409, "setting_changed"])
+      // [runs, always] is shown as runs and may be allowed: the runner runs it, the connection that always asks still asks.
+      expect(await put([{ tool: "ticket_rename", reads: false, from: null, to: "allow" }], await version(), await passkey())).toEqual([200, "ok"])
+      expect(await tried(runner.access_token, "ticket_rename", { n: 505 })).toBe("ran")
+      expect(await tried(changer.access_token, "ticket_rename", { n: 506 })).toMatch(WAITS)
+      expect(seen.filter((s) => s.name === "ticket_rename" && (s.args as { n?: number } | undefined)?.n === 506).length).toBe(0)
+      // Blocking Changes: the read connection still runs it, the connections that change it are blocked.
       expect(await put([{ tool: "", reads: false, from: null, to: "block" }])).toEqual([200, "ok"])
-      expect((await Promise.all([tried(reader.access_token, "ticket_show", { n: 501 }), tried(changer.access_token, "ticket_show", { n: 502 })])).sort()).toEqual(["blocked", "ran"])
-      // Blocking Reads too: neither connection runs it.
+      expect((await Promise.all([tried(reader.access_token, "ticket_show", { n: 501 }), tried(runner.access_token, "ticket_show", { n: 502 }), tried(changer.access_token, "ticket_show", { n: 503 })])).sort()).toEqual(["blocked", "blocked", "ran"])
+      // Blocking Reads too: nobody runs it.
       expect(await put([{ tool: "", reads: true, from: null, to: "block" }])).toEqual([200, "ok"])
-      expect((await Promise.all([tried(reader.access_token, "ticket_show", { n: 503 }), tried(changer.access_token, "ticket_show", { n: 504 })])).sort()).toEqual(["blocked", "blocked"])
-    } finally { onList = async () => {}; await qa(`delete from mcp_setting where user_id=$1`, [me]) }
+      expect((await Promise.all([tried(reader.access_token, "ticket_show", { n: 507 }), tried(changer.access_token, "ticket_show", { n: 508 })])).sort()).toEqual(["blocked", "blocked"])
+    } finally { onList = async () => {}; await qa(`delete from mcp_setting where user_id=$1`, [me]); await qa(`delete from mcp_proposal where user_id=$1`, [me]) }
   }), 180_000)
 
   // The page shows what a save will do with applyChanges (shared/approval-setting.ts) before it is sent. This pins that function to
@@ -21065,6 +21077,14 @@ test("an application PATCH with a stale was is refused under the lock and writes
     const noWas = await patch({ redirects: ["https://none.test/cb"], ...await proofOf(uid) })
     expect([noWas.status, noWas.body.code]).toEqual([200, undefined])
     expect(await stored()).toEqual(["https://none.test/cb"])
+    // `was` is compared as stored, not as a new list: a stored address today's rule refuses (http) can be replaced from the page.
+    await qa(`update "oauthClient" set "redirectUris"=$2::jsonb where "clientId"=$1`, [created.client_id, JSON.stringify(["http://legacy.test/cb", "https://keep.test/cb"])])
+    const legacy = await patch({ redirects: ["https://clean.test/cb"], was: ["http://legacy.test/cb", "https://keep.test/cb"], ...await proofOf(uid) })
+    expect([legacy.status, legacy.body.code]).toEqual([200, undefined])
+    expect(await stored()).toEqual(["https://clean.test/cb"])
+    const badWas = await patch({ redirects: ["https://clean.test/cb"], was: [42], ...await proofOf(uid) })
+    expect([badWas.status, badWas.body.code]).toEqual([400, "invalid_request"])
+    expect(await stored()).toEqual(["https://clean.test/cb"])
   } finally {
     await qa(`delete from member where id=$1`, [member]).catch(() => {})
     await qa(`delete from acl_app where app=$1`, [app]).catch(() => {})

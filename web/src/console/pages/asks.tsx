@@ -147,7 +147,9 @@ function Editor({ app, live, retryActions, onEditing, onRefused }: { app: string
   }
   const setOne = (reads: boolean, tool: string, to: Choice) => {
     reset()
-    const rest = draft.filter((c) => !(c.reads === reads && c.tool === tool))
+    // A single choice removes the action's row in the other group anyway (applyChanges), so the later choice replaces the
+    // draft of the same tool in BOTH groups: one action, one change.
+    const rest = draft.filter((c) => c.tool !== tool)
     // A choice that is what the action would do anyway (with the other drafts applied, without this one) is no change at all.
     keep(to === valueIn(applyChanges(rows, rest), reads, actionFor(tool, reads)) ? rest : [...rest, { tool, reads, to }])
   }
