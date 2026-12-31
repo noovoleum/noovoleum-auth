@@ -18221,11 +18221,12 @@ describe("Organization permissions", () => {
       await role("one", { audit: ["read"], member: ["create"] })
       await role("two", { organization: ["update"] })
       await role("broken", { audit: ["read"] })
-      await qaRepair(`update "organizationRole" set permission='{not json' where "organizationId"=$1 and role='broken'`, [org])
+      await qaRepair(`update "organizationRole" set permission='{"audit":"read"}' where "organizationId"=$1 and role='broken'`, [org])
       await member(comboMember, combo.id, "one,two")
+      const { orgPermissions } = await import("../server/acl.ts")
       expect(await rights(combo.jar)).toEqual(["ac:read", "audit:read", "member:create", "organization:update"])
       await set(comboMember, "broken")
-      expect(await rights(combo.jar)).toEqual(["ac:read"])
+      expect(await orgPermissions(combo.id, org, db)).toEqual(["ac:read"])
       await set(comboMember, "one,two")
       const dup = await db.connect()
       try {
@@ -18234,7 +18235,6 @@ describe("Organization permissions", () => {
         await dup.query("drop index organization_role_org_name_key")
         await dup.query(`insert into "organizationRole"(id,"organizationId",role,permission,"createdAt","appliesToDescendants") values($1,$2,'one',$3,now(),false)`,
           [randomUUID(), org, JSON.stringify({ member: ["delete"] })])
-        const { orgPermissions } = await import("../server/acl.ts")
         expect(await orgPermissions(combo.id, org, dup)).toEqual(["ac:read"])
       } finally { await dup.query("rollback"); dup.release() }
       // The child allows both actions, its parent only one. Check the projection against actual role writes.

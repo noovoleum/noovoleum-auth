@@ -1012,6 +1012,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     mode[0] = state
                     page.reload()
                     expect(owner_row.get_by_text("Loading access…" if state == "hold" else "Could not load access", exact=True).filter(visible=True)).to_be_visible()
+                    expect(full).to_be_visible()
                     assert full.get_by_text("Loading access…" if state == "hold" else "Could not load access", exact=True).filter(visible=True).is_visible(), "custom role access waits for the catalog"
                     shot(f"roles-{key}-{state}")
                     mode[0] = "ok"
@@ -1218,15 +1219,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(page.get_by_role("checkbox")).to_have_count(0)
             page.goto(role_list + "/dispatcher?tab=people")
             expect(page.get_by_role("heading", name="dispatcher", exact=True)).to_be_visible()
-            assert page.get_by_text("Choose who holds this role.", exact=False).to_have_count(0), "inactive organization cannot change people"
+            assert page.get_by_text("Choose who holds this role.", exact=False).count() == 0, "inactive organization cannot change people"
             # Unknown is not active: while the member list is still being read, nobody is offered.
             org_eligible[0] = True
             parked_members = []
             page.route("**/v1/engine/orgs/nusantara/members", lambda r: parked_members.append(r), times=1)
             page.goto(role_list + "/dispatcher?tab=people")
             expect(page.get_by_role("heading", name="dispatcher", exact=True)).to_be_visible()
-            assert page.get_by_text("Choose who holds this role.", exact=False).to_have_count(0), "unknown organization activity is not active"
-            assert page.get_by_role("combobox", name="Search people", exact=True).to_have_count(0), "unknown organization activity is not active"
+            assert page.get_by_text("Choose who holds this role.", exact=False).count() == 0, "unknown organization activity is not active"
+            assert page.get_by_role("combobox", name="Search people", exact=True).count() == 0, "unknown organization activity is not active"
             while parked_members:
                 parked_members.pop().fulfill(json={"eligible": True, "more": False, "items": [
                     {"id": m["id"], "user_id": m["user"]["id"], "name": m["user"]["name"], "email": m["user"]["email"],
