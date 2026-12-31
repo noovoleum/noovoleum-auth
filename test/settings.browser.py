@@ -187,6 +187,13 @@ def run(browser, origin, width, theme):
     expect(save).to_have_count(0)
     expect(page.get_by_role("button", name="Upload", exact=True)).to_have_count(0)
 
+    me["orgs"][0].update(role="editor", may=["organization:update"])
+    page.goto(origin + "/orgs/nusantara/settings")
+    expect(page.get_by_label("Name", exact=True)).to_be_enabled()
+    expect(page.get_by_role("button", name="Upload", exact=True)).to_be_visible()
+    expect(page.locator("#org-slug")).to_have_count(0)
+    me["orgs"][0].pop("may")
+
     # An instance admin changes the slug too, and the address follows it.
     me["orgs"][0]["role"] = "owner"
     me.update(orgRead=True, orgManage=True, userRead=True, platformRead=True)

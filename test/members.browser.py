@@ -173,10 +173,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             def me(r):
                 name, email = PEOPLE[viewer["id"]]
-                caps = {**CAPS, **{k: v for k, v in viewer.items() if k != "id"}}
+                caps = {**CAPS, **{k: v for k, v in viewer.items() if k not in ("id", "may")}}
                 staff = [p for cap, p in PLATFORM_PERMISSIONS.items() if caps[cap]]
                 orgs = [{"id": o, "slug": slugs[o], "name": NAMES[o], "role": role_in(o), "permissions": staff if o == "noovoleum" else [] if o in closed else ["nexus:box:read"],
-                         "pinned": o == "noovoleum", "eligible": o not in closed} for o in sorted(rosters, key=NAMES.get) if role_in(o)]
+                         "pinned": o == "noovoleum", "eligible": o not in closed, **({"may": viewer["may"]} if "may" in viewer else {})} for o in sorted(rosters, key=NAMES.get) if role_in(o)]
                 answer(r, "me", {"user": {"id": viewer["id"], "name": name, "email": email, "platformAdmin": caps["platformRead"]}, "orgs": orgs, **caps})
 
             def native(r):
@@ -352,6 +352,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if screenshots:
                     page.screenshot(path=f"{screenshots}/members-{name}-{width}-{theme}.png", animations="disabled")
 
+            for right in ("member:create", "member:update", "member:delete"):
+                sign_in_as("budi", may=[right])
+                page.goto(origin + "/orgs/nusantara/members")
+                expect(person_link("Sari Wulandari")).to_be_visible()
+                assert page.get_by_role("button", name="Add member", exact=True).is_visible() == (right == "member:create"), right
+                for protected in ("ratna", "devi", "budi"):
+                    expect(actions(PEOPLE[protected][1])).to_have_count(0)
+                if right == "member:create":
+                    expect(actions(PEOPLE["sari"][1])).to_have_count(0)
+                else:
+                    actions(PEOPLE["sari"][1]).click()
+                    wanted = "Edit roles" if right == "member:update" else "Remove"
+                    expect(page.get_by_role("menuitem")).to_have_text([wanted])
+                    page.keyboard.press("Escape")
+            sign_in_as("ratna")
             page.goto(origin + "/orgs/nusantara/members")
             expect(page.get_by_role("heading", name="Members", exact=True)).to_be_visible()
             expect(page.get_by_text("Budi Santoso", exact=True)).to_be_visible()

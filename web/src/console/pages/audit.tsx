@@ -9,7 +9,7 @@ import {
 } from "@noovoleum/ui"
 import { ConfirmIdentity, type Proof } from "./access"
 import { CopyValue } from "../components/setting-row"
-import { PageHeader, useMe } from "../shell"
+import { canReadOrgAudit, PageHeader, useMe } from "../shell"
 import { ApiError, answered, json, orgMembersQuery } from "../directory-data"
 import { describeEvent, fieldsOf, tagFor, type Event } from "./audit-event"
 
@@ -333,5 +333,9 @@ export function AuditPage() {
 }
 
 export function OrgAuditPage({ orgId }: { orgId: string }) {
+  const me = useMe(), org = me.orgs.find((o) => o.id === orgId)
+  if (!(org ? canReadOrgAudit(me, org) : me.auditRead)) {
+    return <EmptyState icon={Lock} title="No permission" description="You don’t have permission to view this audit log." />
+  }
   return <AuditLog orgId={orgId} />
 }
