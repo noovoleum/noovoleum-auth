@@ -18256,7 +18256,7 @@ describe("Organization permissions", () => {
       } finally { await dup.query("rollback"); dup.release() }
       // The child allows both actions, its parent only one. Check the projection against actual role writes.
       const childOwner = randomUUID()
-      await member(childOwner, lead.id, "member", child)
+      await member(childOwner, lead.id, "owner", child)
       await qa(`update acl_org_ceiling set resource='nexus:box',action='read' where org_id=$1`, [org])
       await qa(`update acl_org_ceiling set resource='nexus:box' where org_id=$1`, [child])
       const limit = await (await send(lead.jar, `/v1/orgs/${child}/ceiling`)).json()
@@ -18275,7 +18275,6 @@ describe("Organization permissions", () => {
       expect(wide.blocked).toContain("nexus:box:command")
       expect(wide.blocked.every((p: string) => !p.startsWith("auth:"))).toBe(true)
       expect(await status(send(lead.jar, `/v1/engine/orgs/${child}/roles/authy`, "PUT", { permission: { "auth:platform": ["read"] }, was: null }))).toBe(403)
-      await qa(`delete from member where id=$1`, [childOwner])
       await qa(`update acl_org_ceiling set resource='*',action='*' where org_id=any($1)`, [[org, child]])
       await role("weak", { ac: ["read"] })
       await role("strong", strong)
@@ -18423,7 +18422,7 @@ describe("Organization permissions", () => {
       expect(await status(send(editor.jar, `/v1/orgs/${child}/audit`))).toBe(403)
       expect(await status(send(editor.jar, `/v1/engine/orgs/${child}/roles/new`, "PUT", { permission: {}, was: null }))).toBe(403)
       await role("assistant", { ac: ["create"] }, false, child)
-      await qa(`update member set role='assistant' where "organizationId"=$1`, [child])
+      await qa(`update member set role='assistant' where "organizationId"=$1 and "userId"=$2`, [child, editor.id])
       await set(worker, "editor,region")
       expect(await status(send(editor.jar, `/v1/engine/orgs/${child}/roles/new`, "PUT", { permission: strong, was: null }))).toBe(403)
       await qa(`update organization set status='suspended' where id=$1`, [org])
