@@ -13,7 +13,7 @@ import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2"
 import { domainToASCII, domainToUnicode } from "node:url"
 import { activeUser, actorCtx, database, pool, txReader } from "./db.ts"
 import { writeAudit } from "./audit-write.ts"
-import { ac, roles, orgAccess, providerCapability } from "./acl.ts"
+import { ac, roles, orgAccess, providerCapability, roleTokens, PLATFORM_ROLES } from "./acl.ts"
 import { ID_TOKEN_ALG, issuer, origin, sign as signWithKeyTable } from "./keys.ts"
 import { MCP_RESOURCE } from "./mcp-resource.ts"
 import { afterHook, beforeHook, codeIssuance, endAgentsWithSessions, endSpent, hashSecret, MCP_CONNECTION, mcpCode, oneSignIn, organizationHooks, outlives, sessionAuthMethod, verifySecret } from "./guards.ts"
@@ -404,8 +404,31 @@ export const auth = betterAuth({
 const authContext = await auth.$context
 const adapter = (authContext as { adapter?: any } | undefined)?.adapter
 if (adapter?.create) {
+  // The organization plugin creates a member both directly and on a fresh adapter inside accept-invitation.
+  // Check every custom name on the same connection and under the same access lock as the insert.
+  type Create = { model: string; data: Record<string, unknown> }
+  const transact = adapter.transaction.bind(adapter)
+  adapter.transaction = (run: (tx: typeof adapter) => Promise<unknown>) => transact((tx: typeof adapter) => {
+    const insert = tx.create.bind(tx)
+    tx.create = async (input: Create) => {
+      if (input.model === "member") {
+        const c = txReader.getStore()
+        if (!c) throw new Error("Member creation requires a transaction")
+        await c.query(`select revision from acl_revision where one for update`)
+        const names = [...new Set(roleTokens(String(input.data.role)).filter((r) => !Object.hasOwn(roles, r) && !Object.hasOwn(PLATFORM_ROLES, r)))]
+        if (names.length) {
+          const { rows } = await c.query<{ role: string }>(`select role from "organizationRole" where "organizationId"=$1 and role=any($2)`, [input.data.organizationId, names])
+          if (rows.length !== names.length || new Set(rows.map((r) => r.role)).size !== names.length)
+            throw new APIError("BAD_REQUEST", { code: "invalid_role", message: "Unknown organization role" })
+        }
+      }
+      return insert(input)
+    }
+    return run(tx)
+  })
   const create = adapter.create.bind(adapter)
-  adapter.create = async (input: { model: string; data: Record<string, unknown> }) => {
+  adapter.create = async (input: Create) => {
+    if (input.model === "member") return adapter.transaction((tx: typeof adapter) => tx.create(input))
     if (input.model === "verification" && await codeIssuance(input.data, tryGetCurrentAuthEndpointContext())) return { ...input.data }
     if (input.model === "oauthRefreshToken" && input.data.sessionId && await outlives(input.data)) return create({ ...input, data: { ...input.data, sessionId: null } })
     return create(input)

@@ -9,7 +9,7 @@ import { activeUser, asActor, pool, readSnapshot, type Reader, transaction } fro
 export { transaction }
 import { checkPin, hasFactor, hashPin, pinStands, storePin, validPin } from "./pin.ts"
 import { easyPin, needsStrong } from "../shared/step-up.ts"
-import { assertPlatformOwners, chains, ELEVATION_DECIDE, ELEVATION_REQUEST, ManifestError, orgAccess, pathCeiling, platformOrgId, platformRoleGrants, ceiling, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, rolePermissions, tenantAdmin, PLATFORM_ROLES, roleTokens, unsafeText } from "./acl.ts"
+import { assertPlatformOwners, chains, ELEVATION_DECIDE, ELEVATION_REQUEST, ManifestError, orgAccess, pathCeiling, platformOrgId, platformRoleGrants, ceiling, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, rolePermissions, tenantAdmin, orgMay, mayGive, mayChange, permissionMap, storedPermissions, roleRefusal, ROLE_NAME, PLATFORM_ROLES, roleTokens, unsafeText } from "./acl.ts"
 import { approvalOwnedWrite, platformOrgGrantable, TEMPLATE_MAX, tenantGrantable } from "../shared/grants.ts"
 import { cleanRedirect, endAgents, hashSecret, hasPassword, mailedCode, platformRosterReader, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { changelog } from "./changelog.ts"
@@ -677,11 +677,10 @@ async function elevationList(c: Reader, actor: string) {
     }),
   }
 }
-const MEMBER_ROLE = /^[a-z][a-z0-9_-]{0,63}$/
 const MEMBER_EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const reservedMemberRole = (role: string) => role === "owner" || role.toLowerCase().startsWith("platform_")
 const memberRoleName = (role: unknown) => {
-  if (typeof role !== "string" || !MEMBER_ROLE.test(role)) return err(400, "invalid_role")
+  if (typeof role !== "string" || !ROLE_NAME.test(role)) return err(400, "invalid_role")
   if (reservedMemberRole(role)) return err(400, "invalid_role")
   return role
 }
@@ -1186,14 +1185,55 @@ async function readMembers(c: Reader, org: string) {
   return { eligible: (await chains([org], c)).get(org)?.eligible ?? false, more: rows.length > 1000,
     items: rows.slice(0, 1000).map(({ at, ...row }) => ({ ...row, ...(at ? { image: `/v1/engine/users/${row.user_id}/avatar?v=${at.getTime()}` } : {}) })) }
 }
+/** The caller holds the access lock. A pending invitation reserves a name even after expiry. */
+async function writeRole(c: Reader, actor: string, org: string, role: string, body: Record<string, unknown> | null) {
+  const permission = body && permissionMap(body.permission)
+  const was = body && permissionMap(body.was)
+  if (body && (!permission || (body.was !== null && !was) || Object.keys(body).some((k) => k !== "permission" && k !== "was")))
+    return err(400, "invalid_request")
+  const right = !body ? "ac:delete" : was ? "ac:update" : "ac:create"
+  if (!await orgMay(actor, org, right, c)) return err(403, "forbidden")
+  if (!ROLE_NAME.test(role) || reservedMemberRole(role) || role === "admin" || role === "member") return err(400, "invalid_role")
+  if (permission) {
+    const refusal = await roleRefusal(org, permission, c)
+    if (refusal) return err(refusal === "forbidden" ? 403 : 400, refusal)
+  }
+  const { rows } = await c.query<{ id: string; permission: string }>(`select id,permission from "organizationRole" where "organizationId"=$1 and role=$2`, [org, role])
+  if (rows.length > 1) return err(403, "forbidden")
+  const old = rows[0]
+  const inUse = async () => !!(await c.query(`select 1 from member where "organizationId"=$1 and $2=any(string_to_array(role,','))
+    union all select 1 from invitation where "organizationId"=$1 and status='pending' and $2=any(string_to_array(role,',')) limit 1`, [org, role])).rowCount
+  if (right === "ac:create") {
+    if (old) return err(409, "role_exists")
+    if (await inUse()) return err(409, "role_name_in_use")
+    if ((await c.query(`select 1 from "organizationRole" where "organizationId"=$1 offset 99 limit 1`, [org])).rowCount) return err(409, "too_many_roles")
+  } else if (!old) return err(404, "not_found")
+  const next = permission ? Object.entries(permission).flatMap(([r, acts]) => acts.map((a) => `${r}:${a}`)) : []
+  if (!await mayGive(actor, org, old ? [role] : [], c, next)) return err(403, "forbidden")
+  if (!permission) {
+    if (await inUse()) return err(409, "role_in_use")
+    await c.query(`delete from "organizationRole" where id=$1`, [old!.id])
+    return { ok: true }
+  }
+  const id = old?.id ?? randomUUID()
+  if (old) {
+    if (JSON.stringify(storedPermissions(old.permission)) !== JSON.stringify(was)) return err(409, "role_changed")
+    await c.query(`update "organizationRole" set permission=$2,"updatedAt"=now() where id=$1`, [id, JSON.stringify(permission)])
+  } else {
+    await c.query(`insert into "organizationRole"(id,"organizationId",role,permission,"createdAt","appliesToDescendants")
+      values($1,$2,$3,$4,now(),false)`, [id, org, role, JSON.stringify(permission)])
+  }
+  await writeAudit(c, `user:${actor}`, old ? "role.update" : "role.create", { orgId: org, role, permission })
+  return { id }
+}
+
 export const addMember = async (c: Reader, actor: string, org: string, b: Record<string,any>) => {
   if (Object.keys(b).some((k) => !["email","role"].includes(k)) || typeof b.email !== "string" || b.email.length > 254 || /[\u0000-\u001f\u007f]/.test(b.email)) return err(400,"invalid_request")
   const email = b.email.trim().toLowerCase()
   if (!MEMBER_EMAIL.test(email)) return err(400,"invalid_request")
   const requestedRole = memberRoleName(b.role)
   const operator = await platformCapability(actor,"auth:org:manage",c)
-  const tenant = await tenantAdmin(actor,org,c)
-  if (!operator && !tenant) return err(403,"forbidden")
+  if (!operator && (!await orgMay(actor,org,"member:create",c) || !await mayGive(actor,org,[requestedRole],c))) return err(403,"forbidden")
   // The platform org takes plain members here, for app access by template; platform roles go through /staff.
   if (org === await platformOrgId(c) && requestedRole !== "member") return err(403,"forbidden")
   if (!(await chains([org],c)).get(org)?.eligible) return err(409,"inactive_org")
@@ -1207,13 +1247,12 @@ export const addMember = async (c: Reader, actor: string, org: string, b: Record
   return { id: member }
 }
 export const changeMemberRoles = async (c: Reader, actor: string, org: string, member: string, b: Record<string,any>) => {
-  const names = (v: unknown): string[] => v === undefined ? [] : Array.isArray(v) && v.length <= 64 && v.every((x) => typeof x === "string" && MEMBER_ROLE.test(x)) ? [...new Set(v as string[])] : err(400,"invalid_role")
+  const names = (v: unknown): string[] => v === undefined ? [] : Array.isArray(v) && v.length <= 64 && v.every((x) => typeof x === "string" && ROLE_NAME.test(x)) ? [...new Set(v as string[])] : err(400,"invalid_role")
   const add = names(b.add), remove = names(b.remove)
   if (Object.keys(b).some((k) => !["add","remove"].includes(k)) || !(add.length + remove.length) || add.some((x) => remove.includes(x))) return err(400,"invalid_request")
   const pinned = org === await platformOrgId(c)
   const operator = await platformCapability(actor,"auth:org:manage",c)
-  const tenant = !pinned && await tenantAdmin(actor,org,c)
-  if (!operator && !tenant) return err(403,"forbidden")
+  if (!operator && !await orgMay(actor,org,"member:update",c)) return err(403,"forbidden")
   if (!(await chains([org],c)).get(org)?.eligible) return err(409,"inactive_org")
   // The roster is locked and the actor is read from it: two owners removing each other at once leave one. Nobody changes
   // their own role and only an owner changes an owner, so the last one always stays.
@@ -1228,7 +1267,8 @@ export const changeMemberRoles = async (c: Reader, actor: string, org: string, m
   const held = roleTokens(target.role), isOwner = (role: string | undefined) => roleTokens(role ?? "").includes("owner")
   if (hasStaffRole(target.role) || target.userId === actor) return err(403,"protected_member")
   // Only an owner makes an owner, or changes one.
-  if ((isOwner(target.role) || add.includes("owner")) && !(tenant && isOwner(rows.find((row) => row.userId === actor)?.role))) return err(403,"protected_member")
+  if ((isOwner(target.role) || add.includes("owner")) && !isOwner(rows.find((row) => row.userId === actor)?.role)) return err(403,"protected_member")
+  if (!operator && (!await mayChange(actor,org,member,c) || !await mayGive(actor,org,add,c))) return err(403,"protected_member")
   const custom = add.filter((x) => !["owner","admin","member"].includes(x))
   if (custom.some(reservedMemberRole) || (await c.query(`select distinct role from "organizationRole" where "organizationId"=$1 and role=any($2)`,[org,custom])).rowCount !== custom.length) return err(400,"invalid_role")
   const next = [...held.filter((x) => !remove.includes(x)), ...add.filter((x) => !held.includes(x))]
@@ -1553,7 +1593,7 @@ export async function engine(r: Request) {
           return new Response(new Uint8Array(png), { headers: PICTURE })
         })
         if (r.method !== "PUT" && r.method !== "DELETE") return err(404,"not_found")
-        const may = async (c: Reader) => await tenantAdmin(s.userId,org,c) || await platformCapability(s.userId,"auth:org:manage",c)
+        const may = async (c: Reader) => await orgMay(s.userId,org,"organization:update",c) || await platformCapability(s.userId,"auth:org:manage",c)
         if (!await may(pool)) return err(403,"forbidden")
         const png = r.method === "PUT" ? checkedIcon(await boundedBody(r)) : null
         return transaction(async (c) => {
@@ -1732,10 +1772,18 @@ export async function engine(r: Request) {
         if (!pid) return err(404, "not_found")
         // The row's organization decides the gate: read it before step-up for the decision, re-check it under the
         // lock through the step-up closure. The no-op update is the same lock statement the sign-in callbacks use.
-        const outside = (await pool.query(`select "organizationId" org_id, "domainVerified" verified, "samlConfig" is not null saml from "ssoProvider" where "providerId"=$1`, [pid])).rows[0]
+        const outside = (await pool.query(`select id, "organizationId" org_id, "domainVerified" verified, "samlConfig" is not null saml from "ssoProvider" where "providerId"=$1`, [pid])).rows[0]
         if (!outside) return err(404, "not_found")
         if (!await ssoCapable(pool, s.userId, outside.org_id, "sso:connection:manage")) return err(403, "forbidden")
         const gate = (c: Reader) => ssoCapable(c, s.userId, outside.org_id, "sso:connection:manage")
+        const connection = async (c: Reader, lock: boolean) => {
+          const sql = lock ? `update "ssoProvider" set "providerId"=$1 where "providerId"=$1 returning *`
+            : `select * from "ssoProvider" where "providerId"=$1`
+          const [row] = (await c.query(sql, [pid])).rows
+          if (!row) return err(404, "not_found")
+          if (row.id !== outside.id || row.organizationId !== outside.org_id) return err(409, "sso_provider_changed")
+          return row
+        }
         // UPDATE — critical (§5). Identity fields under links are refused with CONFLICT; the domain may change but
         // unverified until its own TXT proof; a protocol the connection did not have, or organizationId/providerId
         // in the body, is refused outright (§5, §3 overrideUserInfo rule).
@@ -1749,16 +1797,25 @@ export async function engine(r: Request) {
           const complete = saml ? await completeSamlConfig(b, pid)
             : await completeOidcConfig({ discoveryUrl: b.discoveryUrl, clientId: b.clientId, clientSecret: b.clientSecret, pkce: b.pkce })
           if (!complete.ok) return err(400, complete.code)
-          const verify = await stepUp(s.userId, s.id, "sso:connection:manage", action, gate)
-          return transaction(async (c) => {
-            const locked = (await c.query(`update "ssoProvider" set "providerId"=$1 where "providerId"=$1 returning *`, [pid])).rows[0]
-            if (!locked) return err(404, "not_found")
-            await verify(c)
-            // The protocol was read outside the lock; a row that no longer carries it is not this connection (§5).
+          const next = complete.config as Record<string, unknown>
+          // Compare with the current connection before asking for confirmation, and again under the access lock.
+          const update = async (c: Reader, lock: boolean) => {
+            const locked = await connection(c, lock)
             const storedText = saml ? locked.samlConfig : locked.oidcConfig
             if (!storedText) return err(409, "sso_provider_changed")
             const stored = JSON.parse(storedText) as Record<string, unknown>
             const links = await linkCount(c, pid)
+            const certificateRotated = saml && samlSigningCerts(stored).join() !== samlSigningCerts(next).join()
+            if (links && (certificateRotated || (!saml && stored.pkce !== false && next.pkce === false))
+              && !await platformCapability(s.userId, "auth:org:manage", c) && !await mayGive(s.userId, outside.org_id, ["owner"], c))
+              return err(409, "owner_required")
+            return { locked, stored, links, certificateRotated }
+          }
+          await readSnapshot((c) => update(c, false))
+          const verify = await stepUp(s.userId, s.id, "sso:connection:manage", action, gate)
+          return transaction(async (c) => {
+            const { locked, stored, links, certificateRotated } = await update(c, true)
+            await verify(c)
             // §5: the IdP's identity does not change under links — OIDC: issuer, any stored endpoint, the discovery URL
             // or the client id; SAML: the IdP's effective entity id and sign-on URL and our SP side. Either is an update
             // of a different IdP: deletion and a new registration. A SAML signing certificate may rotate (§5).
@@ -1776,7 +1833,7 @@ export async function engine(r: Request) {
             await writeAudit(c, `user:${s.userId}`, "sso.connection.updated", {
               providerId: pid, organizationId: locked.organizationId,
               domain: nextDomain ?? locked.domain, ...(domainChanged ? { previousDomain: locked.domain, domainVerified: false } : {}),
-              ...(saml ? { certificateRotated: samlSigningCerts(stored).join() !== samlSigningCerts(complete.config as Record<string, any>).join() }
+              ...(saml ? { certificateRotated }
                 : { secretRotated: stored.clientSecret !== (complete.config as Record<string, unknown>).clientSecret }),
             })
             return reply({ ok: true, providerId: pid, domainVerified: domainChanged ? false : locked.domainVerified })
@@ -1790,8 +1847,7 @@ export async function engine(r: Request) {
           const verify = await stepUp(s.userId, s.id, "sso:connection:manage", action, gate)
           const token = await requestChallengeToken()
           return transaction(async (c) => {
-            const locked = (await c.query(`update "ssoProvider" set "providerId"=$1 where "providerId"=$1 returning "domain"`, [pid])).rows[0]
-            if (!locked) return err(404, "not_found")
+            const locked = await connection(c, true)
             await verify(c)
             await c.query(`update "ssoProvider" set "domainVerificationToken"=$2 where "providerId"=$1`, [pid, token])
             await writeAudit(c, `user:${s.userId}`, "sso.connection.challenge", { providerId: pid, domain: locked.domain })
@@ -1808,8 +1864,7 @@ export async function engine(r: Request) {
           if (!await verifyChallenge(row.domain, row.token)) return err(409, "domain_not_proved")
           const verify = await stepUp(s.userId, s.id, "sso:connection:manage", action, gate)
           return transaction(async (c) => {
-            const locked = (await c.query(`update "ssoProvider" set "providerId"=$1 where "providerId"=$1 returning "domain","domainVerificationToken"`, [pid])).rows[0]
-            if (!locked) return err(404, "not_found")
+            const locked = await connection(c, true)
             await verify(c)
             if (!locked.domainVerificationToken || locked.domainVerificationToken !== row.token) return err(409, "challenge_changed")
             await c.query(`update "ssoProvider" set "domainVerified"=true where "providerId"=$1`, [pid])
@@ -1826,8 +1881,7 @@ export async function engine(r: Request) {
           if (typeof b.confirm !== "string" || !b.confirm) return err(400, "confirm_required")
           const verify = await stepUp(s.userId, s.id, "sso:connection:manage", action, gate)
           return transaction(async (c) => {
-            const locked = (await c.query(`update "ssoProvider" set "providerId"=$1 where "providerId"=$1 returning *`, [pid])).rows[0]
-            if (!locked) return err(404, "not_found")
+            const locked = await connection(c, true)
             await verify(c)
             const org = (await c.query(`select name from organization where id=$1`, [locked.organizationId])).rows[0]
             if (!org || b.confirm !== org.name) return err(409, "confirm_mismatch")
@@ -2576,7 +2630,7 @@ export async function engine(r: Request) {
         if (!org || !member || !ID.test(org) || !ID.test(member)) return err(400,"invalid_id")
         const operator = await platformCapability(s.userId,"auth:org:manage",c)
         const tenant = r.method === "DELETE" && await tenantAdmin(s.userId,org,c)
-        if ((!operator && !tenant) || (r.method === "PATCH" && org === await platformOrgId(c))) return err(403,"forbidden")
+        if (r.method === "PATCH" ? !operator || org === await platformOrgId(c) : !operator && !await orgMay(s.userId,org,"member:delete",c)) return err(403,"forbidden")
         if (!(await chains([org],c)).get(org)?.eligible) return err(409,"inactive_org")
         const role: unknown = b.role
         if (r.method === "PATCH") {
@@ -2590,6 +2644,7 @@ export async function engine(r: Request) {
         const mine = owner && tenant ? (await c.query<{role: string}>(`select role from member where "organizationId"=$1 and "userId"=$2`,[org,s.userId])).rows[0]?.role : undefined
         if (hasStaffRole(target.role) || (operator && !tenant && target.userId === s.userId) || (owner && !roleTokens(mine ?? "").includes("owner"))) return err(403,"protected_member")
         if (r.method === "DELETE") {
+          if (!operator && !await mayChange(s.userId,org,member,c)) return err(403,"protected_member")
           if (owner) {
             const rows = (await c.query<{role: string}>(`select role from member where "organizationId"=$1 for update`,[org])).rows
             const owners = rows.filter((row) => row.role.split(",").some((token) => token === "owner")).length
@@ -2610,6 +2665,11 @@ export async function engine(r: Request) {
         const [,org,,member] = p
         if (!org || !member || !ID.test(org) || !ID.test(member)) return err(400,"invalid_id")
         return reply(await changeMemberRoles(c,s.userId,org,member,b))
+      })
+      if (p[0] === "orgs" && p[2] === "roles" && p.length === 4 && (r.method === "PUT" || r.method === "DELETE")) return transaction(async (c) => {
+        const [,org,,role] = p
+        if (!org || !role || !ID.test(org)) return err(400,"invalid_id")
+        return reply(await writeRole(c, s.userId, org, role, r.method === "PUT" ? b : null))
       })
       if (p[0] === "orgs" && p[2] === "usage" && p.length === 3 && r.method === "GET") return readSnapshot(async (c) => {
         const org = p[1]

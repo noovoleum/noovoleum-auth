@@ -384,7 +384,7 @@ export const samlSigningCerts = (cfg: Record<string, any>): string[] => {
   try {
     const certs = samlIdentityProvider(cfg as SAMLConfig).entityMeta.getX509Certificate("signing")
     const list = Array.isArray(certs) ? certs : certs ? [certs] : []
-    return list.flatMap((c: unknown) => typeof c === "string" && c ? [certBody(c)] : []).filter(Boolean).sort()
+    return [...new Set(list.flatMap((c: unknown) => typeof c === "string" && c ? [certBody(c)] : []).filter(Boolean))].sort()
   } catch { return [] }
 }
 /** §5: the full plugin identity tuple — IdP entity id, redirect and POST SSO locations, and our SP tuple
