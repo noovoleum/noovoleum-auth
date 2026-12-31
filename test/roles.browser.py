@@ -979,6 +979,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(owner_row.get_by_text("Built-in", exact=True).filter(visible=True)).to_be_visible()
             if not phone:
                 expect(owner_row.get_by_text("8 of 10", exact=True)).to_be_visible()
+                expect(owner_row.get_by_role("button", name="Nexus 23 of 24", exact=True)).to_be_visible()
+                assert owner_row.get_by_text(re.compile(r"\b0 of ")).count() == 0, "a built-in role names only the apps this organization has"
             expect(page.get_by_role("table", name="Roles", exact=True)).to_be_visible()
             full = page.locator("tbody tr", has_text="full_ops")
             expect(full.get_by_text("Nexus 23", exact=True) if phone else full.get_by_role("button", name="23 of 24", exact=True)).to_be_visible()

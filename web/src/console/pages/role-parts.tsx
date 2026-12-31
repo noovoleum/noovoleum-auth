@@ -180,11 +180,11 @@ function RoleAccessCell({ row, apps, names, known, access }: {
   return (
     <div className="grid min-w-0 gap-1.5">
       {!!auth.length && <AppAccessLine info={{ name: "NoovAuth", text: "NoovAuth" }} words={words} onCount={auth.length} total={authPermissions.length} />}
-      {builtin ? <AppAccessLine info={{ name: "Apps", text: "Apps" }} onCount={permissions.length - auth.length}
-        total={apps.flatMap((a) => a.permissions).length} words={apps.map((a) => {
-          const held = byApp.get(a.app) ?? []
+      {builtin ? byApp.size > 0 && <AppAccessLine info={{ name: "Apps", text: "Apps" }} onCount={permissions.length - auth.length}
+        total={apps.filter((a) => byApp.has(a.app)).flatMap((a) => a.permissions).length} words={apps.filter((a) => byApp.has(a.app)).map((a) => {
+          const held = byApp.get(a.app)!
           return { id: a.app, text: `${names.get(a.app)?.text} ${held.length} of ${a.permissions.length}`,
-            detail: held.map((p) => p.slice(a.app.length + 1).replace(":", ": ")).join("; ") || "None" }
+            detail: held.map((p) => p.slice(a.app.length + 1).replace(":", ": ")).join("; ") }
         })} /> : appOrder.map((appId) => {
         const on = byApp.get(appId)!
         const appEntry = apps.find((a) => a.app === appId)
