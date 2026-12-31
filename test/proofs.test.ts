@@ -4955,6 +4955,8 @@ describe("P25 step-up v2: a critical action takes a passkey, an authenticator co
       await check("POST /v1/engine/orgs/:org/members", "session", { email: codeless, role: "member" }, 201)
       await check("PATCH /v1/engine/orgs/:org/members/:member", "session", { role: "admin" })
       await check("PATCH /v1/engine/orgs/:org/members/:member/roles", "session", { remove: ["admin"] })
+      await check("PUT /v1/engine/orgs/:org/roles/:role", "session", { was: null, permission: {} }, 403, { role: "sample" })
+      await check("DELETE /v1/engine/orgs/:org/roles/:role", "session", {}, 403, { role: "sample" })
       await check("PUT /v1/engine/orgs/:org/templates/:id", "session", { name: "Role", permissions: [], version: 1 }, 200, { id: "sample" })
       for (const method of ["PUT", "DELETE"]) await check(`${method} /v1/engine/orgs/:org/templates/:id/members/:member`, "session", {}, 200, { id: "sample" })
       await check("DELETE /v1/engine/orgs/:org/templates/:id", "session", {}, 200, { id: "sample" })
@@ -15677,6 +15679,47 @@ syncBuiltinESMExports();`)
     }
   }, 120_000)
 
+  test("connection writes bind the organization and row checked before confirmation", async () => {
+    const org = await mkOrg("row"), other = await mkOrg("else"), idp = await stubIdp()
+    const mgr = await mkMember(org, "row", { "sso:connection": ["manage"] })
+    const saved = await seedConnection(org.id, { config: idp.currentConfig() }), txt = `${REG_DIR}/row-${hex()}.json`
+    const { port, srv } = await dnsServer(txt)
+    try {
+      await waitHealthy(`http://127.0.0.1:${port}`, "server", srv)
+      reqBase = `http://127.0.0.1:${port}`
+      const path = `sso/connections/${saved.providerId}`
+      const challenge = await engineCall(mgr.jar, "POST", `${path}/challenge`, { confirm: true, ...await proofOf(mgr.uid) })
+      expect(challenge.status).toBe(200)
+      await Bun.write(txt, JSON.stringify({ [`_noovoleum-auth.${saved.domain}`]: [challenge.body.token] }))
+      const config = { discoveryUrl: idp.docUrl, clientId: idp.clientId, clientSecret: idp.clientSecret, confirm: true }
+      for (const [suffix, body] of [["", config], ["/challenge", { confirm: true }], ["/verify", {}], ["/delete", { confirm: org.name }]] as const) {
+        for (const field of ["id", "organizationId"]) {
+          const fence = await db.connect()
+          try {
+            await fence.query("begin")
+            await fence.query("select set_config('noov.actor','test:fixture',true)")
+            const { rows: [{ pid }] } = await fence.query("select pg_backend_pid() pid from acl_revision where one for update")
+            const writing = engineCall(mgr.jar, "POST", path + suffix, body)
+            await blockedBy(pid, "select revision from acl_revision%")
+            await fence.query(`update "ssoProvider" set "${field}"=$2 where "providerId"=$1`, [saved.providerId, field === "id" ? randomUUID() : other.id])
+            await fence.query("commit")
+            const result = await writing
+            expect([suffix, field, result.status, result.body.code]).toEqual([suffix, field, 409, "sso_provider_changed"])
+          } finally { await fence.query("rollback"); fence.release() }
+          await qa(`update "ssoProvider" set id=$2,"organizationId"=$3 where "providerId"=$1`, [saved.providerId, saved.id, org.id])
+        }
+      }
+    } finally {
+      reqBase = BASE
+      await stopServer(srv)
+      idp.close()
+      await qa(`delete from "ssoProvider" where "providerId"=$1`, [saved.providerId])
+      await qa(`delete from acl_org_ceiling where org_id=any($1)`, [[org.id, other.id]])
+      await qa(`delete from organization where id=any($1)`, [[org.id, other.id]])
+      await qa(`delete from "user" where id=$1`, [mgr.uid])
+    }
+  }, 120_000)
+
   test("f sso domain challenge and verify: TXT host and token issue, an unproved domain is refused, a re-issued token refuses verify, and a proved domain verifies", async () => {
     const txtFile = `${REG_DIR}/sso-txt-${hex()}.json`
     await Bun.write(txtFile, "{}")
@@ -16612,6 +16655,79 @@ syncBuiltinESMExports();`)
       expect(await q(`select 1 from "user" where email=$1`, [unknownEmail])).toEqual([])
     }, 120_000)
 
+    test("linked connections require their own owner or an instance manager for signing changes and disabling PKCE", async () => {
+      const pin = await ORG("noovoleum"), staff = randomUUID(), idp = mkIdp(), next = mkIdp(), oidc = await stubIdp()
+      const org = await mkOrg("trust"), manager = await mkMember(org, "trust", { "sso:connection": ["manage"] })
+      const saml = await seedSaml(org.id, idp), codeOrg = await mkOrg("code")
+      const code = await seedConnection(codeOrg.id, { config: oidc.currentConfig() })
+      const added = await qa(`insert into acl_org_ceiling values($1,'*','*') on conflict do nothing returning org_id`, [pin])
+      const certs = { idpEntityId: idp.entityId, ssoUrl: idp.ssoUrl, certificate: [next.cert.pem, idp.cert.pem] }
+      const disable = { discoveryUrl: oidc.docUrl, clientId: oidc.clientId, clientSecret: oidc.clientSecret, pkce: false }
+      const post = (pid: string, change: object, proof: object = {}) => engineCall(manager.jar, "POST", `sso/connections/${pid}`, { ...change, ...proof, confirm: true })
+      const restore = async () => {
+        await qa(`update "ssoProvider" set "samlConfig"=$2 where id=$1`, [saml.id, JSON.stringify(samlConfigOf(saml.providerId, idp))])
+        await qa(`update "ssoProvider" set "oidcConfig"=$2 where id=$1`, [code.id, JSON.stringify(code.config)])
+      }
+      try {
+        await grantManager(codeOrg, manager.uid, manager.role)
+        const as = (name: string) => qa(`update member set role=$2 where "userId"=$1 and "organizationId"=any($3)`, [manager.uid, name, [org.id, codeOrg.id]])
+        const proof = await proofOf(manager.uid)
+        for (const role of [manager.role, "admin"]) {
+          await as(role)
+          for (const [pid, change] of [[saml.providerId, certs], [code.providerId, disable]] as const) {
+            await seedLink(pid, `person-${hex()}`, manager.uid)
+            const before = [await usedRows(manager.uid), await attemptRows(manager.uid)]
+            const denied = await post(pid, change, proof)
+            expect([role, pid, denied.status, denied.body.code]).toEqual([role, pid, 409, "owner_required"])
+            expect([await usedRows(manager.uid), await attemptRows(manager.uid)]).toEqual(before)
+            await qa(`delete from account where "providerId"=$1`, [pid])
+            expect((await post(pid, change, role === manager.role && pid === saml.providerId ? proof : {})).status).toBe(200)
+          }
+          await seedLink(saml.providerId, `person-${hex()}`, manager.uid)
+          const same = await post(saml.providerId, { ...certs, certificate: [idp.cert.pem, next.cert.pem, idp.cert.pem] })
+          expect([same.status, same.body.code]).toEqual([200, undefined])
+          await qa(`delete from account where "providerId"=$1`, [saml.providerId])
+          await restore()
+        }
+        // A link committed while the update waits changes the answer under the lock.
+        const fence = await db.connect()
+        try {
+          await fence.query("begin")
+          await fence.query("select set_config('noov.actor','test:fixture',true)")
+          const { rows: [{ pid }] } = await fence.query(`select pg_backend_pid() pid from acl_revision where one for update`)
+          const pending = post(code.providerId, disable)
+          await blockedBy(pid, "select revision from acl_revision%")
+          await fence.query(`insert into account(id,"accountId","providerId","userId","createdAt","updatedAt") values($1,$2,$3,$4,now(),now())`,
+            [randomUUID(), hex(), code.providerId, manager.uid])
+          await fence.query("commit")
+          const result = await pending
+          expect([result.status, result.body.code]).toEqual([409, "owner_required"])
+        } finally { await fence.query("rollback"); fence.release() }
+        await seedLink(saml.providerId, hex(), manager.uid)
+        // The parent owner also manages the child connection, but does not own the child.
+        await as(manager.role)
+        await qa(`update organization set "parentId"=$1 where id=$2`, [org.id, codeOrg.id])
+        await qa(`update member set role='owner' where "organizationId"=$1 and "userId"=$2`, [org.id, manager.uid])
+        const parent = await post(code.providerId, disable)
+        expect([parent.status, parent.body.code]).toEqual([409, "owner_required"])
+        for (const role of ["platform_admin", "owner"]) {
+          if (role === "platform_admin") await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [staff, pin, manager.uid])
+          else { await qa(`delete from member where id=$1`, [staff]); await as(role) }
+          expect([role, (await post(saml.providerId, certs)).status, (await post(code.providerId, disable)).status]).toEqual([role, 200, 200])
+          await restore()
+        }
+      } finally {
+        oidc.close()
+        await qa(`delete from member where id=$1`, [staff])
+        if (added.length) await qa(`delete from acl_org_ceiling where org_id=$1 and resource='*' and action='*'`, [pin])
+        await qa(`delete from account where "providerId"=any($1)`, [[code.providerId, saml.providerId]])
+        await qa(`delete from "ssoProvider" where id=any($1)`, [[code.id, saml.id]])
+        await qa(`delete from acl_org_ceiling where org_id=any($1)`, [[org.id, codeOrg.id]])
+        await qa(`delete from organization where id=any($1)`, [[org.id, codeOrg.id]])
+        await qa(`delete from "user" where id=$1`, [manager.uid])
+      }
+    }, 120_000)
+
     test("f saml update: a certificate rotates under links and is audited; identity changes under links conflict; the old key stops signing anyone in", async () => {
       const idp = mkIdp()
       const org = await mkOrg("samlu")
@@ -16624,6 +16740,9 @@ syncBuiltinESMExports();`)
       const manual = (over: Record<string, unknown> = {}) => ({ idpEntityId: idp.entityId, ssoUrl: idp.ssoUrl, certificate: rotated.cert.pem, confirm: true, ...over })
       try {
         const proof = await mgr.su.next()
+        const refused = await engineCall(mgr.jar, "POST", `sso/connections/${c.providerId}`, { ...manual(), ...proof })
+        expect([refused.status, refused.body.code, await usedRows(mgr.uid)]).toEqual([409, "owner_required", []])
+        await qa(`update member set role='owner' where "organizationId"=$1 and "userId"=$2`, [org.id, mgr.uid])
         const before = await snapshot()
         for (const [name, over] of [["entity", { idpEntityId: `${idp.entityId}/other` }], ["sso", { ssoUrl: `${idp.ssoUrl}/other` }],
           ["entity via metadata", { idpEntityId: undefined, ssoUrl: undefined, certificate: undefined, metadataXml: samlIdp(`${idp.entityId}/moved`, idp.ssoUrl).metadata }],
@@ -16677,6 +16796,10 @@ syncBuiltinESMExports();`)
         const gs = await req(host, "/api/auth/get-session", { jar })
         expect(((await gs.json()) as any)?.user?.id).toBe(member.uid)
       } finally {
+        await qa(`delete from account where "providerId"=$1`, [c.providerId])
+        await qa(`delete from "ssoProvider" where id=$1`, [c.id])
+        await qa(`delete from acl_org_ceiling where org_id=$1`, [org.id])
+        await qa(`delete from organization where id=$1`, [org.id])
         await mgr.su.cleanup()
       }
     }, 120_000)
@@ -18029,6 +18152,310 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
 })
 
 // ---- MCP: Auth's admin actions for a client that acts as the person (contract/designs/auth-mcp.md) ---------------------
+describe("Organization permissions", () => {
+  test("unreadable stored permissions do not supply a grant map", async () => {
+    const { storedPermissions } = await import("../server/acl.ts")
+    expect(() => storedPermissions("{")).not.toThrow()
+    expect(storedPermissions("{")).toBeNull()
+    expect(storedPermissions('{"audit":["read"],"ac":0}')).toBeNull()
+    expect(storedPermissions('{"audit":["read"]}')).toEqual({ audit: ["read"] })
+  })
+
+  test("delegation checks the member, existing grants, replacements and linked app roles", async () => {
+    const host = new URL(ORIGIN).host, tag = randomBytes(4).toString("hex"), pin = await ORG("noovoleum")
+    const org = randomUUID(), child = randomUUID(), worker = randomUUID(), target = randomUUID(), owner = randomUUID(), admin = randomUUID()
+    const outsider = `new-${tag}@noov.test`, staff = randomUUID(), platformRole = `local_${tag}`
+    const users: string[] = []
+    const person = async (name: string, email = `${name.toLowerCase()}-${tag}@noov.test`) => {
+      const id = await cli("user", email, name)
+      users.push(id)
+      return { id, email, jar: await signIn(A_HOST, email) }
+    }
+    const role = (name: string, permission: object, below = false, at: string = org) =>
+      qa(`insert into "organizationRole"(id,"organizationId",role,permission,"createdAt","appliesToDescendants") values($1,$2,$3,$4,now(),$5)`,
+        [randomUUID(), at, name, JSON.stringify(permission), below])
+    const member = (id: string, user: string, name: string, at: string = org) =>
+      qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`, [id, at, user, name])
+    const set = (id: string, name: string) => qa(`update member set role=$2 where id=$1`, [id, name])
+    const send = (jar: Jar, path: string, method = "GET", body?: object) => req(host, path, { jar, method,
+      headers: { ...json(0), origin: ORIGIN }, ...(body && { body: JSON.stringify(body) }) })
+    const native = (jar: Jar, path: string, body: object) => send(jar, `/api/auth/organization/${path}`, "POST", { organizationId: org, ...body })
+    const status = async (r: Promise<Response>) => (await r).status
+    const conflict = async (r: Promise<Response>, code: string) => {
+      const result = await r
+      expect([result.status, (await result.json()).code]).toEqual([409, code])
+    }
+    const base = `/v1/engine/orgs/${org}`, audit = `/v1/orgs/${org}/audit`
+    const introduced = await qa(`insert into acl_org_ceiling values($1,'*','*') on conflict do nothing returning org_id`, [pin])
+    try {
+      const lead = await person("Lead"), deputy = await person("Deputy"), editor = await person("Editor"), peer = await person("Peer"), guest = await person("Guest", outsider)
+      for (const id of [org, child]) {
+        await qa(`insert into organization(id,name,slug,"createdAt",kind,status,"parentId") values($1,'Office',$1,now(),'partner','active',$2)`, [id, id === org ? null : org])
+        await qa(`insert into acl_org_ceiling values($1,'*','*')`, [id])
+      }
+      await member(owner, lead.id, "owner")
+      await member(admin, deputy.id, "admin")
+      await member(worker, editor.id, "editor")
+      await member(target, peer.id, "member")
+      const call = (path: string, method: string, body?: object) => send(editor.jar, base + path, method, body)
+      const add = (name: string) => call("/members", "POST", { email: outsider, role: name })
+      const change = (id: string, ...names: string[]) => call(`/members/${id}/roles`, "PATCH", { add: names })
+      const remove = (id: string) => call(`/members/${id}`, "DELETE")
+      const save = (name: string, permission: object, was: object | null = null) => call(`/roles/${name}`, "PUT", { permission, was })
+      const drop = (name: string) => call(`/roles/${name}`, "DELETE")
+      const edit = (permission: object) => qa(`update "organizationRole" set permission=$2 where "organizationId"=$1 and role='editor'`, [org, JSON.stringify(permission)])
+      const strong = { "nexus:box": ["command"] }, read = { "nexus:box": ["read"] }
+      const delegated = { member: ["create", "update", "delete"], ac: ["create", "read", "update", "delete"], audit: ["read"], organization: ["update"] }
+      await role("editor", delegated)
+      await role("weak", { ac: ["read"] })
+      await role("strong", strong)
+      await role("old", { invitation: ["create"] })
+      await role("branch", {}, true)
+      await role("sleeping", { "retired:log": ["read"] })
+      await role("reader", read)
+      await role("remover", { ac: ["delete"] })
+      for (const [grant, attempt] of [
+        [{ ac: ["create"] }, () => save("extra", { member: ["delete"] })],
+        [{ ac: ["update"] }, () => save("weak", { audit: ["read"] }, { ac: ["read"] })],
+        [{ member: ["update"] }, () => change(target, "remover")],
+        [{ member: ["create"] }, () => add("remover")],
+      ] as const) {
+        await edit(grant)
+        expect([grant, await status(attempt())]).toEqual([grant, 403])
+      }
+      await edit(delegated)
+      expect(await status(add("admin"))).toBe(403)
+      expect(await status(add("strong"))).toBe(403)
+      for (const name of ["admin", "owner", "strong", "old", "branch", "missing", "sleeping"]) {
+        expect([name, await status(change(target, "weak", name))]).toEqual([name, 403])
+      }
+      for (const id of [admin, owner, worker]) {
+        expect(await status(change(id, "weak"))).toBe(403)
+        expect(await status(remove(id))).toBe(403)
+      }
+      for (const name of ["strong", "missing", "branch", "old"]) {
+        await set(target, `member,${name}`)
+        expect([name, await status(change(target, "weak")), await status(remove(target))]).toEqual([name, 403, 403])
+      }
+      await set(target, "member,strong")
+      expect(await status(call(`/members/${target}/roles`, "PATCH", { remove: ["strong"] }))).toBe(403)
+      expect(await status(drop("strong"))).toBe(403) // authorization precedes the in-use conflict
+      await set(target, "member")
+      expect(await status(save("strong", {}, {}))).toBe(403) // authorization precedes a stale edit
+      expect(await status(drop("strong"))).toBe(403)
+      expect(await status(save("weak", strong, { ac: ["read"] }))).toBe(403)
+      expect(await status(save("new", strong))).toBe(403)
+      expect(await status(save("old", {}, { invitation: ["create"] }))).toBe(403)
+      await set(target, "member")
+      await qa(`insert into acl_template(org_id,id,name,permissions,version) values($1,'desk','Desk',$2,1)`, [org, JSON.stringify(["nexus:box:command"])])
+      const attach = (id: string) => qa(`insert into acl_attachment(org_id,template_id,member_id) values($1,'desk',$2)`, [org, id])
+      await attach(target)
+      expect(await status(change(target, "weak"))).toBe(403)
+      expect(await status(remove(target))).toBe(403)
+      await attach(worker)
+      expect(await status(change(target, "strong"))).toBe(200)
+      expect(await status(save("copy", strong))).toBe(200)
+      await qa(`update acl_org_ceiling set resource='nexus:box',action='read' where org_id=$1`, [org])
+      expect(await status(change(target, "weak"))).toBe(403)
+      expect(await status(drop("strong"))).toBe(403)
+      await set(target, "member")
+      await qa(`delete from acl_attachment where member_id=$1`, [target])
+      expect(await status(change(target, "strong"))).toBe(403)
+      await qa(`update acl_org_ceiling set resource='*',action='*' where org_id=$1`, [org])
+      await qa(`delete from acl_attachment where member_id=$1`, [worker])
+      await role("region", strong, true)
+      await set(worker, "editor,region,reader")
+      await edit({ ...delegated, ...read })
+      expect(await status(change(target, "reader", "strong"))).toBe(200)
+      const claims = decodeJwt((await login(editor.jar, nexus)).access_token) as { orgs: { id: string; permissions: string[] }[] }
+      expect(claims.orgs.filter((o) => o.id === org).flatMap((o) => o.permissions).sort()).toEqual(["nexus:box:command", "nexus:box:read"])
+      await set(worker, "editor")
+      await edit(delegated)
+      await set(target, "member,weak")
+      await conflict(drop("weak"), "role_in_use")
+      await set(target, "member,vacant")
+      await conflict(save("vacant", {}), "role_name_in_use")
+      await set(target, "member")
+      const invite = await native(lead.jar, "invite-member", { email: outsider, role: "weak" })
+      expect(invite.status).toBe(200)
+      const invitationId = (await invite.json()).id
+      for (const [path, body] of [
+        ["invite-member", { email: outsider, role: "member" }], ["invite-member", { email: outsider, role: "member", resend: true }],
+        ["cancel-invitation", { invitationId }], ["remove-member", { memberIdOrEmail: target }],
+        ["update-member-role", { memberId: target, role: "weak" }], ["create-role", { role: "extra", permission: {} }],
+        ["update-role", { roleName: "weak", data: { permission: {} } }], ["delete-role", { roleName: "weak" }],
+      ] as const) expect([path, await status(native(editor.jar, path, body))]).toEqual([path, 403])
+      await qa(`update invitation set role='member,weak,vacant',"expiresAt"=now()-interval '1 day' where id=$1`, [invitationId])
+      await conflict(drop("weak"), "role_in_use")
+      await conflict(save("vacant", {}), "role_name_in_use")
+      await qa(`update invitation set role='member,vacant',"expiresAt"=now()+interval '1 day' where id=$1`, [invitationId])
+      expect(await status(native(guest.jar, "accept-invitation", { invitationId }))).toBe(400)
+      expect(await q(`select status from invitation where id=$1`, [invitationId])).toEqual([{ status: "pending" }])
+      expect(await q(`select 1 from member where "userId"=$1`, [guest.id])).toEqual([])
+      await role("vacant", {})
+      const fence = await db.connect()
+      try {
+        await fence.query("begin")
+        await fence.query("select set_config('noov.actor','test:fixture',true)")
+        const { rows: [{ pid }] } = await fence.query("select pg_backend_pid() pid from acl_revision where one for update")
+        const accepting = native(guest.jar, "accept-invitation", { invitationId })
+        // Without the explicit lock the insert itself would still wait here, after checking the role.
+        await blockedBy(pid)
+        await fence.query(`delete from "organizationRole" where "organizationId"=$1 and role='vacant'`, [org])
+        await fence.query("commit")
+        expect((await accepting).status).toBe(400)
+        expect(await q(`select status from invitation where id=$1`, [invitationId])).toEqual([{ status: "pending" }])
+        expect(await q(`select 1 from member where "userId"=$1`, [guest.id])).toEqual([])
+      } finally { await fence.query("rollback"); fence.release() }
+      await role("vacant", {})
+      expect(await status(native(guest.jar, "accept-invitation", { invitationId }))).toBe(200)
+      const [joined] = await q(`select id,role from member where "userId"=$1`, [guest.id])
+      expect(joined.role).toBe("member,vacant")
+      expect(await status(remove(joined.id))).toBe(200)
+      for (const body of [{}, { permission: {} }, { permission: {}, was: [] }, { permission: { member: [0] }, was: null }, { permission: {}, was: null, role: "other" }])
+        expect(await status(call("/roles/new", "PUT", body))).toBe(400)
+      for (const name of ["owner", "admin", "member", "platform_admin", "Bad"]) {
+        expect([await status(save(name, {})), await status(drop(name))]).toEqual([400, 400])
+      }
+      expect([await status(drop("gone")), await status(save("gone", {}, {}))]).toEqual([404, 404])
+      await conflict(save("weak", {}), "role_exists")
+      const map = { ac: ["read", "update"], member: ["delete"] }
+      expect(await status(save("fresh", { member: ["delete"], ac: ["update", "read", "read"], team: [] }))).toBe(200)
+      const saved = () => q(`select permission,"appliesToDescendants" sub,"updatedAt" is not null changed from "organizationRole" where "organizationId"=$1 and role='fresh'`, [org])
+      expect(await saved()).toEqual([{ permission: JSON.stringify(map), sub: false, changed: false }])
+      await conflict(save("fresh", {}, {}), "role_changed")
+      expect(await status(save("fresh", {}, { member: ["delete"], ac: ["update", "read", "read"] }))).toBe(200)
+      expect(await saved()).toEqual([{ permission: "{}", sub: false, changed: true }])
+      expect(await q(`select type from event_outbox where class='audit' and data->>'org_id'=$1 and data->>'role'='fresh' order by type`, [org]))
+        .toEqual([{ type: "org.role.created" }, { type: "org.role.updated" }])
+      await qa(`update "organizationRole" set "appliesToDescendants"=true where "organizationId"=$1 and role='fresh'`, [org])
+      expect([await status(save("fresh", {}, {})), await status(drop("fresh"))]).toEqual([403, 403])
+      for (const [jar, name] of [[lead.jar, "lead"], [deputy.jar, "deputy"]] as const) {
+        expect(await status(native(jar, "create-role", { role: name, permission: { audit: ["read"] } }))).toBe(200)
+        for (const permission of [{ invitation: ["create"] }, { team: ["create"] }, { organization: ["delete"] }]) {
+          expect(await status(native(jar, "create-role", { role: "extra", permission }))).toBe(403)
+          expect(await status(send(jar, `${base}/roles/extra`, "PUT", { permission, was: null }))).toBe(403)
+        }
+      }
+      await qa(`insert into acl_permission(app,resource,action) values('nexus',$1,'edit')`, [`nexus:station.x${tag}`])
+      expect(await status(send(lead.jar, `${base}/roles/extra`, "PUT", { permission: { [`nexus:station.x${tag}`]: ["edit"] }, was: null }))).toBe(403)
+      const log = async (jar: Jar) => (await send(jar, audit)).json()
+      const view = await log(editor.jar)
+      expect(view).toEqual(await log(lead.jar))
+      expect(JSON.stringify(view)).toContain(editor.email)
+      expect(await status(send(editor.jar, `${audit}/export`, "POST", {}))).toBe(403)
+      expect(await status(send(editor.jar, `/v1/orgs/${child}/audit`))).toBe(403)
+      expect(await status(native(editor.jar, "update", { data: { slug: "changed" } }))).toBe(400)
+      expect(await status(call("", "PATCH", { slug: "changed" }))).toBe(403)
+      const image = PNG.sync.write(new PNG({ width: 4, height: 4 }))
+      await qa(`update "organizationRole" set "appliesToDescendants"=true where "organizationId"=$1 and role='editor'`, [org])
+      await member(randomUUID(), editor.id, "member", child)
+      expect(await status(send(editor.jar, `/v1/orgs/${child}/audit`))).toBe(403)
+      expect(await status(send(editor.jar, `/v1/engine/orgs/${child}/roles/new`, "PUT", { permission: {}, was: null }))).toBe(403)
+      await role("assistant", { ac: ["create"] }, false, child)
+      await qa(`update member set role='assistant' where "organizationId"=$1`, [child])
+      await set(worker, "editor,region")
+      expect(await status(send(editor.jar, `/v1/engine/orgs/${child}/roles/new`, "PUT", { permission: strong, was: null }))).toBe(403)
+      await qa(`update organization set status='suspended' where id=$1`, [org])
+      expect(await status(send(editor.jar, audit))).toBe(403)
+      expect(await status(send(editor.jar, `/v1/engine/orgs/${child}/roles/new`, "PUT", { permission: {}, was: null }))).toBe(403)
+      await set(worker, "editor")
+      await qa(`update organization set status='active' where id=$1`, [org])
+      await member(staff, editor.id, platformRole, pin)
+      await role(platformRole, delegated, false, pin)
+      expect(await status(send(editor.jar, `/v1/orgs/${pin}/audit`))).toBe(403)
+      await set(staff, "platform_admin")
+      expect(await status(change(worker, "admin"))).toBe(403)
+      expect(await status(remove(worker))).toBe(403)
+      await set(staff, "member")
+      const { orgMay } = await import("../server/acl.ts")
+      expect(await orgMay(editor.id, org, "audit:read", db)).toBe(true)
+      expect(await orgMay(lead.id, org, "organization:delete", db)).toBe(false)
+      expect(await orgMay(peer.id, org, "ac:read", db)).toBe(true)
+      expect(await orgMay(guest.id, org, "ac:read", db)).toBe(false)
+      await qa(`update "user" set banned=true where id=$1`, [editor.id])
+      expect(await orgMay(editor.id, org, "audit:read", db)).toBe(false)
+      await qa(`update "user" set banned=false where id=$1`, [editor.id])
+      await qa(`update "organizationRole" set "appliesToDescendants"=false where "organizationId"=$1 and role='editor'`, [org])
+      // Each row grants one action and tries every column. Keep targets valid even for the refused requests.
+      const provider = `entry-${tag}`
+      await qa(`insert into "ssoProvider"(id,issuer,"oidcConfig","providerId","organizationId",domain) values($1,'https://login.example','{}',$2,$3,$4)`, [randomUUID(), provider, org, `${provider}.example`])
+
+      const actions: [string, number, () => Promise<Response>][] = [
+        ["member:create", 201, () => add("member")], ["member:update", 200, () => change(target, "weak")],
+        ["member:delete", 200, () => remove(target)], ["ac:create", 200, () => save("made", { ac: ["read"] })],
+        ["ac:update", 200, () => save("weak", {}, { ac: ["read"] })], ["ac:delete", 200, () => drop("weak")],
+        ["organization:update", 200, () => native(editor.jar, "update", { data: { name: "New Office" } })],
+        ["audit:read", 200, () => send(editor.jar, audit)],
+        ["sso:connection:read", 200, () => send(editor.jar, `/v1/engine/sso/connections?orgId=${org}`)],
+        ["sso:connection:manage", 200, async () => send(editor.jar, `/v1/engine/sso/connections/${provider}/challenge`, "POST", { confirm: true, ...await proofOf(editor.id) })],
+      ]
+      for (const [grant] of actions) {
+        await edit({ [grant.slice(0, grant.lastIndexOf(":"))]: [grant.slice(grant.lastIndexOf(":") + 1)] })
+        const picture = grant === "organization:update" ? 200 : 403
+        const put = await req(host, `${base}/avatar`, { jar: editor.jar, method: "PUT", headers: { origin: ORIGIN }, body: new Uint8Array(image) })
+        expect([grant, put.status, await status(call("/avatar", "DELETE"))]).toEqual([grant, picture, picture])
+        for (const [action, success, run] of actions) {
+          const allowed = action === grant || (grant === "sso:connection:manage" && action === "sso:connection:read")
+          const result = await run()
+          expect([grant, action, result.status]).toEqual([grant, action, allowed ? success : 403])
+          if (!allowed) continue
+          if (action === "member:create") await qa(`delete from member where "userId"=$1`, [guest.id])
+          if (action === "member:update") await set(target, "member")
+          if (action === "member:delete") await member(target, peer.id, "member")
+          if (action === "ac:create") await qa(`delete from "organizationRole" where "organizationId"=$1 and role='made'`, [org])
+          if (action === "ac:update") await qa(`update "organizationRole" set permission=$2 where "organizationId"=$1 and role='weak'`, [org, JSON.stringify({ ac: ["read"] })])
+          if (action === "ac:delete") await role("weak", { ac: ["read"] })
+        }
+      }
+      expect(await q(`select name from organization where id=$1`, [org])).toEqual([{ name: "New Office" }])
+      await edit({ ac: ["create"] })
+      await qa(`insert into "organizationRole"(id,"organizationId",role,permission,"createdAt")
+        select gen_random_uuid(),$1,'fill_'||n,'{}',now() from generate_series(1,100-(select count(*)::int from "organizationRole" where "organizationId"=$1)) n`, [org])
+      await conflict(save("too_many", {}), "too_many_roles")
+    } finally {
+      await qa(`delete from acl_permission where app='nexus' and resource=$1 and action='edit'`, [`nexus:station.x${tag}`])
+      await qa(`delete from member where id=$1`, [staff])
+      await qa(`delete from "organizationRole" where "organizationId"=$1 and role=$2`, [pin, platformRole])
+      if (introduced.length) await qa(`delete from acl_org_ceiling where org_id=$1 and resource='*' and action='*'`, [pin])
+      await qa(`delete from "ssoProvider" where "organizationId"=$1`, [org])
+      for (const id of [child, org]) {
+        await qa(`delete from acl_org_ceiling where org_id=$1`, [id])
+        await qa(`delete from organization where id=$1`, [id])
+      }
+      for (const id of users) await q(`delete from verification where identifier=$1 or starts_with(identifier,$2) or starts_with(identifier,$3)`,
+        [`noov:step-up-attempt:${id}`, `noov:step-up-used:${id}:`, `noov:step-up-window:strong:${id}:`])
+      await qa(`delete from "user" where id=any($1)`, [users])
+    }
+  }, 120_000)
+
+  test("migration 17 refuses duplicates, then upgrades version 16 twice without changing roles", async () => {
+    const org = await ORG("cendana"), first = randomUUID(), second = randomUUID(), name = `unique_${randomBytes(5).toString("hex")}`
+    const insert = (id: string) => qa(`insert into "organizationRole"(id,"organizationId",role,permission,"createdAt","appliesToDescendants") values($1,$2,$3,'{}',now(),false)`, [id, org, name])
+    const rows = () => q(`select * from "organizationRole" where "organizationId"=$1 and role=$2 order by id`, [org, name])
+    const version = async () => (await q(`select version from noov_schema_version where one`))[0].version
+    try {
+      await qa(`drop index organization_role_org_name_key`)
+      await qa(`update noov_schema_version set version=16`)
+      await insert(first); await insert(second)
+      const both = await rows()
+      await expect(cli("migrate")).rejects.toThrow("Duplicate role names within an organization")
+      expect([await version(), await rows()]).toEqual([16, both])
+      await qa(`delete from "organizationRole" where id=$1`, [second])
+      const single = await rows()
+      for (let i = 0; i < 2; i++) {
+        await cli("migrate")
+        expect(await version()).toBeGreaterThanOrEqual(17)
+        expect(await rows()).toEqual(single)
+        await expect(insert(second)).rejects.toThrow("organization_role_org_name_key")
+      }
+    } finally {
+      await qa(`delete from "organizationRole" where id=any($1)`, [[first, second]])
+      if (await version() === 16) await cli("migrate")
+    }
+  }, 120_000)
+})
+
 describe("requests and the database connections they use", () => {
   /** A person of its own and a server with one connection; every request of `f` goes there. */
   const onOne = async (f: (who: { email: string; id: string; post: (jar: Jar, path: string, body?: object, ms?: number) => Promise<number | string>; sessions: () => Promise<number> }) => Promise<void>) => {
@@ -18410,6 +18837,23 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     expect(by("mcp.refused")).toContain("unknown_tool")
     expect(rows.filter((r) => r.what !== "mcp.refused" || r.name !== null).every((r) => r.client === client && r.name === "Hermes")).toBe(true)
     expect((await q(`select 1 from acl_audit where what='member.add' and detail->>'userId'=$1`, [newbie])).length).toBe(1)
+  }), 120_000)
+
+  test("organization permissions do not expand the agent's platform tools", () => at(async () => {
+    const org = randomUUID(), member = randomUUID(), role = `local_${hex}`
+    try {
+      await fresh(); await steps.reset()
+      const { access_token } = await connect()
+      await qa(`insert into organization(id,name,slug,"createdAt",kind,status) values($1,'Local',$1,now(),'partner','active')`, [org])
+      await qa(`insert into "organizationRole"(id,"organizationId",role,permission,"createdAt") values($1,$2,$3,$4,now())`,
+        [randomUUID(), org, role, JSON.stringify({ member: ["create", "update", "delete"] })])
+      await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,now())`, [member, org, me, role])
+      for (const name of ["admin", "owner", role]) {
+        expect((await tool(access_token, "member_app_roles_change", { member, add: [name] })).value).toEqual({ error: "invalid_role" })
+        expect((await tool(access_token, "member_add", { email: `member-${hex}@noov.test`, role: name })).value).toEqual({ error: "invalid_arguments", fields: ["unrecognized_keys"] })
+      }
+      expect(await q(`select role from member where id=$1`, [member])).toEqual([{ role }])
+    } finally { await qa(`delete from organization where id=$1`, [org]) }
   }), 120_000)
 
   test("admin approvals roll back unfinished work, bind results to the grant and forget them on disconnect", () => at(async () => {
@@ -22010,7 +22454,7 @@ describe("Organization templates", () => {
     await qa(`update noov_schema_version set version=15`)
     await cli("migrate")
     const { MIGRATION_VERSION } = await import("../server/acl.ts")
-    expect(MIGRATION_VERSION).toBe(16)
+    expect(MIGRATION_VERSION).toBeGreaterThanOrEqual(16)
     expect((await q(`select version from noov_schema_version where one`))[0]!.version).toBe(MIGRATION_VERSION)
     expect((await q<{ indexdef: string }>(`select indexdef from pg_indexes where tablename='org_template' and indexname='org_template_name'`))[0]!.indexdef).toBe("CREATE UNIQUE INDEX org_template_name ON public.org_template USING btree (lower(name))")
     expect((await q(`select tgname from pg_trigger where tgname='noov_audit' and tgrelid='org_template'::regclass`)).map((t) => t.tgname)).toEqual(["noov_audit"])

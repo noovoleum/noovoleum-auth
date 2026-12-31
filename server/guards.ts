@@ -19,7 +19,7 @@ import { restoreMagicOffer } from "./magic-link.ts"
 import { parseCookies } from "better-call"
 import { activeUser, asActor, pool, actorCtx, readSnapshot, transaction, type Reader } from "./db.ts"
 import { instanceAdmin } from "./instance-admin.ts"
-import { chains, ManifestError, orgAccess, orgReach, pathCeiling, PLATFORM_ROLES, roleGuard, type OrgEntry, platformOrgId, platformPermissions, roleTokens, tenantAdmin } from "./acl.ts"
+import { chains, ManifestError, orgAccess, orgReach, pathCeiling, PLATFORM_ROLES, roleGuard, type OrgEntry, platformOrgId, platformPermissions, roleTokens, tenantAdmin, orgMay, ROLE_NAME } from "./acl.ts"
 import { writeAudit, type AuditEvent } from "./audit-write.ts"
 import { issuer, jwks, origin } from "./keys.ts"
 import { MCP_ADMIN_TOOLS, MCP_RESOURCE, MCP_SCOPES } from "./mcp-resource.ts"
@@ -712,7 +712,6 @@ async function tokenGuard(ctx: Ctx) {
 }
 
 // ---- §3.6 reserved platform_* roles, platform org pinned by id (M7) -----------------------------------------------
-const ROLE_NAME = /^[a-z][a-z0-9_-]{0,63}$/
 const roleList = (r: unknown) => (Array.isArray(r) ? r : [r]).flatMap((x) => roleTokens(String(x ?? "")))
 const reserved = (roles: string[]) => roles.some((r) => r.toLowerCase().startsWith("platform_"))
 const forbidden = (message: string) => new APIError("FORBIDDEN", { message })
@@ -764,9 +763,7 @@ async function rosterGuard(ctx: Ctx, session: OrgSession) {
   if (!platformRosterReader(member?.role, await instanceAdmin(session.user.id, pool))) throw forbidden("platform_org: its members are visible to instance admins only")
 }
 
-/** Native writes that change an organization, its members or its roles. Better Auth lets a custom role that holds `member:update` or
- *  `invitation:create` hand out `admin`, its own holder included, and never looks at the organization's status. Here they
- *  take an active owner or admin of an active organization, and nobody changes their own role (CONTRACT §3.6). */
+/** Delegated membership and role changes go through the engine, which checks the target under the access lock. */
 const ORG_ADMIN_WRITES = new Set(["update", "invite-member", "cancel-invitation", "remove-member", "update-member-role", "create-role", "update-role", "delete-role"].map((x) => `/organization/${x}`))
 async function orgWriteGuard(ctx: Ctx, session: OrgSession) {
   if (!session || actorCtx.getStore()?.system || !ORG_ADMIN_WRITES.has(ctx.path ?? "")) return
@@ -775,12 +772,12 @@ async function orgWriteGuard(ctx: Ctx, session: OrgSession) {
     ? (await one<{ o: string }>(`select "organizationId" o from invitation where id = $1`, [String(body.invitationId ?? "")]))?.o
     : body.organizationId || session.session.activeOrganizationId
   if (!org) return // the provider answers: nothing to act on
-  if (!await tenantAdmin(session.user.id, String(org), pool)) throw forbidden("Only an owner or admin of an active organization can do this")
   if (ctx.path === "/organization/update") {
+    if (!await orgMay(session.user.id, String(org), "organization:update", pool)) throw forbidden("Organization update permission required")
     // The name only: a slug is an instance admin's to change (engine), and the picture has its own checked route.
     if (Object.keys(body.data ?? {}).some((k) => k !== "name")) throw new APIError("BAD_REQUEST", { code: "invalid_field", message: "Only the name can be changed here." })
     checkName(body.data?.name, 100)
-  }
+  } else if (!await tenantAdmin(session.user.id, String(org), pool)) throw forbidden("Only an owner or admin of an active organization can do this")
   if (ctx.path === "/organization/update-member-role" && await one(`select 1 from member where id = $1 and "userId" = $2`, [String(body.memberId ?? ""), session.user.id]))
     throw forbidden("Nobody changes their own role")
 }
