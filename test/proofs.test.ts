@@ -820,7 +820,8 @@ test("Home: last_used is this person's newest use of an app's own client, and no
     const [seat] = await q<{ id: string; role: string }>(`select id,role from member where "organizationId"=$1 and "userId"=$2`, [pin, ids["owner@noov.test"]])
     const ceiling = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
     try {
-      await qa(`update member set role='platform_admin' where id=$1`, [seat!.id])
+      // qaRepair: in a shard this may be the platform's only usable owner, whom the owner rule would not let go.
+      await qaRepair(`update member set role='platform_admin' where id=$1`, [seat!.id])
       await cli("ceiling", "noovoleum", JSON.stringify({ "auth:user": ["read"] }))
       const admin = await signIn(host, "owner@noov.test")
       const r = await req(host, `/v1/engine/users/${staff}`, { jar: admin })
@@ -828,7 +829,7 @@ test("Home: last_used is this person's newest use of an app's own client, and no
       const detail = await r.json() as { apps: Record<string, unknown>[] }
       await holds("R-home P5 last_used: absent from the administrator's view", () => [detail.apps?.map((a) => a.id), detail.apps?.map((a) => "last_used" in a)], [["nexus"], [false]])
     } finally {
-      await qa(`update member set role=$1 where id=$2`, [seat!.role, seat!.id])
+      await qaRepair(`update member set role=$1 where id=$2`, [seat!.role, seat!.id])
       await cli("ceiling", "noovoleum", JSON.stringify(Object.fromEntries(Object.entries(Object.groupBy(ceiling, (r) => r.resource)).map(([key, rows]) => [key, rows!.map((r) => r.action)]))))
     }
   } finally {
