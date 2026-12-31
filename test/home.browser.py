@@ -409,7 +409,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(needs_you()).to_have_count(0)
             state["proposals_status"] = 200
             # 5. An organization admin: the organization's log, nothing of applications or access requests, nothing waiting.
-            state.update(me=ADMIN, elevations={"can_request": False, "items": []})
+            state.update(me=ADMIN, proposals=[], elevations={"can_request": False, "items": []})
             fresh_asks()
             page.goto(origin + "/")
             expect(heading("Home")).to_be_visible()
