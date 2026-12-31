@@ -140,7 +140,7 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
 
   const nameId = useId()
   // Snapshot of the role when the draft was initialized from a fresh read.
-  const [snapshot, setSnapshot] = useState<{ name: string; permissions: string[]; version: number } | null>(null)
+  const [snapshot, setSnapshot] = useState<{ name: string; permissions: string[]; version: number; uid?: string } | null>(null)
   const [name, setName] = useState("")
   const [selected, setSelected] = useState<Set<string>>(() => new Set())
   const [busy, setBusy] = useState(false)
@@ -160,15 +160,22 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
   useEffect(() => {
     if (isNew || !role || roles.fetchStatus !== "idle") return
     if (!snapshot) {
-      setSnapshot({ name: role.name, permissions: [...role.permissions], version: role.version })
+      setSnapshot({ name: role.name, permissions: [...role.permissions], version: role.version, uid: role.uid })
       setName(role.name)
       setSelected(new Set(role.permissions))
+      return
+    }
+    // Same id and name, another role: the old word was deleted and made anew under the same id. Never save the old
+    // draft or picks into it.
+    if (role.uid !== snapshot.uid) {
+      setDeletedElsewhere(true)
+      setConflict("This role was deleted and made anew.")
       return
     }
     if (role.version !== snapshot.version) {
       const sameDraft = trimmed === snapshot.name && sortedKey(selected) === sortedKey(snapshot.permissions)
       if (sameDraft) {
-        setSnapshot({ name: role.name, permissions: [...role.permissions], version: role.version })
+        setSnapshot({ name: role.name, permissions: [...role.permissions], version: role.version, uid: role.uid })
         setName(role.name)
         setSelected(new Set(role.permissions))
         setConflict(null)
@@ -222,9 +229,10 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
     const res = await roles.refetch()
     const fresh = res.data?.find((r) => r.id === roleId)
     if (fresh) {
-      setSnapshot({ name: fresh.name, permissions: [...fresh.permissions], version: fresh.version })
+      setSnapshot({ name: fresh.name, permissions: [...fresh.permissions], version: fresh.version, uid: fresh.uid })
       setName(fresh.name)
       setSelected(new Set(fresh.permissions))
+      if (fresh.uid !== snapshot?.uid) picks[1](new Map())
     } else if (res.isSuccess) {
       setDeletedElsewhere(true)
       setConflict("This role was deleted elsewhere.")
@@ -249,7 +257,7 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
         allowLeave()
       } else {
         setName(trimmed)
-        setSnapshot({ name: trimmed, permissions, version: nextVersion })
+        setSnapshot({ name: trimmed, permissions, version: nextVersion, uid: snapshot?.uid })
         setSelected(new Set(permissions))
         setConflict(null)
         setDeletedElsewhere(false)
@@ -486,7 +494,7 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
                   <AssignPicker
                     noun={{ one: "person", many: "people" }}
                     held={new Set(role.members)}
-                    disabled={stale}
+                    disabled={stale || deletedElsewhere}
                     picks={picks}
                     saving={saving}
                     partial={people.data?.more === true}
@@ -498,9 +506,10 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
                       person: { name: m.user.name, email: m.user.email, picture: m.image },
                     }))}
                     save={async (add, removeIds) => {
+                      const uids = role.uid ? { [role.id]: role.uid } : undefined
                       try {
-                        for (const id of add) await changeMemberRoles(orgId, id, [role.id], [])
-                        for (const id of removeIds) await changeMemberRoles(orgId, id, [], [role.id])
+                        for (const id of add) await changeMemberRoles(orgId, id, [role.id], [], uids)
+                        for (const id of removeIds) await changeMemberRoles(orgId, id, [], [role.id], uids)
                         toast.success(`People with ${role.name} saved`)
                       } finally {
                         await refresh()

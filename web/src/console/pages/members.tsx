@@ -255,10 +255,11 @@ export function MemberRoles({ orgId, memberId }: { orgId: string; memberId: stri
   const [saving, setSaving] = useState(false)
   const member = members.find((m) => m.id === memberId)
   const back = <Button asChild variant="outline"><Link to="/orgs/$orgId/members" params={{ orgId: orgRef(me, orgId) }}>All members</Link></Button>
-  const held = new Set(!member ? [] : pinned ? (appRoles.data ?? []).filter((r) => r.members.includes(memberId)).map((r) => r.id) : tokens(member.role).filter((r) => r !== "member"))
+  const appRoleKey = (r: AppRole) => r.uid ?? r.id
+  const held = new Set(!member ? [] : pinned ? (appRoles.data ?? []).filter((r: AppRole) => r.members.includes(memberId)).map(appRoleKey) : tokens(member.role).filter((r) => r !== "member"))
   const counts = customRoleCounts(custom.isSuccess ? custom.data : [])
   const items: PickItem[] = pinned
-    ? (appRoles.data ?? []).map((r) => ({ id: r.id, name: r.name, group: roleGroup(r.permissions), detail: r.permissions.join(", ") }))
+    ? (appRoles.data ?? []).map((r: AppRole) => ({ id: appRoleKey(r), name: r.name, group: roleGroup(r.permissions), detail: r.permissions.join(", ") }))
     : [
         ...(isOwner(myRole) ? ["owner"] : []).concat(giveAdmin ? ["admin"] : []).map((r) => ({ id: r, name: r, group: "This organization", detail: BUILTIN_ROLE_DESCRIPTIONS[r] })),
         ...(custom.isSuccess ? custom.data : []).map((r) => {
@@ -286,7 +287,11 @@ export function MemberRoles({ orgId, memberId }: { orgId: string; memberId: stri
                 ? <EmptyState icon={KeyRound} title="No roles yet" description="Create one first, for example “Warden user”." action={<Button asChild><Link to="/orgs/$orgId/roles" params={{ orgId: orgRef(me, orgId) }}>Go to Roles</Link></Button>} />
                 : <AssignPicker noun={{ one: "role", many: "roles" }} items={items} held={held} disabled={checking} picks={[picks, setPicks]} saving={[saving, setSaving]}
                     save={async (add, remove) => {
-                      await changeMemberRoles(orgId, memberId, add, remove)
+                      const byKey = new Map<string, AppRole>((appRoles.data ?? []).map((r: AppRole) => [appRoleKey(r), r]))
+                      const pick = (keys: string[]) => keys.flatMap((key) => byKey.get(key) ? [byKey.get(key)!] : [])
+                      const addRoles = pick(add), removeRoles = pick(remove)
+                      const uids = Object.fromEntries([...addRoles, ...removeRoles].filter((r: AppRole) => r.uid).map((r: AppRole) => [r.id, r.uid!]))
+                      await changeMemberRoles(orgId, memberId, addRoles.map((r: AppRole) => r.id), removeRoles.map((r: AppRole) => r.id), Object.keys(uids).length ? uids : undefined)
                       toast.success(`Roles of ${memberName(member)} saved`)
                       await refresh()
                     }} />}

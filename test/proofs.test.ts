@@ -18239,6 +18239,52 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
       await cli("ceiling", "noovoleum", JSON.stringify(savedCeiling))
     }
   }, 120_000)
+  test("an app role deleted and made anew keeps its id but not its uid; a member change with the old uid is refused", async () => {
+    const host = new URL(ORIGIN).host, suffix = randomBytes(5).toString("hex"), id = `p27_role_${suffix}`
+    const pin = await ORG("noovoleum")
+    const savedCeiling: Record<string, string[]> = {}
+    for (const x of await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])) (savedCeiling[x.resource] ??= []).push(x.action)
+    const call = async (jar: Jar, path: string, method = "GET", body?: unknown) => {
+      const r = await req(host, `/v1/engine/orgs/${pin}${path}`, { method, jar, headers: { ...json(0), origin: ORIGIN }, ...(body !== undefined && { body: JSON.stringify(body) }) })
+      return { status: r.status, body: await r.json() as any }
+    }
+    const operatorEmail = `p27-op-${suffix}@noov.test`, memberEmail = `p27-m-${suffix}@noov.test`
+    const operator = await cli("user", operatorEmail, "P27 Operator"), staffUser = await cli("user", memberEmail, "P27 Staff")
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), pin, operator])
+    const operatorJar = await signIn(A_HOST, operatorEmail)
+    try {
+      await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
+      const save = (body: unknown) => call(operatorJar, `/templates/${id}`, "PUT", body)
+      expect((await save({ name: "P27 role", permissions: ["nexus:box:read"], version: 1 })).status).toBe(200)
+      const uidOf = async () => ((await call(operatorJar, "/templates")).body.items as { id: string; uid: string }[]).find((t) => t.id === id)!.uid
+      const first = await uidOf()
+      expect(first).toMatch(/^[0-9a-f-]{36}$/)
+      expect((await call(operatorJar, `/templates/${id}`, "DELETE")).status).toBe(200)
+      expect((await save({ name: "P27 role", permissions: ["nexus:box:write"], version: 1 })).status).toBe(200)
+      const second = await uidOf()
+      expect(second).not.toBe(first)
+      const memberId = (await call(operatorJar, "/members", "POST", { email: memberEmail, role: "member" })).body.id as string
+      const change = (body: unknown) => call(operatorJar, `/members/${memberId}/roles`, "PATCH", body)
+      const audits = async () => (await q<{ n: number }>(`select count(*)::int n from acl_audit where what='member.app_roles' and detail->>'userId'=$1`, [staffUser]))[0]!.n
+      const events = async () => (await q<{ n: number }>(`select count(*)::int n from event_outbox where class='audit' and type='org.member.app_roles_changed' and data->>'user_id'=$1`, [staffUser]))[0]!.n
+      const before = [await audits(), await events()]
+      // The old uid no longer names this role: refused under the lock, nothing written or audited.
+      expect(await change({ add: [id], uids: { [id]: first } })).toMatchObject({ status: 409, body: { code: "template_changed" } })
+      expect(await q(`select 1 from acl_attachment where org_id=$1 and template_id=$2 and member_id=$3`, [pin, id, memberId])).toEqual([])
+      expect([await audits(), await events()]).toEqual(before)
+      // A malformed uids map is refused; without the field everything is as before.
+      for (const uids of [[first], { [id]: 1 }, {}]) expect((await change({ add: [id], uids })).status).toBe(400)
+      expect((await change({ add: [id] })).status).toBe(200)
+      expect(await q(`select 1 from acl_attachment where org_id=$1 and template_id=$2 and member_id=$3`, [pin, id, memberId])).toHaveLength(1)
+      // The current uid is accepted, for adding and for taking away.
+      expect((await change({ remove: [id], uids: { [id]: second } })).status).toBe(200)
+      expect((await change({ add: [id], uids: { [id]: second } })).status).toBe(200)
+    } finally {
+      await qa(`delete from acl_template where org_id=$1 and id=$2`, [pin, id])
+      await qa(`delete from member where "organizationId"=$1 and "userId"=any($2)`, [pin, [operator, staffUser]])
+      await cli("ceiling", "noovoleum", JSON.stringify(savedCeiling))
+    }
+  }, 120_000)
 })
 
 // ---- MCP: Auth's admin actions for a client that acts as the person (contract/designs/auth-mcp.md) ---------------------
