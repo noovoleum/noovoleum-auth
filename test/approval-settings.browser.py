@@ -1455,7 +1455,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 state([R("", False, "block"), R("close_ticket", False, "block")], post=503)
                 open_app()
                 warden = app()
-                expect(radio(warden, "close_ticket", "Members choose")).to_have_attribute("title", "Warden didn’t answer")
+                expect(radio(warden, "close_ticket", "Always allow")).to_have_attribute("title", "Warden didn’t answer")
 
                 state([])
                 as_me(orgs=[org_row("north", "Northstar Ops", "owner")])
