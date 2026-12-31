@@ -18306,7 +18306,9 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
       expect([await audits(), await events()]).toEqual(beforeGone)
       // The current uid is accepted, for adding and for taking away.
       expect((await change({ remove: [id], uids: { [id]: second } })).status).toBe(200)
+      expect(await q(`select 1 from acl_attachment where org_id=$1 and template_id=$2 and member_id=$3`, [pin, id, memberId])).toEqual([])
       expect((await change({ add: [id], uids: { [id]: second } })).status).toBe(200)
+      expect(await q(`select 1 from acl_attachment where org_id=$1 and template_id=$2 and member_id=$3`, [pin, id, memberId])).toHaveLength(1)
     } finally {
       await qa(`delete from acl_template where org_id=$1 and id=any($2)`, [pin, [id, gone]])
       await qa(`delete from member where "organizationId"=$1 and "userId"=any($2)`, [pin, [operator, staffUser]])
