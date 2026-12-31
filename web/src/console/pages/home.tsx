@@ -205,8 +205,9 @@ export function Home() {
         <Button asChild size="sm"><Link to="/account/security">Add passkey</Link></Button>
       </div>}
       <NeedsFixing className="order-2 lg:col-span-2" />
-      <div className="contents lg:block lg:col-start-1 lg:space-y-6"><YourApps className="order-4" /><Activity className="order-5" /></div>
-      <NeedsYou className="order-3 lg:col-start-2" />
+      {/* Wider, the grid places in `order`: what spans both, then the left column, then the right one. */}
+      <div className="contents lg:block lg:order-3 lg:col-start-1 lg:space-y-6"><YourApps className="order-4" /><Activity className="order-5" /></div>
+      <NeedsYou className="order-3 lg:order-4 lg:col-start-2" />
     </div>
   </>
 }
