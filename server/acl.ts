@@ -36,20 +36,13 @@ const ORG_PERMISSIONS = new Set(["organization:update", "member:create", "member
 /** Canonical stored member roles: comma-separated exact tokens. Input validation rejects whitespace before storage. */
 // Stored roles use exact comma splitting: admission never repairs whitespace or case, and readers never trim tokens.
 export const roleTokens = (role: string) => role.split(",").filter(Boolean)
-/** The permissions a custom role's stored JSON grants, as `resource:action`. An unreadable or wrong-shaped entry grants
- *  nothing. Shared by the two usage reads (`readAppUsage` and `readOrgUsage`), which never fail a page over one bad row. */
+/** The permissions a custom role's stored JSON grants, as `resource:action`. One rule with `storedPermissions`: a map
+ *  with any bad entry grants nothing at all. Shared by the two usage reads (`readAppUsage` and `readOrgUsage`), which
+ *  never fail a page over one bad row. */
 export const rolePermissions = (raw: string | null | undefined): string[] => {
   if (!raw) return []
-  try {
-    const parsed = JSON.parse(raw) as unknown
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return []
-    const out: string[] = []
-    for (const [resource, actions] of Object.entries(parsed as Record<string, unknown>)) {
-      if (!Array.isArray(actions)) continue
-      for (const action of actions) if (typeof action === "string") out.push(`${resource}:${action}`)
-    }
-    return out
-  } catch { return [] }
+  const grants = storedPermissions(raw)
+  return grants ? Object.entries(grants).flatMap(([resource, actions]) => actions.map((action) => `${resource}:${action}`)) : []
 }
 
 // ---- platform org + platform roles (CONSOLE §0, M7/B1) -------------------------------------------------------------
@@ -1026,7 +1019,8 @@ type Confirmations = { confirm_removals?: string[]; confirm_restores?: string[] 
 async function writeCatalog(c: Reader, app: string, want: string[], confirmations: Confirmations, actor: string, what: AuditEvent, detail: Record<string, unknown>) {
   const old = (await c.query<{ p: string }>(`select resource || ':' || action p from acl_permission where app = $1`, [app])).rows.map((r) => r.p)
   const removed = old.filter((p) => !want.includes(p))
-  const grants = (await c.query<{ permission: string }>(`select permission from "organizationRole"`)).rows.map((r) => JSON.parse(r.permission) as Perms)
+  const grants = (await c.query<{ permission: string }>(`select permission from "organizationRole"`)).rows
+    .map((r: { permission: string }) => storedPermissions(r.permission)).filter((g: Perms | null): g is Perms => g !== null)
   // Tenant owners/admins grant the catalog implicitly; removal also affects those existing role grants.
   const builtinGranted = !!(await c.query(`select 1 from member where role ~ '(^|,)(owner|admin)(,|$)' limit 1`)).rowCount
   const templates = (await c.query<{ permissions: string[] }>(`select permissions from acl_template`)).rows
@@ -1368,7 +1362,10 @@ export async function orgAccess(userId: string, audiences: string[] | null, c?: 
           if (n === "owner" || n === "admin") add("org", n, known)
         }
       }
-      for (const d of dyn) add(d.sub ? "subtree" : "org", d.role, Object.entries(JSON.parse(d.permission) as Perms).flatMap(([r, acts]) => acts.map((a) => `${r}:${a}`)))
+      for (const d of dyn) {
+        const grants = storedPermissions(d.permission)
+        if (grants) add(d.sub ? "subtree" : "org", d.role, Object.entries(grants).flatMap(([r, acts]) => acts.map((a) => `${r}:${a}`)))
+      }
       for (const t of linked) add("org", `template_${t.id}`, t.permissions.filter((p) => !/^(auth|platform|system):/.test(p)))
     }
     for (const scope of ["org", "subtree"] as const) {
