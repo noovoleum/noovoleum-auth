@@ -164,15 +164,15 @@ const blockedBy = async (pid: number, statement = "%") => {
     await Bun.sleep(5)
   }
 }
-/** Change what is stored while `request` already waits for the write lock, then let it go on. */
-const changedWhileWaiting = async <T>(request: () => Promise<T>, sql: string, v: unknown[]): Promise<T> => {
+/** Take `lock`, change what is stored once `request` waits for it, then let the request go on. */
+const changedWhileWaiting = async <T>(lock: string, request: () => Promise<T>, sql: string, v: unknown[]): Promise<T> => {
   const c = await db.connect()
   let pending: Promise<T> | undefined
   try {
     await c.query("begin")
     await c.query("select set_config('noov.actor', 'test:fixture', true)")
     const pid = (await c.query<{ pid: number }>("select pg_backend_pid() pid")).rows[0]!.pid
-    await c.query("select revision from acl_revision where one for update")
+    await c.query(lock)
     pending = request()
     void pending.catch(() => {})
     await blockedBy(pid)
@@ -21527,7 +21527,7 @@ test("a ceiling PUT with a stale was is refused under the lock and writes or aud
     expect(await stored()).toEqual(["nexus:box:command", "warden:run:read"])
     // The list changes while the save already waits for the lock: the comparison comes after it.
     const audited = await audit()
-    const late = await changedWhileWaiting(() => put({ permissions: { "nexus:box": ["read"] }, was: ["nexus:box:command", "warden:run:read"] }),
+    const late = await changedWhileWaiting("select revision from acl_revision where one for update", () => put({ permissions: { "nexus:box": ["read"] }, was: ["nexus:box:command", "warden:run:read"] }),
       `delete from acl_org_ceiling where org_id=$1 and resource='warden:run'`, [org])
     expect([late.status, late.body.code]).toEqual([409, "ceiling_changed"])
     expect([await stored(), await audit()]).toEqual([["nexus:box:command"], audited])
@@ -21569,9 +21569,12 @@ test("an application PATCH with a stale was is refused under the lock and writes
     const noWas = await patch({ redirects: ["https://none.test/cb"], ...await proofOf(uid) })
     expect([noWas.status, noWas.body.code]).toEqual([200, undefined])
     expect(await stored()).toEqual(["https://none.test/cb"])
-    // The list changes while the confirmed save already waits for the lock: the comparison comes after it.
+    // The list changes while the save, already confirmed, waits for its lock: the comparison comes after it. The confirmation
+    // takes the ACL lock too, so this holds the application's row, which only the save locks. The fixture's own write would
+    // need the ACL lock the save holds by then: no triggers in that transaction.
     const audited = await audit(), confirmed = await proofOf(uid)
-    const late = await changedWhileWaiting(() => patch({ redirects: ["https://late.test/cb"], was: ["https://none.test/cb"], ...confirmed }),
+    const late = await changedWhileWaiting(`set local session_replication_role = replica; select 1 from acl_app where app='${app}' for update`,
+      () => patch({ redirects: ["https://late.test/cb"], was: ["https://none.test/cb"], ...confirmed }),
       `update "oauthClient" set "redirectUris"=$2::jsonb where "clientId"=$1`, [created.client_id, JSON.stringify(["https://other.test/cb"])])
     expect([late.status, late.body.code]).toEqual([409, "redirects_changed"])
     expect([await stored(), await audit()]).toEqual([["https://other.test/cb"], audited])
