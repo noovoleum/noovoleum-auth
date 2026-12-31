@@ -192,7 +192,8 @@ function Activity({ className }: { className?: string }) {
   </section>
 }
 
-/** The phone reads: passkey line, needs fixing, needs you, apps, activity. Wider: apps and activity left, needs you right. */
+/** The phone reads: passkey line, needs fixing, needs you, apps, activity. Wider: a two-column grid in which the passkey
+ *  line and needs fixing span both, then apps and activity left and needs you right (`order` places the grid items). */
 export function Home() {
   const me = useMe()
   return <>
@@ -204,8 +205,8 @@ export function Home() {
         <Button asChild size="sm"><Link to="/account/security">Add passkey</Link></Button>
       </div>}
       <NeedsFixing className="order-2 lg:col-span-2" />
-      <div className="contents lg:block lg:space-y-6"><YourApps className="order-4" /><Activity className="order-5" /></div>
-      <NeedsYou className="order-3" />
+      <div className="contents lg:block lg:col-start-1 lg:space-y-6"><YourApps className="order-4" /><Activity className="order-5" /></div>
+      <NeedsYou className="order-3 lg:col-start-2" />
     </div>
   </>
 }
