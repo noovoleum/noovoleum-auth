@@ -141,6 +141,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             phone = width < 800
             context = browser.new_context(viewport={"width": width, "height": 900}, color_scheme=theme, has_touch=phone, is_mobile=phone)
             page = context.new_page()
+            CLOCK["ahead"] = timedelta(0)  # the fixtures follow the page's clock, which a moved one leaves ahead
             page.set_default_timeout(5000)
             page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
             errors = []
@@ -157,13 +158,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return route.fulfill(status=500, json={"code": "unexpected"})
                 route.fallback()
 
+            def fixed(body, status=200):  # a handler of one parameter: Playwright hands a second one the request, not the body
+                return lambda route: route.fulfill(status=status, json=body)
+
             def wire(p):  # the answers a page gets: fixed ones, the state, then the trap over everything
                 p.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
                 p.on("request", lambda r: asked.append(urlsplit(r.url).path + ("?" + urlsplit(r.url).query if urlsplit(r.url).query else "")) if r.resource_type in ("fetch", "xhr") else None)  # whatever its address: "/null?limit=6" would show here too
                 for pattern, body, status in [("**/api/auth/**", None, 200), ("**/v1/me/apps", [], 200),
                                               ("**/v1/meta", {"issuer": ISSUER, "sso": True, "ssoProvider": "authentik", "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000}, 200),
                                               ("**/v1/setup", {"code": "not_found"}, 404), ("**/v1/mcp/connections", [], 200)]:
-                    p.route(pattern, lambda r, body=body, status=status: r.fulfill(status=status, json=body))
+                    p.route(pattern, fixed(body, status))
                 p.route("**/v1/me", lambda r: r.fulfill(json=state["me"]))
                 p.route("**/v1/me/apps/overview", lambda r: r.fulfill(status=state.get("apps_status", 200), json=state["apps"]))
                 p.route("**/v1/mcp/proposals", lambda r: r.fulfill(status=state["proposals_status"], json=state["proposals"]))
