@@ -20558,7 +20558,9 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     await fresh(); await none(); await steps.reset()
     await qa(`delete from mcp_setting where user_id=$1`, [me])
     const passkey = async () => withPasskey(await softPasskey(me))
-    const reader = await connect([aView], passkey), runner = await connect([aEdit], passkey), changer = await connect([aView, aEdit], passkey)
+    // One connection per browser sign-in: a second approval in the same sign-in takes the place of the earlier one.
+    const inSession = async <T,>(who: Jar, f: () => Promise<T>) => { const was = jar; jar = who; try { return await f() } finally { jar = was } }
+    const reader = await inSession(spare[0]!, () => connect([aView], passkey)), runner = await inSession(spare[1]!, () => connect([aEdit], passkey)), changer = await connect([aView, aEdit], passkey)
     const of = (name: string) => toolsIn(A).find((t) => t.name === name)!
     const runs = { annotations: { destructiveHint: false } }, always = { annotations: {}, _meta: { "com.noovoleum/undoable": false } }
     // Each connection sees the same actions in its own group: the read-only connection reads what it may read, the runner runs
@@ -20597,7 +20599,11 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       // Blocking Reads too: nobody runs it.
       expect(await put([{ tool: "", reads: true, from: null, to: "block" }])).toEqual([200, "ok"])
       expect((await Promise.all([tried(reader.access_token, "ticket_show", { n: 507 }), tried(changer.access_token, "ticket_show", { n: 508 })])).sort()).toEqual(["blocked", "blocked"])
-    } finally { onList = async () => {}; await qa(`delete from mcp_setting where user_id=$1`, [me]); await qa(`delete from mcp_proposal where user_id=$1`, [me]) }
+    } finally {
+      onList = async () => {}
+      await qa(`delete from mcp_setting where user_id=$1`, [me]); await qa(`delete from mcp_proposal where user_id=$1`, [me])
+      await qa(`delete from mcp_connection where user_id=$1`, [me]); await qa(`delete from "oauthRefreshToken" where "userId"=$1`, [me])
+    }
   }), 180_000)
 
   // The page shows what a save will do with applyChanges (shared/approval-setting.ts) before it is sent. This pins that function to

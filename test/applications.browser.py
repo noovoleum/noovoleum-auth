@@ -961,6 +961,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(redirect_box).to_have_value("https://partner.example/other/callback")
             expect(notice).to_have_count(0)
             page.get_by_role("button", name="Cancel", exact=True).click()
+            apps["partner-portal"]["redirects"] = ["https://partner.example/new/callback"]  # back for the later steps
             page.get_by_role("navigation", name="Application sections").get_by_role("link", name="Permissions", exact=True).click()
             expect(page.get_by_role("heading", name="Permission source", exact=True)).to_be_visible()
             check_facts_and_tabs("https://api.partner-portal.noovoleum.example", "portal.partner.example")
