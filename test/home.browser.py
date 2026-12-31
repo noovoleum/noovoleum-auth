@@ -453,7 +453,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("link", name="Account settings", exact=True)).to_have_attribute("href", "/account/security")
             # 7. Last, with the clock moved: a refresh that fails, time passing, a failed refresh of the apps. After a jump
             #    the page's transitions take as long as the jump, so nothing that waits for one comes after this.
-            state.update(me=OWNER, elevations=elevations(), proposals=proposals(extra=3), proposals_status=200, apps_status=200)
+            state.update(me=OWNER, apps=apps(), elevations=elevations(), proposals=proposals(extra=3), proposals_status=200, apps_status=200)
             page.goto(origin + "/")
             expect(waiting()).to_have_count(5)
             # 7a. A refresh that fails: the rows of that read go, with the count; the others stay; Retry brings them back.
