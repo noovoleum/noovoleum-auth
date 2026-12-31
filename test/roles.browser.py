@@ -409,6 +409,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     tid = parts[2]
                     if method == "PUT":
                         template_puts.append((tid, body))
+                        existing = next((x for x in app_roles if x["id"] == tid), None)
+                        if existing and body.get("uid") != existing["uid"]:
+                            return r.fulfill(status=409, content_type="application/problem+json", body=json.dumps({"code": "template_changed"}))
                         if force_version_conflict[0]:
                             force_version_conflict[0] = False
                             for item in app_roles:
@@ -794,14 +797,28 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             template_puts.clear(); member_patches.clear()
             nexus_ops.update(uid="u-nexus_ops_2", name="Nexus operations", permissions=["nexus:tickets:view"], version=1, members=[])
             reconnect()
+            expect(page.get_by_text("This role was deleted and made anew.", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Save people", exact=True)).to_be_disabled()
             expect(page.get_by_role("option", name=re.compile("^Budi"))).to_have_attribute("aria-disabled", "true")
-            page.get_by_role("tab", name=re.compile(r"^Permissions")).click()
-            expect(page.get_by_text("This role was deleted and made anew.", exact=True)).to_be_visible()
-            expect(page.get_by_role("button", name="Save role", exact=True)).to_be_disabled()
-            expect(page.get_by_role("checkbox", name="nexus:box:command", exact=True)).to_be_disabled()
-            assert template_puts == [] and member_patches == [], (template_puts, member_patches)
             shot("role-made-anew")
+            page.get_by_role("tab", name=re.compile(r"^Permissions")).click()
+            expect(page.get_by_text("This role was deleted and made anew.", exact=True).filter(visible=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Delete Nexus operations", exact=True)).to_have_count(0)
+            expect(page.get_by_role("button", name="Save role", exact=True)).to_be_disabled()
+            page.get_by_role("button", name="Reload role", exact=True).filter(visible=True).click()
+            expect(page.get_by_role("checkbox", name="nexus:tickets:view", exact=True)).to_be_checked()
+            expect(page.get_by_role("checkbox", name="nexus:box:command", exact=True)).not_to_be_checked()
+            expect(page.get_by_role("button", name="Delete Nexus operations", exact=True)).to_be_visible()
+            page.get_by_role("tab", name=re.compile(r"^People")).click()
+            expect(page.get_by_text("No changes", exact=True)).to_be_visible()
+            expect(page.get_by_role("option", name=re.compile("^Budi"))).to_have_attribute("aria-checked", "false")
+            page.get_by_role("tab", name=re.compile(r"^Permissions")).click()
+            page.get_by_role("checkbox", name="nexus:box:read", exact=True).click()
+            template_puts.clear(); member_patches.clear()
+            page.get_by_role("button", name="Save role", exact=True).click()
+            expect(page.get_by_role("region", name="Unsaved changes", exact=True)).to_have_count(0)
+            assert len(template_puts) == 1 and template_puts[0][1].get("uid") == "u-nexus_ops_2", template_puts
+            assert member_patches == [], member_patches
             nexus_ops.clear(); nexus_ops.update(original_role)
             page.reload()
             expect(page.get_by_role("heading", name="Nexus operations", exact=True)).to_be_visible()

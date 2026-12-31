@@ -126,6 +126,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             writes, reads, member_reads, refused = [], [], [], []
             # `hold` names what to keep waiting ("me", or the nth directory read); `parked` keeps the answer as it was when asked.
             hold_next, parked, down, members_down, templates_down, delete_refused, delete_offline = [None], [], [False], [False], [False], [False], [False]
+            role_changed_refuse = [None]
             # A refusal the suite makes on purpose, and one that keeps its place in the reads it allows.
             members_forbidden = [False]
             # The list served although the fixture would refuse it: the page's own key is what is under test.
@@ -251,6 +252,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         for role in app_roles:
                             if role["id"] in body["add"] + body["remove"]:
                                 assert body.get("uids", {}).get(role["id"]) == role["uid"], writes[-1]
+                        if role_changed_refuse[0] in body["add"] + body["remove"]:
+                            role_changed_refuse[0] = None
+                            for role in app_roles:
+                                if role["id"] in body["add"] + body["remove"]:
+                                    role["uid"] = role["uid"] + "_new"
+                            return r.fulfill(status=409, content_type="application/problem+json", body=json.dumps({"code": "template_changed"}))
                         def apply_app_roles():
                             for role in app_roles:
                                 role["members"] = [m for m in role["members"] if not (m == parts[2] and role["id"] in body["remove"])] + ([parts[2]] if role["id"] in body["add"] else [])
@@ -1813,6 +1820,24 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("button", name="Save roles", exact=True).click()
             expect(page.get_by_text("No changes", exact=True)).to_be_visible()
             assert writes == [("PATCH", "noovoleum/members/m-dewi/roles", {"add": ["warden_user"], "remove": [], "uids": {"warden_user": "u-warden_user_2"}})], writes
+            writes.clear()
+
+            # A refused save (the role was made anew on the server) refreshes the list: the pick becomes a missing choice
+            # and the same 409 cannot be sent again.
+            app_roles[:] = [
+                {"id": "nexus_viewer", "uid": "u-nexus_viewer", "name": "Nexus viewer", "permissions": ["nexus:box:read"], "version": 1, "members": []},
+                {"id": "warden_user", "uid": "u-warden_user", "name": "Warden user", "permissions": ["warden:app:open"], "version": 1, "members": []},
+            ]
+            reconnect()
+            page.get_by_role("option", name=re.compile("^Warden user")).click()
+            expect(page.get_by_text("1 added, not saved yet", exact=True)).to_be_visible()
+            role_changed_refuse[0] = "warden_user"
+            page.get_by_role("button", name="Save roles", exact=True).click()
+            expect(page.get_by_text("1 role you picked is no longer in this list. Undo to start again.", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Save roles", exact=True)).to_be_disabled()
+            assert len(writes) == 1 and writes[0][1] == "noovoleum/members/m-dewi/roles", writes
+            page.get_by_role("button", name="Undo", exact=True).click()
+            expect(page.get_by_text("No changes", exact=True)).to_be_visible()
             writes.clear()
             app_roles[:] = [
                 {"id": "nexus_viewer", "uid": "u-nexus_viewer", "name": "Nexus viewer", "permissions": ["nexus:box:read"], "version": 1, "members": ["m-ratna"]},

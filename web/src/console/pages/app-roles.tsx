@@ -154,6 +154,7 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
   const peopleDirty = !!role && [...picks[0]].some(([id, on]) => role.members.includes(id) !== on)
 
   const stale = !isNew && roles.fetchStatus !== "idle"
+  const remade = !isNew && !!role?.uid && !!snapshot?.uid && role.uid !== snapshot.uid
   const trimmed = name.trim()
 
   // Initialize from a fresh copy only; detect concurrent version changes without overwriting unsaved edits.
@@ -166,9 +167,8 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
       return
     }
     // Same id and name, another role: the old word was deleted and made anew under the same id. Never save the old
-    // draft or picks into it.
-    if (role.uid !== snapshot.uid) {
-      setDeletedElsewhere(true)
+    // draft or picks into it; Reload role stays available to adopt the new role.
+    if (role.uid && snapshot.uid && role.uid !== snapshot.uid) {
       setConflict("This role was deleted and made anew.")
       return
     }
@@ -209,7 +209,7 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
   )
   const unregisteredSelected = useMemo(() => [...selected].filter((p) => !registered.has(p) && !p.includes("*")), [selected, registered])
   const tooMany = selected.size > TEMPLATE_MAX
-  const canSave = ready && !stale && !conflict && trimmed.length > 0 && selected.size > 0 && !tooMany && (isNew || dirty)
+  const canSave = ready && !stale && !conflict && !remade && trimmed.length > 0 && selected.size > 0 && !tooMany && (isNew || dirty)
 
   const discard = () => {
     setError(null)
@@ -250,7 +250,7 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
     try {
       await json(appRolePath(orgId, targetId), {
         method: "PUT",
-        body: JSON.stringify({ name: trimmed, permissions, version: nextVersion }),
+        body: JSON.stringify({ name: trimmed, permissions, version: nextVersion, ...(isNew || !snapshot?.uid ? {} : { uid: snapshot.uid }) }),
       })
       toast.success(`${trimmed} saved`)
       if (isNew) {
@@ -269,7 +269,9 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
         setBusy(false)
       }
     } catch (e) {
-      if (e instanceof ApiError && e.code === "template_version") {
+      if (e instanceof ApiError && e.code === "template_changed") {
+        await refresh()
+      } else if (e instanceof ApiError && e.code === "template_version") {
         if (isNew) {
           setError("Another role has this name, a very similar one, or had it before. Choose a different name.")
         } else {
@@ -432,7 +434,7 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
           <PageHeader
             title={heading}
             description={isNew ? "Pick what it allows in each app. You choose the people afterwards." : undefined}
-            actions={!isNew && role && !deletedElsewhere && (
+            actions={!isNew && role && !deletedElsewhere && !remade && (
               <ConfirmButton
                 mode="hold"
                 label="Delete"
@@ -481,6 +483,16 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
               {permissionsBody}
             </TabsContent>
             <TabsContent value="people" keepMounted className="space-y-3 pt-4">
+              {remade && (
+                <Alert variant="destructive">
+                  <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                    <span>This role was deleted and made anew.</span>
+                    <Button type="button" variant="outline" size="sm" onClick={() => void reloadRole()}>
+                      Reload role
+                    </Button>
+                  </AlertDescription>
+                </Alert>
+              )}
               <p className="text-sm text-muted-foreground">Choose who holds this role. Changes reach them within 5 minutes.</p>
               <QueryState
                 pending={people.isPending}
@@ -494,7 +506,7 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
                   <AssignPicker
                     noun={{ one: "person", many: "people" }}
                     held={new Set(role.members)}
-                    disabled={stale || deletedElsewhere}
+                    disabled={stale || deletedElsewhere || remade}
                     picks={picks}
                     saving={saving}
                     partial={people.data?.more === true}
@@ -506,7 +518,7 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
                       person: { name: m.user.name, email: m.user.email, picture: m.image },
                     }))}
                     save={async (add, removeIds) => {
-                      const uids = role.uid ? { [role.id]: role.uid } : undefined
+                      const uids = snapshot?.uid ? { [role.id]: snapshot.uid } : undefined
                       try {
                         for (const id of add) await changeMemberRoles(orgId, id, [role.id], [], uids)
                         for (const id of removeIds) await changeMemberRoles(orgId, id, [], [role.id], uids)

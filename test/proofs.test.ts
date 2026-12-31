@@ -18263,8 +18263,23 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
       expect((await save({ name: "P27 role", permissions: ["nexus:box:command"], version: 1 })).status).toBe(200)
       const second = await uidOf()
       expect(second).not.toBe(first)
+      const roleRow = async () => (await q<{ permission: string; version: number }>(`select permission,version from acl_template where org_id=$1 and id=$2`, [pin, id]))[0]!
+      const roleAudits = async () => (await q<{ n: number }>(`select count(*)::int n from acl_audit where what in ('role.create','role.update') and detail->>'role'=$1`, [`template_${id}`]))[0]!.n
+      const rowBefore = await roleRow(), auditsBefore = await roleAudits()
+      // A save that names the old incarnation is refused before the version check, with nothing written or audited.
+      expect(await save({ name: "P27 role", permissions: ["nexus:box:read"], version: 2, uid: first })).toMatchObject({ status: 409, body: { code: "template_changed" } })
+      expect(await roleRow()).toEqual(rowBefore)
+      expect(await roleAudits()).toBe(auditsBefore)
+      const missing = `p27_missing_${suffix}`
+      expect(await call(operatorJar, `/templates/${missing}`, "PUT", { name: "P27 missing", permissions: ["nexus:box:read"], version: 1, uid: second })).toMatchObject({ status: 409, body: { code: "template_changed" } })
+      expect(await q(`select 1 from acl_template where org_id=$1 and id=$2`, [pin, missing])).toEqual([])
+      // The right incarnation is saved; deleting stays by name.
+      expect((await save({ name: "P27 role", permissions: ["nexus:box:read"], version: 2, uid: second })).status).toBe(200)
+      expect(await roleRow()).toMatchObject({ version: 2 })
       const memberId = (await call(operatorJar, "/members", "POST", { email: memberEmail, role: "member" })).body.id as string
       const change = (body: unknown) => call(operatorJar, `/members/${memberId}/roles`, "PATCH", body)
+      const tenant = await ORG("cendana"), tenantMember = (await q<{ id: string }>(`select id from member where "organizationId"=$1 and "userId"=$2`, [tenant, ids["staff@cendana.test"]!]))[0]!.id
+      expect((await req(host, `/v1/engine/orgs/${tenant}/members/${tenantMember}/roles`, { method: "PATCH", jar: operatorJar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ add: ["member"], uids: { member: second } }) })).status).toBe(400)
       const audits = async () => (await q<{ n: number }>(`select count(*)::int n from acl_audit where what='member.app_roles' and detail->>'userId'=$1`, [staffUser]))[0]!.n
       const events = async () => (await q<{ n: number }>(`select count(*)::int n from event_outbox where class='audit' and type='org.member.app_roles_changed' and data->>'user_id'=$1`, [staffUser]))[0]!.n
       const before = [await audits(), await events()]
@@ -18355,7 +18370,7 @@ describe("Organization permissions", () => {
       expect(r.status).toBe(200)
     } finally {
       await qaRepair(`delete from "organizationRole" where "organizationId"=$1`, [org])
-      await qa(`delete from member where "organizationId"=$1`, [org])
+      await qaRepair(`delete from member where "organizationId"=$1`, [org])
       await qa(`delete from acl_org_ceiling where org_id=$1`, [org])
       await qa(`update organization set deleted_at=now() where id=$1`, [org])
     }
