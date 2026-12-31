@@ -16704,6 +16704,12 @@ syncBuiltinESMExports();`)
           expect([result.status, result.body.code]).toEqual([409, "owner_required"])
         } finally { await fence.query("rollback"); fence.release() }
         await seedLink(saml.providerId, hex(), manager.uid)
+        // The parent owner also manages the child connection, but does not own the child.
+        await as(manager.role)
+        await qa(`update organization set "parentId"=$1 where id=$2`, [org.id, codeOrg.id])
+        await qa(`update member set role='owner' where "organizationId"=$1 and "userId"=$2`, [org.id, manager.uid])
+        const parent = await post(code.providerId, disable)
+        expect([parent.status, parent.body.code]).toEqual([409, "owner_required"])
         for (const role of ["platform_admin", "owner"]) {
           if (role === "platform_admin") await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [staff, pin, manager.uid])
           else { await qa(`delete from member where id=$1`, [staff]); await as(role) }
@@ -18147,6 +18153,14 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
 
 // ---- MCP: Auth's admin actions for a client that acts as the person (contract/designs/auth-mcp.md) ---------------------
 describe("Organization permissions", () => {
+  test("unreadable stored permissions do not supply a grant map", async () => {
+    const { storedPermissions } = await import("../server/acl.ts")
+    expect(() => storedPermissions("{")).not.toThrow()
+    expect(storedPermissions("{")).toBeNull()
+    expect(storedPermissions('{"audit":["read"],"ac":0}')).toBeNull()
+    expect(storedPermissions('{"audit":["read"]}')).toEqual({ audit: ["read"] })
+  })
+
   test("delegation checks the member, existing grants, replacements and linked app roles", async () => {
     const host = new URL(ORIGIN).host, tag = randomBytes(4).toString("hex"), pin = await ORG("noovoleum")
     const org = randomUUID(), child = randomUUID(), worker = randomUUID(), target = randomUUID(), owner = randomUUID(), admin = randomUUID()
@@ -18199,6 +18213,17 @@ describe("Organization permissions", () => {
       await role("branch", {}, true)
       await role("sleeping", { "retired:log": ["read"] })
       await role("reader", read)
+      await role("remover", { ac: ["delete"] })
+      for (const [grant, attempt] of [
+        [{ ac: ["create"] }, () => save("extra", { member: ["delete"] })],
+        [{ ac: ["update"] }, () => save("weak", { audit: ["read"] }, { ac: ["read"] })],
+        [{ member: ["update"] }, () => change(target, "remover")],
+        [{ member: ["create"] }, () => add("remover")],
+      ] as const) {
+        await edit(grant)
+        expect([grant, await status(attempt())]).toEqual([grant, 403])
+      }
+      await edit(delegated)
       expect(await status(add("admin"))).toBe(403)
       expect(await status(add("strong"))).toBe(403)
       for (const name of ["admin", "owner", "strong", "old", "branch", "missing", "sleeping"]) {
@@ -18212,6 +18237,10 @@ describe("Organization permissions", () => {
         await set(target, `member,${name}`)
         expect([name, await status(change(target, "weak")), await status(remove(target))]).toEqual([name, 403, 403])
       }
+      await set(target, "member,strong")
+      expect(await status(call(`/members/${target}/roles`, "PATCH", { remove: ["strong"] }))).toBe(403)
+      expect(await status(drop("strong"))).toBe(403) // authorization precedes the in-use conflict
+      await set(target, "member")
       expect(await status(save("strong", {}, {}))).toBe(403) // authorization precedes a stale edit
       expect(await status(drop("strong"))).toBe(403)
       expect(await status(save("weak", strong, { ac: ["read"] }))).toBe(403)
@@ -18264,6 +18293,21 @@ describe("Organization permissions", () => {
       expect(await q(`select status from invitation where id=$1`, [invitationId])).toEqual([{ status: "pending" }])
       expect(await q(`select 1 from member where "userId"=$1`, [guest.id])).toEqual([])
       await role("vacant", {})
+      const fence = await db.connect()
+      try {
+        await fence.query("begin")
+        await fence.query("select set_config('noov.actor','test:fixture',true)")
+        const { rows: [{ pid }] } = await fence.query("select pg_backend_pid() pid from acl_revision where one for update")
+        const accepting = native(guest.jar, "accept-invitation", { invitationId })
+        // Without the explicit lock the insert itself would still wait here, after checking the role.
+        await blockedBy(pid)
+        await fence.query(`delete from "organizationRole" where "organizationId"=$1 and role='vacant'`, [org])
+        await fence.query("commit")
+        expect((await accepting).status).toBe(400)
+        expect(await q(`select status from invitation where id=$1`, [invitationId])).toEqual([{ status: "pending" }])
+        expect(await q(`select 1 from member where "userId"=$1`, [guest.id])).toEqual([])
+      } finally { await fence.query("rollback"); fence.release() }
+      await role("vacant", {})
       expect(await status(native(guest.jar, "accept-invitation", { invitationId }))).toBe(200)
       const [joined] = await q(`select id,role from member where "userId"=$1`, [guest.id])
       expect(joined.role).toBe("member,vacant")
@@ -18304,8 +18348,6 @@ describe("Organization permissions", () => {
       expect(await status(native(editor.jar, "update", { data: { slug: "changed" } }))).toBe(400)
       expect(await status(call("", "PATCH", { slug: "changed" }))).toBe(403)
       const image = PNG.sync.write(new PNG({ width: 4, height: 4 }))
-      expect((await req(host, `${base}/avatar`, { jar: editor.jar, method: "PUT", headers: { origin: ORIGIN }, body: new Uint8Array(image) })).status).toBe(200)
-      expect(await status(call("/avatar", "DELETE"))).toBe(200)
       await qa(`update "organizationRole" set "appliesToDescendants"=true where "organizationId"=$1 and role='editor'`, [org])
       await member(randomUUID(), editor.id, "member", child)
       expect(await status(send(editor.jar, `/v1/orgs/${child}/audit`))).toBe(403)
@@ -18350,6 +18392,9 @@ describe("Organization permissions", () => {
       ]
       for (const [grant] of actions) {
         await edit({ [grant.slice(0, grant.lastIndexOf(":"))]: [grant.slice(grant.lastIndexOf(":") + 1)] })
+        const picture = grant === "organization:update" ? 200 : 403
+        const put = await req(host, `${base}/avatar`, { jar: editor.jar, method: "PUT", headers: { origin: ORIGIN }, body: new Uint8Array(image) })
+        expect([grant, put.status, await status(call("/avatar", "DELETE"))]).toEqual([grant, picture, picture])
         for (const [action, success, run] of actions) {
           const allowed = action === grant || (grant === "sso:connection:manage" && action === "sso:connection:read")
           const result = await run()

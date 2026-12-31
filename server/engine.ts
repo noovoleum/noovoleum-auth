@@ -9,7 +9,7 @@ import { activeUser, asActor, pool, readSnapshot, type Reader, transaction } fro
 export { transaction }
 import { checkPin, hasFactor, hashPin, pinStands, storePin, validPin } from "./pin.ts"
 import { easyPin, needsStrong } from "../shared/step-up.ts"
-import { assertPlatformOwners, chains, ELEVATION_DECIDE, ELEVATION_REQUEST, ManifestError, orgAccess, pathCeiling, platformOrgId, platformRoleGrants, ceiling, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, rolePermissions, tenantAdmin, orgMay, mayGive, mayChange, permissionMap, roleRefusal, ROLE_NAME, PLATFORM_ROLES, roleTokens, unsafeText } from "./acl.ts"
+import { assertPlatformOwners, chains, ELEVATION_DECIDE, ELEVATION_REQUEST, ManifestError, orgAccess, pathCeiling, platformOrgId, platformRoleGrants, ceiling, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, rolePermissions, tenantAdmin, orgMay, mayGive, mayChange, permissionMap, storedPermissions, roleRefusal, ROLE_NAME, PLATFORM_ROLES, roleTokens, unsafeText } from "./acl.ts"
 import { approvalOwnedWrite, platformOrgGrantable, TEMPLATE_MAX, tenantGrantable } from "../shared/grants.ts"
 import { cleanRedirect, endAgents, hashSecret, hasPassword, mailedCode, platformRosterReader, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { changelog } from "./changelog.ts"
@@ -1217,7 +1217,7 @@ async function writeRole(c: Reader, actor: string, org: string, role: string, bo
   }
   const id = old?.id ?? randomUUID()
   if (old) {
-    if (JSON.stringify(permissionMap(JSON.parse(old.permission))) !== JSON.stringify(was)) return err(409, "role_changed")
+    if (JSON.stringify(storedPermissions(old.permission)) !== JSON.stringify(was)) return err(409, "role_changed")
     await c.query(`update "organizationRole" set permission=$2,"updatedAt"=now() where id=$1`, [id, JSON.stringify(permission)])
   } else {
     await c.query(`insert into "organizationRole"(id,"organizationId",role,permission,"createdAt","appliesToDescendants")

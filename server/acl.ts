@@ -1130,6 +1130,11 @@ export function permissionMap(value: unknown): Perms | null {
   return Object.fromEntries(entries)
 }
 
+/** Unlike the usage summaries, delegation needs the entire map or a refusal, never a partial list. */
+export function storedPermissions(raw: string): Perms | null {
+  try { return permissionMap(JSON.parse(raw)) } catch { return null }
+}
+
 /** The provider and the engine accept the same grants. Only catalog permissions are subject to ceilings. */
 export async function roleRefusal(orgId: string, perm: Perms, c: Reader) {
   const catalog = await loadCatalog(c)
@@ -1197,7 +1202,7 @@ export async function orgMay(userId: string, orgId: string, permission: string, 
   const rows = await customRoles(orgId, names, c)
   if (new Set(rows.map((r) => r.role)).size !== rows.length) return false
   const [resource, action] = split(permission)
-  return rows.some((r) => permissionMap(JSON.parse(r.permission))?.[resource]?.includes(action))
+  return rows.some((r) => storedPermissions(r.permission)?.[resource]?.includes(action))
 }
 
 /** Compare raw grants (including ones outside today's ceiling) with what the editor can actually use here.
@@ -1213,7 +1218,7 @@ export async function mayGive(userId: string, orgId: string, names: string[], c:
   const needed = new Set(extra)
   for (const row of rows) {
     if (row.sub) return false
-    const grants = permissionMap(JSON.parse(row.permission))
+    const grants = storedPermissions(row.permission)
     if (!grants) return false
     for (const [r, acts] of Object.entries(grants)) for (const act of acts) {
       if (act.includes(":")) return false
