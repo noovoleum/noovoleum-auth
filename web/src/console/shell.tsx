@@ -9,6 +9,7 @@ import {
   AppShell, CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList, type Crumb,
   type NavGroup, ScopeSelector, type ShellAccount, type ShellApp, Skeleton,
 } from "@noovoleum/ui"
+import { may } from "./role-permissions"
 import { meAtom, myAppsAtom } from "./data"
 import { directoryDetailQuery, INSTANCE_ROLE, orgRole } from "./directory-data"
 import { proposalsQuery, waiting } from "./proposals-data"
@@ -59,9 +60,9 @@ export function useCurrentOrg(): { org: Org | undefined; inUrl: boolean; member:
 }
 const outsideOrg = (id: string): Org => ({ id, slug: id, name: "Organization", role: "", permissions: [] })
 export const isOrgAdmin = (role: string) => role.split(",").some((r) => r === "owner" || r === "admin")
-/** The organization's log: a platform audit reader, or its owner or admin while the organization (with its ancestors) is
- *  active and it is not the pinned one, as the server decides (acl.ts tenantAdmin). */
-export const canReadOrgAudit = (me: Me, org: Org) => !!me.auditRead || (isOrgAdmin(org.role) && !org.pinned && org.eligible !== false)
+/** The organization's log: a platform audit reader, or whoever holds audit:read in it (role-permissions.ts `may`: an
+ *  active organization that is not the pinned one; the server decides the same, acl.ts tenantAdmin). */
+export const canReadOrgAudit = (me: Me, org: Org) => !!me.auditRead || may(org, "audit:read")
 const staffLabel = (me: Me) => me.platformOwner ? INSTANCE_ROLE.platform_owner! : me.platformDeveloper ? INSTANCE_ROLE.platform_developer! : null
 
 export function Shell() {

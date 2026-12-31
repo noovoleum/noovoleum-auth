@@ -417,10 +417,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             button("Apply").click()
             assert person.evaluate("e => e.validity.patternMismatch") and len(requests) == count and "example.test" not in page.url, page.url
             me.update(auditPiiRead=False, auditExport=False, auditRead=False, platformOwner=False)
-            state["hold"] = True
             org_url = origin + "/orgs/nusantara/audit"
-            with page.expect_request("**/v1/orgs/*/audit**"):
-                page.goto(org_url)
+            me["orgs"] = [{**ORG, "role": "observer", "may": []}]
+            page.goto(org_url)
+            expect(page.get_by_role("heading", name="No permission")).to_be_visible()
+            me["orgs"][0]["may"] = ["audit:read"]
+            state["hold"] = True
+            page.goto(org_url)
+            denied = page.get_by_role("heading", name="No permission")
+            expect(denied.or_(page.get_by_role("status", name="Loading audit activity"))).to_be_visible()
+            assert not denied.is_visible(), "audit:read should open the organization log"
             expect(page.get_by_role("status", name="Loading audit activity")).to_be_visible()
             state["hold"] = False
             assert held, "no pending audit request"

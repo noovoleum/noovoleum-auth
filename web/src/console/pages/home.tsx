@@ -202,7 +202,7 @@ function Activity({ className }: { className?: string }) {
   const me = useMe(), { org } = useCurrentOrg()
   const all = me.auditRead === true
   const base = all ? "/v1/audit" : org && canReadOrgAudit(me, org) ? `/v1/orgs/${encodeURIComponent(org.id)}/audit` : null
-  const query = useQuery({ queryKey: ["audit", base, me.user.id, all, !!me.auditPiiRead, all ? undefined : org?.role, "?limit=6"], enabled: !!base, retry: false,
+  const query = useQuery({ queryKey: ["audit", base, me.user.id, all, !!me.auditPiiRead, all ? undefined : org?.may, "?limit=6"], enabled: !!base, retry: false,
     queryFn: ({ signal }) => json<{ items: Event[]; next: string | null }>(`${base}?limit=6`, { signal }) })
   if (!base) return null
   return <section aria-labelledby="activity-h" className={cn("space-y-3", className)}>

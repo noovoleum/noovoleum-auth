@@ -89,7 +89,7 @@ export async function answered(url: string, options?: RequestInit): Promise<Resp
     if (code === "member_exists") throw fail("That user is already a member of this organization.")
     if (code === "last_owner") throw fail("The last owner cannot be removed. Make another member an owner first.")
     if (code === "inactive_org") throw fail("This organization is not active.")
-    if (code === "protected_member") throw fail("This membership is protected.")
+    if (code === "protected_member") throw fail("You can’t change this membership. Ask an owner to check the person’s existing access and the roles you chose.")
     if (code === "too_many_roles") throw fail("One person can hold up to 50 roles here.")
     if (code === "org_template_version") throw fail("Someone else changed this template while you were editing. Reload it to see the latest version before saving.")
     if (code === "org_template_name") throw fail("Another template has this name. Choose a different one.")
@@ -115,16 +115,19 @@ export type OrgRole = { id: string; role: string; permission?: Record<string, st
 const native = <A>(route: string, orgId: string, signal: AbortSignal) =>
   json<A>(`/api/auth/organization/${route}?${new URLSearchParams({ organizationId: orgId })}`, { signal })
 
-// Custom roles come from Better Auth's own route for the organization's own roles, and from the engine's directory answer
-// for an operator outside them. Better Auth answers members of that organization only, and list-roles also needs `ac:read`:
-// the built-in roles hold it, custom and platform_* roles do not. A platform operator outside those rules (`auth:org:read`)
-// reads the engine's directory instead. Anyone else gets no answer from either, so the query stays off and the page says so.
+// The provider lists roles for built-in members and custom roles storing ac:read alongside role management.
+// The implicit ac:read used for delegation alone does not imply the provider can list them.
 type Source = "native" | "directory" | undefined
 const directory = (me: Me): Source => me.orgRead ? "directory" : undefined
 /** The roles come in one directory answer: queries asking at the same time share one request for it. */
 const readDirectory = (client: QueryClient, me: Me, orgId: string) => client.fetchQuery({ ...directoryDetailQuery("orgs", me.user.id, orgId), staleTime: 0 })
-/** What an instance admin can be, by the stored role. Named apart from an organization's own owner and admin; no
- *  organization page shows them. */
+export const staffQuery = (me: Me) => queryOptions({
+  queryKey: ["staff", me.user.id], enabled: me.platformRead === true, retry: false,
+  queryFn: ({ signal }) => json<{ items: { id: string; name: string; email: string; roles: string[]; suspended: boolean; eligible: boolean }[];
+    more: boolean; owners: number; usable_owners: number; domains: string[] }>("/v1/engine/staff", { signal }),
+})
+
+/** Instance roles are distinct from an organization’s own owner and admin. */
 export const INSTANCE_ROLE: Record<string, string> = {
   platform_owner: "Instance owner", platform_admin: "Instance manager", platform_security: "Security manager",
   platform_auditor: "Auditor", platform_support: "Support", platform_developer: "Developer",
@@ -133,7 +136,6 @@ const isInstanceRole = (role: string) => role.startsWith("platform_") // reserve
 /** Someone's roles in the organization itself; empty for someone who is only an instance admin. */
 export const orgRole = (role: string) => role.split(",").filter((r) => r && !isInstanceRole(r)).join(", ")
 export const instanceRoles = (role: string) => role.split(",").filter(isInstanceRole).map((r) => INSTANCE_ROLE[r] ?? r)
-const roleIn = (me: Me, orgId: string) => me.orgs.find((o) => o.id === orgId)?.role
 /** Whether this console may ask for the organization's member list: a member of an ordinary organization, and any holder of
  *  `auth:org:read`. In the platform organization who administers Auth is for instance admins: its plain members are there for
  *  app access only. The server decides; this only keeps the query off where it would be refused. */
@@ -141,10 +143,12 @@ export const membersReadable = (me: Me, orgId: string) => {
   const org = me.orgs.find((o) => o.id === orgId)
   return (!!org && (!org.pinned || org.role.split(",").some((r) => r.startsWith("platform_")))) || me.orgRead === true
 }
-// ponytail: goes by role name. A custom role given `ac:read` through the API (this console never grants it) is told it cannot
-// read roles; carry the real permission on /v1/me if such roles come into use.
-export const rolesSource = (me: Me, orgId: string): Source =>
-  roleIn(me, orgId)?.split(",").some((r) => r === "owner" || r === "admin" || r === "member") ? "native" : directory(me)
+export const rolesSource = (me: Me, orgId: string): Source => {
+  const org = me.orgs.find((o) => o.id === orgId)
+  if (org && !org.pinned && (org.role.split(",").some((r) => ["owner", "admin", "member"].includes(r)) ||
+    org.may?.some((p) => ["ac:create", "ac:update", "ac:delete", "member:create", "member:update"].includes(p)))) return "native"
+  return directory(me)
+}
 
 /** One organization's people: the engine's own read, up to 1,000 of them with their picture and whether there are others.
  *  Readability is part of the key: a read switched off after a change of access must never answer from what was read

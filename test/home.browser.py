@@ -436,6 +436,20 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 nav = open_sidebar()
                 expect(nav.get_by_role("link", name="Audit log", exact=True)).to_have_count(0)
                 close_sidebar()
+            # A custom role holds the organization's log through its own right (role-permissions.ts may): "editor" with
+            # audit:read sees the activity, and without it nothing is asked for.
+            for rights, sees in ((["audit:read"], True), (None, False)):
+                state.update(me={**ADMIN, "orgs": [{**ORG, "role": "editor", "permissions": [], **({"may": rights} if rights else {})}]})
+                fresh_asks()
+                page.goto(origin + "/")
+                expect(heading("Home")).to_be_visible()
+                page.wait_for_load_state("networkidle")
+                if sees:
+                    assert any(a.startswith("/v1/orgs/nusantara/audit?limit=6") for a in asked), asked
+                    expect(heading("Recent activity in Nusantara Energi")).to_be_visible()
+                else:
+                    assert not any("audit" in a or a.startswith("/null") for a in asked), "R-home P17: the log of an organization was asked for by a role without audit:read"
+                    expect(heading(re.compile("^Recent activity"))).to_have_count(0)
             state.update(me=ADMIN)
             # Another page: Home stays in the sidebar and is no longer the current one.
             page.goto(origin + "/approvals")

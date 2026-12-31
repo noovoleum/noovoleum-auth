@@ -7,9 +7,10 @@ import { Picture } from "../components/picture"
 import { CopyValue, SettingRow, SettingsCard } from "../components/setting-row"
 import { meAtom } from "../data"
 import { json, path } from "../directory-data"
-import { isOrgAdmin, PageHeader, useMe } from "../shell"
+import { may } from "../role-permissions"
+import { PageHeader, useMe } from "../shell"
 
-/** How one organization appears in every Noovoleum app. Its owners and admins change the name and picture; the slug is in
+/** How one organization appears in every Noovoleum app. Its editors change the name and picture; the slug is in
  *  other people's links, so an instance admin changes that. */
 export function OrgSettings({ orgId }: { orgId: string }) {
   const me = useMe(), refreshMe = useAtomRefresh(meAtom)
@@ -19,9 +20,10 @@ export function OrgSettings({ orgId }: { orgId: string }) {
   if (!org) return <EmptyState icon={Building2} title="You’re not in this organization" description="Its name and slug are in Instance settings."
     action={me.orgRead && <Button asChild variant="outline"><Link to="/system/organizations/$id" params={{ id: orgId }}>View organization</Link></Button>} />
   // Noovoleum's own organization is pinned: nobody renames it here, but an instance admin sets its picture.
-  const canEdit = !org.pinned && isOrgAdmin(org.role), canSlug = !org.pinned && !!me.orgManage
+  const canEdit = may(org, "organization:update"), canSlug = !org.pinned && !!me.orgManage
   const renamed = name.trim() !== org.name, moved = slug !== org.slug
   const save = async () => {
+    if (busy || !(canEdit || canSlug)) return
     setBusy(true); setError("")
     try {
       if (canSlug) await json(path("orgs", orgId), { method: "PATCH", body: JSON.stringify({ ...(renamed && { name: name.trim() }), ...(moved && { slug }) }) })
