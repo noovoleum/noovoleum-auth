@@ -4,31 +4,21 @@
 // decided on this same page.
 import { useId, useState, type FormEvent } from "react"
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query"
-import { useAtomRefresh } from "@effect/atom-react"
 import { Plus, UserCog } from "lucide-react"
 import {
   QueryState,
   Badge, Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, EmptyState, Input,
 } from "@noovoleum/ui"
+import { PLATFORM_DESCRIPTION as DESCRIPTION } from "../../../../shared/platform-roles.ts"
 import { PageHeader, useMe } from "../shell"
-import { meAtom } from "../data"
-import { INSTANCE_ROLE, json, path, type Row } from "../directory-data"
+import { INSTANCE_ROLE, json, path, staffQuery, useRefreshAccess, type Row } from "../directory-data"
 import { AccessRequests } from "./approvals"
 import { ConfirmUserAction, type UserAction } from "./access"
 
 /** `eligible`: a verified address on an allowed domain. Without one the roles do nothing (CONSOLE §0.4). */
 type Member = { id: string; name: string; email: string; roles: string[]; suspended: boolean; eligible: boolean }
-type Staff = { items: Member[]; more: boolean; owners: number; usable_owners: number; domains: string[] }
 /** The roles this page assigns, in the server's order. Developer access has its own toggle on the user page. */
 const ROLES = ["platform_owner", "platform_admin", "platform_security", "platform_auditor", "platform_support"] as const
-/** Plain-language role summaries from CONSOLE §0 (table at :33-40); Developer has its own toggle on the user page. */
-const DESCRIPTION: Record<(typeof ROLES)[number], string> = {
-  platform_owner: "Everything, and the only role that can change instance owners.",
-  platform_admin: "Organizations and what each one has, users, applications, sessions and the audit log; not instance owners, security settings, signing keys or the audit export.",
-  platform_security: "Security settings, the System page, sessions and the audit log with PII; not creating orgs or users, and no granting roles.",
-  platform_auditor: "Every read except audit PII and secret or recovery material; no write, test or retry action.",
-  platform_support: "Reads users and orgs, resends invitations, ends sessions; no changes to roles, features, applications or settings.",
-}
 const REFUSED: Record<string, string> = {
   self_grant: "You can remove your own roles, not add one. Ask another instance owner.",
   separation_of_duties: "Not saved: choose Instance owner or Security manager for this person, not both.",
@@ -45,8 +35,7 @@ export function PlatformStaff() {
   const me = useMe()
   const [adding, setAdding] = useState<Row>(), [picking, setPicking] = useState(false)
   const hint = useId()
-  const query = useQuery({ queryKey: ["staff", me.user.id], enabled: me.platformRead === true, retry: false,
-    queryFn: ({ signal }) => json<Staff>("/v1/engine/staff", { signal }) })
+  const query = useQuery(staffQuery(me))
   // Write controls only on a settled, successful read: loading, refreshing or failed state is unknown, never "allowed".
   const canWrite = me.staffManage === true && query.isSuccess && !query.isFetching
   // Someone past the first 200 may already hold roles; an empty form for them would overwrite those roles.
@@ -112,9 +101,10 @@ function StaffRow({ member, owners, canWrite, self }: { member: Member; owners: 
  *  draft stays but neither Save nor the confirm dialog can submit. */
 function RoleForm({ member, owners, canWrite, self = false, onDone }: { member: Member; owners: number; canWrite: boolean; self?: boolean; onDone: () => void }) {
   const cache = useQueryClient()
-  const refreshMe = useAtomRefresh(meAtom)
-  // A self-removal can drop staff management; refresh Me too so the controls match the server.
-  const settled = async () => { await cache.invalidateQueries({ queryKey: ["staff"] }); if (self) refreshMe(); onDone() }
+  const refreshAccess = useRefreshAccess()
+  // The member lists of the platform organization follow a change of its members; a self-removal can drop staff
+  // management, so Me is read again too and the controls match the server.
+  const settled = async () => { await Promise.all([cache.invalidateQueries({ queryKey: ["staff"] }), refreshAccess(self)]); onDone() }
   const [roles, setRoles] = useState(member.roles.filter((r) => r in INSTANCE_ROLE && r !== "platform_developer"))
   const [busy, setBusy] = useState(false), [error, setError] = useState(""), [action, setAction] = useState<UserAction>()
   const hint = useId()

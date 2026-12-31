@@ -8,11 +8,11 @@ import { createServer } from "node:http"
 import { fileURLToPath } from "node:url"
 import { getMigrations } from "better-auth/db/migration"
 import { oauthProviderAuthServerMetadata, oauthProviderOpenIdConfigMetadata, verifyOAuthQueryParams } from "@better-auth/oauth-provider"
-import { Api, CurrentClient, CurrentUser, Forbidden, InvalidRequest, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
+import { Api, Conflict, CurrentClient, CurrentUser, Forbidden, InvalidRequest, RegistrationAuth, SessionAuth, Unauthorized } from "../shared/api.ts"
 import { auth, accessTokenTtl, emailFrom, refreshTokenTtl, seedResources, socialSignIn, ssoEnabled, ssoProvider, supportedClaims } from "./auth.ts"
 import { effectiveSsoDomains } from "./settings.ts"
 import { usernameOf } from "./identity.ts"
-import { ManifestError, getManifest, ceiling, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, requireSchema, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, warnPlatformCeiling, roleTokens, ELEVATION_REQUEST, ELEVATION_DECIDE } from "./acl.ts"
+import { ManifestError, getManifest, ceiling, loadCatalog, migrate, orgAccess, registerApp, requirePlatformOrg, requireRestrictedRole, requireSchema, setCeiling, platformCapability, platformOrgId, platformPermissions, tenantAdmin, orgMay, orgPermissions, roleCeiling, warnPlatformCeiling, roleTokens, ELEVATION_REQUEST, ELEVATION_DECIDE } from "./acl.ts"
 import { instanceAdmin, requireInstanceAdminDomains } from "./instance-admin.ts"
 import { activeUser, asActor, discoveryPool, pool, readSnapshot, type Actor } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
@@ -25,7 +25,7 @@ import { confirmationRoute } from "./confirmation.ts"
 import { ENROLMENT_ROUTES } from "./enrollment.ts"
 import { chains, pathCeiling } from "./acl.ts"
 import { appDirectory, confirmPasskeyEnrolment, confirmPasskeyRemoval, engine, stepUp, stepUpEmailCode, stepUpPasskey, stepUpPin } from "./engine.ts"
-import { auditActorError, auditCsv, auditFilters, auditReceipt, presentAudits, selectAuditExport, selectAuditPage } from "./audit-log.ts"
+import { auditActorError, auditCsv, auditFilters, auditReceipt, presentAudits, selectAuditExport, selectAuditPage, type AuditView } from "./audit-log.ts"
 import { writeAudit } from "./audit-write.ts"
 import { appOverview } from "./my-apps.ts"
 import { developer } from "./developer.ts"
@@ -124,7 +124,10 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
             `select o.id, o.slug, array(select a.slug from org_slug_alias a where a.org_id = o.id) aliases, (select updated_at from org_avatar v where v.id = o.id) at, o.name, m.role from member m join organization o on o.id = m."organizationId" where m."userId" = $1 order by o.name`, [user.id])
           const pin = await platformOrgId(c)
           const chain = await chains(rows.map((o) => o.id), c)
-          const orgs = rows.map(({ at, ...o }) => ({ ...o, image: image(`orgs/${o.id}`, at), pinned: o.id === pin, eligible: chain.get(o.id)?.eligible === true, permissions: [...new Set(entries.filter((e) => e.id === o.id).flatMap((e) => e.permissions))].sort() }))
+          const orgs = []
+          for (const { at, ...o } of rows) orgs.push({ ...o, image: image(`orgs/${o.id}`, at), pinned: o.id === pin,
+            eligible: chain.get(o.id)?.eligible === true, may: await orgPermissions(user.id, o.id, c),
+            permissions: [...new Set(entries.filter((e) => e.id === o.id).flatMap((e) => e.permissions))].sort() })
           const platform = orgs.find((o) => o.id === pin)
           const instanceRoles = platform && await instanceAdmin(user.id, c) ? roleTokens(platform.role) : []
           const permissions = new Set(await platformPermissions(user.id, c, entries))
@@ -155,12 +158,49 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
       const { id } = yield* CurrentUser
       return yield* db(() => readSnapshot(async (c) => {
         const canEdit = await platformCapability(id, "auth:app:manage", c)
-        const { rows } = await c.query<{ app: string; audience: string; updated_at: Date; perms: string[] | null; client_id: string | null; launch_url: string | null }>(
-          `select a.app, a.audience, a.updated_at, a.client_id, a.launch_url,
+        const { rows } = await c.query<{
+          app: string
+          display_name: string | null
+          audience: string
+          updated_at: Date
+          perms: string[] | null
+          manifest_perms: Record<string, { description?: unknown }> | null
+          custom_perms: Record<string, { description?: unknown }> | null
+          client_id: string | null
+          launch_url: string | null
+        }>(
+          `select a.app, coalesce(nullif(a.display_name_override, ''), nullif(a.manifest->>'display_name', '')) display_name,
+             a.audience, a.updated_at, a.client_id, a.launch_url,
+             a.manifest->'permissions' manifest_perms, a.custom_permissions custom_perms,
              array_remove(array_agg(p.resource || ':' || p.action order by p.resource, p.action), null) perms
            from acl_app a left join acl_permission p using (app) group by a.app order by a.app`)
-        return rows.map((r) => ({ app: r.app, audience: r.audience, permissions: r.perms ?? [], updatedAt: r.updated_at.toISOString(),
-          ...(canEdit && r.client_id && { launchUrl: r.launch_url }) }))
+        return rows.map((r) => {
+          const perms = r.perms ?? []
+          const descriptions: Record<string, string> = {}
+          const seen = new Set<string>()
+          const prefix = `${r.app}:`
+          for (const perm of perms) {
+            const fullRes = perm.slice(0, perm.lastIndexOf(":"))
+            const res = fullRes.startsWith(prefix) ? fullRes.slice(prefix.length) : fullRes
+            if (seen.has(res)) continue
+            seen.add(res)
+            const fromManifest = r.manifest_perms?.[res]?.description
+            const fromCustom = r.custom_perms?.[res]?.description
+            const desc = typeof fromManifest === "string" && fromManifest.length ? fromManifest
+              : typeof fromCustom === "string" && fromCustom.length ? fromCustom
+              : undefined
+            if (desc !== undefined) descriptions[res] = desc
+          }
+          return {
+            app: r.app,
+            ...(r.display_name ? { displayName: r.display_name } : {}),
+            audience: r.audience,
+            permissions: perms,
+            descriptions,
+            updatedAt: r.updated_at.toISOString(),
+            ...(canEdit && r.client_id && { launchUrl: r.launch_url }),
+          }
+        })
       }))
     }),
     ceiling: ({ params }) =>
@@ -170,18 +210,19 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
           // The organization's members, and platform staff who read organizations. Manage implies read: saving replaces the whole ceiling.
           const readable = (await c.query(`select 1 from member where "organizationId"=$1 and "userId"=$2`, [params.orgId, me.id])).rowCount
             || (await platformPermissions(me.id, c)).some((p) => p === "auth:org:read" || p === "auth:org.ceiling:manage")
-          return readable ? await ceiling(params.orgId, c) : null
+          return readable ? await roleCeiling(params.orgId, c) : null
         }))
         // The same answer for an organization that does not exist.
         if (!c) return yield* new Forbidden({ message: "Organization members or platform organization readers only" })
-        return { everything: c.everything, permissions: flat(c.rows) }
+        return { everything: c.everything, permissions: flat(c.rows), blocked: c.blocked }
       }),
     setCeiling: ({ params, payload }) =>
       Effect.gen(function*() {
         const me = yield* requireCapability("auth:org.ceiling:manage")
-        const refused = yield* db(() => asActor({ actor: `user:${me.id}`, op: "orgs.ceiling.set", userId: me.id },
-          () => setCeiling(params.orgId, payload.permissions as Record<string, string[]>, `user:${me.id}`, { userId: me.id, email: me.email })))
-        if (refused) return yield* new Forbidden({ message: refused })
+        const outcome = yield* db(() => asActor({ actor: `user:${me.id}`, op: "orgs.ceiling.set", userId: me.id },
+          () => setCeiling(params.orgId, payload.permissions as Record<string, string[]>, `user:${me.id}`, { userId: me.id, email: me.email }, payload.was)))
+        if (outcome?.conflict) return yield* new Conflict({ message: "Somebody else changed the apps and features of this organization. Nothing was saved.", code: outcome.conflict })
+        if (outcome?.refused) return yield* new Forbidden({ message: outcome.refused })
         const c = yield* db(() => ceiling(params.orgId))
         return { everything: c.everything, permissions: flat(c.rows) }
       }),
@@ -190,11 +231,11 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
         const me = yield* requireCapability("auth:audit:read")
         const filters = yield* filterInput(query)
         const result = yield* db(() => readSnapshot(async (c) => {
-          const pii = await platformCapability(me.id, "auth:audit.pii:read", c)
-          const selected = await selectAuditPage(c, filters, undefined, pii)
+          const view: AuditView = await platformCapability(me.id, "auth:audit.pii:read", c) ? "full" : "none"
+          const selected = await selectAuditPage(c, filters, undefined, view)
           if (selected.kind === "invalid") return selected
           if (selected.kind !== "page") throw new Error("unexpected audit selection")
-          return { kind: "ok" as const, items: presentAudits(selected.items, pii), next: selected.next }
+          return { kind: "ok" as const, items: presentAudits(selected.items, view), next: selected.next }
         }))
         if (result.kind === "invalid") return yield* new InvalidRequest({ message: result.error.message, code: result.error.code })
         return result
@@ -204,15 +245,16 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
         const me = yield* CurrentUser
         const filters = yield* filterInput(query)
         const page = yield* db(() => readSnapshot(async (c) => {
-          // Same authority as the org's member/role management (tenant owner/admin), or platform audit readers.
-          if (!await tenantAdmin(me.id, params.orgId, c) && !await platformCapability(me.id, "auth:audit:read", c)) return null
-          const pii = await platformCapability(me.id, "auth:audit.pii:read", c)
-          const selected = await selectAuditPage(c, filters, params.orgId, pii)
+          const local = await orgMay(me.id, params.orgId, "audit:read", c)
+          if (!local && !await platformCapability(me.id, "auth:audit:read", c)) return null
+          // Only an independent platform grant can disclose the stored values.
+          const view: AuditView = await platformCapability(me.id, "auth:audit.pii:read", c) ? "full" : local ? "organization" : "none"
+          const selected = await selectAuditPage(c, filters, params.orgId, view)
           if (selected.kind === "invalid") return selected
           if (selected.kind !== "page") throw new Error("unexpected audit selection")
-          return { kind: "ok" as const, items: presentAudits(selected.items, pii), next: selected.next }
+          return { kind: "ok" as const, items: presentAudits(selected.items, view), next: selected.next }
         }))
-        if (!page) return yield* new Forbidden({ message: "Organization owner, admin or platform audit reader only" })
+        if (!page) return yield* new Forbidden({ message: "Organization or platform audit permission required" })
         if (page.kind === "invalid") return yield* new InvalidRequest({ message: page.error.message, code: page.error.code })
         return page
       }),
@@ -596,7 +638,7 @@ const consentContext = (req: HttpServerRequest.HttpServerRequest) => db(async ()
     user: { name: s.user.name, email: s.user.email }, binding: s.user.id, permissions: [],
     ...await readSnapshot(async (c) => {
       const kind = await mcpKind(offer.get("client_id"), c), held = await mcpHeld(s.user.id, kind, c), { lacking, asked } = await besideGrants(s.user.id, kind, held, offer.get("noov_asked"), c)
-      return { kind, grants: await grantsFor(kind, held, c), lacking, asked, ...(kind === "app" && { until: new Date(new Date(s.session.createdAt).getTime() + MAX_AUTH_AGE_MS) }), unasked: kind === "app" ? await appsUnasked(c, s.user.id) : [] }
+      return { kind, grants: await grantsFor(kind, held, c), lacking, asked, until: new Date(new Date(s.session.createdAt).getTime() + MAX_AUTH_AGE_MS), unasked: kind === "app" ? await appsUnasked(c, s.user.id) : [] }
     }) }, { headers: { "cache-control": "no-store" } })
   // r1 M4: signed claims.userinfo names (bounded by claims_supported, as the provider does) disclose the same rows.
   let claimed: string[] = []
@@ -669,7 +711,7 @@ const auditExport = async (web: Request, orgId?: string) => {
     if (Object.keys(body).some((k) => !["method", "code"].includes(k))) throw new ManifestError(400, "invalid_request")
     const filters = auditFilters(new URL(web.url).searchParams)
     const piiPreview = await readSnapshot((c) => platformCapability(active.user.id, "auth:audit.pii:read", c))
-    const actorError = auditActorError(filters, piiPreview)
+    const actorError = auditActorError(filters, piiPreview ? "full" : "none")
     if (actorError) throw actorError
     return await asActor({ actor: `user:${active.user.id}`, userId: active.user.id, op: `audit.export${orgId ? ".org" : ""}` }, async () => {
       const cookies: string[] = []
@@ -681,13 +723,13 @@ const auditExport = async (web: Request, orgId?: string) => {
         if (orgId && !await tenantAdmin(active.user.id, orgId, c) && !await platformCapability(active.user.id, "auth:audit:read", c))
           throw new ManifestError(403, "forbidden", "Organization owner, admin or platform audit reader only")
         await verify(c)
-        const pii = await platformCapability(active.user.id, "auth:audit.pii:read", c)
-        const selected = await selectAuditExport(c, filters, orgId, pii)
+        const view: AuditView = await platformCapability(active.user.id, "auth:audit.pii:read", c) ? "full" : "none"
+        const selected = await selectAuditExport(c, filters, orgId, view)
         if (selected.kind === "invalid") throw selected.error
         if (selected.kind !== "rows") throw new Error("unexpected audit selection")
         const rows = selected.rows
         await writeAudit(c, `user:${active.user.id}`, "audit.exported", auditReceipt(filters, orgId, rows.length))
-        const csv = auditCsv(rows, pii)
+        const csv = auditCsv(rows, view)
         await c.query("commit")
         return new Response(csv, { headers: {
           ...(cookies[0] && { "set-cookie": cookies[0] }),
@@ -768,10 +810,8 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
   }))
   yield* router.add("GET", "/v1/mcp/asks", (req) => db(async () =>
     HttpServerResponse.fromWeb(await listMcpAsks(new Request(await Effect.runPromise(HttpServerRequest.toWeb(req)))))))
-  yield* router.add("POST", "/v1/mcp/asks/:app", (req) => db(async () => {
-    const web = await Effect.runPromise(HttpServerRequest.toWeb(req))
-    return HttpServerResponse.fromWeb(await mcpAskTools(new Request(web), decodeURIComponent(new URL(web.url).pathname.split("/").at(-1)!)))
-  }))
+  yield* router.add("POST", "/v1/mcp/asks/:app", (req) => abortable(req, (web) =>
+    mcpAskTools(web, decodeURIComponent(new URL(web.url).pathname.split("/").at(-1)!))))
   yield* router.add("PUT", "/v1/mcp/asks/:app", (req) => db(async () => {
     const web = await Effect.runPromise(HttpServerRequest.toWeb(req))
     return HttpServerResponse.fromWeb(await changeMcpAsk(new Request(web), decodeURIComponent(new URL(web.url).pathname.split("/").at(-1)!)))

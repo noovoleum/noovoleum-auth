@@ -6,7 +6,7 @@ import { z } from "zod"
 import { ManifestError } from "./manifest-error.ts"
 import { post, type Outbound } from "./outbound.ts"
 
-export type AppAddress = { url: string; token: string }
+export type AppAddress = { url: string; token: string; sent?: () => void }
 const REVISION = "2026-07-28"
 const BYTES = 4 * 1024 * 1024, MS = 30_000, PAGES = 20, TOOLS = 1000
 /** No client capability, so an app has no reason to ask the person anything (rule 13) or to start a task (rule 12). */
@@ -46,7 +46,7 @@ async function request(to: AppAddress, method: string, params: Record<string, un
   const r = await post(to.url, JSON.stringify({ jsonrpc: "2.0", id, method, params: { ...params, _meta: META } }), {
     authorization: `Bearer ${to.token}`, "content-type": "application/json", accept: "application/json, text/event-stream",
     "mcp-protocol-version": REVISION, "mcp-method": method, ...(name === undefined ? {} : { "mcp-name": name }),
-  }, { bytes: limit.bytes, ms: limit.until - Date.now(), signal: limit.signal })
+  }, { bytes: limit.bytes, ms: limit.until - Date.now(), signal: limit.signal, sent: to.sent })
   limit.bytes -= r.body.length
   // An app that shows what it received would hand its token to the agent. The signature is enough to look for: without it a
   // token opens nothing. This stops an accident, not an app that hides the token on purpose.
@@ -62,9 +62,9 @@ async function request(to: AppAddress, method: string, params: Record<string, un
 }
 
 /** Every page of `tools/list`, as the app sent it. `again` is asked before each further page: access can end while one is on its
- *  way. The size and time limits are for the whole list. */
-export async function listTools(to: AppAddress, again: () => Promise<AppAddress>): Promise<unknown[]> {
-  const limit: Limit = { bytes: BYTES, until: Date.now() + MS }, tools: unknown[] = []
+ *  way. The size and time limits are for the whole list, and `signal` ends it when the caller goes. */
+export async function listTools(to: AppAddress, again: () => Promise<AppAddress>, signal?: AbortSignal): Promise<unknown[]> {
+  const limit: Limit = { bytes: BYTES, until: Date.now() + MS, signal }, tools: unknown[] = []
   let cursor: string | undefined
   for (let n = 0; n < PAGES; n++) {
     if (n) { const next = await again(); if (next.url !== to.url) throw moved(); to = next }

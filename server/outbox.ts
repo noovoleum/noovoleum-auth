@@ -24,9 +24,9 @@ const AUDIT_KEYS = new Set([
   "custom_permissions", "approval_id", "risk", "audit_ids", "truncated", "table", "operation", "row_id", "audit_event_id", "version", "via", "actions",
   "affects_descendants", "session_id", "parent_id", "previous_parent_id", "apps", "from", "to", "action_set", "actor_set", "q_set",
   "sink", "epoch", "first_seq", "last_seq", "url", "expires_at", "change_id", "detection", "detection_key", "lag_seconds",
-  "type_set", "class_set", "subject_set", "provider_id", "domain", "issuer", "previous_domain", "domain_verified", "secret_rotated", "certificate_rotated", "links", "account_subject",
-  "protocol", "idp_entity_id", "decision_deadline", "slug", "previous_slug", "mcp_client", "mcp_client_name", "mcp_tool", "ask", "asked", "asked_others",
-  "reset", "passkeys", "purpose", "method", "fresh",
+  "type_set", "class_set", "subject_set", "group_set", "provider_id", "domain", "issuer", "previous_domain", "domain_verified", "secret_rotated", "certificate_rotated", "links", "account_subject",
+  "protocol", "idp_entity_id", "decision_deadline", "slug", "previous_slug", "mcp_client", "mcp_client_name", "mcp_tool", "ask", "reads", "setting", "asked", "asked_others",
+  "reset", "passkeys", "purpose", "method", "fresh", "template_id",
 ])
 const CONTRACT_KEYS = new Set([
   "org_id", "user_id", "role", "permission", "permissions", "status", "previous_status", "affects_descendants", "session_id",
@@ -140,7 +140,8 @@ const valueRules: Record<string, ValueRule> = {
   type_set: bool,
   class_set: bool,
   subject_set: bool,
-  ask: bool,
+  group_set: bool,
+  ask: bool, reads: bool, setting: text,
   asked: permissionMap,
   asked_others: count,
   mcp_client: text,
@@ -151,6 +152,7 @@ const valueRules: Record<string, ValueRule> = {
   purpose: text,
   method: (v) => v === "pin" || v === "passkey" || v === "totp",
   fresh: bool,
+  template_id: text,
 }
 
 type EventRule = { required?: string[]; values?: Record<string, ValueRule> }
@@ -159,6 +161,9 @@ const auditEventRules: Record<string, EventRule> = {
   boot: { required: ["version"] },
   "bootstrap-owner": { required: ["org_id", "user_id"] },
   "org.ceiling.updated": { required: ["org_id", "permissions"] },
+  "org_template.create": { required: ["template_id", "permissions"] },
+  "org_template.update": { required: ["template_id", "permissions"] },
+  "org_template.delete": { required: ["template_id", "permissions"] },
   "org.role.created": { required: ["org_id", "role", "permission"], values: { permission: permissionMap } },
   "org.role.updated": { required: ["org_id", "role", "permission"], values: { permission: permissionMap } },
   "org.member.added": memberEvent,
@@ -191,6 +196,10 @@ const auditEventRules: Record<string, EventRule> = {
   "settings.updated": { required: ["key"], values: { before: textList, after: textList } },
   "app.registered": { required: ["app"] },
   "app.created": { required: ["app"] },
+  "app.name_changed": { required: ["app"] },
+  "app.icon_changed": { required: ["app"] },
+  "app.enabled": { required: ["app"] },
+  "app.disabled": { required: ["app"] },
   "mcp.connected": { required: ["user_id", "permissions"] },
   "mcp.disconnected": { required: ["user_id"] },
   "mcp.refused": { required: ["user_id", "error"] },
@@ -318,10 +327,10 @@ const topLevelKey: Record<string, string> = {
   previousRoles: "previous_roles", previousStatus: "previous_status", previousSlug: "previous_slug", sessionId: "session_id", parentId: "parent_id",
   previousParentId: "previous_parent_id", actionSet: "action_set", actorSet: "actor_set", qSet: "q_set",
   firstSeq: "first_seq", lastSeq: "last_seq", detectionKey: "detection_key", lagSeconds: "lag_seconds",
-  typeSet: "type_set", classSet: "class_set", subjectSet: "subject_set",
+  typeSet: "type_set", classSet: "class_set", subjectSet: "subject_set", groupSet: "group_set",
   providerId: "provider_id", organizationId: "org_id", previousDomain: "previous_domain", domainVerified: "domain_verified", secretRotated: "secret_rotated",
   certificateRotated: "certificate_rotated", accountSubject: "account_subject", idpEntityId: "idp_entity_id", decisionDeadline: "decision_deadline",
-  mcpClient: "mcp_client", mcpClientName: "mcp_client_name", mcpTool: "mcp_tool", askedOthers: "asked_others",
+  mcpClient: "mcp_client", mcpClientName: "mcp_client_name", mcpTool: "mcp_tool", askedOthers: "asked_others", templateId: "template_id",
 }
 const snakeData = (detail: Record<string, unknown>) => Object.fromEntries(Object.entries(detail).map(([key, value]) => [topLevelKey[key] ?? key, value]))
 

@@ -60,6 +60,9 @@ const fields = {
   boot: { version: identifier },
   "bootstrap-owner": { orgId: id, userId: id },
   ceiling: { orgId: id, permissions },
+  "org_template.create": { templateId: id, permissions },
+  "org_template.update": { templateId: id, permissions },
+  "org_template.delete": { templateId: id, permissions },
   "role.create": role,
   "role.update": role,
   "member.add": member,
@@ -92,6 +95,10 @@ const fields = {
   "settings.updated": { key: (v: unknown) => v === "signin.sso_email_domains" ? v : undefined, before: list, after: list },
   register: catalog,
   "app.created": { app: id },
+  "app.name_changed": { app: id },
+  "app.icon_changed": { app: id },
+  "app.enabled": { app: id },
+  "app.disabled": { app: id },
   "app.audience": { app: id, before: url, after: url },
   "app.directory": { app: id, before: bool, after: bool },
   "app.mcp_url": { app: id, before: url, after: url },
@@ -107,12 +114,12 @@ const fields = {
   "mcp.cancelled": { userId: id, app: id, operation: verbatim },
   "mcp.outcome": { userId: id, app: id, operation: verbatim, status: identifier },
   "mcp.actions_read": { userId: id, app: id, status: identifier },
-  "mcp.ask_changed": { userId: id, app: id, operation: verbatim, ask: bool },
+  "mcp.ask_changed": { userId: id, app: id, operation: verbatim, ask: bool, reads: bool, setting: identifier },
   "app.custom_permissions": { ...catalog, custom_permissions: custom },
   "registry.pull": registry,
   "registry.pull_error": { app: id, error: identifier },
   "registry.apply": { ...catalog, ...registry, unchanged: bool },
-  "audit.exported": { scope: (v: unknown) => v === "org" || v === "system" ? v : undefined, orgId: id, from: instant, to: instant, actionSet: bool, actorSet: bool, qSet: bool, typeSet: bool, classSet: bool, subjectSet: bool, rows: count },
+  "audit.exported": { scope: (v: unknown) => v === "org" || v === "system" ? v : undefined, orgId: id, from: instant, to: instant, actionSet: bool, actorSet: bool, qSet: bool, typeSet: bool, classSet: bool, subjectSet: bool, groupSet: bool, rows: count },
   "key_rotation.requested": { requestId: id, alg: identifier },
   "key_rotation.completed": { requestId: id, alg: identifier, kid: id },
   "key_rotation.failed": { requestId: id, alg: identifier, error: identifier },
@@ -137,6 +144,7 @@ const fields = {
     lagSeconds: count, firstSeq: count, lastSeq: count, rows: count, added: list },
 } satisfies Record<string, Record<string, Field>>
 export type AuditEvent = keyof typeof fields
+export const auditEvents = Object.keys(fields)
 
 type Pii = Record<string, string>
 type Subject = { user_id?: string; pii: Pii }
@@ -206,8 +214,9 @@ end $flush$;`
 
 /** AUTH-14 A1c (APPROVALS §8.5): the evidence row always commits with the caller's transaction; `outbox` decides whether this
  *  event is also the ONE audit-class outbox row of that transaction. `true` (default): it stages the semantic row, which
- *  claims the write and replaces the raw `audit.<table>.<op>` rows the audited tables' triggers staged there (noov_outbox_flush
- *  writes the transaction's rows once, at commit). `false` is for a caller on `pool` that is NOT in the transaction that wrote
+ *  claims the raw `audit.<table>.<op>` rows the audited tables' triggers staged before it, back to the previous semantic
+ *  event (noov_outbox_flush writes the transaction's rows once, at commit; raw rows staged after the last event stand).
+ *  `false` is for a caller on `pool` that is NOT in the transaction that wrote
  *  the audited row (Better Auth's own transaction, a provider hook): the trigger of that transaction already staged its single
  *  row, typed from the row change, so this writes the evidence only and the write is never counted twice. */
 export async function writeAudit(c: Reader, actor: string, what: AuditEvent, input: Record<string, unknown>, attribution?: { userId: string; email: string }, outbox = true) {
@@ -310,7 +319,8 @@ export async function eraseAuditPii(c: Reader, userId: string) {
   if ((await c.query(`select 1 from acl_audit_pii where ${subjectSlots} and legal_hold and pii is not null limit 1`, [userId])).rowCount)
     throw new Error("Audit PII is under legal hold")
   const updated = await c.query(`update acl_audit_pii set pii=null where ${subjectSlots} and pii is not null`, [userId])
-  if (updated.rowCount) await writeAudit(c, "system:cli", "audit.pii_erased", { userId })
+  // The receipt dates the erasure even when nothing was stored: reads stop naming this person for events at or before it.
+  await writeAudit(c, "system:cli", "audit.pii_erased", { userId })
   return updated.rowCount ?? 0
 }
 

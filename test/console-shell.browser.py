@@ -100,7 +100,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             fixture("**/v1/orgs/*/ceiling", {"everything": False, "permissions": ["nexus:box:read"]})
             page.route("**/v1/orgs/*/audit**", lambda r: r.fulfill(json={"items": audit_rows(urlsplit(r.request.url).path.split("/")[3]), "next": None}))
             fixture("**/v1/audit**", {"items": SYSTEM_AUDIT, "next": None})
-            page.route("**/api/auth/organization/get-full-organization?*", lambda r: r.fulfill(json={**ORGS[0], "members": MEMBERS}))
+            page.route("**/v1/engine/orgs/*/members", lambda r: r.fulfill(json={"eligible": True, "more": False, "items": [
+                {"id": m["id"], "user_id": m["user"]["id"], "name": m["user"]["name"], "email": m["user"]["email"], "role": m["role"], "created_at": m["createdAt"]} for m in MEMBERS]}))
             fixture("**/api/auth/organization/list-roles?*", [{"id": "r1", "role": "dispatcher", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"}])
 
             def engine(r):
@@ -109,6 +110,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return r.fulfill(json={"items": [client]})
                 if (method, path) == ("GET", "partner-portal"):
                     return r.fulfill(json=client)
+                if (method, path) == ("GET", "partner-portal/usage"):
+                    return r.fulfill(json={
+                        "organizations": {"total": 1, "items": [{"id": "org-1", "slug": "nusantara", "name": "Nusantara Ops", "allowed": 2, "total": 3}]},
+                        "roles": {"total": 1, "items": [{"id": "dispatcher", "name": "dispatcher", "kind": "custom", "org_id": "org-1", "org_slug": "nusantara", "org_name": "Nusantara Ops", "permissions": 1}]},
+                        "people": {"total": 1, "items": [{"id": "u1", "name": "Ayu Nara", "email": "ayu@example.org", "org_name": "Nusantara Ops", "org_count": 1}]},
+                    })
                 body = r.request.post_data_json
                 if (method, path) == ("POST", "partner-portal/pull"):
                     assert body == {}, body
@@ -302,6 +309,20 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             close_sidebar()
             page.unroute("**/v1/me", limited)
 
+            # Only local audit access: sidebar and quick search lead to the same page.
+            observer = {**ORGS[1], "role": "observer", "may": ["audit:read"]}
+            page.route("**/v1/me", local := lambda r: r.fulfill(json={"user": ME["user"], "orgs": [observer]}))
+            page.goto(origin + "/orgs/bpp-th/overview")
+            expect(open_sidebar().get_by_role("link", name="Audit log", exact=True)).to_have_attribute("href", "/orgs/bpp-th/audit")
+            close_sidebar()
+            page.keyboard.press("Control+k")
+            page.get_by_placeholder("Jump to an organisation or page…").fill("Brantika Partners audit")
+            page.get_by_role("option", name="Audit log", exact=True).click()
+            expect(page).to_have_url(origin + "/orgs/bpp-th/audit")
+            page.unroute("**/v1/me", local)
+            page.goto(origin + "/orgs/nusantara/overview")
+            page.wait_for_function("localStorage.getItem('noov.auth.lastOrg.ratna') === 'nusantara'")
+
             # 1h. Nobody without platform access is offered it, and a direct link there shows none of its pages.
             page.route("**/v1/me", tenant := lambda r: r.fulfill(json={"user": ME["user"], "orgs": ORGS}))
             page.goto(origin + "/")
@@ -485,19 +506,20 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(guide).to_have_class(re.compile("font-medium"))
             page.unroute("**/v1/me", stalled)
 
-            # 6. Applications → OAuth tab (issuer and discovery from meta, scopes, credentials).
+            # 6. Applications → OAuth tab (default; issuer, discovery and client ID together, scopes, credentials).
             page.goto(origin + "/applications/clients/partner-portal?q=part")
             tabs = page.get_by_role("navigation", name="Application sections")
-            expect(tabs.get_by_role("link")).to_have_text(["Overview", "OAuth", "Redirect URIs", "Permissions", "Agents"])
-            expect(page.get_by_role("heading", name="Branding", exact=True)).to_be_visible()
-            expect(page.get_by_role("heading", name="OAuth / OIDC", exact=True)).to_have_count(0)
-            tabs.get_by_role("link", name="OAuth", exact=True).click()
-            expect(page).to_have_url(origin + "/applications/clients/partner-portal/oauth?q=part")
+            expect(tabs.get_by_role("link")).to_have_text(["OAuth", "General", "Permissions", "Agents"])
+            expect(page.get_by_role("heading", name="Connection details", exact=True)).to_be_visible()
+            expect(page.get_by_role("heading", name="Branding and addresses", exact=True)).to_have_count(0)
             expect(page.get_by_text(ISSUER, exact=True)).to_be_visible()
             expect(page.get_by_text(ISSUER + "/.well-known/openid-configuration", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Save scopes", exact=True)).to_be_visible()
-            expect(page.get_by_role("region", name="Credentials").get_by_role("button", name="Rotate secret", exact=True)).to_be_visible()
+            expect(page.get_by_role("region", name="Secret and access").get_by_role("button", name="Rotate secret", exact=True)).to_be_visible()
             shot("oauth-tab")
+            tabs.get_by_role("link", name="General", exact=True).click()
+            expect(page).to_have_url(origin + "/applications/clients/partner-portal/general?q=part")
+            expect(page.get_by_role("heading", name="Branding and addresses", exact=True)).to_be_visible()
 
             # 7. Permissions tab: confirm-removal flow, then a successful refetch, then unsafe_registry.
             tabs.get_by_role("link", name="Permissions", exact=True).click()

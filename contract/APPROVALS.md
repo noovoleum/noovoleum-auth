@@ -342,7 +342,7 @@ only one does at a time.
 | `both` | At least two distinct people, one counted in each bucket; `destructive` needs 2 in each. One person never fills two slots. |
 | Never votes | The requester, the delegated human, or the agent's owner on their own agent's request. |
 | See queue and detail | Eligible voters for that request (current path); the requester (own requests, read-only); direct owners/admins of the target org (metadata + preview); `auth:approvals:read`, held by `platform_auditor` and above (metadata only, **no preview**). Every list, count, badge and detail query applies the same row predicate; anything else returns 404. |
-| History and audit | By **write-time** `org_path` (CONSOLE page 9), so a re-parent never grants access to earlier history. **Org owners and admins get the full audit log for their own subtree** (owner decision 2026-11-19): events, filters and export, under the CONSOLE page 9 org-admin rule (write-time `org_path` within their current subtree, never user-level events, IP and email masked). On `main`, `GET /v1/orgs/:orgId/audit` ([server/main.ts:168–184](../server/main.ts#L168-L184)) and `POST /v1/orgs/:orgId/audit/export` ([server/main.ts:602–645](../server/main.ts#L602-L645)) already expose single-org audit filtered by `a.detail->>'orgId'` ([server/audit-log.ts:149](../server/audit-log.ts#L149)); A1 widens this to write-time `org_path` subtree scoping. Sinks, detections, storage and recovery status stay platform-only. Previews and reasons are purged at `purge_after` (30 days) and are never copied into audit or the outbox. |
+| History and audit | By **write-time** `org_path` (CONSOLE page 9), so a re-parent never grants access to earlier history. **Org owners and admins get the full audit log for their own subtree** (owner decision 2026-11-19): events and filters (export stays for instance staff), under the CONSOLE page 9 org-admin rule (write-time `org_path` within their current subtree, never user-level events; the organization view names a current member who joined before the event from `user`, everyone else is "Someone outside this organization" without an address, an invitation shows only its stored address on its own row of that organization, IP always masked, and erasure wins). On `main`, `GET /v1/orgs/:orgId/audit` ([server/main.ts:168–184](../server/main.ts#L168-L184)) and `POST /v1/orgs/:orgId/audit/export` ([server/main.ts:602–645](../server/main.ts#L602-L645)) already expose single-org audit filtered by `a.detail->>'orgId'` ([server/audit-log.ts:149](../server/audit-log.ts#L149)); A1 widens this to write-time `org_path` subtree scoping. Sinks, detections, storage and recovery status stay platform-only. Previews and reasons are purged at `purge_after` (30 days) and are never copied into audit or the outbox. |
 If no eligible voter exists in a bucket, the request stays pending until it expires, and the detail page
 says so. There is no fallback to self-approval or emergency approval.
 
@@ -781,8 +781,11 @@ Rules enforced by this table:
   - **The merge happens at commit.** The row triggers (`noov_audit`) and `writeAudit` stage entries in the
     transaction-local setting `noov.outbox_stage`; the deferred constraint trigger `noov_outbox_flush` (on `audit_event` and
     `acl_audit`) writes them once, when the transaction commits. A semantic event staged by `writeAudit` in the same
-    transaction claims the write: its row, with the first `audit_event_id` added, is the audit-class row and the raw
-    `audit.<table>.<op>` rows are dropped (`audit_event` still records every row change). Without one, the raw rows stand,
+    transaction claims the raw rows staged before it, back to the previous semantic event: its row, with the first `audit_event_id`
+    of those rows added (the transaction's first when it staged none of its own), is the audit-class row and the claimed raw
+    `audit.<table>.<op>` rows are dropped (`audit_event` still records every row change). Raw rows staged after the last semantic
+    event stand, one per distinct row write, so a request that writes more after its event, such as a name and a launch address in
+    one `PATCH`, gives the event and the raw row. Without a semantic event, the raw rows all stand,
     one per distinct row write, so a write that reaches an audited table by operator SQL or a path with no `writeAudit`
     still produces exactly one row, never zero.
   - **`writeAudit` outside the writing transaction** (`outbox=false`: the Better Auth member / invitation / role hooks, the

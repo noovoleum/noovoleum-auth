@@ -5,15 +5,17 @@ import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { Schema } from "effect"
 import {
-  AppIcon, Badge, Button, EmptyRow, EmptyState, Field, FieldLabel, Input, Label, Skeleton, Textarea, cn,
-  columnHeadClass, toast,
+  AppIcon, Badge, Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle,
+  EmptyRow, EmptyState, Field, FieldLabel, HoverCard, HoverCardContent, HoverCardTrigger, Input, Label, Skeleton,
+  Textarea, cn, columnHeadClass, toast,
 } from "@noovoleum/ui"
-import { ChevronRight, Copy, LayoutGrid, Plus, RefreshCw, Search, SearchX } from "lucide-react"
-import { PageHeader, SectionHeader, tabLink, useMe } from "../shell"
+import { Building2, ChevronRight, Copy, ExternalLink, KeyRound, LayoutGrid, Plus, RefreshCw, Search, SearchX, Users } from "lucide-react"
+import { PageHeader, SectionHeader, useMe } from "../shell"
 import { ConfirmButton } from "../confirm"
 import { appsAtom, metaAtom, myAppsAtom } from "../data"
 import { ApiError } from "../directory-data"
 import { ConfirmUserAction, type UserAction } from "./access"
+import { useUnsavedLeaveGuard } from "./role-parts"
 
 const PermissionSpec = Schema.Struct({ actions: Schema.Array(Schema.String), description: Schema.optional(Schema.String) })
 const PermissionMap = Schema.Record(Schema.String, PermissionSpec)
@@ -44,15 +46,25 @@ const Saved = Schema.Struct({ ok: Schema.Literal(true) })
 const Pulled = Schema.Struct({ ok: Schema.Literal(true), hash: Schema.optional(Schema.NullOr(Schema.String)) })
 const Applied = Schema.Struct({ etag: Schema.String })
 const CustomSaved = Schema.Struct({ permissions: Schema.Array(Schema.String) })
+const AppUsageOrg = Schema.Struct({ id: Schema.String, slug: Schema.String, name: Schema.String, allowed: Schema.Number, total: Schema.Number })
+const AppUsageRole = Schema.Struct({ id: Schema.String, name: Schema.String, kind: Schema.String, org_id: Schema.String, org_slug: Schema.String, org_name: Schema.String, permissions: Schema.Number })
+const AppUsagePerson = Schema.Struct({ id: Schema.String, name: Schema.String, email: Schema.String, org_name: Schema.String, org_count: Schema.Number })
+const AppUsage = Schema.Struct({
+  organizations: Schema.optional(Schema.Struct({ total: Schema.Number, items: Schema.Array(AppUsageOrg) })),
+  roles: Schema.optional(Schema.Struct({ total: Schema.Number, items: Schema.Array(AppUsageRole) })),
+  people: Schema.optional(Schema.Struct({ total: Schema.Number, items: Schema.Array(AppUsagePerson) })),
+})
 type Client = typeof Client.Type
 type IssuedClient = typeof IssuedClient.Type
+type AppUsage = typeof AppUsage.Type
 const registryKey = ["oauth-applications"] as const
 const engineUrl = (app?: string) => `/v1/engine/apps${app ? `/${encodeURIComponent(app)}` : ""}`
 const detailPath = "/applications/clients/$app" as const
-const oauthPath = "/applications/clients/$app/oauth" as const
-const redirectsPath = "/applications/clients/$app/redirects" as const
+const generalPath = "/applications/clients/$app/general" as const
 const permissionsPath = "/applications/clients/$app/permissions" as const
 const agentsPath = "/applications/clients/$app/agents" as const
+// No negative bottom margin inside overflow-x-auto: avoids creating a vertical scrollbar on desktop.
+const appTabLink = "inline-flex min-h-11 shrink-0 items-center gap-1.5 border-b-2 border-transparent text-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset aria-[current=page]:border-primary aria-[current=page]:font-semibold aria-[current=page]:text-foreground"
 const grid = "grid grid-cols-[minmax(0,1fr)_1.25rem] items-center gap-x-3 px-4 md:grid-cols-[minmax(0,236fr)_minmax(0,300fr)_minmax(0,232fr)_1.5rem]"
 
 class AppRequestError extends Error {
@@ -78,7 +90,7 @@ const appError = (e: unknown, fallback: string) => e instanceof AppRequestError 
 const APP_DRAFT_REFUSALS = [
   "invalid_audience", "invalid_url", "resource_disabled", "conflict",
   "invalid_display_name", "invalid_scopes", "scope_policy_unset", "invalid_redirects",
-  "unsafe_registry", "invalid_request", "not_found",
+  "redirects_changed", "unsafe_registry", "invalid_request", "not_found",
 ] as const
 /** A create's nameable refusals, taken over by the register form when the confirmation dialog's retry hits one. */
 const APP_CREATE_REFUSALS = [
@@ -123,6 +135,7 @@ const detailError = (e: unknown, fallback: string) => {
     if (e.code === "invalid_scopes") return "Choose only the editable user scopes listed here."
     if (e.code === "scope_policy_unset") return "This client does not have an editable scope policy."
     if (e.code === "invalid_redirects") return "Use up to 32 exact HTTPS redirect URIs without credentials or fragments."
+    if (e.code === "redirects_changed") return "Somebody else changed the redirect URIs of this client. Nothing was saved."
     if (e.code === "unsafe_registry") return PULL_ERRORS.unsafe_registry!
   }
   return appError(e, fallback)
@@ -142,8 +155,8 @@ function LoadFailure({ error, message, retry }: { error: unknown; message: strin
     <Button variant="outline" size="sm" onClick={retry}>Retry</Button></div>
 }
 
-async function copy(value: string) {
-  try { await navigator.clipboard.writeText(value); toast.success("Copied") }
+async function copy(value: string, label?: string) {
+  try { await navigator.clipboard.writeText(value); toast.success(label ? `Copied ${label}` : "Copied") }
   catch { toast.error("Could not copy. Select the value and copy it manually.") }
 }
 
@@ -212,8 +225,340 @@ export function ApplicationsPage({ q }: { q: string }) {
   </>
 }
 
-type Tab = "overview" | "oauth" | "redirects" | "permissions" | "agents"
+type Tab = "oauth" | "general" | "permissions" | "agents"
 type ClientPageProps = { app: string; q: string; tab: Tab }
+
+const isEmptyDiff = (diff: Client["registry_diff"] | undefined) =>
+  !diff || (diff.current_version === diff.candidate_version && !diff.display_name_changed && !diff.added.length && !diff.changed.length && !diff.removed.length && !diff.restores.length)
+
+const stagedBadgeCount = (diff: Client["registry_diff"] | undefined) => {
+  if (!diff || isEmptyDiff(diff)) return null
+  const n = diff.added.length + diff.changed.length + diff.removed.length
+  return String(n > 0 ? n : 1)
+}
+
+function grantTypesSummary(grants: readonly string[] | null | undefined) {
+  if (!grants?.length) return "Not set"
+  const has = (g: string) => grants.includes(g)
+  const parts: string[] = []
+  if (has("authorization_code")) parts.push("Signs people in")
+  if (has("refresh_token")) parts.push("can renew access")
+  if (has("client_credentials")) parts.push("calls APIs as a service")
+  if (!parts.length) return grants.join(", ")
+  if (parts.length === 1) return parts[0]!
+  if (parts.length === 2) return `${parts[0]} and ${parts[1]}`
+  return `${parts[0]}, ${parts[1]}, and ${parts[2]}`
+}
+
+function tokenAuthSummary(method: string | null | undefined) {
+  if (method === "client_secret_basic") return "Sends its client secret in the Authorization header"
+  if (method === "client_secret_post") return "Sends its client secret in the request body"
+  if (method === "none") return "Public client (no client secret)"
+  return method ?? "Not set"
+}
+
+function userScopesSummary(scopes: readonly string[] | null | undefined) {
+  if (!scopes?.length) return "Not set"
+  const words: Record<string, string> = {
+    openid: "sign-in identity",
+    offline_access: "session renewal",
+    profile: "name and picture",
+    email: "email address",
+  }
+  const list = scopes.map((s) => words[s] ?? s)
+  const joined = list.length === 1 ? list[0]! : list.length === 2 ? `${list[0]} and ${list[1]}` : `${list.slice(0, -1).join(", ")}, and ${list.at(-1)}`
+  return joined[0]!.toUpperCase() + joined.slice(1)
+}
+
+function machineScopesSummary(scopes: readonly string[] | null | undefined) {
+  if (!scopes?.length) return "None"
+  const words: Record<string, string> = {
+    "apps:register": "publish its permission list",
+    decisions: "ask access decisions",
+    "directory:read": "read the app directory",
+  }
+  const list = scopes.map((s) => words[s] ?? s)
+  if (list.length === 1) return `Can ${list[0]}`
+  if (list.length === 2) return `Can ${list[0]} and ${list[1]}`
+  return `Can ${list.slice(0, -1).join(", ")}, and ${list.at(-1)}`
+}
+
+function AppBadgeIcon({ client, iconRevision, className = "size-10" }: { client: Client; iconRevision: number; className?: string }) {
+  if (client.has_icon) {
+    return <img src={`${engineUrl(client.app)}/icon${iconRevision ? `?v=${iconRevision}` : ""}`} alt="" className={cn(className, "shrink-0 rounded-lg border bg-background object-contain p-1")} />
+  }
+  return <span className={cn(className, "inline-flex shrink-0 items-center justify-center rounded-lg border bg-muted/50 p-1.5")} aria-hidden="true">
+    <AppIcon appId={client.app} className="size-full" />
+  </span>
+}
+
+function TechChip({ children }: { children: string }) {
+  return <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">{children}</code>
+}
+
+function ApplicationFactsCard({ client, q, className }: { client: Client; q: string; className?: string }) {
+  const id = useId()
+  const hasStaged = !isEmptyDiff(client.registry_diff)
+  const showPermissionList = hasStaged || client.registry_error != null || client.registry_stale === true || !!client.registry_url
+  return (
+    <section aria-labelledby={`${id}-facts`} className={cn("overflow-hidden rounded-lg border bg-card", className)}>
+      <div className="flex items-center justify-between gap-2 border-b px-4 py-3">
+        <h2 id={`${id}-facts`} className="text-sm font-semibold">Application facts</h2>
+        <span className="inline-flex items-center gap-1.5 text-xs font-medium">
+          <span aria-hidden="true" className={cn("size-2 rounded-full", client.disabled ? "bg-destructive" : "bg-tone-success")} />
+          {client.disabled ? "Disabled" : "Enabled"}
+        </span>
+      </div>
+      <dl className="divide-y text-sm">
+        <div className="space-y-1 px-4 py-2.5">
+          <dt className="text-xs font-medium text-muted-foreground">App ID</dt>
+          <dd className="flex min-w-0 items-center justify-between gap-2">
+            <code className="min-w-0 truncate font-mono text-xs">{client.app}</code>
+            <Button type="button" variant="ghost" size="icon-sm" aria-label="Copy app ID" onClick={() => void copy(client.app, "App ID")}><Copy className="size-3.5" aria-hidden="true" /></Button>
+          </dd>
+        </div>
+        <div className="space-y-1 px-4 py-2.5">
+          <dt className="text-xs font-medium text-muted-foreground">Client ID</dt>
+          <dd className="flex min-w-0 items-center justify-between gap-2">
+            <code className="min-w-0 font-mono text-xs [overflow-wrap:anywhere]">{client.client_id}</code>
+            <Button type="button" variant="outline" size="sm" aria-label="Copy client ID" onClick={() => void copy(client.client_id, "Client ID")}><Copy className="size-3.5" aria-hidden="true" /> Copy</Button>
+          </dd>
+        </div>
+        <div className="space-y-1 px-4 py-2.5">
+          <dt className="text-xs font-medium text-muted-foreground">Environment address</dt>
+          <dd className="flex min-w-0 items-center justify-between gap-2">
+            {client.launch_url ? <>
+              <a href={client.launch_url} target="_blank" rel="noopener noreferrer" title={client.launch_url}
+                className="inline-flex min-w-0 items-center gap-1 truncate text-xs underline decoration-border underline-offset-4 hover:decoration-foreground touch:min-h-11">
+                <span className="truncate">{client.launch_url.replace(/^https:\/\//, "")}</span>
+                <ExternalLink className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+              </a>
+              <Button type="button" variant="ghost" size="icon-sm" aria-label="Copy environment address" onClick={() => void copy(client.launch_url!, "environment address")}><Copy className="size-3.5" aria-hidden="true" /></Button>
+            </> : <span className="text-xs text-muted-foreground">Not set</span>}
+          </dd>
+        </div>
+        <div className="space-y-1 px-4 py-2.5">
+          <dt className="text-xs font-medium text-muted-foreground">API audience</dt>
+          <dd className="flex min-w-0 items-center justify-between gap-2">
+            <code className="min-w-0 truncate font-mono text-xs" title={client.audience}>{client.audience}</code>
+            <Button type="button" variant="ghost" size="icon-sm" aria-label="Copy API audience" onClick={() => void copy(client.audience, "API audience")}><Copy className="size-3.5" aria-hidden="true" /></Button>
+          </dd>
+        </div>
+        {showPermissionList && (
+          <div className="space-y-1 px-4 py-2.5">
+            <dt className="text-xs font-medium text-muted-foreground">Permission list</dt>
+            <dd className="flex min-w-0 items-center justify-between gap-2">
+              {hasStaged ? <Badge tone="warning">New permissions</Badge>
+                : client.registry_error != null ? <Badge variant="destructive">Registry error</Badge>
+                : client.registry_stale === true ? <Badge tone="warning">Registry stale</Badge>
+                : <Badge tone="neutral">Current</Badge>}
+              <Link to={permissionsPath} params={{ app: client.app }} search={{ q }}
+                className="text-xs font-medium text-muted-foreground hover:text-foreground hover:underline touch:inline-flex touch:min-h-11 touch:items-center">
+                {hasStaged ? "Review" : "View"}
+              </Link>
+            </dd>
+          </div>
+        )}
+      </dl>
+    </section>
+  )
+}
+
+type UsageKind = "organizations" | "roles" | "people"
+
+function WhereUsedCard({ appName, usage, pending, error, onRetry, expectAny, className }: {
+  appName: string
+  usage: AppUsage | undefined
+  pending: boolean
+  error: boolean
+  onRetry: () => void
+  expectAny: boolean
+  className?: string
+}) {
+  const id = useId()
+  const { orgs, orgManage } = useMe()
+  const [openKind, setOpenKind] = useState<UsageKind | null>(null)
+  const hasAny = usage !== undefined && (usage.organizations !== undefined || usage.roles !== undefined || usage.people !== undefined)
+  if (!hasAny) {
+    if (!expectAny) return null
+    if (pending) return <Skeleton className={cn("h-36 w-full", className)} aria-label="Loading application usage" />
+    if (error) return (
+      <section aria-labelledby={`${id}-used`} className={cn("overflow-hidden rounded-lg border bg-card", className)}>
+        <div className="border-b px-4 py-3"><h2 id={`${id}-used`} className="text-sm font-semibold">Where it is used</h2></div>
+        <div className="flex items-center justify-between gap-3 px-4 py-3 text-sm" role="alert">
+          <span className="text-muted-foreground">Could not load usage.</span>
+          <Button type="button" variant="outline" size="sm" onClick={onRetry}>Retry</Button>
+        </div>
+      </section>
+    )
+    return null
+  }
+  const rows: { kind: UsageKind; label: string; count: number; icon: typeof Building2; preview: { key: string; title: string; detail: string }[] }[] = []
+  if (usage.organizations !== undefined) {
+    rows.push({
+      kind: "organizations",
+      label: `Organizations with ${appName}`,
+      count: usage.organizations.total,
+      icon: Building2,
+      preview: usage.organizations.items.slice(0, 5).map((o) => ({
+        key: o.id,
+        title: o.name,
+        detail: o.total > 0 && o.allowed === o.total ? "All features" : `${o.allowed} of ${o.total} features`,
+      })),
+    })
+  }
+  if (usage.roles !== undefined) {
+    rows.push({
+      kind: "roles",
+      label: `Roles granting ${appName}`,
+      count: usage.roles.total,
+      icon: KeyRound,
+      preview: usage.roles.items.slice(0, 5).map((r) => ({
+        key: `${r.org_id}:${r.kind}:${r.id}`,
+        title: r.name,
+        detail: `${r.org_name} · ${r.permissions} ${r.permissions === 1 ? "permission" : "permissions"}`,
+      })),
+    })
+  }
+  if (usage.people !== undefined) {
+    rows.push({
+      kind: "people",
+      label: "People with access",
+      count: usage.people.total,
+      icon: Users,
+      preview: usage.people.items.slice(0, 5).map((p) => ({
+        key: p.id,
+        title: p.name || p.email,
+        detail: p.org_count > 1 ? `${p.org_name} +${p.org_count - 1}` : p.org_name,
+      })),
+    })
+  }
+  return (
+    <section aria-labelledby={`${id}-used`} className={cn("overflow-hidden rounded-lg border bg-card", className)}>
+      <div className="border-b px-4 py-3">
+        <h2 id={`${id}-used`} className="text-sm font-semibold">Where it is used</h2>
+      </div>
+      <ul className="divide-y">
+        {rows.map((row) => {
+          const Icon = row.icon
+          return (
+            <li key={row.kind}>
+              <HoverCard openDelay={200}>
+                <HoverCardTrigger asChild>
+                  <button
+                    type="button"
+                    aria-label={`${row.label} ${row.count}`}
+                    onClick={() => setOpenKind(row.kind)}
+                    className="flex min-h-11 w-full items-center justify-between gap-2 px-4 py-2.5 text-left text-sm transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  >
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                      <span className="truncate">{row.label}</span>
+                    </span>
+                    <span className="shrink-0 rounded-md bg-muted px-2 py-0.5 text-xs font-semibold tabular-nums">{row.count}</span>
+                  </button>
+                </HoverCardTrigger>
+                <HoverCardContent align="end" className="w-72 space-y-2 p-3 text-xs">
+                  <p className="font-semibold text-foreground">{row.label} ({row.count})</p>
+                  {row.preview.length ? (
+                    <ul className="space-y-1.5">
+                      {row.preview.map((item) => (
+                        <li key={item.key} className="flex items-baseline justify-between gap-2">
+                          <span className="min-w-0 truncate font-medium text-foreground">{item.title}</span>
+                          <span className="shrink-0 text-muted-foreground">{item.detail}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="text-muted-foreground">None yet.</p>
+                  )}
+                  <p className="border-t pt-2 text-muted-foreground">Click to see them with links.</p>
+                </HoverCardContent>
+              </HoverCard>
+            </li>
+          )
+        })}
+      </ul>
+      <Dialog open={openKind !== null} onOpenChange={(open) => { if (!open) setOpenKind(null) }}>
+        <DialogContent>
+          {openKind === "organizations" && usage.organizations && <>
+            <DialogHeader>
+              <DialogTitle>Organizations with {appName} ({usage.organizations.total})</DialogTitle>
+              <DialogDescription>Organizations whose allowed apps and features include {appName}.</DialogDescription>
+            </DialogHeader>
+            {usage.organizations.items.length ? (
+              <ul className="divide-y border-y text-sm">
+                {usage.organizations.items.map((o) => (
+                  <li key={o.id} className="flex items-center justify-between gap-3 py-2.5">
+                    <div className="min-w-0">
+                      <div className="truncate font-medium">{o.name}</div>
+                      <div className="text-xs text-muted-foreground">{o.total > 0 && o.allowed === o.total ? "All features allowed" : `${o.allowed} of ${o.total} features allowed`}</div>
+                    </div>
+                    <Button variant="outline" size="sm" asChild>
+                      <Link to="/system/organizations/$id/apps" params={{ id: o.slug }} onClick={() => setOpenKind(null)}>Open</Link>
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            ) : <p className="text-sm text-muted-foreground">No organizations have {appName} allowed yet.</p>}
+            {usage.organizations.total > usage.organizations.items.length && (
+              <p className="text-xs text-muted-foreground">Showing {usage.organizations.items.length} of {usage.organizations.total} organizations.</p>
+            )}
+          </>}
+          {openKind === "roles" && usage.roles && <>
+            <DialogHeader>
+              <DialogTitle>Roles granting {appName} ({usage.roles.total})</DialogTitle>
+              <DialogDescription>Roles that carry at least one allowed permission of {appName}.{orgManage !== true && " App roles are not listed: your access doesn’t include them."}</DialogDescription>
+            </DialogHeader>
+            {usage.roles.items.length ? (
+              <ul className="divide-y border-y text-sm">
+                {usage.roles.items.map((r) => (
+                  <li key={`${r.org_id}:${r.kind}:${r.id}`} className="flex items-center justify-between gap-3 py-2.5">
+                    <div className="min-w-0">
+                      <div className={cn("truncate font-medium", r.kind === "custom" && "font-mono text-xs")}>{r.name}</div>
+                      <div className="text-xs text-muted-foreground">{r.org_name} · {r.permissions} {r.permissions === 1 ? "permission" : "permissions"}</div>
+                    </div>
+                    {/* Only the platform organization has a page for an app role. */}
+                    {(r.kind === "custom" || orgs.some((o) => o.id === r.org_id && o.pinned)) && <Button variant="outline" size="sm" asChild>
+                      <Link to="/orgs/$orgId/roles/$roleId" params={{ orgId: r.org_slug, roleId: r.id }} search={{ tab: "permissions" }} onClick={() => setOpenKind(null)}>Open</Link>
+                    </Button>}
+                  </li>
+                ))}
+              </ul>
+            ) : <p className="text-sm text-muted-foreground">No custom or app roles grant {appName} yet.</p>}
+            {usage.roles.total > usage.roles.items.length && (
+              <p className="text-xs text-muted-foreground">Showing {usage.roles.items.length} of {usage.roles.total} roles.</p>
+            )}
+          </>}
+          {openKind === "people" && usage.people && <>
+            <DialogHeader>
+              <DialogTitle>People with access ({usage.people.total})</DialogTitle>
+              <DialogDescription>Active people who hold a role granting access to {appName}.</DialogDescription>
+            </DialogHeader>
+            {usage.people.items.length ? (
+              <ul className="divide-y border-y text-sm">
+                {usage.people.items.map((p) => (
+                  <li key={p.id} className="flex items-center justify-between gap-3 py-2.5">
+                    <div className="min-w-0">
+                      <div className="truncate font-medium">{p.name || p.email}</div>
+                      <div className="truncate text-xs text-muted-foreground">{p.email} · {p.org_name}{p.org_count > 1 ? ` +${p.org_count - 1}` : ""}</div>
+                    </div>
+                    <Button variant="outline" size="sm" asChild>
+                      <Link to="/system/users/$id" params={{ id: p.id }} onClick={() => setOpenKind(null)}>Open</Link>
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            ) : <p className="text-sm text-muted-foreground">No people currently have access to {appName}.</p>}
+            {usage.people.total > usage.people.items.length && (
+              <p className="text-xs text-muted-foreground">Showing {usage.people.items.length} of {usage.people.total} people with access.</p>
+            )}
+          </>}
+        </DialogContent>
+      </Dialog>
+    </section>
+  )
+}
 
 export function ClientPage(props: ClientPageProps) {
   const { user, appRead, appManage } = useMe()
@@ -221,12 +566,20 @@ export function ClientPage(props: ClientPageProps) {
 }
 
 function ClientDetail({ app, q, tab: current }: ClientPageProps) {
-  const { appRead, appManage } = useMe()
+  const { appRead, appManage, orgRead, orgManage, userRead } = useMe()
   const cache = useQueryClient()
   const rotation = useRef(false)
   const sections = useRef<HTMLElement>(null)
   const [stepUp, setStepUp] = useState<UserAction>()
+  const [iconRevision, setIconRevision] = useState(0)
   const query = useQuery({ queryKey: [...registryKey, app], queryFn: ({ signal }) => request(Client, app, { signal }), enabled: () => appRead === true && !rotation.current, retry: false, staleTime: 0 })
+  const usageQuery = useQuery({
+    queryKey: [...registryKey, app, "usage", orgRead === true, orgManage === true, userRead === true],
+    queryFn: ({ signal }) => request(AppUsage, app, { signal }, "/usage"),
+    enabled: () => appRead === true && !rotation.current && (orgRead === true || userRead === true),
+    retry: false,
+    staleTime: 0,
+  })
   const client = query.data
   const refreshDetail = useCallback(
     () => Promise.all([cache.invalidateQueries({ queryKey: registryKey }), cache.invalidateQueries({ queryKey: ["app-overview"] })]),
@@ -278,43 +631,124 @@ function ClientDetail({ app, q, tab: current }: ClientPageProps) {
   const unavailable = query.error instanceof AppRequestError && [401, 403, 404].includes(query.error.status)
   if (!client || unavailable) return <LoadFailure error={query.error} message="Could not load this application." retry={() => void query.refetch()} />
   const canEdit = appManage === true && !query.isRefetchError
-  return <>
+  const appName = client.display_name ?? client.app
+  const permBadge = stagedBadgeCount(client.registry_diff)
+  const agentCount = client.agent_clients?.length ? String(client.agent_clients.length) : null
+  const orgTotal = usageQuery.data?.organizations?.total
+  const tabs = [
+    { to: detailPath, label: "OAuth", badge: null, warn: false },
+    { to: generalPath, label: "General", badge: null, warn: false },
+    { to: permissionsPath, label: "Permissions", badge: permBadge, warn: true },
+    { to: agentsPath, label: "Agents", badge: agentCount, warn: false },
+  ] as const
+  return <div className="space-y-5">
     {stepUp && <ConfirmUserAction action={{ ...stepUp, strong: true }} asked blocked={query.isRefetchError} close={() => setStepUp(undefined)} refresh={refreshDetail} />}
-    <PageHeader title={client.display_name ?? client.app} count={<Badge tone={client.disabled ? "warning" : "info"}>{client.disabled ? "Disabled" : "Enabled"}</Badge>}
-      description={<span className="flex flex-wrap gap-x-5 text-xs">
-        {([["app", client.app], ["client", client.client_id]] as const).map(([kind, value]) =>
-          <span key={kind} className="flex min-w-0 items-center gap-1.5">
-            <span className="shrink-0 capitalize">{kind} ID</span><code className="min-w-0 text-foreground">{value}</code>
-            <Button variant="ghost" size="icon-sm" aria-label={`Copy ${kind} ID`} onClick={() => void copy(value)}><Copy aria-hidden /></Button>
-          </span>)}
-      </span>} />
-    <nav ref={sections} aria-label="Application sections" className="flex gap-6 overflow-x-auto border-b">
-      {([[detailPath, "Overview"], [oauthPath, "OAuth"], [redirectsPath, "Redirect URIs"], [permissionsPath, "Permissions"], [agentsPath, "Agents"]] as const).map(([to, label]) =>
-        <Link key={to} to={to} params={{ app }} search={{ q }} activeOptions={{ exact: true }} className={tabLink}>{label}</Link>)}
-    </nav>
-    {query.isRefetchError && <LoadFailure error={query.error} message="Could not refresh this application. Retry before making more changes." retry={() => void query.refetch()} />}
-    {current === "redirects" ? <Redirects key={app} client={client} canEdit={canEdit} patchApp={patchApp} />
-      : current === "permissions" ? <Permissions key={app} client={client} canEdit={canEdit} patchApp={patchApp} />
-      : current === "agents" ? <Agents key={app} client={client} canEdit={canEdit} confirm={setStepUp} />
-      : <>{current === "overview" && <dl className="divide-y rounded-lg border bg-card text-sm">
-        <div className="grid gap-1 px-4 py-3 sm:grid-cols-[12rem_minmax(0,1fr)]"><dt className="font-medium">API audience</dt><dd className="text-muted-foreground [overflow-wrap:anywhere]">{client.audience}</dd></div>
-      </dl>}<ClientManagement section={current} client={client} canEdit={appManage === true} stale={query.isRefetchError} pauseDetail={(paused) => { rotation.current = paused }} patchApp={patchApp} postApp={postApp} steppingUp={stepUp !== undefined} /></>}
-  </>
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex min-w-0 items-center gap-3">
+        <AppBadgeIcon client={client} iconRevision={iconRevision} className="size-11" />
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-[24px] leading-tight font-semibold tracking-tight [overflow-wrap:anywhere]">{appName}</h1>
+            {permBadge && <Badge tone="warning">New permissions to review</Badge>}
+            {client.disabled && <Badge variant="destructive">Disabled</Badge>}
+            {client.registry_error != null && <Badge variant="destructive">Registry error</Badge>}
+            {client.registry_stale === true && client.registry_error == null && <Badge tone="warning">Registry stale</Badge>}
+          </div>
+          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm text-muted-foreground">
+            <code className="font-mono text-xs">{client.app}</code>
+            <span aria-hidden="true">·</span>
+            <span>OAuth client</span>
+            {orgTotal !== undefined && <>
+              <span aria-hidden="true">·</span>
+              <span className="tabular-nums">{orgTotal} {orgTotal === 1 ? "organization" : "organizations"}</span>
+            </>}
+          </div>
+        </div>
+      </div>
+      {client.launch_url && (
+        <Button variant="outline" size="sm" asChild>
+          <a href={client.launch_url} target="_blank" rel="noopener noreferrer">Open app <ExternalLink className="size-3.5" aria-hidden="true" /></a>
+        </Button>
+      )}
+    </div>
+    <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1fr)_21.5rem] lg:grid-rows-[auto_auto_1fr] lg:items-start lg:gap-x-6 lg:gap-y-4">
+      <ApplicationFactsCard client={client} q={q} className="lg:col-start-2 lg:row-start-1" />
+      <div className="min-w-0 space-y-5 lg:col-start-1 lg:row-start-1 lg:row-span-3">
+        <nav
+          ref={sections}
+          aria-label="Application sections"
+          className="flex items-center gap-6 overflow-x-auto overflow-y-hidden border-b [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
+        >
+          {tabs.map((t) => (
+            <Link key={t.to} to={t.to} params={{ app }} search={{ q }} activeOptions={{ exact: true }} className={appTabLink}>
+              <span>{t.label}</span>
+              {t.badge && (
+                <span aria-hidden="true" className={cn("rounded px-1.5 py-0.5 text-[11px] leading-none font-semibold tabular-nums", t.warn ? "bg-tone-warning/15 text-tone-warning" : "bg-muted text-muted-foreground")}>
+                  {t.badge}
+                </span>
+              )}
+            </Link>
+          ))}
+        </nav>
+        {query.isRefetchError && <LoadFailure error={query.error} message="Could not refresh this application. Retry before making more changes." retry={() => void query.refetch()} />}
+        {current === "permissions" ? <Permissions key={app} client={client} canEdit={canEdit} patchApp={patchApp} />
+          : current === "agents" ? <Agents key={app} client={client} canEdit={canEdit} confirm={setStepUp} />
+          : <ClientManagement section={current} client={client} canEdit={appManage === true} stale={query.isRefetchError} pauseDetail={(paused) => { rotation.current = paused }} patchApp={patchApp} postApp={postApp} steppingUp={stepUp !== undefined} iconRevision={iconRevision} setIconRevision={setIconRevision} />}
+      </div>
+      <WhereUsedCard
+        appName={appName}
+        usage={usageQuery.data}
+        pending={usageQuery.isPending}
+        error={usageQuery.isError}
+        onRetry={() => void usageQuery.refetch()}
+        expectAny={orgRead === true || userRead === true}
+        className="lg:col-start-2 lg:row-start-2"
+      />
+    </div>
+  </div>
 }
 
 const Rotation = Schema.Struct({ client_secret: Schema.String })
 
-function ProviderEndpoints() {
+function ConnectionDetailsCard({ client }: { client: Client }) {
+  const id = useId()
   const meta = useAtomValue(metaAtom)
-  if (!AsyncResult.isSuccess(meta)) return null
-  const discovery = `${meta.value.issuer}/.well-known/openid-configuration`
-  return <dl className="grid gap-2 border-b pb-3 text-sm sm:grid-cols-2">
-    {([["Issuer", meta.value.issuer], ["Discovery URL", discovery]] as const).map(([label, value]) =>
-      <div key={label} className="min-w-0"><dt className="font-medium">{label}</dt><dd className="flex min-w-0 items-center gap-2">
-        <code className="min-w-0 text-xs text-muted-foreground [overflow-wrap:anywhere]">{value}</code>
-        <Button variant="ghost" size="sm" className="h-7 px-2" aria-label={`Copy ${label.toLowerCase()}`} onClick={() => void copy(value)}>Copy</Button>
-      </dd></div>)}
-  </dl>
+  const issuer = AsyncResult.isSuccess(meta) ? meta.value.issuer : null
+  const discovery = issuer ? `${issuer}/.well-known/openid-configuration` : null
+  const envSnippet = [
+    `AUTH_CLIENT_ID=${client.client_id}`,
+    ...(issuer ? [`AUTH_ISSUER=${issuer}`] : []),
+    ...(discovery ? [`AUTH_DISCOVERY_URL=${discovery}`] : []),
+  ].join("\n")
+  const rows = [
+    { label: "Client ID", value: client.client_id, copyLabel: "client ID" },
+    ...(issuer ? [{ label: "Issuer", value: issuer, copyLabel: "issuer" }] : []),
+    ...(discovery ? [{ label: "Discovery URL", value: discovery, copyLabel: "discovery URL" }] : []),
+  ]
+  return (
+    <section className="overflow-hidden rounded-lg border bg-card" aria-labelledby={`${id}-conn`}>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3">
+        <div className="min-w-0">
+          <h2 id={`${id}-conn`} className="text-sm font-semibold">Connection details</h2>
+          <p className="mt-0.5 text-xs text-muted-foreground">Copy these values together into this application’s OAuth / OIDC configuration.</p>
+        </div>
+        <Button type="button" variant="outline" size="sm" onClick={() => void copy(envSnippet, "OAuth env values")}>
+          <Copy className="size-3.5" aria-hidden="true" /> Copy all (.env)
+        </Button>
+      </div>
+      <div className="space-y-2.5 p-4">
+        {rows.map((row) => (
+          <div key={row.label} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 rounded-md border bg-muted/40 px-3 py-2 sm:grid-cols-[7.5rem_minmax(0,1fr)_auto]">
+            <span className="col-span-2 text-xs font-medium text-muted-foreground sm:col-span-1">{row.label}</span>
+            <code className="min-w-0 truncate font-mono text-xs" title={row.value}>{row.value}</code>
+            <Button type="button" variant="outline" size="sm" aria-label={`Copy ${row.copyLabel}`} onClick={() => void copy(row.value, row.copyLabel)}>
+              <Copy className="size-3.5" aria-hidden="true" /> Copy
+            </Button>
+          </div>
+        ))}
+      </div>
+    </section>
+  )
 }
 
 function OverviewEditForm({ client, locked, save, setError }: {
@@ -358,18 +792,19 @@ function OverviewEditForm({ client, locked, save, setError }: {
       <Field>
         <FieldLabel htmlFor={`${id}-display-name`}>Display name</FieldLabel>
         <Input id={`${id}-display-name`} name="display_name" maxLength={100} defaultValue={client.display_name_override ?? ""} placeholder={client.display_name ?? client.app} />
+        <p className="text-xs text-muted-foreground">Leave blank to use the name the application gives itself.</p>
       </Field>
       <Field>
-        <FieldLabel htmlFor={`${id}-launch-url`}>Launch URL</FieldLabel>
+        <FieldLabel htmlFor={`${id}-launch-url`}>Environment address (Launch URL)</FieldLabel>
         <Input id={`${id}-launch-url`} name="launch_url" type="url" maxLength={2048} defaultValue={client.launch_url ?? ""} placeholder="https://app.example" />
-        <p className="text-xs text-muted-foreground">Leave the name blank for the manifest name. A launch link does not grant access.</p>
+        <p className="text-xs text-muted-foreground">Opened from Home and the app switcher. A launch link does not grant access.</p>
       </Field>
       <Field>
         <FieldLabel htmlFor={`${id}-audience`}>API audience</FieldLabel>
-        <Input id={`${id}-audience`} name="audience" type="url" required maxLength={2048} value={audience} onChange={(e) => { setAudience(e.target.value); setError("") }} aria-describedby={`${id}-audience-help`} />
+        <Input id={`${id}-audience`} name="audience" type="url" required maxLength={2048} value={audience} onChange={(e) => { setAudience(e.target.value); setError("") }} aria-describedby={`${id}-audience-help`} className="font-mono" />
         <p id={`${id}-audience-help`} className="text-xs text-muted-foreground">Changing it breaks tokens and agent clients issued for the old audience; re-provision agent clients after. Access tokens already minted for the old audience stay valid {expiryCopy}.</p>
       </Field>
-      <div className={audienceChanged ? "pb-5" : undefined}>
+      <div className={cn("flex justify-end", audienceChanged && "pb-5")}>
         {audienceChanged
           ? <ConfirmButton key={JSON.stringify([client.audience, trimmedAudience])} mode="hold" destructive size="sm" disabled={locked} label="Save changes"
               description="Changing the API audience breaks tokens and agent clients issued for the old audience; re-provision agent clients after."
@@ -380,21 +815,88 @@ function OverviewEditForm({ client, locked, save, setError }: {
   </form>
 }
 
+function EditableScopesCard({ client, locked, save, onDirty }: {
+  client: Client
+  locked: boolean
+  save: (body: Record<string, unknown>, meta: { title: string; description: string }) => Promise<void>
+  onDirty: (dirty: boolean) => void
+}) {
+  const id = useId()
+  const savedProfile = (client.scopes ?? []).includes("profile")
+  const savedEmail = (client.scopes ?? []).includes("email")
+  const [profile, setProfile] = useState(savedProfile)
+  const [email, setEmail] = useState(savedEmail)
+  const dirty = profile !== savedProfile || email !== savedEmail
+  useEffect(() => { onDirty(dirty); return () => onDirty(false) }, [dirty, onDirty])
+  const nextScopes = [...(profile ? ["profile"] : []), ...(email ? ["email"] : [])]
+  return (
+    <section className="overflow-hidden rounded-lg border bg-card" aria-labelledby={`${id}-scopes`}>
+      <div className="border-b px-4 py-3">
+        <h2 id={`${id}-scopes`} className="text-sm font-semibold">Editable user scopes</h2>
+        <p className="mt-0.5 text-xs text-muted-foreground">Choose which optional account details this application receives when people sign in.</p>
+      </div>
+      <form className="space-y-3 p-4" onSubmit={(e) => {
+        e.preventDefault()
+        void save({ scopes: nextScopes }, { title: `Update user scopes for ${client.display_name ?? client.app}`, description: "Changes which user scopes this client can request." })
+      }}>
+        <fieldset disabled={locked} className="space-y-3">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label htmlFor={`${id}-profile`} className="flex cursor-pointer items-start gap-2.5 rounded-lg border bg-background p-3 transition-colors hover:bg-accent">
+              <Checkbox id={`${id}-profile`} checked={profile} onCheckedChange={(v) => setProfile(v === true)} disabled={locked} aria-label="Name and picture (profile)" className="mt-0.5" />
+              <span className="min-w-0">
+                <span className="flex flex-wrap items-center gap-1.5 text-sm font-medium">Name and picture <TechChip>profile</TechChip></span>
+                <span className="mt-0.5 block text-xs text-muted-foreground">Shares the person’s display name and avatar.</span>
+              </span>
+            </label>
+            <label htmlFor={`${id}-email`} className="flex cursor-pointer items-start gap-2.5 rounded-lg border bg-background p-3 transition-colors hover:bg-accent">
+              <Checkbox id={`${id}-email`} checked={email} onCheckedChange={(v) => setEmail(v === true)} disabled={locked} aria-label="Email address (email)" className="mt-0.5" />
+              <span className="min-w-0">
+                <span className="flex flex-wrap items-center gap-1.5 text-sm font-medium">Email address <TechChip>email</TechChip></span>
+                <span className="mt-0.5 block text-xs text-muted-foreground">Shares the verified email address on the account.</span>
+              </span>
+            </label>
+          </div>
+          <p className="rounded-md bg-muted px-3 py-2 text-xs text-muted-foreground">
+            Sign-in identity (<code className="font-mono">openid</code>) and session renewal (<code className="font-mono">offline_access</code>) are always included and cannot be turned off here. Removing a scope can cause existing refresh requests to fail; issued tokens stay unchanged. New sign-ins may receive an added scope without a consent prompt.
+          </p>
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            {dirty && <Button type="button" variant="outline" size="sm" disabled={locked} onClick={() => { setProfile(savedProfile); setEmail(savedEmail) }}>Discard</Button>}
+            <Button size="sm" disabled={locked || !dirty}>Save scopes</Button>
+          </div>
+        </fieldset>
+      </form>
+    </section>
+  )
+}
+
 type RunOutcome = void | typeof Rotation.Type | "step_up"
 
-function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchApp, postApp, steppingUp }: { section: "overview" | "oauth"; client: Client; canEdit: boolean; stale: boolean; pauseDetail: (paused: boolean) => void; patchApp: PatchApp; postApp: PostApp; steppingUp: boolean }) {
+function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchApp, postApp, steppingUp, iconRevision, setIconRevision }: {
+  section: "oauth" | "general"
+  client: Client
+  canEdit: boolean
+  stale: boolean
+  pauseDetail: (paused: boolean) => void
+  patchApp: PatchApp
+  postApp: PostApp
+  steppingUp: boolean
+  iconRevision: number
+  setIconRevision: (n: number) => void
+}) {
   const cache = useQueryClient()
   const id = useId()
   const pending = useRef(false)
   const [busy, setBusy] = useState(false)
   const [secret, setSecret] = useState<string | null>(null)
-  const [iconRevision, setIconRevision] = useState(0)
   const [error, setError] = useState("")
   const [confirm, setConfirm] = useState<"disable" | "rotate" | "revoke" | null>(null)
   // The navigation guard also covers a live step-up dialog: from its open through the confirmed POST until the issued
   // secret is stored (cancel releases it), so navigation can never unmount the one-time handoff target.
   const block = useCallback(() => pending.current || steppingUp || secret !== null, [steppingUp, secret])
   useBlocker({ shouldBlockFn: block, enableBeforeUnload: block })
+  // Every tab is a page of its own: a change of tab drops what is not saved, so it asks first.
+  const [redirectsDirty, setRedirectsDirty] = useState(false), [scopesDirty, setScopesDirty] = useState(false)
+  const { dialog: leaveDialog } = useUnsavedLeaveGuard(redirectsDirty || scopesDirty, "You have unsaved changes to this application. Leaving will discard them.")
   const locked = busy || stale || secret !== null
   async function run(work?: () => Promise<RunOutcome>) {
     if (!canEdit || pending.current || (work ? locked : secret === null)) return
@@ -422,6 +924,12 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchA
     if (!applied) return "step_up"
     toast.success("Application updated")
   })
+  // Redirects keeps its form open while it saves, so it does not go through run(): the guard still has to hold, or the leave
+  // question opens first and the confirmation on top of it.
+  const patchRedirects: PatchApp = async (body, options) => {
+    pending.current = true
+    try { return await patchApp(body, options) } finally { pending.current = false }
+  }
   const rotate = () => run(async () => {
     // Pause synchronously before cancelling so an online event cannot start another read.
     pauseDetail(true)
@@ -444,55 +952,179 @@ function ClientManagement({ section, client, canEdit, stale, pauseDetail, patchA
     toast.success("Previous secret revoked")
   })
   const scopes = client.scopes ?? []
-  return <div className="space-y-6">
-    {section === "oauth" && <section className="space-y-3 rounded-lg border bg-card p-4" aria-labelledby={`${id}-oauth`}>
-      <SectionHeader id={`${id}-oauth`} title="OAuth / OIDC" />
-      <ProviderEndpoints />
-      <dl className="grid gap-2 text-sm sm:grid-cols-2">
-        <div><dt className="font-medium">Grant types</dt><dd className="text-muted-foreground [overflow-wrap:anywhere]">{client.grant_types?.join(", ") || "Not set"}</dd></div>
-        <div><dt className="font-medium">Token authentication</dt><dd className="text-muted-foreground">{client.token_auth_method ?? "Not set"}</dd></div>
-        <div><dt className="font-medium">PKCE</dt><dd className="text-muted-foreground">{client.require_pkce ? "Required" : "Not required"}</dd></div>
-        <div><dt className="font-medium">Consent</dt><dd className="text-muted-foreground">{client.skip_consent ? "Skipped for this client" : "Provider policy"}</dd></div>
-        <div><dt className="font-medium">User scopes</dt><dd className="text-muted-foreground">{scopes.join(", ") || "Not set"}</dd></div>
-        <div><dt className="font-medium">Machine scopes</dt><dd className="text-muted-foreground">{client.machine_scopes?.join(", ") || "Not set"}</dd></div>
-      </dl>
-      {canEdit && Array.isArray(client.scopes) && <form key={scopes.join(" ")} className="space-y-2 border-t pt-3" onSubmit={(e) => {
-        e.preventDefault(); void save({ scopes: new FormData(e.currentTarget).getAll("scope") }, { title: `Update user scopes for ${client.display_name ?? client.app}`, description: "Changes which user scopes this client can request." })
-      }}>
-        <fieldset disabled={locked} className="space-y-2"><legend className="text-sm font-medium">Editable user scopes</legend>
-          <div className="flex flex-wrap gap-4">{["profile", "email"].map((scope) => <label key={scope} className="flex min-h-9 items-center gap-2 text-sm"><input name="scope" type="checkbox" value={scope} defaultChecked={scopes.includes(scope)} />{scope}</label>)}</div>
-          <p className="rounded-md bg-muted px-3 py-2 text-sm">OpenID and offline access are read-only. Removing a scope can cause existing refresh requests to fail; issued tokens stay unchanged. New sign-ins may receive an added scope without a consent prompt.</p>
-          <Button size="sm">Save scopes</Button>
-        </fieldset>
-      </form>}
-    </section>}
-    {section === "overview" && <section className="space-y-3 rounded-lg border bg-card p-4" aria-labelledby={`${id}-branding`}>
-      <SectionHeader id={`${id}-branding`} title="Branding" />
-      <div className="flex min-w-0 items-center gap-3">{client.has_icon ? <img src={`${engineUrl(client.app)}/icon${iconRevision ? `?v=${iconRevision}` : ""}`} alt="" className="size-10 rounded object-contain" /> : <AppIcon appId={client.app} className="size-10" />}<span className="min-w-0 text-sm font-medium [overflow-wrap:anywhere]">{client.display_name ?? client.app}</span></div>
-      {canEdit ? <><OverviewEditForm key={`${client.display_name_override}:${client.launch_url}:${client.audience}`} client={client} locked={locked} save={save} setError={setError} />
-      <form className="space-y-2 border-t pt-3" onSubmit={(e) => {
-        e.preventDefault(); const file = new FormData(e.currentTarget).get("icon")
-        if (!(file instanceof File) || !file.size || file.size > 256*1024) { setError("Choose a PNG of at most 256 KiB."); return }
-        void run(async () => { await request(Saved, client.app, {method:"PUT",body:file,headers:{"content-type":"image/png"}}, "/icon"); setIconRevision(Date.now()); toast.success("Icon updated") })
-      }}><fieldset disabled={locked} className="space-y-2">
-        <Field><FieldLabel htmlFor={`${id}-icon`}>App icon</FieldLabel><Input id={`${id}-icon`} type="file" name="icon" accept="image/png" required />
-          <p className="text-xs text-muted-foreground">PNG only, up to 256 × 256 pixels and 256 KiB.</p></Field>
-        <div className="flex flex-wrap gap-2"><Button size="sm">Upload icon</Button>{client.has_icon && <ConfirmButton mode="hold" variant="outline" size="sm" label="Remove icon" description="You can upload a new icon afterwards." disabled={locked} onConfirm={() => run(async () => { await request(Saved,client.app,{method:"DELETE"},"/icon"); setIconRevision(Date.now()); toast.success("Icon removed") })} />}</div>
-      </fieldset></form></> : <p className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{client.launch_url ?? "No launch link"}</p>}
-    </section>}
-    {section === "oauth" && <section className="space-y-3 rounded-lg border bg-card p-4" aria-labelledby={`${id}-credentials`}>
-      <SectionHeader id={`${id}-credentials`} title="Credentials" />
-      <p className="text-sm text-muted-foreground">{stale ? "Rotation status could not be refreshed." : busy && !secret ? "Checking rotation status…" : rotationPending ? "Two secrets are currently valid. Update the integration before revoking the previous secret." : "No rotation in progress."}</p>
-      {canEdit && secret && <div role="status" className="space-y-2 rounded-md border bg-muted p-3"><p className="text-sm font-semibold">Copy the new secret now. It won’t be shown again.</p><code className="block select-all text-xs [overflow-wrap:anywhere]">{secret}</code><div className="flex gap-2"><Button size="sm" onClick={() => void copy(secret)}>Copy secret</Button><Button size="sm" variant="outline" onClick={() => void run()}>Done</Button></div></div>}
-      {canEdit && !secret && <div className="flex flex-wrap gap-2">
-        <Button size="sm" variant="outline" disabled={locked} onClick={() => client.disabled ? void save({ disabled: false }, { title: `Enable ${client.display_name ?? client.app}`, description: "Re-enables sign-ins and token requests for this client." }) : setConfirm("disable")}>{client.disabled ? "Enable client" : "Disable client"}</Button>
-        <Button size="sm" variant="outline" disabled={locked} onClick={() => setConfirm(client.rotation_pending ? "revoke" : "rotate")}>{client.rotation_pending ? "Revoke previous secret" : "Rotate secret"}</Button>
-      </div>}
-      {canEdit && !stale && confirm && <div role="group" aria-label="Confirm credential change" className="space-y-2 rounded-md border p-3 text-sm">
-        <p>{confirm === "disable" ? "Disable new sign-ins and token requests for this client? Already-issued offline-verified tokens may remain valid until expiry." : confirm === "revoke" ? "Revoke the previous secret? Integrations still using it will stop authenticating." : "Issue a new secret? The previous secret stays active until you revoke it."}</p>
-        <div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" onClick={() => setConfirm(null)}>Cancel</Button><ConfirmButton key={confirm} mode="hold" size="sm" label="Confirm" disabled={busy} onConfirm={() => confirm === "disable" ? save({ disabled: true }, { title: `Disable ${client.display_name ?? client.app}`, description: "Disables new sign-ins and token requests for this client." }) : confirm === "rotate" ? rotate() : revoke()} /></div>
-      </div>}
-    </section>}
+  const appName = client.display_name ?? client.app
+  return <div className="space-y-5">
+    {leaveDialog}
+    {section === "oauth" && <>
+      <ConnectionDetailsCard client={client} />
+      <Redirects key={client.app} client={client} canEdit={canEdit && !locked} patchApp={patchRedirects} onDirty={setRedirectsDirty} />
+      {canEdit && Array.isArray(client.scopes) && (
+        <EditableScopesCard key={scopes.join(" ")} client={client} locked={locked} save={save} onDirty={setScopesDirty} />
+      )}
+      <section className="overflow-hidden rounded-lg border bg-card" aria-labelledby={`${id}-behavior`}>
+        <div className="border-b px-4 py-3">
+          <h2 id={`${id}-behavior`} className="text-sm font-semibold">Client behavior (read-only)</h2>
+          <p className="mt-0.5 text-xs text-muted-foreground">Fixed OAuth rules enforced by Auth for this client.</p>
+        </div>
+        <dl className="grid gap-x-6 gap-y-4 p-4 text-sm sm:grid-cols-2">
+          <div className="space-y-1">
+            <dt className="text-xs font-semibold">How it signs in and renews (Grant types)</dt>
+            <dd className="space-y-1.5 text-xs text-muted-foreground">
+              <p className="text-foreground">{grantTypesSummary(client.grant_types)}</p>
+              {!!client.grant_types?.length && <div className="flex flex-wrap gap-1">{client.grant_types.map((g) => <TechChip key={g}>{g}</TechChip>)}</div>}
+            </dd>
+          </div>
+          <div className="space-y-1">
+            <dt className="text-xs font-semibold">How the server proves its identity (Token authentication)</dt>
+            <dd className="space-y-1.5 text-xs text-muted-foreground">
+              <p className="text-foreground">{tokenAuthSummary(client.token_auth_method)}</p>
+              {client.token_auth_method && <div className="flex flex-wrap gap-1"><TechChip>{client.token_auth_method}</TechChip></div>}
+            </dd>
+          </div>
+          <div className="space-y-1">
+            <dt className="text-xs font-semibold">Browser sign-in proof (PKCE)</dt>
+            <dd className="space-y-1.5 text-xs text-muted-foreground">
+              <p className="text-foreground">{client.require_pkce ? "Required on every browser sign-in" : "Not required"}</p>
+              {client.require_pkce && <div className="flex flex-wrap gap-1"><TechChip>PKCE S256</TechChip></div>}
+            </dd>
+          </div>
+          <div className="space-y-1">
+            <dt className="text-xs font-semibold">Consent prompt</dt>
+            <dd className="space-y-1.5 text-xs text-muted-foreground">
+              <p className="text-foreground">{client.skip_consent ? "Skipped for this application" : "Asked on first sign-in (provider policy)"}</p>
+              <div className="flex flex-wrap gap-1"><TechChip>{client.skip_consent ? "skip_consent: true" : "skip_consent: false"}</TechChip></div>
+            </dd>
+          </div>
+          <div className="space-y-1">
+            <dt className="text-xs font-semibold">User scopes</dt>
+            <dd className="space-y-1.5 text-xs text-muted-foreground">
+              <p className="text-foreground">{userScopesSummary(scopes)}</p>
+              {scopes.length > 0 && <div className="flex flex-wrap gap-1">{scopes.map((s) => <TechChip key={s}>{s}</TechChip>)}</div>}
+            </dd>
+          </div>
+          <div className="space-y-1">
+            <dt className="text-xs font-semibold">Machine scopes</dt>
+            <dd className="space-y-1.5 text-xs text-muted-foreground">
+              <p className="text-foreground">{machineScopesSummary(client.machine_scopes)}</p>
+              {!!client.machine_scopes?.length && <div className="flex flex-wrap gap-1">{client.machine_scopes.map((s) => <TechChip key={s}>{s}</TechChip>)}</div>}
+            </dd>
+          </div>
+        </dl>
+      </section>
+      <section className="overflow-hidden rounded-lg border border-destructive/30 bg-card" aria-labelledby={`${id}-danger`}>
+        <div className="border-b px-4 py-3">
+          <h2 id={`${id}-danger`} className="text-sm font-semibold">Secret and access</h2>
+          <p className="mt-0.5 text-xs text-muted-foreground">These ask you to confirm it’s you and can stop {appName} from working.</p>
+        </div>
+        <div className="divide-y">
+          {canEdit && secret && (
+            <div className="p-4">
+              <div role="status" className="space-y-2 rounded-md border border-tone-warning/40 bg-tone-warning/10 p-3">
+                <p className="text-sm font-semibold">Copy the new secret now. It won’t be shown again.</p>
+                <code className="block select-all rounded border bg-background px-2.5 py-2 font-mono text-xs [overflow-wrap:anywhere]">{secret}</code>
+                <div className="flex flex-wrap gap-2">
+                  <Button type="button" size="sm" onClick={() => void copy(secret, "new client secret")}><Copy className="size-3.5" aria-hidden="true" /> Copy secret</Button>
+                  <Button type="button" size="sm" variant="outline" onClick={() => void run()}>Done</Button>
+                </div>
+              </div>
+            </div>
+          )}
+          <div className="space-y-3 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0 flex-1 basis-56">
+                <p className="text-sm font-semibold">Client secret</p>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  {stale ? "Rotation status could not be refreshed."
+                    : busy && !secret ? "Checking rotation status…"
+                    : rotationPending ? "Two secrets are currently valid. Update the integration before revoking the previous secret."
+                    : "No rotation in progress. Rotating issues a new secret while keeping the current one valid until revoked."}
+                </p>
+              </div>
+              {canEdit && !secret && (
+                <Button type="button" size="sm" variant="outline" className={client.rotation_pending ? "text-destructive hover:text-destructive" : undefined} disabled={locked} onClick={() => setConfirm(client.rotation_pending ? "revoke" : "rotate")}>
+                  {client.rotation_pending ? "Revoke previous secret" : "Rotate secret"}
+                </Button>
+              )}
+            </div>
+            {canEdit && !stale && (confirm === "rotate" || confirm === "revoke") && (
+              <div role="group" aria-label="Confirm credential change" className="space-y-2 rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm">
+                <p>{confirm === "revoke" ? "Revoke the previous secret? Integrations still using it will stop authenticating." : "Issue a new secret? The previous secret stays active until you revoke it."}</p>
+                <div className="flex flex-wrap justify-end gap-2">
+                  <Button type="button" variant="outline" size="sm" onClick={() => setConfirm(null)}>Cancel</Button>
+                  <ConfirmButton key={confirm} mode="hold" destructive={confirm === "revoke"} size="sm" label="Confirm" disabled={busy} onConfirm={() => confirm === "rotate" ? rotate() : revoke()} />
+                </div>
+              </div>
+            )}
+          </div>
+          <div className="space-y-3 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0 flex-1 basis-56">
+                <p className="text-sm font-semibold">{client.disabled ? "Enable client" : "Disable client"}</p>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  {client.disabled
+                    ? `${appName} is currently disabled. People and agents cannot sign in or refresh tokens.`
+                    : `Stops new sign-ins, token refreshes, and agent calls through Auth to ${appName}. Tokens already issued can last until they expire.`}
+                </p>
+              </div>
+              {canEdit && !secret && (
+                <Button type="button" size="sm" variant="outline" className={!client.disabled ? "text-destructive hover:text-destructive" : undefined} disabled={locked}
+                  onClick={() => client.disabled ? void save({ disabled: false }, { title: `Enable ${appName}`, description: "Re-enables sign-ins and token requests for this client." }) : setConfirm("disable")}>
+                  {client.disabled ? "Enable client" : "Disable client"}
+                </Button>
+              )}
+            </div>
+            {canEdit && !stale && confirm === "disable" && (
+              <div role="group" aria-label="Confirm credential change" className="space-y-2 rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm">
+                <p>Disable new sign-ins and token requests for this client? Already-issued offline-verified tokens may remain valid until expiry.</p>
+                <div className="flex flex-wrap justify-end gap-2">
+                  <Button type="button" variant="outline" size="sm" onClick={() => setConfirm(null)}>Cancel</Button>
+                  <ConfirmButton key="disable" mode="hold" destructive size="sm" label="Confirm" disabled={busy} onConfirm={() => save({ disabled: true }, { title: `Disable ${appName}`, description: "Disables new sign-ins and token requests for this client." })} />
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+    </>}
+    {section === "general" && (
+      <section className="overflow-hidden rounded-lg border bg-card" aria-labelledby={`${id}-branding`}>
+        <div className="border-b px-4 py-3">
+          <h2 id={`${id}-branding`} className="text-sm font-semibold">Branding and addresses</h2>
+          <p className="mt-0.5 text-xs text-muted-foreground">How {appName} appears on Home, in consent screens, and in token audiences.</p>
+        </div>
+        <div className="space-y-4 p-4">
+          <div className="flex min-w-0 items-center gap-3">
+            <AppBadgeIcon client={client} iconRevision={iconRevision} className="size-10" />
+            <span className="min-w-0 text-sm font-medium [overflow-wrap:anywhere]">{appName}</span>
+          </div>
+          {canEdit ? <>
+            <OverviewEditForm key={`${client.display_name_override}:${client.launch_url}:${client.audience}`} client={client} locked={locked} save={save} setError={setError} />
+            <form className="space-y-2 border-t pt-4" onSubmit={(e) => {
+              e.preventDefault(); const file = new FormData(e.currentTarget).get("icon")
+              if (!(file instanceof File) || !file.size || file.size > 256*1024) { setError("Choose a PNG of at most 256 KiB."); return }
+              void run(async () => { await request(Saved, client.app, {method:"PUT",body:file,headers:{"content-type":"image/png"}}, "/icon"); setIconRevision(Date.now()); toast.success("Icon updated") })
+            }}>
+              <fieldset disabled={locked} className="space-y-2">
+                <Field>
+                  <FieldLabel htmlFor={`${id}-icon`}>App icon</FieldLabel>
+                  <Input id={`${id}-icon`} type="file" name="icon" accept="image/png" required />
+                  <p className="text-xs text-muted-foreground">PNG only, up to 256 × 256 pixels and 256 KiB.</p>
+                </Field>
+                <div className="flex flex-wrap gap-2">
+                  <Button size="sm">Upload icon</Button>
+                  {client.has_icon && <ConfirmButton mode="hold" variant="outline" size="sm" label="Remove icon" description="You can upload a new icon afterwards." disabled={locked} onConfirm={() => run(async () => { await request(Saved,client.app,{method:"DELETE"},"/icon"); setIconRevision(Date.now()); toast.success("Icon removed") })} />}
+                </div>
+              </fieldset>
+            </form>
+          </> : (
+            <dl className="grid gap-3 text-sm sm:grid-cols-2">
+              <div><dt className="text-xs font-medium text-muted-foreground">Display name</dt><dd className="mt-0.5 [overflow-wrap:anywhere]">{appName}</dd></div>
+              <div><dt className="text-xs font-medium text-muted-foreground">Environment address (Launch URL)</dt><dd className="mt-0.5 text-muted-foreground [overflow-wrap:anywhere]">{client.launch_url ?? "No launch link"}</dd></div>
+            </dl>
+          )}
+        </div>
+      </section>
+    )}
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
   </div>
 }
@@ -669,11 +1301,11 @@ function Permissions({ client, canEdit, patchApp }: { client: Client; canEdit: b
       <SectionHeader id={`${id}-source`} title="Permission source"
         description={<>Optional. If the app serves <code className="text-xs">/.well-known/permissions.json</code>, Auth can import its permissions from it. After updating the app, refetch. Apps that don’t serve this file can use custom permissions instead.</>}
         actions={canEdit && client.registry_url && !editing && <Button disabled={busy} onClick={() => void pull()}><RefreshCw className={busy ? "animate-spin" : ""} aria-hidden="true" /> {busy ? "Fetching…" : "Fetch permissions"}</Button>} />
-      <dl className="divide-y border-y text-sm">
-        <div className="grid gap-1 py-2.5 sm:grid-cols-[10rem_minmax(0,1fr)]"><dt className="font-medium">Registry URL</dt><dd className="min-w-0 text-muted-foreground [overflow-wrap:anywhere]">{client.registry_url ? <code className="text-xs">{client.registry_url}</code> : "Not set"}</dd></div>
-        <div className="grid gap-1 py-2.5 sm:grid-cols-[10rem_minmax(0,1fr)]"><dt className="font-medium">Last fetched</dt><dd className="text-muted-foreground tabular-nums">{fetched ? fetched.toLocaleString() : "Never"}</dd></div>
-        <div className="grid gap-1 py-2.5 sm:grid-cols-[10rem_minmax(0,1fr)]"><dt className="font-medium">Content hash</dt><dd className="text-muted-foreground">{client.registry_hash ? <code className="text-xs" title={client.registry_hash}>sha256:{client.registry_hash.slice(0, 12)}</code> : "—"}</dd></div>
-        <div className="grid gap-1 py-2.5 sm:grid-cols-[10rem_minmax(0,1fr)]"><dt className="font-medium">Fetch status</dt><dd className="flex flex-wrap items-center gap-2 text-muted-foreground">
+      <dl className="grid gap-x-6 gap-y-3 border-y py-3 text-sm sm:grid-cols-2">
+        <div className="min-w-0 space-y-0.5"><dt className="text-xs font-medium text-muted-foreground">Registry URL</dt><dd className="min-w-0 text-foreground [overflow-wrap:anywhere]">{client.registry_url ? <code className="text-xs">{client.registry_url}</code> : "Not set"}</dd></div>
+        <div className="min-w-0 space-y-0.5"><dt className="text-xs font-medium text-muted-foreground">Last fetched</dt><dd className="text-foreground tabular-nums">{fetched ? fetched.toLocaleString() : "Never"}</dd></div>
+        <div className="min-w-0 space-y-0.5"><dt className="text-xs font-medium text-muted-foreground">Content hash</dt><dd className="text-foreground">{client.registry_hash ? <code className="text-xs" title={client.registry_hash}>sha256:{client.registry_hash.slice(0, 12)}</code> : "—"}</dd></div>
+        <div className="min-w-0 space-y-0.5"><dt className="text-xs font-medium text-muted-foreground">Fetch status</dt><dd className="flex flex-wrap items-center gap-2 text-muted-foreground">
           {client.registry_error != null && <Badge variant="destructive" className="h-5 text-[11px]">Registry error</Badge>}
           {client.registry_stale === true && <Badge variant="outline" className="h-5 border-tone-warning/50 text-[11px] text-tone-warning">Registry stale</Badge>}
           <span>{client.registry_error ? PULL_ERRORS[client.registry_error] ?? `Last fetch failed: ${client.registry_error}.` : client.registry_stale === true ? "No successful fetch in the last 2 hours." : client.registry_url ? (client.registry_stale === false ? "Current" : "Unknown") : "Not configured"}</span>
@@ -751,31 +1383,46 @@ function Permissions({ client, canEdit, patchApp }: { client: Client; canEdit: b
   </div>
 }
 
-function Redirects({ client, canEdit, patchApp }: { client: Client; canEdit: boolean; patchApp: PatchApp }) {
+function Redirects({ client, canEdit, patchApp, onDirty }: { client: Client; canEdit: boolean; patchApp: PatchApp; onDirty: (dirty: boolean) => void }) {
   const cache = useQueryClient()
   const [draft, setDraft] = useState<string | null>(null)
+  // The list the draft started from: `was` sends it so a save never overwrites a change made after this page read it.
+  const [was, setWas] = useState<string[] | null>(null)
+  const [conflict, setConflict] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [loadFailed, setLoadFailed] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState("")
   const id = useId()
   const values = client.redirects ?? []
+  // What the draft started from: the list `was` sends. A newer answer from the detail read does not move the baseline, so a
+  // removal stays a removal and a late answer cannot make it look like none.
+  const base = was ?? values
+  // The old /redirects address arrives here as #redirects, before this section exists for the router to scroll to.
+  useEffect(() => { if (window.location.hash === "#redirects") document.getElementById("redirects")?.scrollIntoView() }, [])
+  const dirty = draft !== null && draft !== base.join("\n")
+  useEffect(() => { onDirty(dirty); return () => onDirty(false) }, [dirty, onDirty])
   const kept = draft === null ? null : new Set(redirectLines(draft))
-  const removing = kept === null ? [] : values.filter((uri) => !kept.has(uri))
+  const removing = kept === null ? [] : base.filter((uri) => !kept.has(uri))
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!removing.length) return submit() // removals go through the hold button only
   }
   async function submit() {
-    if (!canEdit || saving || draft === null) return
+    if (!canEdit || saving || loading || conflict || draft === null) return // after a conflict it would be refused again: load the current list first
     const redirects = redirectLines(draft)
     const invalid = checkRedirects(redirects)
     if (invalid) { setError(invalid); return }
     setSaving(true)
     setError("")
-    const onRedirectError = (e: unknown) => setError(detailError(e, "Could not confirm the update. Check the saved redirect URIs before trying again."))
+    const onRedirectError = (e: unknown) => {
+      if (e instanceof AppRequestError && e.code === "redirects_changed") { setConflict(true); setError(""); return }
+      setError(detailError(e, "Could not confirm the update. Check the saved redirect URIs before trying again."))
+    }
     // ConfirmUserAction refreshes the detail before calling this: do not overwrite fresh data with the captured client.
-    const onRedirectSaved = () => setDraft(null)
+    const onRedirectSaved = () => { setDraft(null); setWas(null); setConflict(false) }
     try {
-      const applied = await patchApp({ redirects }, {
+      const applied = await patchApp({ redirects, was: base }, {
         title: `Update redirect URIs for ${client.display_name ?? client.app}`,
         description: redirects.length ? `Saves ${redirects.length} authorized redirect URI${redirects.length === 1 ? "" : "s"} for this client.` : "Clears all redirect URIs and disables redirect-based sign-in for this client.",
         onSuccess: onRedirectSaved,
@@ -790,23 +1437,56 @@ function Redirects({ client, canEdit, patchApp }: { client: Client; canEdit: boo
     } catch (e) { onRedirectError(e) }
     finally { setSaving(false) }
   }
-  return <section className="space-y-3" aria-labelledby={`${id}-title`}>
-    <SectionHeader id={`${id}-title`} title="Authorized redirect URIs" description="Sign-in responses go only to these exact URLs."
-      actions={canEdit && draft === null && <Button variant="outline" onClick={() => { setError(""); setDraft(values.join("\n")) }}>Edit redirect URIs</Button>} />
-      {canEdit && draft !== null ? <form onSubmit={save} className="space-y-3 rounded-lg border bg-card p-4">
-        <Label htmlFor={id}>Redirect URIs</Label>
-        <Textarea id={id} className="min-h-24 font-mono text-xs" value={draft} disabled={saving} onChange={(event) => { setDraft(event.target.value); setError("") }} aria-invalid={!!error} aria-describedby={`${id}-help${error ? ` ${id}-error` : ""}`} />
-        <p id={`${id}-help`} className="text-xs text-muted-foreground">One exact HTTPS URL per line. An empty list turns off redirect-based sign-in for this client.</p>
+  // Load the list as it stands now: the draft, `was` and the notice stay until a fresh read of this client has succeeded,
+  // and nothing that is typed meanwhile is overwritten.
+  const loadCurrent = async () => {
+    if (loading) return
+    setLoading(true); setLoadFailed(false)
+    try {
+      // A detail read still on its way (the 409 starts one) is cancelled first, so its old answer cannot land after the fresh one.
+      await cache.cancelQueries({ queryKey: [...registryKey, client.app], exact: true })
+      const fresh = await request<Client>(Client, client.app)
+      const current = fresh.redirects ?? []
+      cache.setQueryData([...registryKey, client.app], fresh)
+      setDraft(current.join("\n")); setWas([...current]); setConflict(false); setError("")
+    } catch { setLoadFailed(true) }
+    finally { setLoading(false) }
+  }
+  return <section id="redirects" className="overflow-hidden rounded-lg border bg-card" aria-labelledby={`${id}-title`}>
+    <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3">
+      <div className="min-w-0">
+        <div className="flex items-center gap-2">
+          <h2 id={`${id}-title`} className="text-sm font-semibold">Redirect URIs</h2>
+          <Badge tone="neutral">{values.length}</Badge>
+        </div>
+        <p className="mt-0.5 text-xs text-muted-foreground">Exact HTTPS callback addresses allowed after sign-in.</p>
+      </div>
+      {canEdit && draft === null && <Button type="button" variant="outline" size="sm" onClick={() => { setError(""); setConflict(false); setLoadFailed(false); setWas([...values]); setDraft(values.join("\n")) }}>Edit redirect URIs</Button>}
+    </div>
+    <div className="p-4">
+      {conflict && <div role="alert" className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-tone-warning/40 bg-tone-warning/10 px-3 py-2 text-sm">
+        <div className="min-w-0">
+          <span>Somebody else changed the redirect URIs of this client. Nothing was saved.</span>
+          {loadFailed && <p className="mt-0.5">Could not load the current list. Try again.</p>}
+        </div>
+        <Button type="button" variant="outline" size="sm" disabled={loading} onClick={() => void loadCurrent()}>{loading ? "Loading…" : "Load the current redirect URIs"}</Button>
+      </div>}
+      {canEdit && draft !== null ? <form onSubmit={save} className="space-y-3">
+        <Label htmlFor={id}>Allowed callback URLs (one per line)</Label>
+        <Textarea id={id} className="min-h-24 font-mono text-xs" value={draft} disabled={saving || loading} onChange={(event) => { setDraft(event.target.value); setError("") }} aria-invalid={!!error} aria-describedby={`${id}-help${error ? ` ${id}-error` : ""}`} />
+        <p id={`${id}-help`} className="text-xs text-muted-foreground">One exact HTTPS URL per line. Removing an address stops sign-ins that use it immediately. An empty list turns off redirect-based sign-in for this client.</p>
         {error && <p id={`${id}-error`} role="alert" className="text-sm text-destructive">{error}</p>}
-        <div className="flex flex-wrap gap-2"><Button type="button" variant="outline" disabled={saving} onClick={() => { setDraft(null); void cache.invalidateQueries({ queryKey: [...registryKey, client.app] }) }}>Cancel</Button>{removing.length
-          ? <ConfirmButton key={JSON.stringify([removing, redirectLines(draft)])} mode="hold" destructive disabled={saving} label="Save redirects"
+        <div className="flex flex-wrap justify-end gap-2"><Button type="button" variant="outline" size="sm" disabled={saving || loading} onClick={() => { setDraft(null); setWas(null); setConflict(false); setLoadFailed(false); void cache.invalidateQueries({ queryKey: [...registryKey, client.app] }) }}>Cancel</Button>{removing.length
+          ? <ConfirmButton key={JSON.stringify([removing, redirectLines(draft)])} mode="hold" destructive size="sm" disabled={saving || loading || conflict} label="Save redirects"
               description={`Removes ${removing.length} redirect URI${removing.length > 1 ? "s" : ""}. Sign-ins to ${removing.length > 1 ? "them" : "it"} stop working.`} onConfirm={submit} />
-          : <Button disabled={saving}>{saving ? "Saving…" : "Save redirects"}</Button>}</div>
-      </form> : values.length ? <div className="overflow-hidden rounded-lg border bg-card">
-        <div aria-hidden="true" className={cn(columnHeadClass, "flex items-center px-4")}>Redirect URIs · {values.length}</div>
-        <ul className="divide-y border-t">{values.map((uri) =>
-          <li key={uri} className="flex min-h-10 items-center px-4 py-2 font-mono text-xs [overflow-wrap:anywhere]"><span className="min-w-0">{uri}</span></li>)}</ul>
-      </div> : <EmptyRow>No redirect URIs configured.</EmptyRow>}
+          : <Button size="sm" disabled={saving || loading || conflict}>{saving ? "Saving…" : "Save redirects"}</Button>}</div>
+      </form> : values.length ? <ul aria-label="Redirect URIs" className="divide-y rounded-md border">{values.map((uri) =>
+          <li key={uri} className="flex min-h-10 items-center justify-between gap-2 px-3 py-2 font-mono text-xs [overflow-wrap:anywhere]">
+            <span className="min-w-0">{uri}</span>
+            <Button type="button" variant="ghost" size="icon-sm" aria-label={`Copy ${uri}`} onClick={() => void copy(uri, "redirect URI")}><Copy className="size-3.5" aria-hidden="true" /></Button>
+          </li>)}</ul>
+        : <EmptyRow>No redirect URIs configured.</EmptyRow>}
+    </div>
   </section>
 }
 
@@ -942,7 +1622,22 @@ function Agents({ client, canEdit, confirm }: { client: Client; canEdit: boolean
         <ul aria-label="Agent clients" className="divide-y border-t">
           {agents.map((agent) => <li key={agent.client_id} className="grid min-h-14 gap-2 px-4 py-3 text-sm md:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,1fr)_7rem_12rem] md:items-center md:gap-3 md:py-2">
             <div className="min-w-0"><div className="font-medium [overflow-wrap:anywhere]">{agent.name}</div><div className="text-xs text-muted-foreground">Registered {new Date(agent.created_at).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })}{agent.registered_by ? ` by ${agent.registered_by}` : ""}</div></div>
-            <code className="min-w-0 truncate text-xs text-muted-foreground" title={agent.client_id}>{agent.client_id}</code>
+            <div className="min-w-0">
+              <HoverCard openDelay={200}>
+                <HoverCardTrigger asChild>
+                  <code tabIndex={0} className="block max-w-full truncate font-mono text-xs text-muted-foreground underline decoration-dotted decoration-muted-foreground/60 underline-offset-4 hover:text-foreground focus-visible:rounded-sm focus-visible:ring-2 focus-visible:ring-ring" title={agent.client_id}>
+                    {agent.client_id}
+                  </code>
+                </HoverCardTrigger>
+                <HoverCardContent align="start" className="w-80 space-y-2 p-3 text-xs">
+                  <p className="font-semibold text-foreground">Agent Client ID</p>
+                  <code className="block select-all rounded border bg-muted/50 px-2 py-1.5 font-mono text-[11px] [overflow-wrap:anywhere]">{agent.client_id}</code>
+                  <div className="flex justify-end">
+                    <Button type="button" variant="outline" size="xs" onClick={() => void copy(agent.client_id, "agent client ID")}><Copy className="size-3" aria-hidden="true" /> Copy</Button>
+                  </div>
+                </HoverCardContent>
+              </HoverCard>
+            </div>
             <div className="min-w-0 text-xs text-muted-foreground">{agent.redirects.length} redirect{agent.redirects.length === 1 ? "" : "s"}<div className="truncate font-mono" title={agent.redirects[0]}>{agent.redirects[0]}</div></div>
             <div>{agent.disabled ? <Badge variant="outline" className="bg-muted">Disabled</Badge> : <Badge variant="outline">Enabled</Badge>}</div>
             <div className="flex flex-wrap gap-2 md:justify-end">{canEdit && !agent.disabled && <><Button variant="outline" size="sm" onClick={() => startEdit(agent)}>Edit</Button><ConfirmButton mode="type" destructive size="sm" label="Disable…" title={`Disable ${agent.name} permanently?`} confirmText={agent.name} disabled={busy} error={disableError?.client_id === agent.client_id ? disableError.message : undefined}

@@ -9,8 +9,9 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from ".
 
 /** What a column asks of the table, in its definition's `meta`: `className` goes to its heading and its cells; `phone` is
  *  where the cell sits in a phone row (the first line is `primary` and `time`, the second `secondary` and `status`, the
- *  menu spans both). A column with no `phone` is not shown on phones: the opened row repeats what it says. */
-type ColumnMeta = { className?: string; phone?: "primary" | "secondary" | "status" | "time" | "menu" }
+ *  menu spans both; `badge` sits at the end of the first line, for a list whose second line belongs to the name). A column
+ *  with no `phone` is not shown on phones: the opened row repeats what it says. */
+type ColumnMeta = { className?: string; phone?: "primary" | "secondary" | "status" | "badge" | "time" | "menu" }
 
 // ponycast: v9 mixes sorting methods into Column through its feature map, which only resolves for concrete feature sets —
 // a generic view component must cast once. Guarded at run time: a caller without rowSortingFeature gets plain headings.
@@ -49,15 +50,16 @@ function ResultCount({ shown, total, hasMore, filtered, noun }: Count) {
 const PHONE = {
   primary: "max-lg:col-start-1 max-lg:row-start-1",
   time: "max-lg:col-start-2 max-lg:row-start-1 max-lg:text-right",
-  // The second line starts under the name, past the arrow (16px) and its gap (10px).
-  secondary: "max-lg:col-start-1 max-lg:row-start-2 max-lg:pl-[26px] max-lg:text-muted-foreground",
+  secondary: "max-lg:col-start-1 max-lg:row-start-2 max-lg:text-muted-foreground",
   status: "max-lg:col-start-2 max-lg:row-start-2 max-lg:text-right",
-  menu: "max-lg:col-start-3 max-lg:row-span-2 max-lg:row-start-1 max-lg:w-10",
+  // At most a third of the screen: a long badge wraps instead of squeezing the name.
+  badge: "max-lg:col-start-2 max-lg:row-start-1 max-lg:max-w-[33vw] max-lg:text-right",
+  menu: "max-lg:col-start-3 max-lg:row-span-2 max-lg:row-start-1 max-lg:w-11",
 } as const
 // One DOM, two lines: below lg a row is a grid, with the heading row gone. The name keeps a 44px target for a finger while
 // its line stays 20px tall, so the two lines sit as close as on the drawing; the target reaches into the row's own padding
 // and the top of its second line, never into another row.
-const PHONE_ROW = "max-lg:grid max-lg:grid-cols-[minmax(0,1fr)_auto_2.5rem] max-lg:items-center max-lg:gap-x-1.5 max-lg:gap-y-0.5 max-lg:py-2.5 max-lg:pl-6"
+const PHONE_ROW = "max-lg:grid max-lg:grid-cols-[minmax(0,1fr)_auto_2.75rem] max-lg:items-center max-lg:gap-x-1.5 max-lg:gap-y-0.5 max-lg:py-2.5 max-lg:pl-6"
 // Below lg a cell's own width, minimum and maximum give way to the grid's columns: sizes set for desktop must not collapse or stretch it.
 const PHONE_CELL = "max-lg:block max-lg:p-0 max-lg:first:pl-0 max-lg:last:pr-0 max-lg:w-auto max-lg:min-w-0 max-lg:max-w-none"
 
@@ -87,6 +89,7 @@ function DataTable<TFeatures extends TableFeatures, TData extends RowData>({
   const rows = limit != null ? all.slice(0, limit) : all
   const metaOf = (column: { columnDef: { meta?: unknown } }) => column.columnDef.meta as ColumnMeta | undefined
   const phone = table.getAllColumns().some((column) => metaOf(column)?.phone)
+  const hasStatus = table.getAllColumns().some((column) => metaOf(column)?.phone === "status")
   const colSpan = table.getHeaderGroups()[0]?.headers.reduce((n, header) => n + header.colSpan, 0) ?? table.getAllColumns().length
   const opensFirst = detail != null && metaOf(table.getAllColumns()[0]!)?.phone === "primary"
   // A popup takes its own Escape; the row closes on the next one.
@@ -153,6 +156,8 @@ function DataTable<TFeatures extends TableFeatures, TData extends RowData>({
                     className={cn(
                       "has-aria-expanded:bg-transparent has-aria-expanded:hover:bg-muted/50",
                       phone && PHONE_ROW,
+                      // The left padding is room for the arrow that opens a row; a list whose rows don't open starts at the edge.
+                      phone && !opensFirst && "max-lg:pl-0",
                       open ? "bg-accent hover:bg-accent has-aria-expanded:bg-accent has-aria-expanded:hover:bg-accent" : "hover:bg-muted/50",
                     )}
                   >
@@ -162,7 +167,14 @@ function DataTable<TFeatures extends TableFeatures, TData extends RowData>({
                       return (
                         <TableCell
                           key={cell.id}
-                          className={cn(meta?.className, phone && PHONE_CELL, phone && (meta?.phone ? PHONE[meta.phone] : "max-lg:hidden"))}
+                          className={cn(
+                            meta?.className,
+                            phone && PHONE_CELL,
+                            phone && (meta?.phone ? PHONE[meta.phone] : "max-lg:hidden"),
+                            // The second line starts under the name, past the expand arrow (16px) and its gap (10px), only when rows open.
+                            phone && meta?.phone === "secondary" && opensFirst && "max-lg:pl-[26px]",
+                            phone && meta?.phone === "secondary" && !hasStatus && "max-lg:col-span-2",
+                          )}
                         >
                           {opens ? (
                             <button
@@ -215,11 +227,11 @@ function DataTable<TFeatures extends TableFeatures, TData extends RowData>({
 }
 
 /** A row's actions behind one button, opened to the end of the row. */
-function RowMenu({ label, children, disabled }: { label: string; children: ReactNode; disabled?: boolean }) {
+function RowMenu({ id, label, children, disabled }: { id?: string; label: string; children: ReactNode; disabled?: boolean }) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button type="button" variant="ghost" size="icon-sm" aria-label={label} disabled={disabled} className="text-muted-foreground">
+        <Button id={id} type="button" variant="ghost" size="icon-sm" aria-label={label} disabled={disabled} className="text-muted-foreground">
           <Ellipsis />
         </Button>
       </DropdownMenuTrigger>

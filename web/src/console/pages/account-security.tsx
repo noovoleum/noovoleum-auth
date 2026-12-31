@@ -291,7 +291,8 @@ export function AccountDevices() {
             onConfirm={() => run(async () => { await json(`${sessionsPath}/${encodeURIComponent(s.id)}/end`, { method: "POST", body: "{}" }); if (openId === s.id) setOpenId(null); await refresh(); return "Device signed out." })} /> }),
   ])
   const table = useTable({ features, columns, data: list, getRowId: (s) => s.id })
-  const someConnection = connections.data?.some((a) => a.kind === "app") ?? false
+  // No MCP address answers an empty list: then nothing can be connected.
+  const someConnection = !!connections.data?.length
   return <><PageHeader title="Devices" description="Where you’re signed in. Sign out any you don’t recognize." /><section className="space-y-4">
     <QueryState pending={sessions.isPending} pendingLabel="Loading sessions" error={sessions.error} errorTitle="Could not load your sessions"
       onRetry={() => void sessions.refetch()} retrying={sessions.isFetching} isEmpty={!list.length} empty={<EmptyState icon={Monitor} title="No active sessions" description="Sign in to see your devices." />}>

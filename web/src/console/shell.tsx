@@ -4,11 +4,12 @@ import { Link, Navigate, Outlet, useNavigate, useParams, useLocation, type LinkP
 import { useAtomValue } from "@effect/atom-react"
 import { useQuery } from "@tanstack/react-query"
 import { AsyncResult, Atom } from "effect/reactivity"
-import { AppWindow, ArrowLeft, Boxes, BookOpen, Building2, FileCode2, Fingerprint, Gauge, History, KeyRound, LayoutGrid, Lock, MonitorSmartphone, Palette, Plug, ScrollText, ServerCog, Settings, ShieldCheck, UserCog, UserRound, Users, type LucideIcon } from "lucide-react"
+import { AppWindow, ArrowLeft, Boxes, BookOpen, Building2, FileCode2, Fingerprint, Gauge, History, KeyRound, LayoutGrid, LayoutTemplate, Lock, MonitorSmartphone, Palette, Plug, ScrollText, ServerCog, Settings, ShieldCheck, UserCog, UserRound, Users, type LucideIcon } from "lucide-react"
 import {
   AppShell, CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList, type Crumb,
   type NavGroup, ScopeSelector, type ShellAccount, type ShellApp, Skeleton,
 } from "@noovoleum/ui"
+import { may } from "./role-permissions"
 import { meAtom, myAppsAtom } from "./data"
 import { directoryDetailQuery, INSTANCE_ROLE, orgRole } from "./directory-data"
 import { proposalsQuery, waiting } from "./proposals-data"
@@ -59,7 +60,7 @@ function useCurrentOrg(): { org: Org | undefined; inUrl: boolean; member: boolea
 }
 const outsideOrg = (id: string): Org => ({ id, slug: id, name: "Organization", role: "", permissions: [] })
 export const isOrgAdmin = (role: string) => role.split(",").some((r) => r === "owner" || r === "admin")
-const canReadOrgAudit = (me: Me, org: Org) => isOrgAdmin(org.role) || !!me.auditRead
+export const canReadOrgAudit = (me: Me, org: Org) => !!me.auditRead || may(org, "audit:read")
 const staffLabel = (me: Me) => me.platformOwner ? INSTANCE_ROLE.platform_owner! : me.platformDeveloper ? INSTANCE_ROLE.platform_developer! : null
 
 export function Shell() {
@@ -78,10 +79,10 @@ export function Shell() {
  *  Entries with the same `section` are one sidebar item, named after the first one shown, and tabs on the page. */
 type Entry = { section?: string; title: string; icon: LucideIcon; at: string; link: LinkProps; show: boolean; exact?: boolean; keywords?: string[]; settings?: boolean }
 
-// Single sign-on: a member holding a connection capability, or an instance admin who can read organizations (SSO §5).
+// Organization admins can also see why single sign-on isn't included (SSO §5).
 // ponytail: visibility, like the page's own gating, reads this member's own org entry only — an ancestor's
 // subtree grant is invisible in the shell though the server allows it (review F4). Surface through /v1/me if used.
-const canSeeSso = (me: Me, org: Org) => !!me.orgRead || org.permissions.some((p) => p === "sso:connection:read" || p === "sso:connection:manage")
+const canSeeSso = (me: Me, org: Org) => !!me.orgRead || (!org.pinned && isOrgAdmin(org.role)) || org.permissions.some((p) => p === "sso:connection:read" || p === "sso:connection:manage")
 
 function orgEntries(me: Me, org: Org): Entry[] {
   const page = (id: string, title: string, icon: LucideIcon, show = true): Entry =>
@@ -96,9 +97,12 @@ function orgEntries(me: Me, org: Org): Entry[] {
   ]
 }
 
-/** Everything about the platform as a whole, never one organization. An area of its own, opened from the foot of the sidebar. */
+/** Everything about the platform as a whole, never one organization. An area of its own, opened from the foot of the sidebar.
+ *  Organizations and Templates are one entry with two tabs. */
+export const ORGANIZATION_TEMPLATES = "/system/organization-templates"
 const platformEntries = (me: Me): Entry[] => [
-  { title: "Organizations", icon: Building2, at: "/system/organizations", link: { to: "/system/organizations" }, show: !!me.orgRead, keywords: ["apps and features", "ceiling"] },
+  { title: "Organizations", section: "organizations", icon: Building2, at: "/system/organizations", link: { to: "/system/organizations" }, show: !!me.orgRead, keywords: ["apps and features", "ceiling"] },
+  { title: "Templates", section: "organizations", icon: LayoutTemplate, at: ORGANIZATION_TEMPLATES, link: { to: ORGANIZATION_TEMPLATES }, show: !!me.orgRead, keywords: ["organization templates", "features"] },
   { title: "Users", section: "users", icon: UserRound, at: "/system/users", link: { to: "/system/users" }, show: !!me.userRead },
   { title: "Sessions", section: "users", icon: MonitorSmartphone, at: "/system/sessions", link: { to: "/system/sessions" }, show: !!me.sessionRead },
   { title: "Applications", icon: AppWindow, at: "/applications", link: { to: me.appRead ? "/applications" : "/applications/register", search: { q: "" } }, show: !!(me.appRead || me.appManage) },
@@ -280,7 +284,8 @@ function Frame() {
     const page = inPlatform.find((e) => isAt(e, pathname))
     if (!page) return []
     const client = /^\/applications\/clients\/([^/]+)/.exec(pathname)?.[1]
-    const leaf = client ? decodeURIComponent(client) : pathname === "/applications/register" ? "Register" : record ? recordName : undefined
+    const leaf = client ? decodeURIComponent(client) : pathname === "/applications/register" ? "Register"
+      : pathname.startsWith(`${ORGANIZATION_TEMPLATES}/`) ? (pathname.endsWith("/new") ? "New template" : "Template") : record ? recordName : undefined
     return [
       { label: PLATFORM, link: platformHome && linkTo(platformHome.link) },
       ...sectionStep(inPlatform, page),

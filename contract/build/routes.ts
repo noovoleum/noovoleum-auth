@@ -122,6 +122,7 @@ const OURS: Record<string, Class> = {
   // Engine (console, cookie session + Origin check): server/engine.ts dispatch under the bridge's `* /v1/engine/*`.
   "GET /v1/engine/apps": "public-v1",
   "GET /v1/engine/apps/:app": "public-v1", "POST /v1/engine/apps/:app": "public-v1", "PATCH /v1/engine/apps/:app": "public-v1",
+  "GET /v1/engine/apps/:app/usage": "public-v1",
   "POST /v1/engine/apps/:app/pull": "public-v1", "POST /v1/engine/apps/:app/pull/apply": "public-v1", "PUT /v1/engine/apps/:app/custom-permissions": "public-v1",
   "POST /v1/engine/apps/:app/rotate-secret": "public-v1", "POST /v1/engine/apps/:app/revoke-old": "public-v1",
   "POST /v1/engine/apps/:app/agent-clients": "public-v1", "PATCH /v1/engine/apps/:app/agent-clients/:clientId": "public-v1",
@@ -140,6 +141,7 @@ const OURS: Record<string, Class> = {
   "GET /v1/engine/me/sessions": "public-v1", "POST /v1/engine/me/sessions/:id/end": "public-v1",
   "GET /v1/engine/orgs/:id/avatar": "public-v1", "PUT /v1/engine/orgs/:id/avatar": "public-v1", "DELETE /v1/engine/orgs/:id/avatar": "public-v1",
   "GET /v1/engine/users": "public-v1", "POST /v1/engine/users": "public-v1", "GET /v1/engine/users/:id": "public-v1", "PATCH /v1/engine/users/:id": "public-v1",
+  "GET /v1/engine/users/:id/avatar": "public-v1",
   "POST /v1/engine/users/:id/sessions/:sid": "public-v1", "PATCH /v1/engine/users/:id/developer": "public-v1",
   "POST /v1/engine/users/:id/delete": "public-v1", "POST /v1/engine/users/:id/restore": "public-v1",
   "GET /v1/engine/staff": "public-v1", "PATCH /v1/engine/staff/:id": "public-v1", // F3b Platform staff (CONSOLE §2 page 6)
@@ -149,10 +151,14 @@ const OURS: Record<string, Class> = {
   "GET /v1/engine/orgs": "public-v1", "POST /v1/engine/orgs": "public-v1",
   "GET /v1/engine/orgs/:id": "public-v1", "PATCH /v1/engine/orgs/:id": "public-v1",
   "POST /v1/engine/orgs/:id/delete": "public-v1", "POST /v1/engine/orgs/:id/restore": "public-v1", "POST /v1/engine/orgs/:id/reparent": "public-v1",
-  "POST /v1/engine/orgs/:org/members": "public-v1", "PATCH /v1/engine/orgs/:org/members/:member": "public-v1", "DELETE /v1/engine/orgs/:org/members/:member": "public-v1", "PATCH /v1/engine/orgs/:org/members/:member/roles": "public-v1",
+  "GET /v1/engine/orgs/:org/members": "public-v1", "POST /v1/engine/orgs/:org/members": "public-v1", "PATCH /v1/engine/orgs/:org/members/:member": "public-v1", "DELETE /v1/engine/orgs/:org/members/:member": "public-v1", "PATCH /v1/engine/orgs/:org/members/:member/roles": "public-v1",
+  "DELETE /v1/engine/orgs/:org/roles/:role": "public-v1", "PUT /v1/engine/orgs/:org/roles/:role": "public-v1",
   "GET /v1/engine/orgs/:org/templates": "public-v1",
+  "GET /v1/engine/orgs/:org/usage": "public-v1", // who uses an organization's apps and features (auth:org:read)
   "GET /v1/engine/orgs/:org/templates/:id": "public-v1", "PUT /v1/engine/orgs/:org/templates/:id": "public-v1", "DELETE /v1/engine/orgs/:org/templates/:id": "public-v1",
   "PUT /v1/engine/orgs/:org/templates/:id/members/:member": "public-v1", "DELETE /v1/engine/orgs/:org/templates/:id/members/:member": "public-v1",
+  "GET /v1/engine/org-templates": "public-v1",
+  "PUT /v1/engine/org-templates/:id": "public-v1", "DELETE /v1/engine/org-templates/:id": "public-v1", // named sets of features copied into an organization's draft
 }
 
 // ---- 5. assemble -------------------------------------------------------------------------------------

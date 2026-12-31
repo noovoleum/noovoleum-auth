@@ -19,7 +19,7 @@ import { restoreMagicOffer } from "./magic-link.ts"
 import { parseCookies } from "better-call"
 import { activeUser, asActor, pool, actorCtx, readSnapshot, transaction, type Reader } from "./db.ts"
 import { instanceAdmin } from "./instance-admin.ts"
-import { chains, ManifestError, orgAccess, orgReach, pathCeiling, PLATFORM_ROLES, roleGuard, type OrgEntry, platformOrgId, platformPermissions, roleTokens, tenantAdmin } from "./acl.ts"
+import { chains, ManifestError, orgAccess, orgReach, pathCeiling, PLATFORM_ROLES, roleGuard, type OrgEntry, platformOrgId, platformPermissions, roleTokens, tenantAdmin, orgMay, ROLE_NAME } from "./acl.ts"
 import { writeAudit, type AuditEvent } from "./audit-write.ts"
 import { issuer, jwks, origin } from "./keys.ts"
 import { MCP_ADMIN_TOOLS, MCP_RESOURCE, MCP_SCOPES } from "./mcp-resource.ts"
@@ -49,7 +49,7 @@ const singleResource = (rs: string[]) => {
 /** User flows may never target the two machine audiences (M1, §5). */
 const MACHINE_AUDIENCES = [`${origin}/v1/apps`, `${origin}/v1/decisions`]
 export const MAX_AUTH_AGE_MS = 90 * 24 * 3600 * 1000
-/** Rule 18: an app agent ends 90 days after the sign-in it was approved in, so that sign-in may be 30 days old at most (seconds). */
+/** Rule 18: an agent ends 90 days after the sign-in it was approved in, so that sign-in may be 30 days old at most (seconds). */
 const AGENT_SIGN_IN_AGE = 30 * 24 * 3600
 
 // ---- the session and the mailed codes behind step-up and authenticator enrolment ----------------------------------------
@@ -159,8 +159,9 @@ export const mayUseMcp = async (userId: string, kind: McpKind | null, c: Reader)
   const held = await mcpHeld(userId, kind, c)
   return kind === "admin" ? held.some((p) => p === "auth:app:manage" || p === "auth:org:manage") : held.length > 0
 }
-/** Rule 11: 60 calls a minute for one person and client. Under the ACL lock. */
-export const mcpTick = (c: Reader, t: { userId: string; clientId: string }) => tick(c, `noov:mcp:${t.userId}:${t.clientId}`, 60, "1 minute")
+/** One minute per person and client. Read the client kind under the same ACL lock as the count. */
+export const mcpTick = async (c: Reader, t: { userId: string; clientId: string }) =>
+  tick(c, `noov:mcp:${t.userId}:${t.clientId}`, await mcpKind(t.clientId, c) === "app" ? 120 : 60, "1 minute")
 /** Permissions as the audit log and the ceiling store them: {"auth:app": ["read"]}. */
 export const byResource = (permissions: Iterable<string>) => {
   const out: Record<string, string[]> = {}
@@ -185,19 +186,23 @@ async function useMcpConfirmation(c: Reader, v: any, codeIdentifier: string, bro
   if (!(await c.query(`select 1 from session where id=$1 and "userId"=$2 and "expiresAt">clock_timestamp()`, [v.sessionId, v.userId])).rowCount) return false
   // Read here, seconds after the person confirmed and under the lock: what they lost meanwhile does not come back later.
   const orgs: OrgGrant[] = kind === "app" ? (await appEntries(v.userId, c)).map((e) => ({ id: e.id, scope: e.scope, permissions: e.permissions.filter((p) => granted.includes(p)) })).filter((e) => e.permissions.length) : []
-  if (kind === "app" && !orgs.length) return false // also for a person suspended meanwhile
+  if (kind === "app" && !orgs.length) return false
+  if (kind === "admin") {
+    const held = await mcpHeld(v.userId, kind, c)
+    if (!granted.length || !granted.every((p) => held.includes(p)) || !await mayUseMcp(v.userId, kind, c)) return false
+  }
   // Approved again in the same sign-in: this one takes the place of the earlier one.
   const { rows: earlier } = await c.query<{ code: string }>(`delete from mcp_connection where user_id=$1 and client_id=$3 and (session_id=$2 or approved_in=$2) returning code_identifier code`, [v.userId, v.sessionId, v.query.client_id])
   await endTokens(c, v.userId, earlier.map((m) => m.code))
   const { rows: [client] } = await c.query<{ name: string | null }>(`insert into mcp_connection(id,user_id,session_id,approved_in,client_id,code_identifier,permissions,orgs,approved_on) values($1,$2,$3,$4,$5,$6,$7,$8,$9)
-    returning (select name from "oauthClient" where "clientId"=client_id) name`, [randomUUID(), v.userId, kind === "app" ? null : v.sessionId, v.sessionId, v.query.client_id, codeIdentifier, granted, JSON.stringify(orgs), browser?.slice(0, 512) || null])
+    returning (select name from "oauthClient" where "clientId"=client_id) name`, [randomUUID(), v.userId, null, v.sessionId, v.query.client_id, codeIdentifier, granted, JSON.stringify(orgs), browser?.slice(0, 512) || null])
   await asActor({ actor: `user:${v.userId}`, userId: v.userId, op: "mcp.connect", mcp: { client: String(v.query.client_id), name: client?.name ?? null, tool: "connect" } },
     () => writeAudit(c, `user:${v.userId}`, "mcp.connected", { userId: v.userId, permissions: byResource(granted), ...(asked.length && { asked: byResource(asked) }), ...(others && { askedOthers: others }) }))
   return true
 }
 /** Every refresh token that came from one of these codes. */
 export const endTokens = (c: Reader, userId: string, codes: string[]) => c.query(`delete from "oauthRefreshToken" where "userId"=$1 and "authorizationCodeId"=any($2)`, [userId, codes])
-/** Rule 18: ends a person's app agents, or only those approved in `session`, with their tokens. In a transaction under the access lock. */
+/** Rule 18: ends a person's agents, or only those approved in `session`, with their tokens. In a transaction under the access lock. */
 export async function endAgents(c: Reader, actor: string, userId: string, session: string | null = null) {
   const { rows } = await c.query<{ client_id: string; code: string; name: string | null }>(`delete from mcp_connection where user_id=$1 and session_id is null and ($2::text is null or approved_in=$2)
     returning client_id,code_identifier code,(select name from "oauthClient" where "clientId"=client_id) name`, [userId, session])
@@ -212,12 +217,13 @@ export async function endAgentsWithSessions(userId: string, session: string | nu
   if (store) store.endAgents = { userId, session }
   await transaction((c) => endAgents(c, `user:${userId}`, userId, session))
 }
-/** The connection that names the code a token came from; the only one that code or refresh token works for. `outlives`: an app
- *  client's, which has no session (rule 18). Every other one works only while its session does. */
-type McpGrant = { permissions: string[]; orgs: OrgGrant[]; outlives: boolean }
+/** The connection that names the code a token came from; the only one that code or refresh token works for. Legacy app
+ *  connections still need their session. Legacy admin connections are never accepted. */
+type McpGrant = { permissions: string[]; orgs: OrgGrant[]; kind: McpKind; outlives: boolean }
 const mcpGrant = (t: { userId: string; clientId: string }, codeIdentifier: string | null) =>
-  one<McpGrant>(`select m.permissions,m.orgs,m.session_id is null and cl.metadata->>'noovMcpClient'='app' outlives from mcp_connection m join "oauthClient" cl on cl."clientId"=m.client_id
-    where m.user_id=$1 and m.client_id=$2 and m.code_identifier=$3`, [t.userId, t.clientId, codeIdentifier])
+  one<McpGrant>(`select m.permissions,m.orgs,cl.metadata->>'noovMcpClient' kind,m.session_id is null outlives from mcp_connection m join "oauthClient" cl on cl."clientId"=m.client_id
+    where m.user_id=$1 and m.client_id=$2 and m.code_identifier=$3 and (cl.metadata->>'noovMcpClient'='app'
+      or (cl.metadata->>'noovMcpClient'='admin' and m.session_id is null and m.approved_in is not null))`, [t.userId, t.clientId, codeIdentifier])
 /** What was granted to a connection and its person still holds, for an app client also by organization. */
 async function stillHeld(userId: string, kind: McpKind, m: Pick<McpGrant, "permissions" | "orgs">, c: Reader) {
   const entries = kind === "app" ? grantedEntries(await appEntries(userId, c), m.orgs) : []
@@ -261,7 +267,7 @@ export async function verifyMcpToken(token: string) {
 /** `code`: only the connection made with this code will do, not one made again since. */
 export type McpToken = NonNullable<Awaited<ReturnType<typeof verifyMcpToken>>>
 /** Whether the session of connection `m` is still there, for one that has to have it. */
-export const mcpInSession = `(m.session_id is null or exists (select 1 from session s where s.id=m.session_id and s."userId"=m.user_id and s."expiresAt">clock_timestamp()))`
+export const mcpInSession = `((m.session_id is null and m.approved_in is not null) or (cl.metadata->>'noovMcpClient'='app' and exists (select 1 from session s where s.id=m.session_id and s."userId"=m.user_id and s."expiresAt">clock_timestamp())))`
 /** Whether connection `m` still has a refresh token that works. Without one it is over for good, unless its code is still to be exchanged. */
 export const mcpSignedIn = `exists (select 1 from "oauthRefreshToken" t where t."authorizationCodeId"=m.code_identifier and t."userId"=m.user_id
         and t."clientId"=m.client_id and t.revoked is null and (t."expiresAt" is null or t."expiresAt">clock_timestamp())
@@ -271,14 +277,14 @@ export const mcpSignedIn = `exists (select 1 from "oauthRefreshToken" t where t.
  *  `permissions` is what was granted to it and the person still holds, `entries` the same for an app client by organization;
  *  nothing else may decide what a call can do. */
 export async function mcpConnection(c: Reader, t: McpToken) {
-  const { rows: [row] } = await c.query<{ name: string | null; permissions: string[]; orgs: OrgGrant[]; free: boolean }>(`select cl.name,m.permissions,m.orgs,m.session_id is null free from mcp_connection m
+  const { rows: [row] } = await c.query<{ name: string | null; permissions: string[]; orgs: OrgGrant[] }>(`select cl.name,m.permissions,m.orgs from mcp_connection m
     join "oauthClient" cl on cl."clientId"=m.client_id and not coalesce(cl.disabled,false)
     join "oauthClientResource" l on l."clientId"=m.client_id and l."resourceId"=$4
     join "oauthResource" r on r.identifier=l."resourceId" and not coalesce(r.disabled,false)
     where m.user_id=$1 and m.code_identifier=$2 and m.client_id=$3 and to_timestamp($5)>clock_timestamp() and ${mcpInSession} and ${mcpSignedIn}`,
   [t.userId, t.code, t.clientId, MCP_RESOURCE, t.exp])
   const kind = row ? await mcpKind(t.clientId, c) : null
-  if (!row || !kind || (row.free && kind !== "app") || !await mayUseMcp(t.userId, kind, c)) return null // also for a suspended or deleted person
+  if (!row || !kind || !await mayUseMcp(t.userId, kind, c)) return null // also for a suspended or deleted person
   return { name: row.name, kind, ...await stillHeld(t.userId, kind, row, c) }
 }
 
@@ -594,7 +600,7 @@ async function authorizeGuard(ctx: Ctx) {
   const session = await getSessionFromCtx(ctx as never).catch(() => null)
   if (q?.dpop_jkt !== undefined) throw await denyDpop(q.client_id, session) // before sign-in, so it never enters signed state
   // §2.2: the direct request (signed in or not) carries its freshness requirement and mark into every signed redirect.
-  const agent = direct && !!q?.client_id && forMcp(input(q.resource)) && await mcpKind(q.client_id, pool) === "app"
+  const agent = direct && !!q?.client_id && forMcp(input(q.resource)) && await mcpKind(q.client_id, pool) !== null
   const unmet = direct && !!q?.client_id && requireFreshness(q, ctx.context.secret, session, agent ? AGENT_SIGN_IN_AGE : undefined)
   // r1 M3: prompt=none cannot sign in again, so an unmet requirement is refused here, after client/redirect validation.
   if (unmet && silent(q!)) return loginRequired(ctx, await offerRedirect(q!), q!, session?.user.id ?? null)
@@ -686,7 +692,7 @@ async function tokenGuard(ctx: Ctx) {
     if (!await activeUser(rt.userId)) throw invalidGrant("user_banned")
     // The provider nulls sessionId when the session row is deleted (oauthRefreshToken.sessionId onDelete "set null").
     const s = rt.sessionId ? await one<{ expiresAt: Date }>(`select "expiresAt" from session where id = $1`, [rt.sessionId]) : undefined
-    // Rule 18: only an app agent's connection goes on without its session.
+    // Rule 18: only a lasting agent connection goes on without its session.
     const grant = forMcp(col(rt.resources)) ? await mcpGrant(rt, rt.authorizationCodeId) : undefined
     if (!grant?.outlives && (!s || s.expiresAt <= new Date())) throw invalidGrant("session_ended")
     if (!rt.authTime || Date.now() - new Date(rt.authTime).getTime() > MAX_AUTH_AGE_MS) throw invalidGrant("max_auth_age")
@@ -695,7 +701,7 @@ async function tokenGuard(ctx: Ctx) {
     if (forMcp(aud)) {
       if (!grant) throw invalidGrant("not_confirmed")
       // hasAppAccess asks for any app. Refused before the token is spent, so an agent whose person has it back a moment later goes on.
-      if (grant.outlives && !(await readSnapshot((c) => stillHeld(rt.userId, "app", grant, c))).permissions.length) throw invalidGrant("no_app_access")
+      if (grant.outlives && !(await readSnapshot((c) => stillHeld(rt.userId, grant.kind, grant, c))).permissions.length) throw invalidGrant("no_app_access")
       // A client may repeat what it asked for (rule 17); the provider refuses a scope that is not stored with the token.
       const { asked, rest } = askedIn(b.scope)
       if (asked && rest.length) b.scope = rest.join(" "); else if (asked) delete b.scope
@@ -706,7 +712,6 @@ async function tokenGuard(ctx: Ctx) {
 }
 
 // ---- §3.6 reserved platform_* roles, platform org pinned by id (M7) -----------------------------------------------
-const ROLE_NAME = /^[a-z][a-z0-9_-]{0,63}$/
 const roleList = (r: unknown) => (Array.isArray(r) ? r : [r]).flatMap((x) => roleTokens(String(x ?? "")))
 const reserved = (roles: string[]) => roles.some((r) => r.toLowerCase().startsWith("platform_"))
 const forbidden = (message: string) => new APIError("FORBIDDEN", { message })
@@ -747,17 +752,18 @@ type OrgSession = Awaited<ReturnType<typeof getSessionFromCtx>>
 /** Native reads that name an org's members and their roles. In the platform org that is who administers Auth, so they are for
  *  holders of a platform role: its plain members are there for app access only (CONTRACT §3.5). */
 const PLATFORM_ORG_ROSTER = new Set(["/organization/get-full-organization", "/organization/list-members", "/organization/get-active-member-role"])
+/** Who may read the platform organization's member roster: a holder of a platform role who is also an instance admin. */
+export const platformRosterReader = (role: string | undefined, admin: boolean) =>
+  !!role && roleTokens(role).some((r) => Object.hasOwn(PLATFORM_ROLES, r)) && admin
 async function rosterGuard(ctx: Ctx, session: OrgSession) {
   if (!session || !PLATFORM_ORG_ROSTER.has(ctx.path ?? "")) return
   const { organizationId, organizationSlug } = (ctx.query ?? {}) as Record<string, unknown>
   if (!(await Promise.all((await targetOrgs({ organizationId, organizationSlug }, session.session.activeOrganizationId, true)).map(isPlatformOrg))).some(Boolean)) return
   const member = await one<{ role: string }>(`select role from member where "organizationId"=$1 and "userId"=$2`, [await platformOrgId(), session.user.id])
-  if (!member || !roleTokens(member.role).some((r) => Object.hasOwn(PLATFORM_ROLES, r)) || !await instanceAdmin(session.user.id, pool)) throw forbidden("platform_org: its members are visible to instance admins only")
+  if (!platformRosterReader(member?.role, await instanceAdmin(session.user.id, pool))) throw forbidden("platform_org: its members are visible to instance admins only")
 }
 
-/** Native writes that change an organization, its members or its roles. Better Auth lets a custom role that holds `member:update` or
- *  `invitation:create` hand out `admin`, its own holder included, and never looks at the organization's status. Here they
- *  take an active owner or admin of an active organization, and nobody changes their own role (CONTRACT §3.6). */
+/** Delegated membership and role changes go through the engine, which checks the target under the access lock. */
 const ORG_ADMIN_WRITES = new Set(["update", "invite-member", "cancel-invitation", "remove-member", "update-member-role", "create-role", "update-role", "delete-role"].map((x) => `/organization/${x}`))
 async function orgWriteGuard(ctx: Ctx, session: OrgSession) {
   if (!session || actorCtx.getStore()?.system || !ORG_ADMIN_WRITES.has(ctx.path ?? "")) return
@@ -766,12 +772,12 @@ async function orgWriteGuard(ctx: Ctx, session: OrgSession) {
     ? (await one<{ o: string }>(`select "organizationId" o from invitation where id = $1`, [String(body.invitationId ?? "")]))?.o
     : body.organizationId || session.session.activeOrganizationId
   if (!org) return // the provider answers: nothing to act on
-  if (!await tenantAdmin(session.user.id, String(org), pool)) throw forbidden("Only an owner or admin of an active organization can do this")
   if (ctx.path === "/organization/update") {
+    if (!await orgMay(session.user.id, String(org), "organization:update", pool)) throw forbidden("Organization update permission required")
     // The name only: a slug is an instance admin's to change (engine), and the picture has its own checked route.
     if (Object.keys(body.data ?? {}).some((k) => k !== "name")) throw new APIError("BAD_REQUEST", { code: "invalid_field", message: "Only the name can be changed here." })
     checkName(body.data?.name, 100)
-  }
+  } else if (!await tenantAdmin(session.user.id, String(org), pool)) throw forbidden("Only an owner or admin of an active organization can do this")
   if (ctx.path === "/organization/update-member-role" && await one(`select 1 from member where id = $1 and "userId" = $2`, [String(body.memberId ?? ""), session.user.id]))
     throw forbidden("Nobody changes their own role")
 }

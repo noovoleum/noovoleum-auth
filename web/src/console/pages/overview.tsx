@@ -6,7 +6,7 @@ import { Boxes, Building2, ChartLine, Check, Fingerprint, KeyRound, Minus, Radio
 import { QueryState, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, EmptyState, cn } from "@noovoleum/ui"
 import { orgRef, PageHeader, SectionHeader, useMe } from "../shell"
 import { appsAtom, splitPermission } from "../data"
-import { directoryDetailQuery, membersSource, orgMembersQuery, orgRole, orgRolesQuery, rolesSource } from "../directory-data"
+import { directoryDetailQuery, membersReadable, orgMembersQuery, orgRole, orgRolesQuery, rolesSource } from "../directory-data"
 import { OrgAppsNote } from "./ceiling"
 
 export const APP_ICON: Record<string, LucideIcon> = { nexus: Radio, warden: Truck, wellspring: ChartLine, ucoapp: UsersRound }
@@ -15,11 +15,12 @@ export function Overview({ orgId }: { orgId: string }) {
   const me = useMe()
   const org = me.orgs.find((o) => o.id === orgId)
   const source = rolesSource(me, orgId)
-  const membersReadable = !org || membersSource(me, orgId) !== undefined
-  const members = useQuery({ ...orgMembersQuery(me, orgId), enabled: !!org && membersReadable })
   const roles = useQuery({ ...orgRolesQuery(me, orgId), enabled: !!org && source !== undefined })
-  // An instance admin outside this organization sees its counts, all from this one answer, without the parts about their own access.
+  // An instance admin outside this organization sees its name and roles from this answer, without the parts about their own access.
   const detail = useQuery({ ...directoryDetailQuery("orgs", me.user.id, orgId), enabled: !org && !!me.orgRead })
+  // The members are counted from the member list for everybody: the answer above stops at 100 people.
+  const canReadMembers = membersReadable(me, orgId)
+  const members = useQuery({ ...orgMembersQuery(me, orgId), enabled: canReadMembers && (!!org || detail.isSuccess) })
   const apps = useAtomValue(appsAtom)
   const appList = AsyncResult.isSuccess(apps) ? apps.value : []
   const mine = new Set(org?.permissions)
@@ -29,7 +30,8 @@ export function Overview({ orgId }: { orgId: string }) {
   if (!org && (!detail.data || detail.isError)) return <QueryState pending={detail.isPending} pendingLabel="Loading organization" error={detail.error} errorTitle="Could not load this organization"
     onRetry={() => void detail.refetch()} retrying={detail.isFetching}>{null}</QueryState>
   const count = (n: number | undefined, more: boolean | undefined) => n === undefined ? "–" : `${n}${more ? "+" : ""}`
-  const memberCount = org ? count(members.data?.items.length, members.data?.more) : count(detail.data?.members?.length, detail.data?.more_members)
+  // Beside a refusal there is no count: a switched-off read never answers from an earlier one.
+  const memberCount = canReadMembers && members.isSuccess ? count(members.data.items.length, members.data.more) : "–"
   const roleTotal = org ? roles.data?.length : detail.data?.roles?.length
   const roleCount = count(roleTotal, source === "directory" && (roleTotal ?? 0) >= 100) // the directory stops at 100 and does not say so
   return (
@@ -38,7 +40,7 @@ export function Overview({ orgId }: { orgId: string }) {
         ? orgRole(org.role) ? <>Your role here is <span className="rounded-md border px-1.5 py-0.5 font-mono text-xs text-foreground">{orgRole(org.role)}</span></> : "You have no role in this organization."
         : "Viewing as an instance admin. You are not a member of this organization."} />
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-3">
-        <Stat icon={Users} label="Members" value={memberCount} to={membersReadable ? "members" : undefined} orgId={orgId} foot={<p className="mt-1 text-xs text-muted-foreground">{membersReadable ? "Manage members →" : "Your access doesn’t include these."}</p>} />
+        <Stat icon={Users} label="Members" value={memberCount} to={canReadMembers ? "members" : undefined} orgId={orgId} foot={<p className="mt-1 text-xs text-muted-foreground">{canReadMembers ? "Manage members →" : "Your access doesn’t include these."}</p>} />
         <Stat icon={KeyRound} label="Custom roles" value={roleCount} to={source ? "roles" : undefined} orgId={orgId} foot={<p className="mt-1 text-xs text-muted-foreground">{source ? "plus owner, admin, member" : "Your access doesn’t include these."}</p>} />
         {org && <Stat icon={Fingerprint} label="Your permissions" value={org.permissions.length} foot={<p className="mt-1 text-xs text-muted-foreground">across {new Set(org.permissions.map((p) => p.split(":")[0])).size} apps</p>} />}
       </div>

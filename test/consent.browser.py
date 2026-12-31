@@ -42,7 +42,7 @@ def resource(name, *actions):
 
 
 MCP_FACTS = {
-    "client": "Hermes", "redirectHost": "127.0.0.1:43110", "user": FACTS["user"], "binding": "user-sari", "kind": "admin", "permissions": [],
+    "client": "Hermes", "redirectHost": "127.0.0.1:43110", "user": FACTS["user"], "binding": "user-sari", "kind": "admin", "permissions": [], "until": "2027-03-24T05:00:00.000Z",
     "grants": [{"app": "auth", "name": "Noovoleum Auth", "resources": [
         resource("Apps", ("auth:app:read", "See"), ("auth:app:manage", "Register")),
         resource("Members and app roles", ("auth:org:read", "See"), ("auth:org:manage", "Change")),
@@ -52,7 +52,7 @@ MCP_FACTS = {
 MCP_ME = {"user": {"id": "user-sari", **FACTS["user"], "platformAdmin": True}, "orgs": [], "mfaEnabled": True, "authenticator": True, "passkey": True}
 # An MCP client for the person's apps.
 APP_FACTS = {
-    **MCP_FACTS, "kind": "app", "until": "2027-03-24T05:00:00.000Z",
+    **MCP_FACTS, "kind": "app",
     "grants": [
         {"app": "warden", "name": "Warden", "resources": [
             resource("Tickets", ("warden:tickets:view", "View"), ("warden:tickets:create", "Create"), ("warden:tickets:assign", "Assign")),
@@ -329,9 +329,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                                                                         route.fulfill(json={"redirect": True, "url": "https://rp.test/cb?code=mcp"})))
                 page.goto(url)
                 expect(page.get_by_role("heading", level=1, name="Allow Hermes to manage Noovoleum Auth?")).to_be_focused()
-                # An admin client's connection lasts only this sign-in: the page says so, and where it can be ended.
-                expect(page.get_by_text("Stays connected until you sign out here or disconnect it in Account › Connections.")).to_be_visible()
-                expect(page.get_by_text("Stays connected after you sign out")).to_have_count(0)
+                # An admin client's connection outlives the sign-in too: the page says so, and where it can be ended.
+                expect(page.get_by_text("Stays connected after you sign out, until March 24 at the latest. Disconnect it any time in Account › Connections.")).to_be_visible()
+                expect(page.get_by_text("until you sign out here")).to_have_count(0)
                 expect(page.get_by_text("Returns to this computer")).to_be_visible()
                 expect(page.get_by_text("127.0.0.1:43110")).to_be_visible()
                 lines = "e => { const r = document.createRange(); r.selectNodeContents(e); return new Set([...r.getClientRects()].map((x) => Math.round(x.top))).size }"

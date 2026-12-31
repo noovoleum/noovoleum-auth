@@ -191,7 +191,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     confirmation from the last ten minutes, as if they had passed."""
                     recent["until"] = 0
                     confirm = open_dialog(button)
-                    confirm.get_by_role("button", name=button.split()[0], exact=True).click()
+                    # Answered before a case scripts a refusal, or that refusal answers this first request and nobody is asked.
+                    with page.expect_response(lambda r: r.request.method == "PATCH"):
+                        confirm.get_by_role("button", name=button.split()[0], exact=True).click()
                     return confirm
 
                 if phone:

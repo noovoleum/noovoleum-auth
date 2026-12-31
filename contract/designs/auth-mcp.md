@@ -9,7 +9,7 @@ Auth's admin tools; a standalone agent may not. Reaching other apps through this
 |---|---|
 | O1 | One MCP address, `mcp.example.com`, separate from the Auth address. |
 | O2 | The client acts as the person who approved it. No agent account or role. |
-| O3 | One confirmation per connection. After it, no code per change for apps, app roles and members. |
+| O3 | Confirm the connection once. Every change also needs a browser approval, with the same proof as the console. |
 | O4 | Owners, signing keys and login security stay in the console. Production needs an approval per change, so this stays off there. |
 
 ## Glossary
@@ -17,7 +17,7 @@ Auth's admin tools; a standalone agent may not. Reaching other apps through this
 | Term | Meaning |
 |---|---|
 | Client | The program that calls the tools, for example Hermes. Registered here in advance; public, PKCE, no secret. |
-| Connection | One confirmed approval by one person for one client, a row in `mcp_connection`. An `admin` client's ends with the browser session that approved it; an `app` client's does not (mcp-gateway.md rule 18). |
+| Connection | One confirmed approval by one person for one client, a row in `mcp_connection`. Both kinds survive browser sign-out (mcp-gateway.md rule 18). |
 | MCP resource | The value of `MCP_RESOURCE`, the only audience this endpoint accepts. |
 | Code | The step-up confirmation the console asks for (`stepUp` in `server/engine.ts`). |
 | Allowed permissions | The organization ceiling, `acl_org_ceiling`. |
@@ -39,9 +39,12 @@ sequenceDiagram
   A->>D: store the authorization code only by using up that confirmation
   A-->>C: authorization code, then a 5 minute token and a refresh token
   C->>M: tools/call
-  M->>D: token, live session, active person, enabled client, live connection
-  M->>D: the console's own handler checks permission and writes, with audit
-  M-->>C: result, never a secret in plain text
+  M->>D: active person, linked client, connection, current grant and personal setting
+  M-->>C: refusal, read result or request ID and link
+  U->>A: approve the displayed request with its digest
+  A->>D: check access, policy, proof and facts again; execute and record together
+  C->>M: proposal_get
+  M-->>C: status and authorized result
 ```
 
 ## Rules
@@ -58,7 +61,7 @@ sequenceDiagram
 3. **The MCP resource belongs to no app.** Creating an app, or changing its audience, refuses any audience on the MCP host.
    Without this an app could take the address as its own and get a client that skips consent.
 4. **Registered clients only.** No open registration. The CLI makes the first client: public, PKCE, linked to the MCP
-   resource alone, `skipConsent` false, scopes `mcp` and `offline_access`. Its kind, `admin`, is fixed here and the only one there is. It gets no `openid`, so the token's only audience
+   resource alone, `skipConsent` false, scopes `mcp` and `offline_access`. Its kind, `admin`, is fixed at registration. It gets no `openid`, so the token's only audience
    is the MCP resource. `claims` in `server/auth.ts` adds no name or email for this resource. A request without
    `offline_access` is refused, because rule 7 needs the refresh token. That holds at every entry to authorize, since Allow
    can narrow the scopes, and for a refresh that asks for fewer scopes.
@@ -86,14 +89,14 @@ sequenceDiagram
      answer, needs the Auth `Origin`, and never renews the session.
 7. **Every call checks live state, inside the transaction that does the work,** after taking the same lock as other access
    changes: the token (signature, issuer, `at+jwt`, ES256, exact single audience, not expired, no leeway, no unknown critical
-   claim); the session of the connection belongs to `sub` and has not ended (`admin` clients); the person is active; the client is enabled and still
+   claim); the connection belongs to `sub`; the person is active; the client is enabled and still
    linked to the MCP resource, which is enabled; the connection row exists; a refresh token that is
    neither revoked nor expired carries that connection's code identifier, person and client, so revocation and
    reuse detection also stop the access token; the person may still connect (rule 5); and the permission the action needs.
    `tools/list` runs the same checks. Rotation revokes the old row just before it adds the new one, so a call in between
    gets a 401 and the client tries again. The 10 second reuse window never counts as live.
-8. **What ends a connection:** signing out or ending that session (`admin` clients; for `app` clients see mcp-gateway.md rule 18), disabling or unlinking the client, suspending or deleting
-   the person, revoking the token, or losing the permission. The next call is refused. Devices lists only connections that
+8. **What ends a connection:** the endings in mcp-gateway.md rule 18, including explicitly ending the approving session but not ordinary sign-out, disabling or unlinking the client, suspending or deleting
+   the person, revoking the token, or removing a platform role carrying a granted permission. The latter deletes the connection and its tokens in the membership transaction, also when a role the person keeps carries the same permission. Losing one permission through the organization ceiling stops that action, not the other grants. Devices lists only connections that
    still have a working refresh token, and those whose approved code can still be exchanged (10 minutes), so a person can end them. A spent refresh token used again after the 10 seconds ends only the connection it
    came from (CONTRACT §7.2); the person's other computers stay connected.
 9. **No rule twice, and no bypass flag.** The code behind each console action is moved, unchanged, into a function that takes
@@ -105,11 +108,14 @@ sequenceDiagram
     event. A refused call from a validly signed token is recorded without its arguments, after the rate
     limit and outside the refused transaction. Tool names come from a
     fixed list; anything else is stored as `unknown_tool`.
-11. **Limits.** 64 KiB per request, checked before parsing; one message per request; 60 calls a minute per person and client.
+11. **Limits.** 64 KiB per request, checked before parsing; one message per request; 60 calls a minute per person and admin
+    client, 120 for an app client (mcp-gateway.md rule 7).
     The signature is checked against signing keys held in memory for a minute (an unknown key ID reloads them at most every
     ten seconds), so a request without a valid token never reaches the database.
     When the keys cannot be read the answer is 503, not 401, because that says nothing about the token. Requests that pass wait for one of four
-    places, never more than half the connection pool, and the body is read before taking a place.
+    places, never more than half the connection pool, and the body is read before taking a place. At the door at most 32 of one person
+    wait and the rest hear busy at once, and a request whose client left goes out of the line at once. The database steps of a
+    call already inside wait with only the total limit. Audit records wait for the same places even when the line is full.
 
 ## Tools
 
@@ -119,9 +125,12 @@ Every tool acts on the platform organization only. None takes an organization as
 |---|---|---|
 | `apps_list`, `app_get` | `GET apps`, `GET apps/:app` | `auth:app:read` |
 | `app_register` | `provisionCheck` and `provisionApp` | `auth:app:manage` |
+| `app_change` | `PATCH apps/:app`, `PUT` or `DELETE apps/:app/icon` | `auth:app:manage` |
+| `app_disable` | `PATCH apps/:app` with `disabled` | `auth:app:manage` |
+| `proposal_get` | Request status and authorized result | Live originating connection |
 | `org_get`, `allowed_permissions_get` | `GET orgs/:id`, `ceiling` | `auth:org:read` |
 | `app_roles_list` | `GET templates` | `auth:org:manage`, as in the console |
-| `allowed_permissions_change` | `setCeiling`, with `add` and `remove` applied under its lock | `auth:org.ceiling:manage` |
+| `allowed_permissions_change` | `replaceCeiling`, with `add` and `remove` applied under its lock | `auth:org.ceiling:manage` |
 | `app_role_save` | `PUT templates/:id`; `version` stops one editor overwriting another | `auth:org:manage` |
 | `member_add` | `POST members`, role `member` only | `auth:org:manage` |
 | `member_app_roles_change` | `PATCH members/:member/roles`, app roles only | `auth:org:manage` |
@@ -136,12 +145,32 @@ for `listApps`, `readApp` and `readOrg`, and that the app exists before `readApp
 Left out on purpose: deleting anything, removing members, changing an existing app's audience, redirects or secret, staff
 roles, owners, sessions, SSO, settings and signing keys. `tools/list` shows only what the person's permissions allow.
 
+## Requests
+
+Reads run unless the person chose to block them or ask first. A change never runs in the tool request.
+The agent receives a link and a proposal ID, not a confirmation method. Requests last one day; denial suppresses the same call on the connection for a day.
+For a registration the key is not part of the call: the same app, address, callbacks and registry asked again with another key gets the open request back
+unchanged, and a no counts for the day whatever key comes next.
+`proposal_get` stays available even if all reads are blocked. Reading a result requires the original permission and is audited.
+The encrypted result expires 15 minutes after first retrieval or 24 hours after completion, whichever comes first. Disconnect removes it.
+
+The browser submits its displayed digest from a live session on the Auth origin. Registration and enabling an app use a ten-minute
+confirmation with a passkey or authenticator. Other changes require a click. The server derives that decision from the console route.
+At approval it compares the sealed request with current account, role, grant and app details under the access lock.
+A mismatch cancels the request (`state_changed`) before the proof is spent: no code is used up and the confirmation window stays as it was.
+A refused operation rolls back to a savepoint and ends `failed`;
+a database failure rolls back the approval too. Audit events attribute the operation to the person and name the agent.
+
+`app_change` takes `app` and either or both of `display_name` and `icon` (base64 PNG, at most 40 KiB decoded, non-interlaced,
+8-bit, up to 256 by 256). The server re-encodes it before storage. Null clears that override. `app_disable` takes `app` and a boolean
+`disabled`. Neither operates on `auth` or `sso`.
+
 ## Client secrets
 
 `app_register` must not return the secret as text, because tool results are kept in transcripts. The caller makes an RSA
-key pair on its own machine and sends the public key as `secret_key` (PEM, 3072 bits or more). The server makes the secret
+key pair for each request on its own machine and sends the public key as `secret_key` (PEM, 3072 bits or more). The server makes the secret
 as the console does, encrypts it with RSA-OAEP SHA-256, and returns only `client_secret_encrypted`. The private key never leaves the
-caller. The key is checked before the transaction starts: public, RSA, 3072 to 8192 bits, exponent 65537, at most 4 KiB,
+caller and must be deleted after decryption. The key is checked before the transaction starts: public, RSA, 3072 to 8192 bits, exponent 65537, at most 4 KiB,
 and a PEM block that says it is a public key. The
 result is base64, with SHA-256 for both OAEP hashes. The secret is encrypted before any response is built, and never logged
 or stored. This keeps it out of transcripts. It does not protect it from the agent that holds the private key.
@@ -155,7 +184,7 @@ tell a weak secret from a strong one).
 |---|---|---|
 | T1 | Stolen browser session approves a client | Rule 6 |
 | T2 | Stolen access or refresh token | Rules 7 and 8, 5 minute tokens, refresh reuse detection |
-| T3 | An instruction hidden in data makes the agent misuse a tool | No tool can delete, touch owners, or change login security; audit names the client. **Remaining risk:** it can still register an app or give an app role. |
+| T3 | An instruction hidden in data makes the agent misuse a tool | No tool can delete, touch owners, or change login security; audit names the client. registration and access changes require the person to approve the exact request. |
 | T4 | The MCP token used elsewhere, or another app's token used here | Rules 3 to 5 and 7 |
 | T5 | A change to the shared functions weakens the console | They are moved unchanged, and the console's own proofs still run |
 | T6 | Lockout through allowed permissions | See Tools; `setCeiling` has the same guard for the console |
@@ -180,13 +209,14 @@ P1 to P11 are tests in `test/proofs.test.ts`, under "MCP admin tools act as the 
 - **P9** The secret is absent from the response, logs, audit and outbox; the encrypted value decrypts to one that works.
 - **P10** The allowed permissions tool leaves an organization that allows everything unchanged.
 - **P11** With every place taken and a flood of invalid tokens, sign-in still works and no database query runs for the flood.
-- **P12** The real Hermes client connects, lists, calls, refreshes, and is refused after sign-out.
+- **P12** The real Hermes client connects, lists, calls, refreshes, survives sign-out and is refused after disconnect.
 
 ## Storage and rollback
 
-One small table is added, `mcp_connection`, whose rows go when the client goes, and an `admin` client's also with its session. Its audit class is
-`open`, like `session`, because expired sessions are removed without an actor. Rollback: unset `MCP_RESOURCE`;
-the table can stay.
+New `mcp_connection` rows keep the approving session ID in `approved_in`, not a session foreign key. Migration deletes older session-bound admin grants and their refresh tokens. Calls and renewal also reject those grants. Its audit class is
+`open`, like `session`, because expired sessions are removed without an actor. While a release before this one runs beside it, its sweep cancels open admin
+requests, because it knows no admin kind; the ones made after it left are safe. Rollback: unset `MCP_RESOURCE`;
+the tables can stay. Before rolling forward again remove sessionless admin grants; the older release could not maintain their revocation rules.
 
 ## Differences in the build
 
@@ -194,9 +224,9 @@ the table can stay.
 |---|---|---|
 | A confirmation is stored on the connection row | It is a two minute row in `verification`, keyed by a hash of person, session, client, redirect and PKCE challenge | The table and its expiry sweep exist already; `mcp_connection` then only holds real connections |
 | Everything but two routes on the MCP host is 404 | A wrong method on those two is 405 | MCP clients expect 405 for the stream they may try to open |
-| Four calls at once, others wait | At most 32 wait; more get a 503 | A queue without an end is its own flood |
+| Four calls at once, others wait | At most 160 wait, and 32 of one person at the door; more are refused as `busy`. Audit records always wait for a place | A queue without an end is its own flood |
 | A connection has all of the person's permissions | The person grants exact permissions on the approval page, starting with the ones that only read. They are part of the confirmation, and a call needs the permission to be both granted and still held | An agent should get only what its work needs |
-| An `admin` client's connection ends with the session, the client or the person | The person can also end it in Account settings, under Devices, from any session | Grants need a place to be seen and taken back |
+| An admin connection survives sign-out | The person can also end it in Account settings, under Connections, from any session | Grants need a place to be seen and taken back |
 | Every way into authorize is tried for P4 | A service alias and a refresh that races a reconnect are not | They meet the same check as the others: codes are stored in one place, and exchanged only for a connection that names them |
 | P12 is a proof | It is done by hand with the real client after the release | It needs the public address |
 

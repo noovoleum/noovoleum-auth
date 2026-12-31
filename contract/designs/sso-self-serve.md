@@ -198,15 +198,22 @@ sequenceDiagram
 
 | Action | Level | Gate |
 |---|---|---|
-| Read the connection's stored record, download SP metadata from the management API | normal | organization membership with `sso:connection:read`; platform roles with `auth:org:read`. The protocol's own metadata URL stays public (section 4) |
-| Create or replace a connection or its secret | critical | `sso:connection:manage`, step-up code, confirm gesture |
-| Verify the domain | critical | same |
+| Read the connection's stored record, download SP metadata from the management API | normal | `sso:connection:read`, `auth:org:read` or the right to manage the connection. The protocol's own metadata URL stays public (section 4) |
+| Create or replace a connection or its secret | critical | connection management (below), strong confirmation, confirm gesture |
+| Issue a domain challenge or verify the domain | critical | same management and strong confirmation |
 | Allow JIT or implicit link | critical | same, and never for the platform organization |
 | Delete a connection | critical | same, and type the organization name |
 | Enable IdP-initiated sign-in, single logout | — | not offered |
 
-`sso:connection:read` and `sso:connection:manage` are new catalog statements granted to no role by default. They are
-given to an organization role through the existing role editor, inside the organization ceiling. The native routes
+Nobody can manage a connection for the platform organization. Staff sign-in is configured on the server.
+For any other organization, it and all its ancestors must be active. Either of these grants allows management:
+
+- A member holds `sso:connection:manage` through an organization role within its ceiling, including a role
+  scoped to a subtree. Organization owners and admins receive it when the ceiling allows it.
+- An instance owner or instance manager holds `auth:org:manage` in the platform organization. This does not require
+  membership in the target organization and is independent of that organization's ceiling.
+
+The native routes
 `/sso/register`, `/sso/update-provider`, `/sso/delete-provider`, `/sso/request-domain-verification`,
 `/sso/verify-domain`, `/sso/providers`, `/sso/get-provider` and the logout routes are refused; parameterized ones are
 refused in the before-hook by endpoint pattern, because `disabledPaths` compares literal paths. `/sign-in/sso`,
@@ -246,9 +253,12 @@ owns. Our own endpoints and our own link flow keep the same rules, each with a p
   from the identity fields (`:2007–2014`), and hands a change of it to `guardProviderMutation` as an authentication
   boundary change, after its own validation, instead of refusing it (`:2396–2399`, `:2415–2418`). The linked-account
   conflict looks at the identity fields only, so the plugin does not decide who may reassign that authority. The
-  design does: a rotation keeps its links only as an update through our endpoint by a member who holds
-  `sso:connection:manage`, with step-up and the confirm gesture, the same gate as creating or replacing a
-  connection. By a member without that capability, through the stock route (which is refused), or together with a
+  design does: a rotation keeps its links only as an update through our endpoint by someone who can
+  manage the connection, with step-up and the confirm gesture, and who is an active owner of that organization
+  or holds `auth:org:manage` on the instance. This extra requirement also applies to disabling OIDC PKCE under
+  links (`409 owner_required` before confirmation and checked again under lock). Order and repeated certificates
+  do not change the signing set. Update, challenge, verification and deletion check the same row and organization
+  under lock (`409 sso_provider_changed` if replaced). By someone without that authority, through the stock route (which is refused), or together with a
   change of identity fields under links, it is not an update of this connection at all: that is a deletion and a
   new registration. The rule rests on one assumption, which is what a connection means: an IdP still trusted, at the
   approved endpoints and with the approved keys, does not give a subject to another person. Granting
@@ -367,7 +377,7 @@ Each phase lands with a failing baseline on the previous revision:
 - An unlinked account is refused with `account_not_linked` while implicit link is off; with it on, an address the IdP
   does not verify, or a domain other than the verified one, is still refused.
 - The staff IdP's domain cannot be claimed, and its provider id is refused as a connection id.
-- A member without `sso:connection:manage` gets 403 from each management endpoint, in the console and by direct call.
+- Without either management grant, every connection write returns 403, including after a role is removed.
 - Each native management route is 404 by direct call, including a populated `/sso/saml2/logout/<id>`.
 - SAML: an unsigned response with an unsigned assertion, a wrong audience, a replayed response and a response without
   `InResponseTo` are each refused; the ID token for OIDC is verified against the discovery JWKS.

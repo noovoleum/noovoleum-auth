@@ -6,7 +6,7 @@ import { AsyncResult } from "effect/reactivity"
 import { KeyRound, LayoutGrid, Mail, RefreshCw, TriangleAlert, User, type LucideIcon } from "lucide-react"
 import {
   Alert, AlertDescription, Avatar, AvatarFallback, Button, Card, CardContent, CardDescription, CardHeader,
-  DialogFooter, FieldDescription, cn,
+  DialogFooter, FieldDescription, cn, initials,
 } from "@noovoleum/ui"
 import { Logo } from "./logo"
 import { meAtom } from "./data"
@@ -33,11 +33,10 @@ type Context = {
   asked?: string[]
   /** Apps with an action that would ask, but this person chose that it runs. */
   unasked?: string[]
-  /** App agents: the last day it can stay connected. */
+  /** An MCP client of either kind: the last day it can stay connected. */
   until?: string
 }
 const ICONS: Record<string, LucideIcon> = { profile: User, email: Mail, resource: LayoutGrid, offline_access: RefreshCw }
-const initials = (s: string) => s.split(/[\s@.]+/).filter(Boolean).slice(0, 2).map((x) => x[0]!.toUpperCase()).join("")
 /** Only the program on the person's own machine can be there; the server takes no other plain-http address. */
 const LOOPBACK = /^(127\.0\.0\.1|\[::1\])(:\d+)?$/
 /** Hosts and emails wrap at their dots and @, never mid-label (as the mockup's <wbr>s). */
@@ -230,9 +229,8 @@ export function Consent() {
               <div className="flex min-w-0 flex-col gap-3 border-y bg-muted/40 p-4 md:col-start-2 md:row-span-2 md:row-start-1 md:rounded-r-lg md:border-y-0 md:border-l md:p-6">
                 <h2 className="text-sm font-semibold">Choose what it can use</h2>
                 <GrantPicker grants={ctx.grants} lacking={ctx.lacking ?? []} asked={new Set(ctx.asked)} selected={granted} onChange={setGranted} />
-                <p className="text-[13px] text-pretty text-muted-foreground">{ctx.kind === "admin" ? "It can’t delete apps or remove people." : `Changes that can’t be undone always ask you first.${unasked.length ? ` Some others in ${unasked.join(", ")} run without asking, because you chose so.` : ""}`}<br />
-                  {ctx.until ? `Stays connected after you sign out, until ${new Date(ctx.until).toLocaleDateString(undefined, { day: "numeric", month: "long" })} at the latest. Disconnect it any time in Account › Connections.`
-                    : "Stays connected until you sign out here or disconnect it in Account › Connections."}</p>
+                <p className="text-[13px] text-pretty text-muted-foreground">{ctx.kind === "admin" ? "Every change needs your approval. It can’t delete apps or remove people." : `Changes that can’t be undone always ask you first.${unasked.length ? ` Some others in ${unasked.join(", ")} run without asking, because you chose so.` : ""}`}<br />
+                  {ctx.until && `Stays connected after you sign out, until ${new Date(ctx.until).toLocaleDateString(undefined, { day: "numeric", month: "long" })} at the latest. Disconnect it any time in Account › Connections.`}</p>
               </div>
               <div className="flex flex-col gap-3 p-4 md:p-6 md:pt-0">{decision}</div>
             </div>

@@ -12,41 +12,49 @@ import { ManifestError } from "./manifest-error.ts"
 import { FLUSH_OUTBOX_NOW, migrateAudit, writeAudit, type AuditEvent } from "./audit-write.ts"
 import { migrateKeyRotationRequests } from "./key-rotation-requests.ts"
 import { migrateElevationRequests } from "./elevation-requests.ts"
-import { approvalOwnedWrite, platformOrgGrantable } from "../shared/grants.ts"
+import { approvalOwnedWrite, platformOrgGrantable, tenantGrantable } from "../shared/grants.ts"
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
-export const MIGRATION_VERSION = 15
+export const MIGRATION_VERSION = 18
 
 // Better Auth checks role writes against ac.statements and authorizes builtin roles via role.statements.
 // Both are plain objects held by reference, so we mutate them in place when the catalog changes (no redeploy).
 // ponytail: relies on Better Auth 1.7.x internals; version pinned, acl-smoke.mjs guards it.
-const statements: Perms = { ...defaultStatements } as unknown as Perms
+const audit = ["read"]
+const statements: Perms = { ...defaultStatements, audit } as unknown as Perms
 export const ac = createAccessControl(statements as never)
 const appGrants: Perms = {}
 export const roles = {
-  owner: ac.newRole(Object.assign(appGrants, ownerAc.statements) as never),
-  admin: ac.newRole({ ...adminAc.statements } as never),
+  owner: ac.newRole(Object.assign(appGrants, ownerAc.statements, { audit }) as never),
+  admin: ac.newRole({ ...adminAc.statements, audit } as never),
   member: ac.newRole({ ...memberAc.statements } as never),
 }
-const builtin = new Set(Object.keys(defaultStatements))
+const builtin = new Set(Object.keys(statements))
+const ORG_PERMISSIONS = new Set(["organization:update", "member:create", "member:update", "member:delete",
+  "ac:create", "ac:read", "ac:update", "ac:delete", "audit:read"])
 /** Canonical stored member roles: comma-separated exact tokens. Input validation rejects whitespace before storage. */
 // Stored roles use exact comma splitting: admission never repairs whitespace or case, and readers never trim tokens.
 export const roleTokens = (role: string) => role.split(",").filter(Boolean)
+/** The permissions a custom role's stored JSON grants, as `resource:action`. An unreadable or wrong-shaped entry grants
+ *  nothing. Shared by the two usage reads (`readAppUsage` and `readOrgUsage`), which never fail a page over one bad row. */
+export const rolePermissions = (raw: string | null | undefined): string[] => {
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return []
+    const out: string[] = []
+    for (const [resource, actions] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!Array.isArray(actions)) continue
+      for (const action of actions) if (typeof action === "string") out.push(`${resource}:${action}`)
+    }
+    return out
+  } catch { return [] }
+}
 
 // ---- platform org + platform roles (CONSOLE §0, M7/B1) -------------------------------------------------------------
-/** Platform roles are code constants: their exact permission strings, never organizationRole rows. */
-export const ELEVATION_REQUEST = "auth:remote.elevation:request"
-export const ELEVATION_DECIDE = "auth:remote.elevation:decide"
-export const PLATFORM_ROLES: Record<string, string[]> = {
-  platform_owner: [], // derived below; never maintain a second permission list
-  platform_developer: ["auth:developer.docs:read", "auth:developer.design:read"],
-  platform_admin: ["auth:platform:read", "auth:org:read", "auth:org:manage", "auth:org.ceiling:manage", "auth:user:read", "auth:user:manage", "auth:app:read", "auth:app:manage", "auth:session:read", "auth:session:revoke", "auth:audit:read"],
-  platform_security: ["auth:platform:read", "auth:settings:read", "auth:settings:manage", "auth:system:read", "auth:system:manage", "auth:session:read", "auth:session:revoke", "auth:audit:read", "auth:audit:export", "auth:audit.pii:read"],
-  platform_auditor: ["auth:platform:read", "auth:org:read", "auth:user:read", "auth:app:read", "auth:session:read", "auth:audit:read", "auth:settings:read", "auth:system:read"],
-  platform_support: ["auth:user:read", "auth:org:read", "auth:invitation:resend", "auth:session:revoke"],
-}
-PLATFORM_ROLES.platform_owner = [...new Set(["auth:platform.staff:manage", ELEVATION_REQUEST, ELEVATION_DECIDE, ...Object.values(PLATFORM_ROLES).flat()])].sort()
+import { ELEVATION_REQUEST, ELEVATION_DECIDE, PLATFORM_ROLES } from "../shared/platform-roles.ts"
+export { ELEVATION_REQUEST, ELEVATION_DECIDE, PLATFORM_ROLES }
 /** CONSOLE §1: the application precheck uses the same SQL usability predicate as the deferred database trigger;
  *  the trigger remains the final serialized authority at commit. */
 export async function assertPlatformOwners(c: Reader) {
@@ -117,6 +125,14 @@ export async function migrate(backfillAudit = false) {
   try {
     await client.query("begin")
     await client.query(`
+    -- 17: older servers can still read and write this schema. A conflicting name now fails at the database too.
+    lock table "organizationRole" in share row exclusive mode;
+    do $$ begin
+      if exists (select 1 from "organizationRole" group by "organizationId", role having count(*) > 1) then
+        raise exception 'Duplicate role names within an organization. Resolve duplicates before migrating.';
+      end if;
+    end $$;
+    create unique index if not exists organization_role_org_name_key on "organizationRole"("organizationId", role);
     create table if not exists acl_app (app text primary key, audience text unique not null, updated_at timestamptz not null default now());
     create table if not exists acl_permission (app text not null references acl_app on delete cascade, resource text not null, action text not null, primary key (resource, action));
     create table if not exists acl_org_ceiling (org_id text not null, resource text not null, action text not null, primary key (org_id, resource, action));
@@ -137,7 +153,7 @@ export async function migrate(backfillAudit = false) {
       code_identifier text not null, permissions text[] not null, created_at timestamptz not null default clock_timestamp(), unique (session_id, client_id));
     -- Where an app client's permissions were held when they were granted: [{id, scope, permissions}] (mcp-gateway.md rule 5).
     alter table mcp_connection add column if not exists orgs jsonb not null default '[]';
-    -- An app client's connection has no session and outlives the sign-in (mcp-gateway.md rule 18); an admin client's ends with it.
+    -- New connections of both kinds are independent of the browser session (mcp-gateway.md rule 18).
     -- approved_in is where the person approved it: no foreign key, because that session can be gone.
     alter table mcp_connection alter column session_id drop not null;
     alter table mcp_connection add column if not exists approved_in text;
@@ -154,10 +170,38 @@ export async function migrate(backfillAudit = false) {
     create unique index if not exists mcp_proposal_open_call on mcp_proposal (connection_id, call_hash) where status='open';
     create index if not exists mcp_proposal_person on mcp_proposal (user_id, created_at desc);
     alter table mcp_proposal add column if not exists locked boolean not null default true; -- its tool always asks
+    alter table mcp_proposal add column if not exists reads boolean not null default false;
+    alter table mcp_proposal add column if not exists kind text not null default 'app' check (kind in ('app','admin')),
+      add column if not exists critical boolean, add column if not exists irreversible boolean,
+      add column if not exists proof text check (proof in ('plain','window')), add column if not exists facts text,
+      add column if not exists first_read_at timestamptz, add column if not exists public_key_hash text;
+    -- The previous digest did not cover the classification. Never accept it as a new approval.
+    update mcp_proposal set critical=locked, irreversible=locked, proof=case when locked then 'window' else 'plain' end,
+      arguments=case when status='open' then null else arguments end, finished_at=case when status='open' then now() else finished_at end,
+      status=case when status='open' then 'cancelled' else status end where critical is null;
+    create unique index if not exists mcp_registration_key on mcp_proposal(public_key_hash) where public_key_hash is not null;
+    create or replace function noov_forget_results() returns trigger language plpgsql
+      set search_path = pg_catalog, public, pg_temp as $$
+    begin
+      update mcp_proposal set result=null where connection_id=old.id and kind='admin' and result is not null;
+      return old;
+    end $$;
+    drop trigger if exists noov_forget_results on mcp_connection;
+    create trigger noov_forget_results after delete on mcp_connection for each row execute function noov_forget_results();
     alter table mcp_proposal alter column session_id drop not null; -- not written any more
     -- What a person chose to be asked about, for all their agents (mcp-gateway.md P12). An empty tool is "every change".
     create table if not exists mcp_ask (user_id text not null references "user"(id) on delete cascade, app text not null references acl_app(app) on delete cascade,
       tool text not null, ask boolean not null, at timestamptz not null default clock_timestamp(), primary key (user_id, app, tool), check (tool<>'' or ask));
+    do $$ begin
+      if to_regclass('public.mcp_setting') is null then
+        create table mcp_setting (user_id text not null references "user"(id) on delete cascade,
+          app text not null references acl_app(app) on delete cascade, reads boolean not null, tool text not null,
+          setting text not null check (setting in ('allow','ask','block') and (tool<>'' or setting<>'allow')),
+          at timestamptz not null default clock_timestamp(), primary key (user_id, app, reads, tool));
+        insert into mcp_setting select user_id,app,false,tool,case when ask then 'ask' else 'allow' end,at from mcp_ask a
+          where tool='' or not exists (select 1 from mcp_ask g where g.user_id=a.user_id and g.app=a.app and g.tool='');
+      end if;
+    end $$;
     -- contract/designs/mcp-gateway.md rule 1: a token for an app's MCP address must never be good for another app, so every
     -- audience and MCP address shares one primary key, which also holds between two writes at the same moment.
     alter table acl_app add column if not exists mcp_url text;
@@ -520,6 +564,27 @@ export async function migrate(backfillAudit = false) {
     await migrateIdentity(client)
     await client.query(AUDIT_TRIGGERS)
     await migrateAudit(client, backfillAudit)
+    // An old admin approval was for one session only. It cannot authorize a lasting connection.
+    await client.query(`with ended as (delete from mcp_connection m using "oauthClient" cl where m.client_id=cl."clientId"
+      and cl.metadata->>'noovMcpClient'='admin' and m.session_id is not null returning m.code_identifier)
+      delete from "oauthRefreshToken" where "authorizationCodeId" in (select code_identifier from ended)`)
+    // Revoke on the membership write itself, including the CLI, even if the role is immediately restored.
+    await client.query(`create or replace function noov_staff_agents() returns trigger language plpgsql
+      set search_path = pg_catalog, public, pg_temp as $$
+      declare retained text[] := '{}';
+      begin
+        if not exists(select 1 from noov_platform where org_id=old."organizationId") then return null; end if;
+        if tg_op='UPDATE' and old."organizationId"=new."organizationId" and old."userId"=new."userId" then retained := string_to_array(new.role,','); end if;
+        with lost as (select permission from unnest(string_to_array(old.role,',')) r,
+          lateral jsonb_array_elements_text('${JSON.stringify(PLATFORM_ROLES)}'::jsonb->r) permission where not (r=any(retained))),
+        ended as (delete from mcp_connection m using "oauthClient" cl where m.user_id=old."userId" and m.client_id=cl."clientId"
+          and cl.metadata->>'noovMcpClient'='admin' and m.permissions && array(select permission from lost) returning m.code_identifier)
+        delete from "oauthRefreshToken" where "authorizationCodeId" in (select code_identifier from ended);
+        return null;
+      end $$;
+      drop trigger if exists noov_staff_agents on member;
+      create trigger noov_staff_agents after delete or update of role,"userId","organizationId" on member for each row execute function noov_staff_agents()`)
+
   // System-owned capabilities are code-defined, never an application-supplied manifest.
     const systemOrigin = new URL(process.env.ISSUER ?? `${process.env.BETTER_AUTH_URL}/api/auth`).origin
     await client.query(`insert into acl_app(app,audience) values('auth',$1) on conflict(app) do nothing`, [systemOrigin])
@@ -552,7 +617,7 @@ const AUDITED: Record<string, "privileged" | "open"> = {
   user: "open", session: "open", account: "open", organization: "privileged", member: "privileged", invitation: "privileged",
   organizationRole: "privileged", oauthClient: "privileged", oauthClientResource: "privileged", oauthResource: "privileged",
   oauthConsent: "open", oauthRefreshToken: "open", signing_key: "privileged", signing_key_rsa: "privileged", key_rotation_request: "privileged", elevation_request: "privileged", noov_platform: "privileged",
-  acl_template: "privileged", acl_attachment: "privileged", auth_settings: "privileged",
+  acl_template: "privileged", acl_attachment: "privileged", org_template: "privileged", auth_settings: "privileged",
   acl_app: "privileged", acl_permission: "privileged", acl_tombstone: "privileged", acl_org_ceiling: "privileged", acl_registry: "privileged",
   ssoProvider: "privileged",
   passkey: "open", mcp_connection: "open",
@@ -569,8 +634,10 @@ const AUDIT_TRIGGERS = `
   alter table audit_event alter column xact set default pg_current_xact_id();
   -- AUTH-14 A1c (APPROVALS §8.5): ONE audit-class event_outbox row per audited write. Row triggers (noov_audit) and writeAudit
   -- STAGE entries in the transaction-local setting noov.outbox_stage; the deferred constraint trigger noov_outbox_flush writes
-  -- them once, at commit. A semantic event staged by writeAudit in the same transaction claims the write: it is the audit-class
-  -- row (plus the first audit_event id) and the trigger's rows are dropped. Without one (Better Auth's own transactions,
+  -- them once, at commit. A semantic event staged by writeAudit in the same transaction claims the raw rows staged before it,
+  -- back to the previous semantic event: it is the audit-class row, with the first of their audit_event ids, and those rows are
+  -- dropped. Raw rows staged after the last semantic event stand, so a request that writes more after its event gives both.
+  -- Without one (Better Auth's own transactions,
   -- operator SQL) each audited row change keeps its own row, derived by noov_audit into the same semantic type where the
   -- caller's writeAudit runs outside the writing transaction (member, organizationRole, invitation, session). Never zero.
   -- Contract-class rows stay a separate class (CONTRACT §9: other recipients, per-subject versions): one per (type, subject)
@@ -585,7 +652,7 @@ const AUDIT_TRIGGERS = `
   end $$;
   create or replace function noov_outbox_flush() returns trigger language plpgsql
     set search_path = pg_catalog, public, pg_temp as $$
-  declare st jsonb; entry jsonb; first_audit bigint; ver bigint; claimed boolean;
+  declare st jsonb; entry jsonb; first_audit bigint; ver bigint;
   begin
     -- Fires once per audit_event / acl_audit row inserted: the first call at commit flushes, the rest find an empty stage.
     st := coalesce(nullif(current_setting('noov.outbox_stage', true), ''), '[]')::jsonb;
@@ -604,12 +671,12 @@ const AUDIT_TRIGGERS = `
         values ('contract', entry->>'t', 1, entry->>'s', ver,
           array(select o.org from jsonb_array_elements_text(coalesce(nullif(entry->'p', 'null'::jsonb), '[]'::jsonb)) with ordinality as o(org, i) order by o.i), entry->'d');
     end loop;
-    -- Today's writers stage at most one semantic row per transaction, so the transaction-wide minimum identifies that row's write.
-    -- If a multi-semantic writer appears, attach the per-entry audit id instead of this shared first_audit.
-    -- A passkey's use counter moves before the action it confirms, and no semantic event describes a passkey row.
+    -- Each semantic entry claims the raw rows before it, back to the previous semantic entry: those are its write, and the first
+    -- of them is its audit_event_id. One that staged no raw row of its own (a write named by several events in a row) takes the
+    -- transaction's first audit id. A passkey's use counter moves before the action it confirms, and no semantic event describes
+    -- a passkey row. Raw rows after the last semantic entry stand: they belong to no event.
     select min((x.v->>'a')::bigint) into first_audit from jsonb_array_elements(st) as x(v) where x.v->>'k' = 'audit' and x.v->>'tbl' is distinct from 'passkey';
-    claimed := exists (select 1 from jsonb_array_elements(st) as x(v) where x.v->>'k' = 'semantic');
-    -- A semantic event claims the write. Otherwise a typed row noov_audit derived claims only the raw row it was derived
+    -- Otherwise a typed row noov_audit derived claims only the raw row it was derived
     -- from (same table and row id); raw rows of other rows and other audited tables in the same transaction still stand.
     -- Rows identical but for their audit_event_id are one event (a bulk statement or a catalog seed is one write per row
     -- identity, not per row). Known ceiling: acl_permission (rid falls back to app), acl_org_ceiling (org_id) and
@@ -618,17 +685,23 @@ const AUDIT_TRIGGERS = `
     insert into public.event_outbox(class,type,schema,subject,subject_version,org_path,data)
       select 'audit', w.v->>'t', 1, w.v->>'s', 1,
         array(select o.org from jsonb_array_elements_text(coalesce(nullif(w.v->'p', 'null'::jsonb), '[]'::jsonb)) with ordinality as o(org, i) order by o.i),
-        case when w.v->>'k' = 'semantic' and first_audit is not null then (w.v->'d') || jsonb_build_object('audit_event_id', first_audit) else w.v->'d' end
+        case when w.audit_id is not null then (w.v->'d') || jsonb_build_object('audit_event_id', w.audit_id) else w.v->'d' end
       from (
-        select s1.v, s1.n from jsonb_array_elements(st) with ordinality as s1(v, n) where s1.v->>'k' = 'semantic'
+        select v,n,audit_id from (
+          select v,n,coalesce(min((v->>'a')::bigint) filter (where v->>'k'='audit' and v->>'tbl' is distinct from 'passkey') over (partition by batch), first_audit) audit_id
+          from (select v,n,count(*) filter (where v->>'k'='semantic') over (order by n rows between unbounded preceding and 1 preceding) batch
+            from jsonb_array_elements(st) with ordinality as x(v,n)) staged
+        ) linked where v->>'k'='semantic'
         union all
-        select u.v, u.n from (
+        select u.v, u.n, null::bigint from (
+          with unclaimed as (
+            select v,n from jsonb_array_elements(st) with ordinality as x(v,n)
+            where v->>'k'='audit' and n > (select coalesce(max(i),0) from jsonb_array_elements(st) with ordinality as e(item,i) where item->>'k'='semantic')
+          )
           select distinct on (s2.v->>'t', s2.v->>'s', s2.v->>'rid', (s2.v->'d') - 'audit_event_id') s2.v, s2.n
-          from jsonb_array_elements(st) with ordinality as s2(v, n)
-          where s2.v->>'k' = 'audit' and not claimed and (s2.v ? 'x' or not exists (
-            select 1 from jsonb_array_elements(st) as typed_in_table(v)
-            where typed_in_table.v->>'k' = 'audit' and typed_in_table.v ? 'x' and typed_in_table.v->>'tbl' = s2.v->>'tbl'
-            and typed_in_table.v->>'rid' = s2.v->>'rid'))
+          from unclaimed s2
+          where s2.v ? 'x' or not exists (
+            select 1 from unclaimed typed where typed.v ? 'x' and typed.v->>'tbl' = s2.v->>'tbl' and typed.v->>'rid' = s2.v->>'rid')
           order by s2.v->>'t', s2.v->>'s', s2.v->>'rid', (s2.v->'d') - 'audit_event_id', s2.n) u
       ) w order by w.n;
     return null;
@@ -936,8 +1009,10 @@ export async function applyRegistryCandidate(app: string, clientId: string, cand
     const previous = row.manifest ? normalizeManifest(row.manifest) : null
     const base = previous ? etag(previous) : null
     if (staged.hash !== candidateHash || (staged.base_etag ?? null) !== base || reviewedBase !== base) throw new ManifestError(409, "staged_candidate_stale")
-    const result = await storeManifest(c, app, row, staged.candidate, confirmations, actor, "registry.apply", { app, hash: candidateHash })
+    // The staged candidate is cleared with the apply, before the event that names it, so consumers get the one event and no
+    // raw row after it. A refusal below rolls the whole transaction back, this with it.
     await c.query(`update acl_registry set candidate=null,base_etag=null,error=null,error_at=null,updated_at=now() where app=$1`, [app])
+    const result = await storeManifest(c, app, row, staged.candidate, confirmations, actor, "registry.apply", { app, hash: candidateHash })
     if (!result.changed) await writeAudit(c, actor, "registry.apply", { app, hash: candidateHash, unchanged: true })
     await c.query("commit")
     if (result.changed) await loadCatalog(c)
@@ -1001,20 +1076,25 @@ export async function replaceCeiling(c: Reader, orgId: string, permissions: Perm
   await writeAudit(c, actor, "ceiling", { orgId, permissions }, attribution)
 }
 
-/** Returns why it was refused, or nothing. A person (`attribution`) can never take from the platform org what its admins act
- *  by: that would lock all of them out at once. The operator CLI can. */
-export async function setCeiling(orgId: string, permissions: Perms, actor: string, attribution?: { userId: string; email: string }) {
+/** Returns why it was refused, or a conflict when `was` (the list the page loaded) is no longer the stored list, or nothing.
+ *  A person (`attribution`) can never take from the platform org what its admins act by: that would lock all of them out at
+ *  once. The operator CLI can. The comparison is under the write lock, after the capability check, and writes nothing. */
+export async function setCeiling(orgId: string, permissions: Perms, actor: string, attribution?: { userId: string; email: string }, was?: readonly string[]): Promise<{ refused?: string; conflict?: "ceiling_changed" } | undefined> {
   const c = await pool.connect()
   try {
     await c.query("begin")
     await c.query(`select revision from acl_revision where one for update`)
-    if (attribution && !await platformCapability(attribution.userId,"auth:org.ceiling:manage",c)) { await c.query("rollback");return "Current ceiling capability required" }
+    if (attribution && !await platformCapability(attribution.userId,"auth:org.ceiling:manage",c)) { await c.query("rollback");return { refused: "Current ceiling capability required" } }
+    if (was !== undefined) {
+      const now = (await ceiling(orgId, c)).rows.map((r: { resource: string; action: string }) => `${r.resource}:${r.action}`)
+      if (!sameSet(now, was)) { await c.query("rollback"); return { conflict: "ceiling_changed" as const } }
+    }
     const before = attribution && orgId === await platformOrgId(c) ? await ceiling(orgId, c) : undefined
     await replaceCeiling(c, orgId, permissions, actor, attribution)
     const after = before && await ceiling(orgId, c)
     if (before && after && PLATFORM_ROLES.platform_owner!.some((p) => before.allowed(...split(p)) && !after.allowed(...split(p)))) {
       await c.query("rollback")
-      return "This would remove access from the people who run Auth"
+      return { refused: "This would remove access from the people who run Auth" }
     }
     await c.query("commit")
   } catch (e) {
@@ -1025,6 +1105,12 @@ export async function setCeiling(orgId: string, permissions: Perms, actor: strin
   }
 }
 
+/** Two lists of names are the same set: order and repeats do not matter. */
+export const sameSet = (a: readonly string[], b: readonly string[]) => {
+  const x = new Set(a), y = new Set(b)
+  return x.size === y.size && [...x].every((v) => y.has(v))
+}
+
 export async function ceiling(orgId: string, c: Reader = pool) {
   const { rows } = await c.query<{ resource: string; action: string }>(`select resource, action from acl_org_ceiling where org_id = $1`, [orgId])
   const allowed = (r: string, a: string) => rows.some((x) => (x.resource === "*" || x.resource === r) && (x.action === "*" || x.action === a))
@@ -1033,23 +1119,64 @@ export async function ceiling(orgId: string, c: Reader = pool) {
 
 const split = (p: string) => [p.slice(0, p.lastIndexOf(":")), p.slice(p.lastIndexOf(":") + 1)] as const
 
-/** Role writes: only registered permissions, only within the org ceiling. Better Auth blocks self-escalation itself.
- *  Called from guards.ts beforeHook (the single hooks.before). */
+/** A permission map is compared as sets of actions per resource, including when the previous set is no longer grantable. */
+export function permissionMap(value: unknown): Perms | null {
+  if (!object(value)) return null
+  const entries: [string, string[]][] = []
+  for (const resource of Object.keys(value).sort()) {
+    const actions = value[resource]
+    if (!Array.isArray(actions) || actions.some((x) => typeof x !== "string")) return null
+    if (actions.length) entries.push([resource, [...new Set(actions)].sort()])
+  }
+  return Object.fromEntries(entries)
+}
+
+/** Unlike the usage summaries, delegation needs the entire map or a refusal, never a partial list. */
+export function storedPermissions(raw: string): Perms | null {
+  try { return permissionMap(JSON.parse(raw)) } catch { return null }
+}
+
+async function roleLimits(orgId: string, c: Reader) {
+  const path = (await chains([orgId], c)).get(orgId)?.path ?? [orgId]
+  const limits = await Promise.all(path.map((id) => ceiling(id, c)))
+  return { own: limits.at(-1)!, within: (r: string, a: string) => limits.every((x) => x.allowed(r, a)) }
+}
+
+/** The local limit stays editable as stored. Only disclose which registered grants a higher limit rules out. */
+export async function roleCeiling(orgId: string, c: Reader) {
+  const { own, within } = await roleLimits(orgId, c)
+  const { rows } = await c.query<{ resource: string; action: string }>(`select resource, action from acl_permission`)
+  const blocked = rows.filter(({ resource: r, action: a }) => tenantGrantable(`${r}:${a}`) && own.allowed(r, a) && !within(r, a))
+    .map(({ resource, action }) => `${resource}:${action}`).sort()
+  return { ...own, blocked }
+}
+
+/** The provider and the engine accept the same grants. Only catalog permissions are subject to ceilings. */
+export async function roleRefusal(orgId: string, perm: Perms, c: Reader) {
+  const catalog = await loadCatalog(c)
+  const { within } = await roleLimits(orgId, c)
+  for (const [r, actions] of Object.entries(perm)) for (const a of actions) {
+    const p = `${r}:${a}`
+    if (builtin.has(r)) {
+      if (!ORG_PERMISSIONS.has(p)) return "forbidden"
+    } else {
+      if (!Object.hasOwn(catalog, r) || !catalog[r]!.includes(a)) return "unregistered_permission"
+      if (!tenantGrantable(p) || !within(r, a)) return "forbidden"
+    }
+  }
+}
+
 export async function roleGuard(ctx: any) {
   if (!["/organization/create-role", "/organization/update-role"].includes(ctx.path)) return
-  await loadCatalog()
   // Exactly the field the provider saves: a decoy in the other place must not be what gets checked.
-  const perm: Perms = (ctx.path === "/organization/create-role" ? ctx.body?.permission : ctx.body?.data?.permission) ?? {}
-  const unknown = Object.entries(perm).flatMap(([r, acts]) =>
-    Object.hasOwn(statements, r) ? acts.filter((a) => !statements[r]!.includes(a)).map((a) => `${r}:${a}`) : [r])
-  if (unknown.length) throw new APIError("BAD_REQUEST", { message: `unregistered permission: ${unknown.join(", ")}` })
+  const perm = permissionMap((ctx.path === "/organization/create-role" ? ctx.body?.permission : ctx.body?.data?.permission) ?? {})
+  if (!perm) throw new APIError("BAD_REQUEST", { message: "Invalid permission map" })
   const session = await getSessionFromCtx(ctx)
   const orgId: string | undefined = ctx.body?.organizationId ?? session?.session.activeOrganizationId ?? undefined
   if (!orgId) return
-  // Every ceiling on the path counts (§4.4), and what administers Auth is never in a custom role, whatever the ceiling says.
-  const ceilings = await Promise.all(((await chains([orgId])).get(orgId)?.path ?? [orgId]).map((id) => ceiling(id)))
-  const over = Object.entries(perm).flatMap(([r, acts]) => (builtin.has(r) ? [] : acts.filter((a) => /^(auth|platform|system):/.test(r) || !ceilings.every((x) => x.allowed(r, a))).map((a) => `${r}:${a}`)))
-  if (over.length) throw new APIError("FORBIDDEN", { message: `outside org ceiling: ${over.join(", ")}` })
+  const refusal = await roleRefusal(orgId, perm, pool)
+  if (refusal === "unregistered_permission") throw new APIError("BAD_REQUEST", { message: "unregistered permission" })
+  if (refusal) throw new APIError("FORBIDDEN", { message: "outside org ceiling" })
   let role: unknown = ctx.body?.role ?? ctx.body?.roleName
   if (role === undefined && typeof ctx.body?.roleId === "string") {
     const { rows: [row] } = await pool.query<{ role: string }>(
@@ -1066,16 +1193,83 @@ export async function roleGuard(ctx: any) {
   }, session ? { userId: session.user.id, email: session.user.email } : undefined, false)
 }
 
-/** Tenant owner/admin of an eligible, non-platform org. Platform-org authority is platform_* roles only. */
+/** Organization administration belongs only to active people in an eligible, non-platform organization. */
+async function tenantRoles(userId: string, orgId: string, c: Reader) {
+  if (orgId === await platformOrgId(c) || !(await chains([orgId], c)).get(orgId)?.eligible || !await activeUser(userId, c)) return []
+  const [m] = (await c.query<{ role: string }>(`select role from member where "organizationId"=$1 and "userId"=$2`, [orgId, userId])).rows
+  return m ? roleTokens(m.role) : []
+}
+const administers = (names: string[]) => names.includes("owner") || names.includes("admin")
 export async function tenantAdmin(userId: string, orgId: string, c: Reader) {
-  if (orgId === await platformOrgId(c) || !(await chains([orgId], c)).get(orgId)?.eligible || !(await activeUser(userId, c))) return false
-  const m = (await c.query<{ role: string }>(`select role from member where "organizationId"=$1 and "userId"=$2`, [orgId, userId])).rows[0]
-  return !!m && roleTokens(m.role).some((r) => r === "owner" || r === "admin")
+  return administers(await tenantRoles(userId, orgId, c))
+}
+
+type CustomRole = { role: string; permission: string; sub: boolean | null }
+const customRoles = async (org: string, names: string[], c: Reader) =>
+  (await c.query<CustomRole>(`select role, permission, "appliesToDescendants" sub from "organizationRole" where "organizationId" = $1 and role = any($2)`, [org, names])).rows
+
+/** Unlike app grants these rights apply only at the membership itself, regardless of the role's scope. */
+export async function orgPermissions(userId: string, orgId: string, c: Reader): Promise<string[]> {
+  const names = await tenantRoles(userId, orgId, c)
+  if (!names.length) return []
+  if (administers(names)) return [...ORG_PERMISSIONS]
+  const rows = await customRoles(orgId, names, c)
+  if (new Set(rows.map((r) => r.role)).size !== rows.length) return ["ac:read"]
+  const grants = rows.map((r) => storedPermissions(r.permission))
+  return [...ORG_PERMISSIONS].filter((p) => {
+    const [resource, action] = split(p)
+    return p === "ac:read" || grants.some((map) => map?.[resource]?.includes(action))
+  })
+}
+
+export async function orgMay(userId: string, orgId: string, permission: string, c: Reader) {
+  return (await orgPermissions(userId, orgId, c)).includes(permission)
+}
+
+/** Compare raw grants (including ones outside today's ceiling) with what the editor can actually use here.
+ *  Extra grants are the proposed replacement or a member's linked app roles. */
+export async function mayGive(userId: string, orgId: string, names: string[], c: Reader, extra: string[] = []) {
+  const mine = await tenantRoles(userId, orgId, c)
+  if (!mine.length || (names.includes("owner") && !mine.includes("owner"))) return false
+  if (administers(mine)) return true
+  if (names.includes("admin")) return false
+  const custom = [...new Set(names.filter((n) => n !== "member"))]
+  const rows = await customRoles(orgId, custom, c)
+  if (rows.length !== custom.length || new Set(rows.map((r) => r.role)).size !== custom.length) return false
+  const needed = new Set(extra)
+  for (const row of rows) {
+    if (row.sub) return false
+    const grants = storedPermissions(row.permission)
+    if (!grants) return false
+    for (const [r, acts] of Object.entries(grants)) for (const act of acts) {
+      if (act.includes(":")) return false
+      needed.add(`${r}:${act}`)
+    }
+  }
+  let effective: Set<string> | undefined
+  for (const p of needed) {
+    if (ORG_PERMISSIONS.has(p)) {
+      if (!await orgMay(userId, orgId, p, c)) return false
+    } else {
+      effective ??= new Set((await orgAccess(userId, null, c)).filter((o) => o.id === orgId).flatMap((o) => o.permissions))
+      if (!effective.has(p)) return false
+    }
+  }
+  return true
+}
+
+export async function mayChange(userId: string, orgId: string, memberId: string, c: Reader) {
+  if (await tenantAdmin(userId, orgId, c)) return true
+  const [member] = (await c.query(`select role,"userId" from member where id=$1 and "organizationId"=$2`, [memberId, orgId])).rows
+  if (!member || member.userId === userId) return false
+  const linked = await c.query<{ permissions: string[] }>(`select t.permissions from acl_attachment a
+    join acl_template t on t.org_id=a.org_id and t.id=a.template_id where a.org_id=$1 and a.member_id=$2`, [orgId, memberId])
+  return mayGive(userId, orgId, roleTokens(member.role), c, linked.rows.flatMap((t) => t.permissions))
 }
 
 /** Org kinds (§3.4); `platform` is set only by the bootstrap pin. */
 export const ORG_KINDS = ["platform", "partner", "pool", "self_serve", "unit"]
-const ROLE_NAME = /^[a-z][a-z0-9_-]{0,63}$/
+export const ROLE_NAME = /^[a-z][a-z0-9_-]{0,63}$/
 export type OrgEntry = { id: string; slug: string; name: string; kind: string; parent_id: string | null; path: string[]; scope: "org" | "subtree"; roles: string[]; permissions: string[] }
 
 /** Root-first ancestor path per org in ONE query (depth cap 8). eligible = rooted within the cap, acyclic, and every org on
@@ -1097,9 +1291,6 @@ export async function pathCeiling(path: string[], app: string, c: Reader) {
   const { rows } = await c.query<{ resource: string; action: string }>(`select resource, action from acl_permission where app = $1`, [app])
   return rows.map((r) => `${r.resource}:${r.action}`).filter((p) => cs.every((c) => c.allowed(...split(p)))).sort()
 }
-
-/** What an organization other than the platform one can grant at all: nothing of Auth's own, no deferred write. */
-const tenantGrantable = (p: string) => !/^(auth|platform|system):/.test(p) && !approvalOwnedWrite(p)
 
 /** Every permission of these apps that somebody could hold in one of the user's organizations: orgAccess without the roles. */
 export async function orgReach(userId: string, audiences: string[], c: Reader): Promise<string[]> {
@@ -1167,8 +1358,8 @@ export async function orgAccess(userId: string, audiences: string[] | null, c?: 
       if (held.length && await instanceAdmin(userId, c)) for (const n of held) grant(n, PLATFORM_ROLES[n]!.filter((p) => known.has(p) && prefixes.some((x) => p.startsWith(x)) && allowed(p)))
       for (const t of platformRoleGrants(linked, apps.map((a) => a.app), known, allowed)) grant(`template_${t.id}`, t.permissions)
     } else {
-      const { rows: dyn } = await c.query<{ role: string; permission: string; sub: boolean | null }>(
-        `select role, permission, "appliesToDescendants" sub from "organizationRole" where "organizationId" = $1 and role = any($2)`, [m.id, names])
+      const dyn = await customRoles(m.id, names, c)
+      if (new Set(dyn.map((r) => r.role)).size !== dyn.length) continue
       for (const n of names) {
         const st = ({ owner: ownerAc, admin: adminAc, member: memberAc } as Record<string, { statements: Record<string, readonly string[]> }>)[n]?.statements
         if (st) {

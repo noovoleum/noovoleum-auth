@@ -99,8 +99,9 @@ def run(browser, origin, width, theme):
     fixture("**/v1/me/apps", [])
     fixture("**/v1/apps", [])
     fixture("**/v1/orgs/*/ceiling", {"everything": False, "permissions": []})
+    fixture("**/v1/engine/orgs/*/usage", {"app_roles_included": False, "roles": {"total": 0, "items": []}})
     fixture("**/v1/meta", {"issuer": origin + "/api/auth", "sso": False, "ssoProvider": "authentik", "emailCode": True, "social": [], "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000})
-    fixture("**/api/auth/organization/get-full-organization?*", lambda: {**me["orgs"][0], "members": []})
+    fixture("**/v1/engine/orgs/*/members", {"eligible": True, "more": False, "items": []})
     fixture("**/api/auth/organization/list-roles?*", [])
     fixture("**/v1/engine/me/sessions", [{"id": "s1", "current": True, "created_at": "2026-12-24T01:00:00Z", "expires_at": "2027-01-23T01:00:00Z", "browser": "Chrome on Linux"}])
     fixture("**/api/auth/list-accounts", [])
@@ -188,6 +189,7 @@ def run(browser, origin, width, theme):
     # An owner changes the name; the slug is only shown.
     writes.clear()
     expect(page.locator("#org-slug")).to_have_count(0)
+    assert page.get_by_label("Name", exact=True).is_enabled(), "organization:update should enable Name"
     page.get_by_label("Name", exact=True).fill("Nusantara")
     save.click()
     expect(save).to_be_disabled()
@@ -200,6 +202,19 @@ def run(browser, origin, width, theme):
     expect(page.get_by_label("Name", exact=True)).to_be_disabled()
     expect(save).to_have_count(0)
     expect(page.get_by_role("button", name="Upload", exact=True)).to_have_count(0)
+
+    me["orgs"][0].update(role="editor", may=["organization:update"])
+    page.goto(origin + "/orgs/nusantara/settings")
+    heading("General")
+    assert page.get_by_label("Name", exact=True).is_enabled(), "organization:update should enable Name"
+    expect(page.get_by_role("button", name="Upload", exact=True)).to_be_visible()
+    expect(page.locator("#org-slug")).to_have_count(0)
+    writes.clear()
+    page.get_by_label("Name", exact=True).fill("Nusantara Baru")
+    save.click()
+    expect(save).to_be_disabled()
+    assert writes == [("POST", "/api/auth/organization/update", {"organizationId": OID, "data": {"name": "Nusantara Baru"}})], writes
+    me["orgs"][0].pop("may")
 
     # An instance admin changes the slug too, and the address follows it.
     me["orgs"][0]["role"] = "owner"

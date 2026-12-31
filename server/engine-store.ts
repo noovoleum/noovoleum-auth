@@ -87,6 +87,16 @@ export async function migrateEngine(c: Reader = pool) {
     end $$;
     drop trigger if exists noov_attachment_scope on acl_attachment;
     create trigger noov_attachment_scope before insert or update on acl_attachment for each row execute function noov_attachment_scope();
+    -- A named set of features an instance admin copies into an organization's draft. It gives nobody access, so nothing
+    -- here moves the access revision; the row is audited all the same.
+    create table if not exists org_template (
+      id uuid primary key,
+      name text not null check (char_length(name) between 1 and 80),
+      description text not null default '' check (char_length(description) <= 200),
+      permissions jsonb not null check (jsonb_typeof(permissions) = 'array' and jsonb_array_length(permissions) > 0),
+      version integer not null check (version > 0),
+      updated_at timestamptz not null default clock_timestamp());
+    create unique index if not exists org_template_name on org_template (lower(name));
     create table if not exists auth_settings (
       key text primary key check (key ~ '^[a-z0-9][a-z0-9_.-]{0,99}$'),
       value jsonb not null,
