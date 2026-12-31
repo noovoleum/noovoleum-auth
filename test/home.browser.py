@@ -279,13 +279,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 tiles().filter(has_text="Warden").hover()
                 expect(page.get_by_text("Access through Nusantara Energi", exact=True)).to_be_visible()
                 page.mouse.move(0, 0)
-            expect(needs_you()).to_contain_text("4")
-            expect(waiting()).to_have_count(4)  # soonest first: 12 min, 18 min, 24 min, 45 min
+                expect(page.get_by_text("Access through Nusantara Energi", exact=True)).to_have_count(0)  # gone before the tiles are counted again
+            expect(waiting().nth(0)).to_contain_text("Assign ticket #4812 to Field Crew B")  # the list is in
+            # Each rule its own assertion, before the counts, so that a removal check finds its rule and not a count.
             assert waiting().filter(has_text="Budi Santoso").count() == 0, "R-home P9: the person's own request waits for them although can_approve is false"
             assert waiting().filter(has_text="Eko Prasetyo").count() == 1, "R-home P9: the person's own request does not wait for them although can_approve is true"
             assert waiting().filter(has_text="Citra Halim").count() == 0, "R-home P11: a pending request this person may not approve waits for them"
             assert waiting().filter(has_text="Dewi Puspita").count() == 0, "R-home P12: a request past its deadline waits for them"
             assert page.get_by_role("button", name="Approve", exact=True).count() == 0, "R-home P4: a yes is offered before what would run is on screen"
+            expect(needs_you()).to_contain_text("4")
+            expect(waiting()).to_have_count(4)  # soonest first: 12 min, 18 min, 24 min, 45 min
             expect(waiting().nth(0)).to_contain_text("Assign ticket #4812 to Field Crew B")
             expect(waiting().nth(0)).to_contain_text("Warden · Claude Code")
             expect(waiting().nth(0).get_by_role("link", name="Review Assign ticket #4812 to Field Crew B", exact=True)).to_have_attribute("href", "/approvals?id=p1")
@@ -360,18 +363,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(needs_you()).to_contain_text("2")
             expect(page.get_by_role("link", name="Review access request for Sinta Wijaya", exact=True)).to_have_attribute("href", "/system/staff")
             expect(page.get_by_role("link", name="All approvals →", exact=True)).to_have_count(0)
-            # The decide right gone, with agents on: the access requests are neither read nor shown. Gone with agents off:
-            # no section at all.
-            state.update(me={**OWNER, "elevationDecide": False}, proposals_status=200)
-            fresh_asks()
-            page.reload()
-            expect(waiting()).to_have_count(2)  # the two agent asks
-            assert not any(a.startswith("/v1/engine/elevation-requests") for a in asked), "R-home P13: access requests were read without elevationDecide"
-            assert waiting().filter(has_text="Eko Prasetyo").count() == 0, "R-home P13: an access request is shown without elevationDecide"
-            state["proposals_status"] = 404
-            page.reload()
-            expect(needs_you()).to_have_count(0)
-            state["proposals_status"] = 200
             # 3. A member with agents switched off (the query answers null): apps and the passkey line only, and nothing
             #    else is even asked for. The asks come first, each its own assertion: a removal check finds its rule by name.
             state.update(me=MEMBER, proposals_status=404)
@@ -405,6 +396,18 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             if phone:  # the passkey line first, then needs you, then the apps
                 assert top(page.get_by_text("No passkey on your account yet.", exact=True)) < top(needs_you()) < top(heading(re.compile("^Your apps"))), "phone order: passkey line, needs you, apps"
             shot("member")
+            # 4b. An owner whose decide right is gone, with agents on: the access requests are neither read nor shown. Gone
+            #     with agents off: no section at all. (After the member, whose own rule of not asking comes first.)
+            state.update(me={**OWNER, "elevationDecide": False}, proposals=proposals(), elevations=elevations(), proposals_status=200)
+            fresh_asks()
+            page.goto(origin + "/")
+            expect(waiting()).to_have_count(2)  # the two agent asks
+            assert not any(a.startswith("/v1/engine/elevation-requests") for a in asked), "R-home P13: access requests were read without elevationDecide"
+            assert waiting().filter(has_text="Eko Prasetyo").count() == 0, "R-home P13: an access request is shown without elevationDecide"
+            state["proposals_status"] = 404
+            page.reload()
+            expect(needs_you()).to_have_count(0)
+            state["proposals_status"] = 200
             # 5. An organization admin: the organization's log, nothing of applications or access requests, nothing waiting.
             state.update(me=ADMIN, elevations={"can_request": False, "items": []})
             fresh_asks()
@@ -491,8 +494,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             state["elevations"] = {**elevations(), "items": elevations()["items"][1:]}  # without Sinta Wijaya's
             page.clock.fast_forward(60_000)
             CLOCK["ahead"] += timedelta(minutes=1)
-            expect(waiting().filter(has_text="Sinta Wijaya")).to_have_count(0)
+            page.wait_for_load_state("networkidle")  # the reads the interval made are back
             assert needs_you().inner_text().split()[-1] == "6", "R-home P16: the access requests are not read again: the count still has the request the answer lost"
+            expect(waiting().filter(has_text="Sinta Wijaya")).to_have_count(0)
             expect(waiting()).to_have_count(5)
             # 7b. A refresh that fails: the rows of that read go, with the count here and in the sidebar; the others stay;
             #     Retry brings them back.
