@@ -309,15 +309,20 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(here.get_by_text("Current session", exact=True)).to_be_visible()
                 expect(here.get_by_role("button", name=re.compile("Sign out"))).to_have_count(0)
                 # Location forms: region only, country only, unknown. The browser's own sign-ins are marked beside the
-                # browser name on every width, and only the action column holds "Current session" or "Sign out".
+                # browser name, on a phone in front of the place, and only the action column holds "Current session" or "Sign out".
                 expect(rows.nth(1)).to_contain_text("California, United States")
                 expect(rows.nth(2)).to_contain_text("Singapore")
                 expect(rows.nth(3)).to_contain_text("—")
                 for row in (here, rows.nth(1)):
-                    expect(row.get_by_text("This device", exact=True)).to_be_visible()
+                    mark = row.get_by_text("This device", exact=True).locator("visible=true")
+                    expect(mark).to_have_count(1)
+                    # Text behind an ellipsis still counts as visible, so measure: the mark and the place end inside their line.
+                    for text in (mark, *([row.get_by_text(re.compile(r"^(Jakarta, Indonesia|California, United States)$"))] if phone else [])):
+                        cut = text.evaluate("el => { const line = el.closest('.truncate'); return line ? el.getBoundingClientRect().right - line.getBoundingClientRect().right : 0 }")
+                        assert cut <= 1, ("cut off on the phone" if phone else "cut off", text.inner_text(), cut)
                 for row in (rows.nth(2), rows.nth(3)):
                     expect(row.get_by_text("This device", exact=True)).to_have_count(0)
-                assert table.locator("tbody").get_by_text("This device", exact=True).count() == 2
+                assert table.locator("tbody").get_by_text("This device", exact=True).locator("visible=true").count() == 2
                 # The provider stores an IPv6 address cut to its first 64 bits; the row shows it compressed, so it fits.
                 expect(rows.nth(2)).to_contain_text("2001:db8:85a3:8d3::")
                 # The place stays readable at 390; a long address never widens the table.
