@@ -331,46 +331,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             more = page.get_by_role("link", name="1 more access request", exact=True)
             expect(more).to_have_attribute("href", "/system/staff")
             assert top(more) > top(waiting().nth(4)), "the link to the hidden access requests is not below the list"
-            # 1b. A refresh that fails: the rows of that read go, with the count; the others stay; Retry brings them back.
-            state["proposals_status"] = 500
-            page.clock.fast_forward(60_000)  # past the fifteen seconds at which the reads are made again
-            CLOCK["ahead"] += timedelta(minutes=1)
-            alert = page.get_by_role("alert").filter(has_text="Could not load approvals")
-            expect(alert).to_be_visible()
-            expect(waiting()).to_have_count(2)  # the access requests: stale agent rows do not push them out
-            expect(waiting().filter(has_text="Sinta Wijaya")).to_have_count(1)
-            expect(needs_you()).to_have_text("Needs you")  # how many wait is not known: no count
-            expect(page.get_by_role("link", name="All approvals →", exact=True)).to_have_count(0)
-            expect(page.get_by_role("link", name=re.compile(r"^\d+ more access requests?$"))).to_have_count(0)
-            state["proposals_status"], state["proposals"] = 200, proposals(extra=3)
-            alert.get_by_role("button", name="Retry", exact=True).click()
-            expect(alert).to_have_count(0)
-            expect(waiting()).to_have_count(5)
-            expect(needs_you()).to_contain_text("7")
-            # The two beyond the five: one agent ask and one access request, which has its way to the page that lists them.
-            expect(page.get_by_role("link", name="1 more access request", exact=True)).to_have_attribute("href", "/system/staff")
-            # 1c. Time passes: a row whose deadline passes leaves the list and the count, agent or access request alike.
-            page.clock.fast_forward(19 * 60_000)
-            CLOCK["ahead"] += timedelta(minutes=19)
-            expect(waiting()).to_have_count(5)  # p2, x0, x1, x2, e6
-            expect(waiting().filter(has_text="Assign ticket #4812")).to_have_count(0)
-            expect(waiting().filter(has_text="Sinta Wijaya")).to_have_count(0)
-            assert needs_you().inner_text().split()[-1] == "5", needs_you().inner_text()
-            expect(page.get_by_role("link", name=re.compile(r"^\d+ more access requests?$"))).to_have_count(0)
-            # 1d. The same for the apps: a refresh that fails keeps the tiles, drops the count, and Retry brings it back.
-            state["apps_status"] = 500
-            context.set_offline(True)  # reconnecting reads a stale answer again
-            context.set_offline(False)
-            apps_alert = page.get_by_role("alert").filter(has_text="Could not load your apps")
-            expect(apps_alert).to_be_visible()
-            expect(apps_alert.get_by_role("button", name="Retry", exact=True)).to_be_visible()
-            expect(titles()).to_have_count(0)  # the read failed: the answer it had is not shown as current
-            expect(heading(re.compile("^Your apps"))).to_have_text(re.compile(r"^Your apps\s*$"))  # not known: no count
-            state["apps_status"] = 200
-            apps_alert.get_by_role("button", name="Retry", exact=True).click()
-            expect(apps_alert).to_have_count(0)
-            expect(titles()).to_have_text(ORDER[:6])
-            expect(heading(re.compile("^Your apps"))).to_contain_text("8")
             # 2. One part fails cold: the others stay, nothing is counted while it is unknown, and Retry brings it back.
             state.update(proposals=proposals(), elevations=elevations(), proposals_status=500)
             page.reload()
@@ -491,6 +451,51 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             state.update(me=me("member", orgs=False, passkey=False))
             page.reload()
             expect(page.get_by_role("link", name="Account settings", exact=True)).to_have_attribute("href", "/account/security")
+            # 7. Last, with the clock moved: a refresh that fails, time passing, a failed refresh of the apps. After a jump
+            #    the page's transitions take as long as the jump, so nothing that waits for one comes after this.
+            state.update(me=OWNER, elevations=elevations(), proposals=proposals(extra=3), proposals_status=200, apps_status=200)
+            page.goto(origin + "/")
+            expect(waiting()).to_have_count(5)
+            # 7a. A refresh that fails: the rows of that read go, with the count; the others stay; Retry brings them back.
+            state["proposals_status"] = 500
+            page.clock.fast_forward(60_000)  # past the fifteen seconds at which the reads are made again
+            CLOCK["ahead"] += timedelta(minutes=1)
+            alert = page.get_by_role("alert").filter(has_text="Could not load approvals")
+            expect(alert).to_be_visible()
+            expect(waiting()).to_have_count(2)  # the access requests: stale agent rows do not push them out
+            expect(waiting().filter(has_text="Sinta Wijaya")).to_have_count(1)
+            expect(needs_you()).to_have_text("Needs you")  # how many wait is not known: no count
+            expect(page.get_by_role("link", name="All approvals →", exact=True)).to_have_count(0)
+            expect(page.get_by_role("link", name=re.compile(r"^\d+ more access requests?$"))).to_have_count(0)
+            state["proposals_status"], state["proposals"] = 200, proposals(extra=3)
+            alert.get_by_role("button", name="Retry", exact=True).click()
+            expect(alert).to_have_count(0)
+            expect(waiting()).to_have_count(5)
+            expect(needs_you()).to_contain_text("7")
+            # The two beyond the five: one agent ask and one access request, which has its way to the page that lists them.
+            expect(page.get_by_role("link", name="1 more access request", exact=True)).to_have_attribute("href", "/system/staff")
+            # 7b. Time passes: a row whose deadline passes leaves the list and the count, agent or access request alike.
+            page.clock.fast_forward(19 * 60_000)
+            CLOCK["ahead"] += timedelta(minutes=19)
+            expect(waiting()).to_have_count(5)  # p2, x0, x1, x2, e6
+            expect(waiting().filter(has_text="Assign ticket #4812")).to_have_count(0)
+            expect(waiting().filter(has_text="Sinta Wijaya")).to_have_count(0)
+            assert needs_you().inner_text().split()[-1] == "5", needs_you().inner_text()
+            expect(page.get_by_role("link", name=re.compile(r"^\d+ more access requests?$"))).to_have_count(0)
+            # 7c. The same for the apps: a refresh that fails drops the answer and the count, and Retry brings them back.
+            state["apps_status"] = 500
+            context.set_offline(True)  # reconnecting reads a stale answer again
+            context.set_offline(False)
+            apps_alert = page.get_by_role("alert").filter(has_text="Could not load your apps")
+            expect(apps_alert).to_be_visible()
+            expect(apps_alert.get_by_role("button", name="Retry", exact=True)).to_be_visible()
+            expect(titles()).to_have_count(0)  # the read failed: the answer it had is not shown as current
+            expect(heading(re.compile("^Your apps"))).to_have_text(re.compile(r"^Your apps\s*$"))  # not known: no count
+            state["apps_status"] = 200
+            apps_alert.get_by_role("button", name="Retry", exact=True).click()
+            expect(apps_alert).to_have_count(0)
+            expect(titles()).to_have_text(ORDER[:6])
+            expect(heading(re.compile("^Your apps"))).to_contain_text("8")
             assert not unknown, unknown
             assert not errors, errors
             context.close()
