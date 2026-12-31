@@ -1309,6 +1309,20 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert params() == {"app": "warden", "side": "organization", "org": "north"}, params()
                 assert org_fx["gets"] == ["north"], org_fx["gets"]
 
+                # Auth has no app entries; a platform limit still reaches the person's page as the platform organization.
+                state([], slug="auth", limits=[L("platform", "Noovoleum", [R("", True, "ask")], covers=["platform"])], orgs=["platform"])
+                open_app("auth")
+                auth = app("Auth")
+                checked(auth, "List the applications registered in Noovoleum Auth.", "Always ask")
+                expect(radio(auth, "List the applications registered in Noovoleum Auth.", "Always allow")).to_be_disabled()
+                shot("personal-auth-ask")
+                state([], slug="auth", limits=[L("platform", "Noovoleum", [R("", True, "block")], covers=["platform"])], orgs=["platform"])
+                open_app("auth")
+                auth = app("Auth")
+                checked(auth, "List the applications registered in Noovoleum Auth.", "Blocked")
+                expect(radio(auth, "List the applications registered in Noovoleum Auth.", "Always ask")).to_be_disabled()
+                shot("personal-auth-block")
+
                 # 36. Organization side: its words, "Members choose" on an action that always asks (with confirmation), a group
                 #     and an exception under it, 409 and 403 said plainly, and a loosened group with nothing connected.
                 state([])

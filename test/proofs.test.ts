@@ -21732,6 +21732,23 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     }
   }), 120_000)
 
+  test("organization limits: the personal page answers Auth's platform limits with the platform organization", () => at(async () => {
+    await fresh(); await steps.reset()
+    try {
+      await qa(`delete from mcp_limit where org_id=$1 and app='auth'`, [pin])
+      await qa(`delete from mcp_setting where user_id=$1 and app='auth'`, [me])
+      await qa(`insert into mcp_setting(user_id,app,reads,tool,setting) values($1,'auth',true,'apps_list','allow')`, [me])
+      await qa(`insert into mcp_limit(org_id,app,reads,tool,setting) values($1,'auth',false,'','ask')`, [pin])
+      const row = async () => (JSON.parse(await (await req(host, "/v1/mcp/asks", { jar })).text()) as any[]).find((x) => x.app === "auth")
+      const got = await row()
+      expect(got.orgs, "auth organizations").toEqual([pin])
+      expect(got.limits[0], "auth covers").toMatchObject({ orgId: pin, covers: [pin], choices: [{ tool: "", reads: false, setting: "ask" }] })
+    } finally {
+      await qa(`delete from mcp_limit where org_id=$1 and app='auth'`, [pin])
+      await qa(`delete from mcp_setting where user_id=$1 and app='auth'`, [me])
+    }
+  }), 120_000)
+
   // Rule 18: app agents outlive the sign-in. The last tests here, because they end this person's sessions and then the person.
   type Tokens = { access_token: string; refresh_token: string }
   const inBrowser = async <T,>(who: Jar, f: () => Promise<T>) => { const was = jar; jar = who; try { return await f() } finally { jar = was } }

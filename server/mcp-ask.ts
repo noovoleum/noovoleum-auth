@@ -35,21 +35,29 @@ export async function settings(c: Reader, userId: string, app: string, org?: str
 
 /** Read one policy snapshot per app, not one per search hit. An entry's path already includes itself, never descendants,
  *  even for subtree grants. Auth's admin connection has no app entries and only the platform policy applies. */
+const reachFor = (app: string, entries: OrgEntry[], platform: string | null) => {
+  if (app === "auth") {
+    const orgs = platform ? [platform] : []
+    return { orgs, paths: new Map(orgs.map((id) => [id, [platform!]])), ids: orgs }
+  }
+  const held = forApp(entries, app), paths = new Map(held.map((e) => [e.id, e.path]))
+  const orgs = [...paths.keys()]
+  return { orgs, paths, ids: [...new Set(held.flatMap((e) => e.path))] }
+}
 export async function policy(c: Reader, userId: string, app: string, entries: OrgEntry[]) {
   const personal = await settings(c, userId, app)
   const orgs = forApp(entries, app)
   const platform = app === "auth" ? await platformOrgId(c) ?? refuse(503, "unavailable") : null
-  const ids = platform ? [platform] : [...new Set(orgs.flatMap((e) => e.path))]
+  const reach = reachFor(app, entries, platform)
+  const ids = reach.ids
   const limitRows = (await c.query<SavedChoice & { org_id: string }>(
     `select org_id,tool,reads,setting from mcp_limit where org_id=any($1) and app=$2`, [ids, app])).rows
-  const pathOf = new Map(orgs.map((e) => [e.id, e.path]))
-  const here = platform ? [platform] : [...pathOf.keys()]
   return (tool: string, kind: Asks) => {
     const own = decide(personal, tool, kind)
     // The default for an organization is no limit, even on a destructive action. Only the person's choice can waive its default.
     const limit = (id: string) => decide(limitRows.filter((r: SavedChoice & { org_id: string }) => r.org_id === id), tool, kind === "reads" ? "reads" : "runs")
-    const rules = ids.map((id) => ({ id, setting: limit(id), covers: platform ? [platform] : here.filter((oid) => pathOf.get(oid)!.includes(id)) }))
-    const answer = personalAnswer(here, rules, own)
+    const rules = ids.map((id) => ({ id, setting: limit(id), covers: reach.orgs.filter((oid) => reach.paths.get(oid)!.includes(id)) }))
+    const answer = personalAnswer(reach.orgs, rules, own)
     const kept = orgs.filter((e) => answer.kept.includes(e.id))
     const blocked = rules.filter((r) => r.setting === "block").map((r) => r.id)
     const omitted = [...new Map(orgs.filter((e) => !kept.includes(e)).map((e) => [e.id, e.slug])).values()]
@@ -147,8 +155,8 @@ export const listAsks = (s: Session, org?: string) => readSnapshot(async (c) => 
   const { rows } = await c.query<SavedChoice & { app: string }>(`select app,tool,reads,setting from ${table} where ${key}=$1 order by app,tool`, [id])
   const entries = org ? [] : await appEntries(userId, c)
   const platform = await platformOrgId(c)
-  const paths = (app: string) => app === "auth" ? (platform ? [[platform]] : []) : forApp(entries, app).map((e) => e.path)
-  const ids = org ? [] : [...new Set(apps.flatMap((a) => paths(a.app)).flat())]
+  const reach = (app: string) => reachFor(app, entries, platform)
+  const ids = org ? [] : [...new Set(apps.flatMap((a: { app: string }) => reach(a.app).ids))]
   const limits: (SavedChoice & { app: string; org_id: string; name: string })[] = !ids.length ? [] : (await c.query<SavedChoice & { app: string; org_id: string; name: string }>(
     `select l.org_id,l.app,l.reads,l.tool,l.setting,o.name from mcp_limit l join organization o on o.id=l.org_id where org_id=any($1) order by o.name,org_id,tool`, [ids])).rows
   const manage = new Set<string>()
@@ -160,12 +168,10 @@ export const listAsks = (s: Session, org?: string) => readSnapshot(async (c) => 
     const choices = rows.filter((r) => r.app === a.app).map(({ tool, reads, setting }) => ({ tool, reads, setting }))
     const base = { ...a, version: versionOf(choices), choices }
     if (org) return base
-    const here = paths(a.app)
-    const held = forApp(entries, a.app)
-    const orgs = [...new Set(held.map((e) => e.id))].sort()
-    const pathOf = new Map(held.map((e) => [e.id, e.path]))
-    const reaches = Object.entries(Object.groupBy(limits.filter((l) => l.app === a.app && here.some((p) => p.includes(l.org_id))), (l) => l.org_id))
-      .map(([orgId, group]) => ({ orgId, name: group![0]!.name, covers: orgs.filter((id) => pathOf.get(id)!.includes(orgId)), canManage: manage.has(orgId),
+    const r = reach(a.app)
+    const orgs = [...r.orgs].sort()
+    const reaches = Object.entries(Object.groupBy(limits.filter((l) => l.app === a.app && r.orgs.some((id) => r.paths.get(id)!.includes(l.org_id))), (l) => l.org_id))
+      .map(([orgId, group]) => ({ orgId, name: group![0]!.name, covers: orgs.filter((id) => r.paths.get(id)!.includes(orgId)), canManage: manage.has(orgId),
         choices: group!.map(({ tool, reads, setting }) => ({ tool, reads, setting })) }))
     const every = choices.some((r) => !r.reads && !r.tool)
     // For the older console, where turning "every change" off restores the defaults: what is kept below it is not a choice there.
