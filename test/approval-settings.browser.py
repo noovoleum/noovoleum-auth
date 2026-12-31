@@ -1440,7 +1440,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 open_org("north")
                 warden = app()
                 pressed(warden, "All changes", "Blocked")
-                expect(radio(warden, "Close ticket", "Members choose")).to_be_disabled()
+                expect(radio(warden, "close_ticket", "Members choose")).to_be_disabled()
                 expect(group(warden, "All changes", "Members choose")).to_be_enabled()
                 shot("org-no-agent")
                 group(warden, "All changes", "Members choose").click()
