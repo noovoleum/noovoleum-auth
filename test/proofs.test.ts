@@ -18245,6 +18245,7 @@ describe("Organization permissions", () => {
       await set(comboMember, "broken")
       expect(await orgPermissions(combo.id, org, db)).toEqual(["ac:read"])
       await set(comboMember, "one,two")
+      await qa(`delete from "organizationRole" where "organizationId"=$1 and role='broken'`, [org])
       const dup = await db.connect()
       try {
         await dup.query("begin")
