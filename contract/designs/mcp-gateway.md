@@ -128,6 +128,10 @@ Owner's decision, 25 December 2026: an agent may propose a destructive change, a
 - **P17. The agent** gets no tool, address or hint for this. `describe` says `needs_approval` with the choice in it, and a call that has to ask answers as in P1. P2 still holds: with "every change", the sixth waiting call of one agent is refused.
 - **P18. Auth's own tools** use the same rules. Every new action is critical unless explicitly classified as a read. The approval page separates current account and app details from the requested data. The page never offers to remember a critical action.
 
+- **P19. Organization limits.** Apply P11–P12 separately to each organization on the entry’s path. A block removes the entry, not a parent's subtree grant. No entries left means `blocked`. An ask on any remaining path requires approval and prevents remembering. The person can only restrict this further. Only the platform governs `auth`; `proposal_get` is exempt. Check again before dispatch; a new organization asking after approval gives `not_sent`. A partial result names omitted memberships in `omitted` before the app label.
+- **P20. Administration.** `GET /v1/mcp/limits/:orgId` lists eligible MCP apps and saved limits (`choices`, `version`). `POST` with `/:app` lists actions using only the administrator's access in this organization, with Auth's origin as `azp`, or local definitions for Auth. `PUT` there follows P14. Allow clears a limit, stored only as an exception to a group; clearing a group clears its exceptions. Reductions require confirmation. At most 1,000 individual limits per organization. Each change records `mcp.ask_changed` with `orgId`.
+- **P21. Personal view.** Each app in `GET /v1/mcp/asks` may have `limits` with `orgId`, `name`, `choices`, `only` (covers every organization here) and `canManage`. No limits, no additional field.
+
 The settings page at `/approvals/settings` shows each app's reads and changes, every action and every group with allow, ask or block (P11, P14, P16).
 
 ## Order

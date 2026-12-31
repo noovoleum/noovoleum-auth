@@ -47,10 +47,17 @@ export function decide(rows: readonly SavedChoice[], tool: string, kind: Asks): 
  *  to allow lifts only what it names: its rule and its allows go, a row that asks or blocks stays unless `shown` names it, and
  *  each name in `shown` is written as an allow; without `shown` (an older console) the whole group goes. Any name written drops
  *  that action's single row in the other group. */
-export function applyChanges(rows: readonly SavedChoice[], changes: readonly ChoiceChange[]): SavedChoice[] {
+export function applyChanges(rows: readonly SavedChoice[], changes: readonly ChoiceChange[], organization = false): SavedChoice[] {
   let out = rows.map((r) => ({ ...r }))
   for (const { tool, reads, to, shown } of changes) {
-    if (!tool && to === "allow") {
+    // An organization never grants consent. Allow removes the limit, except under a group where it names an exception.
+    if (organization && to === "allow") {
+      if (!tool) out = out.filter((r) => r.reads !== reads)
+      else {
+        out = out.filter((r) => r.tool !== tool)
+        if (out.some((r) => r.reads === reads && !r.tool)) out.push({ tool, reads, setting: to })
+      }
+    } else if (!tool && to === "allow") {
       const names = shown ?? []
       out = [...out.filter((r) => r.reads !== reads ? !(r.tool && names.includes(r.tool))
         : shown !== undefined && !!r.tool && r.setting !== "allow" && !names.includes(r.tool)), ...names.map((name) => ({ tool: name, reads, setting: to }))]

@@ -811,6 +811,10 @@ const Extra = HttpRouter.use(Effect.fn(function*(router) {
     const web = await Effect.runPromise(HttpServerRequest.toWeb(req))
     return HttpServerResponse.fromWeb(await changeMcpAsk(new Request(web), decodeURIComponent(new URL(web.url).pathname.split("/").at(-1)!)))
   }))
+  const segment = (web: Request, i: number) => decodeURIComponent(new URL(web.url).pathname.split("/")[i] ?? "")
+  yield* router.add("GET", "/v1/mcp/limits/:orgId", (req) => abortable(req, (web) => listMcpAsks(web, segment(web, 4))))
+  yield* router.add("POST", "/v1/mcp/limits/:orgId/:app", (req) => abortable(req, (web) => mcpAskTools(web, segment(web, 5), segment(web, 4))))
+  yield* router.add("PUT", "/v1/mcp/limits/:orgId/:app", (req) => abortable(req, (web) => changeMcpAsk(web, segment(web, 5), segment(web, 4))))
   // The MCP host only (mcpHostRefusal in the Security middleware).
   yield* router.add("POST", "/mcp", (req) => abortable(req, mcp))
   yield* router.add("GET", "/.well-known/oauth-protected-resource/mcp", (req) => Effect.sync(() => HttpServerResponse.fromWeb(mcpMetadata(req.headers.host))))
