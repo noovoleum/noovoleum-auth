@@ -1337,7 +1337,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(board.get_by_role("heading", name="Colors", exact=True)).to_be_visible()
             page.goto(origin + "/applications/clients/partner-portal")
             expect(page.get_by_text("You don’t have permission to view applications.")).to_be_visible()
-            assert len(writes) == (37 if theme == "light" else 36), writes  # +7: agent client confirmations; +6: step-up preflight+confirm on audience, launch URL, scopes, add-only redirects, replace redirects; +4: preflight on rotate/register, preflight+confirm on revoke-old
+            assert len(writes) == (39 if theme == "light" else 38), writes  # +7: agent client confirmations; +6: step-up preflight+confirm on audience, launch URL, scopes, add-only redirects, replace redirects; +2: preflight+confirm on a stale `was`; +4: preflight on rotate/register, preflight+confirm on revoke-old
             assert not errors, errors
             page.close()
             print(f"PASS console {width}px {theme}: My apps, directories, scopes, registration and rotation clipboard, redirects and read-only access")
