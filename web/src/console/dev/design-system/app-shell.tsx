@@ -74,7 +74,7 @@ export function AppShellPage() {
       composes={["AppShell", "ScopeSelector", "AppIcon", "PageHeader", "Table", "Card", "Field"]}>
       <Spec level="organism" title="Live shell: switch app, organization and page, or collapse the sidebar">
         <div className="overflow-hidden rounded-lg border">
-          <AppShell height="42rem" app={app} apps={APPS} onSelectApp={(id) => { setAppId(id); setView({ page: "overview" }) }} appsFooter={<a href="#app-shell">All my apps</a>}
+          <AppShell height="42rem" app={app} apps={APPS} onSelectApp={(id) => { setAppId(id); setView({ page: "overview" }) }} appsFooter={<a href="#app-shell">Home</a>}
             crumbs={crumbs} onSearch={() => toast.info("The app opens its command palette here")}
             account={{ name: "Ari Pratama", email: "ari@staff.example", badge: "Instance owner", items: [{ title: "Account settings", icon: Lock, link: <a href="#app-shell" /> }], onSignOut: () => toast.info("The app signs out here") }}
             scope={<ScopeSelector label="organization" items={ORGS} current={org} onSelect={(id) => { setOrgId(id); setView((v) => ({ page: v.page })) }} />}

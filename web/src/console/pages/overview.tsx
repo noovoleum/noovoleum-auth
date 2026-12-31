@@ -25,7 +25,7 @@ export function Overview({ orgId }: { orgId: string }) {
   const appList = AsyncResult.isSuccess(apps) ? apps.value : []
   const mine = new Set(org?.permissions)
   if (!org && !me.orgRead) return <EmptyState icon={Building2} title="You’re not in this organization" description="Its overview is for its members. Ask one of its administrators to add you."
-    action={!me.orgs.length && <Button asChild variant="outline" size="sm"><Link to="/">My apps</Link></Button>} />
+    action={!me.orgs.length && <Button asChild variant="outline" size="sm"><Link to="/">Home</Link></Button>} />
   // Nothing else on this page notices an organization that does not exist.
   if (!org && (!detail.data || detail.isError)) return <QueryState pending={detail.isPending} pendingLabel="Loading organization" error={detail.error} errorTitle="Could not load this organization"
     onRetry={() => void detail.refetch()} retrying={detail.isFetching}>{null}</QueryState>

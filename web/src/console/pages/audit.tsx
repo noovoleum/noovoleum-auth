@@ -167,7 +167,7 @@ function valueOf(value: unknown): string {
   return String(value)
 }
 
-function Initials({ name, small }: { name: string; small?: boolean }) {
+export function Initials({ name, small }: { name: string; small?: boolean }) {
   return <Avatar aria-hidden size={small ? "sm" : "default"}><AvatarFallback>{name.split(/[\s@.:]+/).filter(Boolean).slice(0, 2).map((x) => x[0]!.toUpperCase()).join("")}</AvatarFallback></Avatar>
 }
 

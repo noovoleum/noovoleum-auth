@@ -304,7 +304,8 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
       }),
   }).handleRaw("appOverview", () => Effect.gen(function*() {
     const { id } = yield* CurrentUser
-    const items = yield* db(() => readSnapshot((c) => appOverview(id, c)))
+    // The person's own list: the one answer that says when each app was last used (my-apps.ts appOverview).
+    const items = yield* db(() => readSnapshot((c) => appOverview(id, c, true)))
     return HttpServerResponse.jsonUnsafe(items, { headers: { "cache-control": "no-store" } })
   })).handleRaw("myApps", () => Effect.gen(function*() {
     const { id } = yield* CurrentUser

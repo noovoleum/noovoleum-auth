@@ -281,6 +281,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.route("**/v1/apps", permission_catalog)
             page.route("**/v1/orgs/*/ceiling", lambda r: r.fulfill(json={"everything": False, "permissions": []}))
             page.route("**/v1/engine/apps**", engine)
+            # Home reads the newest activity too (test/home.browser.py covers the page); here it only needs an answer.
+            page.route("**/v1/audit**", lambda r: r.fulfill(json={"items": [], "next": None}))
 
             def dismiss_toasts():
                 # Toasts pause while hovered, so close them instead of waiting; on phones they cover the Credentials buttons.
@@ -297,9 +299,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             page.route("**/v1/me/apps/overview", lambda r: r.fulfill(json=[{"id": "partner-portal", "title": "Partner Portal", "href": None, "icon": None, "organizations": [{"id": "cedar", "name": "Cedar Logistics"}]}]))
             page.goto(origin + "/")
-            expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
+            expect(page.get_by_role("heading", name="Home", exact=True)).to_be_visible()
             expect(page.get_by_text("No launch link", exact=True)).to_be_visible()
-            shot("my-apps")
+            shot("home")
             tenant = {"id": "willow", "name": "Willow Services", "slug": "willow", "kind": "partner", "status": "active", "eligible": True, "members": [{"id": "user-1", "member_id": "member-1", "name": "Nara Putri", "email": "nara@willow.example", "role": "admin"}], "roles": ["dispatcher"]}
             deleted_org = {"id": "nusantara-retired", "name": "Nusantara Retired", "slug": "nusantara-retired", "kind": "unit", "status": "active", "deleted_at": "2026-12-02T08:00:00Z"}
             far_org = {"id": "sunda-offsite", "name": "Sunda Offsite", "slug": "sunda-offsite", "kind": "unit", "status": "active"}
@@ -586,7 +588,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     expect(page.get_by_text(fixture_codes[0], exact=True)).to_be_visible()
                     shot("account-security-confirmed")
                     page.get_by_role("button", name="Done", exact=True).click()
-                    expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
+                    expect(page.get_by_role("heading", name="Home", exact=True)).to_be_visible()
                     expect(page.get_by_text(fixture_codes[0], exact=True)).to_have_count(0)
                 else:
                     expect(page.get_by_role("alert").filter(has_text="Could not confirm these backup codes")).to_be_visible()
@@ -1428,4 +1430,4 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert len(writes) == (43 if theme == "light" else 42), writes  # +7: agent client confirmations; +6: step-up preflight+confirm on audience, launch URL, scopes, add-only redirects, replace redirects; +6: preflight+confirm on two stale `was` cases and the save after Load; +4: preflight on rotate/register, preflight+confirm on revoke-old
             assert not errors, errors
             page.close()
-            print(f"PASS console {width}px {theme}: My apps, directories, scopes, registration and rotation clipboard, redirects and read-only access")
+            print(f"PASS console {width}px {theme}: Home, directories, scopes, registration and rotation clipboard, redirects and read-only access")
