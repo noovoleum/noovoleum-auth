@@ -1002,8 +1002,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(redirect_box).to_have_value("https://partner.example/other/callback")
             page.get_by_role("button", name="Cancel", exact=True).click()
             # A refused Load keeps the draft and the notice; the same action works again, held and then answered.
-            apps["partner-portal"]["redirects"] = ["https://partner.example/new/callback"]
-            page.goto(origin + "/applications/clients/partner-portal")
             edit = page.get_by_role("button", name="Edit redirect URIs", exact=True)
             expect(edit).to_be_visible()
             edit.click()

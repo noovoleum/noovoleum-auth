@@ -702,7 +702,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(notice.get_by_text("Could not load the current list. Try again.", exact=True)).to_be_visible()
                 expect(notice.get_by_role("button", name="Load the current list", exact=True)).to_be_enabled()
                 # A failed read leaves the draft guarded: leaving asks first; Stay keeps it, and Retry brings the editor back.
-                page.get_by_role("link", name="Templates", exact=True).first.click()
+                # The breadcrumb's organization link is on screen in every viewport; the sidebar is closed on a phone.
+                page.get_by_role("navigation", name="Breadcrumb").get_by_role("link").last.click()
                 leave = page.get_by_role("alertdialog", name="Leave without saving?")
                 expect(leave).to_contain_text("You have unsaved changes to apps and features. Leaving will discard them.")
                 leave.get_by_role("button", name="Stay", exact=True).click()
