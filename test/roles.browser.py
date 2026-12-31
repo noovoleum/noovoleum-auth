@@ -1143,6 +1143,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             limit.pop("blocked")
             limit["permissions"].pop()
             APPS.pop()
+            # A stored hidden ac:read survives when the owner changes an app permission.
+            tenant_roles.append({"role": "reader", "id": "rr", "permission": {"ac": ["read"], "nexus:box": ["read"]}})
+            page.goto(role_list + "/reader")
+            expect(check("nexus:box:read")).to_be_checked()
+            check("nexus:box:edit").click()
+            save_role.click()
+            expect(page.get_by_role("region", name="Unsaved changes")).to_have_count(0)
+            sent = tenant_updates[-1][2]["permission"]
+            assert sent.get("ac") == ["read"] and set(sent) == {"ac", "nexus:box"} and sorted(sent["nexus:box"]) == ["edit", "read"], "stored ac:read must survive a save"
+            tenant_roles.pop()
             page.goto(role_list + "/-/new")
             page.get_by_label("Name", exact=True).fill("editor")
             check("ac:update").click()
@@ -1203,6 +1213,23 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert tenant_updates[-1] == ("PUT", "inviter", {"was": None, "permission": {"ac": ["read"], "member": ["create"]}}), "ac:read stored with member:*"
             tenant_roles[:] = [r for r in tenant_roles if r["role"] != "inviter"]
             me_state["orgs"][1].pop("may")
+
+            # A role with access the viewer lacks says so only to people who may change roles.
+            saved_viewer = deepcopy(me_state)
+            me_state["orgs"][1].update(role="member", permissions=[], may=["ac:read"])
+            page.goto(role_list + "/dispatcher")
+            expect(check("nexus:box:read")).to_be_visible()
+            assert page.get_by_text("This role includes access you don’t have", exact=False).count() == 0, "notice only for people who can change roles"
+            assert page.get_by_role("button", name="Save role", exact=True).count() == 0 and page.get_by_role("button", name="Delete dispatcher", exact=True).count() == 0, "notice only for people who can change roles"
+            me_state["orgs"][1].update(role="editor", permissions=[], may=["ac:read", "ac:create"], eligible=False)
+            org_eligible[0] = False
+            page.goto(role_list + "/dispatcher")
+            expect(check("nexus:box:read")).to_be_visible()
+            assert page.get_by_text("This role includes access you don’t have", exact=False).count() == 0, "notice only for people who can change roles"
+            assert page.get_by_role("button", name="Save role", exact=True).count() == 0 and page.get_by_role("button", name="Delete dispatcher", exact=True).count() == 0, "notice only for people who can change roles"
+            org_eligible[0] = True
+            me_state.clear()
+            me_state.update(saved_viewer)
 
             # An instance admin outside an inactive organization sees it inactive on the list and built-in pages.
             saved_me = deepcopy(me_state)
@@ -1526,6 +1553,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             reconnect()
             page.get_by_text("The role could not be read again", exact=False).or_(page.get_by_text("Could not load custom roles.", exact=True)).wait_for()
             assert page.get_by_text("The role could not be read again", exact=False).is_visible(), "background read failure must keep the draft and say so"
+            expect(page.get_by_text("Your changes are still here", exact=False)).to_be_visible()
             assert check("nexus:box:edit").is_checked(), "background read failure lost draft"
             expect(save_role).to_be_disabled()
             shot("role-read-failed")
@@ -1535,6 +1563,15 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(save_role).to_be_enabled()
             expect(check("nexus:box:edit")).to_be_checked()
             page.get_by_role("region", name="Unsaved changes").get_by_role("button", name="Discard", exact=True).click()
+            # With no draft to keep, the failed read says only that it could not be read again.
+            fail_tenant_roles_get[0] = True
+            reconnect()
+            page.get_by_text("The role could not be read again", exact=False).or_(page.get_by_text("Could not load custom roles.", exact=True)).wait_for()
+            assert page.get_by_text("The role could not be read again", exact=False).is_visible(), "background read failure must keep the draft and say so"
+            assert page.get_by_text("Your changes are still here", exact=False).count() == 0, "no draft to keep"
+            fail_tenant_roles_get[0] = False
+            page.get_by_role("button", name="Retry", exact=True).click()
+            expect(page.get_by_text("The role could not be read again", exact=False)).to_have_count(0)
 
             # Tenant leave dialog still appears on roles.isError!
             page.get_by_role("checkbox", name="nexus:box:edit", exact=True).click()

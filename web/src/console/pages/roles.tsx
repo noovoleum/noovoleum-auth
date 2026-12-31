@@ -432,12 +432,12 @@ function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string 
         {readFailed && (
           <Alert>
             <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-              <span>The role could not be read again. Your changes are still here.</span>
+              <span>The role could not be read again.{dirty || peopleDirty ? " Your changes are still here." : ""}</span>
               <Button type="button" variant="outline" size="sm" disabled={roles.isFetching} onClick={() => void roles.refetch()}>Retry</Button>
             </AlertDescription>
           </Alert>
         )}
-        {exceedsAccess && <p className="text-sm text-muted-foreground">This role includes access you don’t have, so only an owner or admin can change it.</p>}
+        {exceedsAccess && (may(org, "ac:update") || may(org, "ac:delete")) && <p className="text-sm text-muted-foreground">This role includes access you don’t have, so only an owner or admin can change it.</p>}
         {canDelete && role && !deletedElsewhere && <p className="text-xs text-muted-foreground">
           {holders.length > 0 && "People still hold this role. "}To delete it, first remove it from all members and pending invitations.
         </p>}
