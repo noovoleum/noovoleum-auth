@@ -11,7 +11,7 @@ import { Link, Navigate, useBlocker } from "@tanstack/react-router"
 import { Ban, ChevronLeft, CircleCheck, Hand, Lock, ShieldCheck } from "lucide-react"
 import { Button, EmptyState, Input, QueryState, RadioGroup, RadioOption, cn } from "@noovoleum/ui"
 import { useIsMobile } from "@/hooks/use-mobile"
-import { applyChanges, decide, type Asks, type Choice, type ChoiceChange, type SavedChoice, type SettingChange } from "../../../../shared/approval-setting.ts"
+import { applyChanges, decide, kindIn, type Asks, type Choice, type ChoiceChange, type SavedChoice, type SettingChange } from "../../../../shared/approval-setting.ts"
 import { idUnlessSame } from "../components/grant-picker"
 import { ApiError, json } from "../directory-data"
 import { useMe } from "../shell"
@@ -21,7 +21,7 @@ import { useUnsavedLeaveGuard } from "./role-parts"
 
 type Stored = SavedChoice
 type AppRow = { app: string; name: string; version: string; choices: Stored[] }
-type Action = { tool: string; title: string; kind: Asks }
+type Action = { tool: string; title: string; kind: Asks; kinds?: Asks[] }
 type Actions = { connected: boolean; error: string | null; tools: Action[] }
 /** One choice waiting to be saved: `from` is worked out when Save is pressed, `shown` is fixed when a group is set to allow. */
 type Draft = ChoiceChange
@@ -110,9 +110,10 @@ function Editor({ app, live, retryActions, onEditing, onRefused }: { app: string
   const { rows, version, tools, answered, reading, listError, changes: draft } = view
   const preview = applyChanges(rows, draft)
   const named = new Set(tools.map((t) => t.tool))
-  // What the app names, then a saved choice for an action it did not name, under its own name.
+  // What the app names, in each group it was seen in (P16: both, when two connections disagree), then a saved choice for an
+  // action it did not name, under its own name.
   const groupRows = (reads: boolean): Action[] => [
-    ...tools.filter((t) => (t.kind === "reads") === reads),
+    ...tools.flatMap((t) => { const kind = kindIn(t, reads); return kind ? [{ tool: t.tool, title: t.title, kind }] : [] }),
     ...rows.filter((r) => r.reads === reads && r.tool && !named.has(r.tool)).sort((a, b) => a.tool.localeCompare(b.tool))
       .map((r): Action => ({ tool: r.tool, title: r.tool, kind: reads ? "reads" : "runs" })),
   ]
@@ -121,13 +122,13 @@ function Editor({ app, live, retryActions, onEditing, onRefused }: { app: string
   const valueIn = (table: readonly Stored[], reads: boolean, t: Action): Choice | null =>
     named.has(t.tool) ? decide(table, t.tool, t.kind) : storedFor(table, reads, t.tool)
   const before = (reads: boolean, t: Action) => valueIn(rows, reads, t), valueOf = (reads: boolean, t: Action) => valueIn(preview, reads, t)
-  const twin = (t: Action) => t.title !== t.tool && everyRow.filter((x) => x.title === t.title).length > 1
+  const twin = (t: Action) => t.title !== t.tool && new Set(everyRow.filter((x) => x.title === t.title).map((x) => x.tool)).size > 1
   const labelOf = (t: Action) => `${plain(t.title)}${twin(t) ? ` (${plain(t.tool)})` : ""}`
-  const actionFor = (tool: string, reads: boolean): Action => everyRow.find((t) => t.tool === tool) ?? { tool, title: tool, kind: reads ? "reads" : "runs" }
+  const actionFor = (tool: string, reads: boolean): Action => groupRows(reads).find((t) => t.tool === tool) ?? { tool, title: tool, kind: reads ? "reads" : "runs" }
 
   // What Save sends: the rows of the frozen edit give `from`, and `version` says which rows the person chose on. A group allow names
   // what it allows and, apart, what the page showed there that always asks: the server refuses it when the app has another one.
-  const changes: SettingChange[] = draft.map(({ tool, reads, to, shown }) => ({ tool, reads, from: rows.find((r) => r.reads === reads && r.tool === tool)?.setting ?? null, to, ...(shown && { shown, always: tools.filter((t) => (t.kind === "reads") === reads && t.kind === "always").map((t) => t.tool) }) }))
+  const changes: SettingChange[] = draft.map(({ tool, reads, to, shown }) => ({ tool, reads, from: rows.find((r) => r.reads === reads && r.tool === tool)?.setting ?? null, to, ...(shown && { shown, always: tools.filter((t) => kindIn(t, reads) === "always").map((t) => t.tool) }) }))
   const body = JSON.stringify({ changes, version })
   const asking = confirming !== "" && confirming === body && !leave.blocked
 
@@ -140,7 +141,7 @@ function Editor({ app, live, retryActions, onEditing, onRefused }: { app: string
   const keep = (next: Draft[]) => change(sameRows(applyChanges(rows, next), rows) ? [] : next)
   const setGroup = (reads: boolean, to: Choice) => {
     reset()
-    const shown = to === "allow" ? tools.filter((t) => (t.kind === "reads") === reads && t.kind !== "always").map((t) => t.tool) : undefined
+    const shown = to === "allow" ? tools.filter((t) => { const k = kindIn(t, reads); return k !== null && k !== "always" }).map((t) => t.tool) : undefined
     // A group choice replaces the drafts of single actions in that group: the server takes the group or the single ones, never both.
     keep([...draft.filter((c) => c.reads !== reads), { tool: "", reads, to, ...(shown && { shown }) }])
   }
@@ -221,7 +222,7 @@ function Editor({ app, live, retryActions, onEditing, onRefused }: { app: string
       if (needle && !shownRows.length) return null
       const values = all.map((t) => valueOf(reads, t)), first = values[0] ?? "none"
       const group = all.length ? (values.every((v) => (v ?? "none") === first) ? first : "mixed") : rule ?? "none"
-      const allowNames = tools.filter((t) => (t.kind === "reads") === reads && t.kind !== "always").map((t) => t.tool)
+      const allowNames = tools.filter((t) => { const k = kindIn(t, reads); return k !== null && k !== "always" }).map((t) => t.tool)
       const why: Partial<Record<Choice, string>> = {}
       if (!answered) why.allow = `Connect an agent to ${name} to allow this`
       else if (!allowNames.length) why.allow = "No action here can be allowed"

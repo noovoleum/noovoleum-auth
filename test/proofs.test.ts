@@ -20554,6 +20554,40 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect((await change({ tool: "10.0.0.1", from: null, to: true }))[0]).toBe(400)
   }), 180_000)
 
+  test("two connections that disagree about one action: it stands in both groups and each group's rule decides", () => at(async () => {
+    await fresh(); await none(); await steps.reset()
+    await qa(`delete from mcp_setting where user_id=$1`, [me])
+    const passkey = async () => withPasskey(await softPasskey(me))
+    const reader = await connect([aView], passkey), changer = await connect([aView, aEdit], passkey)
+    const readTools = toolsIn(A).map((t) => t.name === "ticket_show" || t.name === "ticket_rename" ? { ...t, annotations: read } : t)
+    const changeTools = toolsIn(A).map((t) => t.name === "ticket_show" ? { ...t, annotations: { destructiveHint: false } }
+      : t.name === "ticket_rename" ? { ...t, annotations: {}, _meta: {} } : t)
+    // The app answers differently per connection: one granted only the read sees it as a read, the other sees the change.
+    onList = async (id) => Response.json({ jsonrpc: "2.0", id, result: { resultType: "complete",
+      tools: JSON.stringify(seen.at(-1)!.claims.orgs).includes(aEdit) ? changeTools : readTools } })
+    const version = async () => ((await (await req(host, "/v1/mcp/asks", { jar })).json()) as { app: string; version: string }[]).find((a) => a.app === A)!.version
+    const put = async (changes: object[], at?: string) => {
+      const r = await req(host, `/v1/mcp/asks/${A}`, { method: "PUT", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ changes, ...(at !== undefined && { version: at }) }) })
+      return [r.status, (await r.json() as { code?: string }).code ?? "ok"] as [number, string]
+    }
+    try {
+      const page = await (await req(host, `/v1/mcp/asks/${A}`, { method: "POST", jar, headers: { origin: ORIGIN } })).json() as { connected: boolean; tools: { tool: string; title: string; kind: string; kinds?: string[] }[] }
+      const tool = (name: string) => page.tools.find((t) => t.tool === name)!
+      // The answer says both groups were seen: reads and changes, and reads and always; agreeing connections keep the one field off.
+      expect(tool("ticket_show")).toMatchObject({ kind: "runs", kinds: ["reads", "runs"] })
+      expect(tool("ticket_rename")).toMatchObject({ kind: "runs", kinds: ["reads", "always"] })
+      expect(tool("ticket_close").kinds).toBeUndefined()
+      // An action one connection reads and another always asks is never allowed as a change.
+      expect(await put([{ tool: "ticket_rename", reads: false, from: null, to: "allow" }], await version())).toEqual([409, "setting_changed"])
+      // Blocking Changes: the read connection still runs it, the connection that changes it is blocked.
+      expect(await put([{ tool: "", reads: false, from: null, to: "block" }])).toEqual([200, "ok"])
+      expect((await Promise.all([tried(reader.access_token, "ticket_show", { n: 501 }), tried(changer.access_token, "ticket_show", { n: 502 })])).sort()).toEqual(["blocked", "ran"])
+      // Blocking Reads too: neither connection runs it.
+      expect(await put([{ tool: "", reads: true, from: null, to: "block" }])).toEqual([200, "ok"])
+      expect((await Promise.all([tried(reader.access_token, "ticket_show", { n: 503 }), tried(changer.access_token, "ticket_show", { n: 504 })])).sort()).toEqual(["blocked", "blocked"])
+    } finally { onList = async () => {}; await qa(`delete from mcp_setting where user_id=$1`, [me]) }
+  }), 180_000)
+
   // The page shows what a save will do with applyChanges (shared/approval-setting.ts) before it is sent. This pins that function to
   // the real route: for each kind of change the rows the route stores and what applyChanges gives are the rows written out here.
   // It brings its own connection, and runs before the last test, which takes this person's sessions away.

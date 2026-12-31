@@ -4,7 +4,7 @@ import { createHash, createHmac, randomUUID } from "node:crypto"
 import { isIP } from "node:net"
 import { z } from "zod"
 import { adminTool, TOOLS } from "./admin-tools.ts"
-import { decide, type Choice } from "../shared/approval-setting.ts"
+import { decide, kindIn, type Choice } from "../shared/approval-setting.ts"
 import { ManifestError } from "./acl.ts"
 import { writeAudit } from "./audit-write.ts"
 import { asActor, pool, readSnapshot, type Reader } from "./db.ts"
@@ -62,6 +62,8 @@ type Session = { user: { id: string }; session: { id: string } }
 const App = z.string().regex(/^[a-z][a-z0-9_-]{1,31}$/)
 const Tool = z.string().regex(/^[A-Za-z0-9_.-]{0,128}$/).refine((v) => !isIP(v))
 const Value = z.enum(["allow", "ask", "block"])
+/** The order of kinds in `kinds`: a fixed order makes the answer the same however the connections answered. */
+const ORDER: Asks[] = ["reads", "runs", "asks", "always"]
 const Change = z.strictObject({ tool: Tool, reads: z.boolean(), from: Value.nullable(), to: Value,
   shown: z.array(Tool.min(1)).max(1000).optional(), always: z.array(Tool.min(1)).max(1000).optional() }).refine((x) => x.tool || x.to !== "allow" || x.shown?.length)
 // Older consoles send booleans. Turning off the group restores defaults, not a blanket allow.
@@ -145,12 +147,13 @@ export async function changeAsk(s: Session, r: Request, app: string) {
     // The app's own word on what may run comes before any proof: with nothing connected, no code and no attempt is spent and
     // nothing is saved, and a group is never loosened on an empty or failed list.
     if (changes.some((x) => x.to === "allow")) {
-      const { connected, error, tools } = await (await askTools(s, app, r.signal)).json() as { connected: boolean; error: string | null; tools: { tool: string; kind: Asks }[] }
+      const { connected, error, tools } = await (await askTools(s, app, r.signal)).json() as { connected: boolean; error: string | null; tools: { tool: string; kind: Asks; kinds?: Asks[] }[] }
       if (!connected) return refuse(409, "app_not_connected")
       if (error) return refuse(503, error)
-      // Never trust a browser's classification of a tool.
+      // Never trust a browser's classification of a tool. An action seen differently by two connections counts in each group
+      // it was seen in (P16), and one that always asks on a connection is never allowed in that group.
       for (const x of changes) if (x.to === "allow") {
-        const allowed = (name: string) => tools.some((t) => t.tool === name && t.kind !== "always" && (t.kind === "reads") === x.reads)
+        const allowed = (name: string) => tools.some((t) => t.tool === name && kindIn(t, x.reads) !== null && kindIn(t, x.reads) !== "always")
         // With a version, an action the app no longer lets the person allow is a change of the rows, not a malformed request:
         // the page reads again and drops a draft that can never be saved. Without one, 400 as before.
         const gone = () => version === undefined ? refuse(400, "invalid_request") : refuse(409, "setting_changed")
@@ -162,8 +165,10 @@ export async function changeAsk(s: Session, r: Request, app: string) {
         } else if (!x.tool && !tools.length) return refuse(400, "invalid_request")
         // A group allow must name every action of its group, or a block over an unnamed one would go with the group's rule, unseen.
         // What always asks is named apart, in `always`: such a name is never an allow, also not when the app lets it run meanwhile.
-        if (version !== undefined && !x.tool && tools.some((t) => (t.kind === "reads") === x.reads && !named.includes(t.tool) && !(t.kind === "always" && always.includes(t.tool))))
-          return refuse(409, "setting_changed")
+        if (version !== undefined && !x.tool && tools.some((t) => {
+          const k = kindIn(t, x.reads)
+          return k !== null && !named.includes(t.tool) && !(k === "always" && always.includes(t.tool))
+        })) return refuse(409, "setting_changed")
       }
     }
     const verify = await stepUp(userId, s.session.id, before.held, { request: r, body: { method, code }, cookies, locked: before.locked }, async () => true)
@@ -190,7 +195,7 @@ export async function askTools(s: Session, app: string, signal?: AbortSignal) {
     return Response.json({ connected: true, error: null, tools: Object.entries(TOOLS).filter(([, t]) => held.includes(t.permission))
       .map(([tool, t]) => ({ tool, title: t.description, kind: t.reads ? "reads" : "always" })) }, { headers: noStore })
   }
-  const userId = s.user.id, tools = new Map<string, { tool: string; title: string; kind: Asks }>()
+  const userId = s.user.id, tools = new Map<string, { tool: string; title: string; kind: Asks; kinds?: Asks[] }>()
   const { rows } = await pool.query<{ code: string; client_id: string }>(`select m.code_identifier code,m.client_id from mcp_connection m join "oauthClient" cl on cl."clientId"=m.client_id
     where m.user_id=$1 and cl.metadata->>'noovMcpClient'='app' and not coalesce(cl.disabled,false) and ${mcpInSession} and ${mcpSignedIn}
       and exists (select 1 from unnest(m.permissions) p where starts_with(p,$2)) order by m.created_at desc,m.id limit 50`, [userId, `${app}:`])
@@ -204,7 +209,10 @@ export async function askTools(s: Session, app: string, signal?: AbortSignal) {
       try {
         for (const t of await toolsOf(userId, app, open, signal)) {
           const known = tools.get(t.tool)
-          tools.set(t.tool, known ? { ...known, kind: joined(known.kind, t.kind) } : t)
+          if (!known) { tools.set(t.tool, t); continue }
+          // One optional field for an older console: the joined kind stays as before, and `kinds` says every kind seen.
+          const kinds = [...new Set([...(known.kinds ?? [known.kind]), t.kind])].sort((a, b) => ORDER.indexOf(a) - ORDER.indexOf(b))
+          tools.set(t.tool, { ...known, kind: joined(known.kind, t.kind), ...(kinds.length > 1 && { kinds }) })
         }
       } catch (e) {
         const code = e instanceof ManifestError ? e.code : "unavailable"

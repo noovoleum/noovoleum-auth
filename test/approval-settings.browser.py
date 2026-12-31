@@ -937,6 +937,53 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.keyboard.press("Control+k")
                 page.get_by_role("option", name="Approval Settings", exact=True).click()
                 expect(page).to_have_url(origin + "/approvals/settings?app=warden")
+                # 32. Two connections that disagree about one action: it stands in both groups, each with its own decision;
+                #     a group allow names what it may allow and, apart, what always asks.
+                both_tools = {"connected": True, "error": None, "tools": READS + [
+                    {"tool": "close_ticket", "title": "Close ticket", "kind": "runs", "kinds": ["reads", "runs"]},
+                    {"tool": "update_ticket", "title": "Update ticket", "kind": "asks"},
+                    {"tool": "rename_ticket", "title": "Rename ticket", "kind": "runs", "kinds": ["reads", "always"]}]}
+                state([], tools=both_tools)
+                open_app()
+                warden = app()
+                reads, changes = warden.get_by_role("region", name="Reads"), warden.get_by_role("region", name="Changes")
+                expect(reads.get_by_role("listitem")).to_have_count(len(READS) + 2)
+                expect(changes.get_by_role("listitem")).to_have_count(3)
+                checked(reads, "Close ticket", "Always allow")
+                checked(reads, "Rename ticket", "Always allow")
+                checked(changes, "Close ticket", "Always allow")
+                checked(changes, "Update ticket", "Always ask")
+                checked(changes, "Rename ticket", "Always ask")
+                expect(radio(changes, "Rename ticket", "Always allow")).to_be_disabled()
+                group(changes, "All changes", "Always allow").click()
+                expect(changes.get_by_text("Not saved")).to_have_count(1)
+                asks["plan"] = [{"body": {"changes": [{"tool": "", "reads": False, "from": None, "to": "allow", "shown": ["close_ticket", "update_ticket"], "always": ["rename_ticket"]}], "version": "v1"},
+                                 "choices": [R("close_ticket", False, "allow"), R("update_ticket", False, "allow")], "version": "v2"}]
+                save_btn(warden).click()
+                clean(warden)
+                checked(changes, "Close ticket", "Always allow")
+                checked(changes, "Update ticket", "Always allow")
+                checked(changes, "Rename ticket", "Always ask")
+                expect(radio(changes, "Rename ticket", "Always allow")).to_be_disabled()
+                # Blocking Changes decides there; Reads still allows what the read connection runs; blocking Reads too blocks both.
+                group(changes, "All changes", "Blocked").click()
+                asks["plan"] = [{"body": {"changes": [{"tool": "", "reads": False, "from": None, "to": "block"}], "version": "v2"},
+                                 "choices": [R("", False, "block")], "version": "v3"}]
+                save_btn(warden).click()
+                clean(warden)
+                checked(changes, "Close ticket", "Blocked")
+                checked(changes, "Rename ticket", "Blocked")
+                checked(reads, "Close ticket", "Always allow")
+                checked(reads, "Rename ticket", "Always allow")
+                group(reads, "All reads", "Blocked").click()
+                asks["plan"] = [{"body": {"changes": [{"tool": "", "reads": True, "from": None, "to": "block"}], "version": "v3"},
+                                 "choices": [R("", False, "block"), R("", True, "block")], "version": "v4"}]
+                save_btn(warden).click()
+                clean(warden)
+                checked(changes, "Close ticket", "Blocked")
+                checked(reads, "Close ticket", "Blocked")
+                checked(reads, "Rename ticket", "Blocked")
+
                 assert not asks["plan"], ("scripted answers left over", asks["plan"])
                 assert not errors, errors
                 context.close()
