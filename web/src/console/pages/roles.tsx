@@ -6,20 +6,20 @@ import { AsyncResult } from "effect/reactivity"
 import { Effect } from "effect"
 import { KeyRound, Plus } from "lucide-react"
 import {
-  Alert, AlertDescription, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, EmptyState, Field,
+  Alert, AlertDescription, Button, EmptyState, Field,
   FieldLabel, Input, Person, QueryState, Skeleton, Tabs, TabsContent, TabsList, TabsTrigger, toast,
 } from "@noovoleum/ui"
 import { AssignPicker } from "../components/assign-picker"
 import { countExtraPermissions, extraNoticeText, PermissionPicker, type PickerApp } from "../components/permission-picker"
 import { ConfirmButton } from "../confirm"
-import { allows, BUILTIN, appsAtom, ba, ceilingAtom, fromMap, toMap } from "../data"
+import { allows, BUILTIN, appsAtom, ba, ceilingAtom, fromMap, toMap, appDisplayNames } from "../data"
 import {
   changeMemberRoles, json, membersReadable, orgMembersQuery, orgRolesQuery, rolesSource, useRefreshAccess,
   type OrgMember, type OrgRole,
 } from "../directory-data"
 import { isOrgAdmin, orgRef, PageHeader, useMe } from "../shell"
 import { PlatformRolePage, PlatformRoles } from "./app-roles"
-import { OrgAppsNote } from "./ceiling"
+import { authPermissions, holds, may, tenantApps, tenantRoles, withinLimit, type BuiltIn } from "../role-permissions"
 import { RolesTable, UnsavedBar, useUnsavedLeaveGuard, type RoleListRow, type RolePerson } from "./role-parts"
 
 const administersAuth = (p: string) => /^(auth|platform|system):/.test(p)
@@ -28,7 +28,7 @@ const tokens = (role: string) => role.split(",")
 const isOwner = (role: string) => tokens(role).includes("owner")
 const isStaff = (role: string) => tokens(role).some((r) => r.toLowerCase().startsWith("platform_"))
 const nameOf = (m: OrgMember) => m.user.name || m.user.email || "Unnamed user"
-const rolePerms = (r: OrgRole) => r.permission ? fromMap(r.permission).filter((p) => !BUILTIN.has(p.split(":")[0]!)).sort() : undefined
+const rolePerms = (r: OrgRole) => r.permission ? fromMap(r.permission).filter((p) => p !== "ac:read").sort() : undefined
 const sortedKey = (xs: Iterable<string>) => [...new Set(xs)].sort().join("\n")
 
 export function Roles({ orgId }: { orgId: string }) {
@@ -41,93 +41,58 @@ export function RolePage({ orgId, roleId, tab }: { orgId: string; roleId: string
     : <TenantRolePage orgId={orgId} roleId={roleId} tab={tab} />
 }
 
+function useRoleCatalog(orgId: string) {
+  const apps = useAtomValue(appsAtom), ceiling = useAtomValue(ceilingAtom(orgId))
+  const allApps = AsyncResult.isSuccess(apps) ? apps.value : []
+  const appList = useMemo(() => tenantApps(allApps), [allApps])
+  const registered = useMemo(() => new Set(allApps.flatMap((a) => a.permissions)), [allApps])
+  const grantableSet = useMemo(() => new Set([...authPermissions, ...appList.flatMap((a) => a.permissions)]), [appList])
+  const ready = AsyncResult.isSuccess(apps) && AsyncResult.isSuccess(ceiling)
+  const catalogFailed = AsyncResult.isFailure(apps) || AsyncResult.isFailure(ceiling)
+  const available = new Set([...grantableSet].filter((p) => ready && withinLimit(ceiling.value, p) &&
+    (!p.startsWith("sso:") || registered.has(p))))
+  return { appList, allApps, registered, grantableSet, ready, catalogFailed, available }
+}
+
 function TenantRoles({ orgId }: { orgId: string }) {
   const me = useMe()
   const slug = orgRef(me, orgId)
   const roles = useQuery(orgRolesQuery(me, orgId))
   const members = useQuery(orgMembersQuery(me, orgId))
-  const apps = useAtomValue(appsAtom)
-  // The server takes role writes from this organization's own owners and admins, and none on the platform organization.
   const org = me.orgs.find((o) => o.id === orgId)
-  const canEdit = !!org && !org.pinned && isOrgAdmin(org.role) && org.eligible !== false
-
-  const allApps = AsyncResult.isSuccess(apps) ? apps.value : []
-  const registered = useMemo(() => new Set(allApps.flatMap((a) => a.permissions)), [allApps])
-  const appList: PickerApp[] = useMemo(
-    () => allApps
-      .map((a) => ({ app: a.app, displayName: a.displayName, descriptions: a.descriptions, permissions: a.permissions.filter((p) => !administersAuth(p)) }))
-      .filter((a) => a.permissions.length),
-    [allApps],
-  )
+  const { appList, registered, ready, catalogFailed, available } = useRoleCatalog(orgId)
   const stale = roles.fetchStatus !== "idle"
-  const isEmpty = roles.data?.length === 0
-
-  const newButton = stale
-    ? <Button disabled><Plus aria-hidden />New role</Button>
-    : <Button asChild><Link to="/orgs/$orgId/roles/-/new" params={{ orgId: slug }}><Plus aria-hidden />New role</Link></Button>
-
-  const readable = membersReadable(me, orgId)
-  const tableRows: RoleListRow[] = useMemo(
-    () => (roles.data ?? []).map((r) => {
-      const holders: RolePerson[] | undefined = readable && members.isSuccess
-        ? members.data.items.filter((m) => tokens(m.role).includes(r.role)).map((m) => ({ id: m.id, name: nameOf(m), email: m.user.email, image: m.image }))
-        : undefined
-      return {
-        key: r.role,
-        name: r.role,
-        monoName: true,
-        permissions: rolePerms(r),
-        people: holders,
-        peopleMore: members.data?.more,
-      }
-    }),
-    [roles.data, readable, members.isSuccess, members.data],
-  )
-
-  return (
-    <div className="space-y-4">
-      <PageHeader
-        title="Roles"
-        description="Each organisation defines its own roles. Changes reach members within 5 minutes, at their next token refresh."
-        actions={canEdit && !isEmpty && roles.isSuccess && newButton}
-      />
-      <OrgAppsNote orgId={orgId} pinned={false} />
-      {rolesSource(me, orgId) === undefined ? (
-        <EmptyState icon={KeyRound} title="You can’t see custom roles here" description="Your access doesn’t include this organization’s custom roles." />
-      ) : (
-        <QueryState
-          pending={roles.isPending}
-          pendingLabel="Loading roles"
-          error={roles.error}
-          errorTitle="Could not load custom roles."
-          onRetry={() => void roles.refetch()}
-          retrying={roles.isFetching}
-        >
-          {roles.data?.length === 0 ? (
-            <EmptyState
-              icon={KeyRound}
-              title="No custom roles yet"
-              description="Custom roles bundle app permissions so members receive only the access their work requires."
-              action={canEdit && newButton}
-            />
-          ) : (
-            <RolesTable orgId={orgId} rows={tableRows} apps={appList} known={registered} stale={stale} />
-          )}
-        </QueryState>
-      )}
-      <Card>
-        <CardHeader>
-          <CardTitle>Built-in roles</CardTitle>
-          <CardDescription>In every organisation, not editable.</CardDescription>
-        </CardHeader>
-        <CardContent className="grid gap-2 text-sm">
-          <p><span className="font-mono">owner</span> <span className="text-muted-foreground">· full control, with every app it has</span></p>
-          <p><span className="font-mono">admin</span> <span className="text-muted-foreground">· manages members and roles, and can use every app it has</span></p>
-          <p><span className="font-mono">member</span> <span className="text-muted-foreground">· no app access until given a role</span></p>
-        </CardContent>
-      </Card>
+  const readable = rolesSource(me, orgId) !== undefined
+  const custom = readable && roles.isSuccess ? roles.data : undefined
+  const people = (name: string): RolePerson[] | undefined => members.isSuccess
+    ? members.data.items.filter((m) => holds(m.role, name)).map((m) => ({ id: m.id, name: nameOf(m), email: m.user.email, image: m.image }))
+    : undefined
+  const unavailable = org?.eligible === false ? "Organization inactive" : ready ? undefined : catalogFailed ? "Could not load access" : "Loading access…"
+  const builtins = Object.keys(tenantRoles) as BuiltIn[]
+  const rows: RoleListRow[] = [
+    ...builtins.map((name) => ({ key: name, name, builtin: name, monoName: true, people: people(name), peopleMore: members.data?.more,
+      permissions: name === "member" ? [] : [...available], unavailable: name === "member" ? undefined : unavailable })),
+    ...(custom ?? []).map((r) => ({ key: r.role, name: r.role, monoName: true, permissions: rolePerms(r),
+      people: people(r.role), peopleMore: members.data?.more })),
+  ]
+  const names = appDisplayNames(appList)
+  const had = appList.filter((a) => a.permissions.some((p) => available.has(p))).map((a) => names.get(a.app)!.text)
+  return <div className="space-y-4">
+    <PageHeader title="Roles" count={custom ? `${rows.length} roles · ${builtins.length} built-in` : `${builtins.length} built-in`}
+      actions={may(org, "ac:create") && (stale ? <Button disabled><Plus aria-hidden />New role</Button> :
+        <Button asChild><Link to="/orgs/$orgId/roles/-/new" params={{ orgId: slug }}><Plus aria-hidden />New role</Link></Button>)} />
+    <div className="space-y-1 text-sm text-muted-foreground">
+      <p>Built-in roles can be opened but not changed. Changes to custom roles reach members within 5 minutes.</p>
+      {ready && <p>{had.length ? `This organization has ${new Intl.ListFormat("en").format(had)}.` : "This organization has no apps yet."}{" "}
+        {me.orgRead ? <Link className="underline underline-offset-4" to="/system/organizations/$id/apps" params={{ id: orgId }}>Apps and features</Link> : "To add more, contact Noovoleum."}</p>}
     </div>
-  )
+    <RolesTable orgId={orgId} rows={rows} apps={appList} known={registered} stale={stale} />
+    {!readable ? <EmptyState icon={KeyRound} title="You can’t see custom roles here" description="Your access doesn’t include this organization’s custom roles." /> :
+      <QueryState pending={roles.isPending} pendingLabel="Loading roles" error={roles.error} errorTitle="Could not load custom roles."
+        onRetry={() => void roles.refetch()} retrying={roles.isFetching}>
+        {custom?.length === 0 && <h2 className="text-sm text-muted-foreground">No custom roles yet</h2>}
+      </QueryState>}
+  </div>
 }
 
 function TenantRolePage({ orgId, roleId, tab }: { orgId: string; roleId: string | null; tab: "permissions" | "people" }) {

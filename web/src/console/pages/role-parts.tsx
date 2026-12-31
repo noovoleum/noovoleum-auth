@@ -4,15 +4,17 @@ import { Link, useBlocker, useNavigate } from "@tanstack/react-router"
 import {
   createColumnHelper, createSortedRowModel, rowSortingFeature, sortFn_basic, sortFn_text, tableFeatures, useTable,
 } from "@tanstack/react-table"
-import { SearchX } from "lucide-react"
+import { Search, SearchX } from "lucide-react"
 import {
   AlertDialog, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
   Avatar, AvatarFallback, AvatarImage, Button, DropdownMenuItem, EmptyState, HoverCard, HoverCardContent, HoverCardTrigger,
-  ListToolbar, cn, initials,
+  Input, Badge, cn, initials,
 } from "@noovoleum/ui"
 import { DataTable, RowMenu, type ColumnMeta } from "@noovoleum/ui/table"
 import { appDisplayNames, splitPermission, type AppNameInfo } from "../data"
 import { niceLabel, resourceTitle, sortActions, type PickerApp } from "../components/permission-picker"
+import { PLATFORM_DESCRIPTION, PLATFORM_RESOURCE, PLATFORM_ROLES } from "../../../../shared/platform-roles.ts"
+import { authPermissions, authRows, type BuiltIn } from "../role-permissions"
 import { orgRef, useMe } from "../shell"
 
 export type RolePerson = { id: string; name: string; email?: string; image?: string }
@@ -22,6 +24,10 @@ export type RoleListRow = {
   key: string
   name: string
   monoName?: boolean
+  builtin?: BuiltIn
+  instance?: string
+  unavailable?: string
+  peopleNote?: string
   /** Undefined when the viewer cannot read permissions (e.g. outside operator). */
   permissions?: readonly string[]
   /** Undefined when members are not readable. */
@@ -31,7 +37,7 @@ export type RoleListRow = {
   peopleCount?: number
 }
 
-type WordChip = { id: string; text: string; vanished: boolean }
+type WordChip = { id: string; text: string; detail?: string; vanished?: boolean }
 
 /** One app's permissions inside a role row: shows resource chips while they fit in 2 lines, otherwise "N of M" with a HoverCard. */
 function AppAccessLine({
@@ -80,23 +86,20 @@ function AppAccessLine({
 
   return (
     <div className="flex min-w-0 items-baseline gap-2.5 text-sm">
-      <span className="max-w-[45%] shrink-0 truncate whitespace-nowrap text-muted-foreground sm:max-w-none">
+      <span className="max-w-[45%] shrink-0 truncate whitespace-nowrap text-muted-foreground">
         {info.name}
         {info.disambiguate && <span className="ml-1 font-mono text-xs">{info.disambiguate}</span>}
       </span>
       <div ref={slotRef} className="min-w-0 flex-1">
         <span ref={chipsRef} hidden={compact} className="flex flex-wrap gap-x-1.5 gap-y-1">
           {words.map((w) => (
-            <span
-              key={w.id}
-              title={w.vanished ? `${w.text} (no longer registered)` : w.text}
-              className={cn(
-                "max-w-full truncate rounded-[5px] bg-foreground/[0.08] px-1.5 text-xs leading-5 text-foreground",
-                w.vanished && "text-tone-warning line-through",
-              )}
-            >
-              {w.text}
-            </span>
+            <HoverCard key={w.id} openDelay={200}>
+              <HoverCardTrigger asChild>
+                <button type="button" className={cn("max-w-full truncate rounded-[5px] bg-foreground/[0.08] px-1.5 text-xs leading-5 text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+                  w.vanished && "text-tone-warning line-through")}>{w.text}</button>
+              </HoverCardTrigger>
+              <HoverCardContent className="max-h-72 w-72 overflow-y-auto p-3 text-xs">{w.detail ?? w.text}{w.vanished && " (no longer registered)"}</HoverCardContent>
+            </HoverCard>
           ))}
         </span>
         {compact && (
@@ -116,7 +119,7 @@ function AppAccessLine({
               <ul className="space-y-1 text-muted-foreground">
                 {words.map((w) => (
                   <li key={w.id} className={cn(w.vanished && "text-tone-warning line-through")}>
-                    {w.text}
+                    {w.detail ?? w.text}
                   </li>
                 ))}
               </ul>
@@ -128,25 +131,45 @@ function AppAccessLine({
   )
 }
 
-export function RoleAccessCell({
-  permissions,
-  apps,
-  names,
-  known,
-}: {
-  permissions: readonly string[] | undefined
+function InstanceAccess({ id }: { id: string }) {
+  const permissions = PLATFORM_ROLES[id]!
+  return <div className="grid justify-items-start gap-1 text-[13px] text-muted-foreground">
+    <span>{PLATFORM_DESCRIPTION[id]}</span>
+    <HoverCard openDelay={200}>
+      <HoverCardTrigger asChild><button type="button" className="border-b border-dotted hover:text-foreground">{permissions.length} permissions</button></HoverCardTrigger>
+      <HoverCardContent className="max-h-72 overflow-y-auto p-3 text-xs"><ul>
+        {permissions.map((p) => {
+          const [resource, action] = splitPermission(p)
+          return <li key={p}>{PLATFORM_RESOURCE[resource]}: {action}</li>
+        })}
+      </ul></HoverCardContent>
+    </HoverCard>
+  </div>
+}
+
+function RoleAccessCell({ row, apps, names, known }: {
+  row: RoleListRow
   apps: readonly PickerApp[]
   names: ReadonlyMap<string, AppNameInfo>
   known: ReadonlySet<string>
 }) {
-  if (permissions === undefined) {
-    return <span className="text-sm text-muted-foreground">Only members of this organization can see its permissions.</span>
-  }
-  if (permissions.length === 0) {
-    return <span className="text-sm text-muted-foreground">No app permissions</span>
+  const { permissions, builtin, instance, unavailable } = row
+  if (instance) return <InstanceAccess id={instance} />
+  if (builtin === "member") return <span className="text-muted-foreground">No permissions on its own.</span>
+  if (unavailable) return <span className="text-muted-foreground">{unavailable}</span>
+  if (!permissions) return <span className="text-muted-foreground">Only members of this organization can see its permissions.</span>
+  if (!permissions.length) return <span className="text-muted-foreground">No permissions</span>
+  const auth = permissions.filter((p) => authPermissions.includes(p))
+  const words: WordChip[] = []
+  for (const { title, actions } of authRows) {
+    const labels = Object.entries(actions).filter(([p]) => auth.includes(p)).map(([, label]) => label.toLowerCase())
+    if (!labels.length) continue
+    const detail = `${title}: ${labels.join(", ")}`
+    words.push({ id: title, text: builtin ? title : detail, detail })
   }
   const byApp = new Map<string, string[]>()
   for (const p of permissions) {
+    if (auth.includes(p)) continue
     const app = p.split(":")[0]!
     byApp.set(app, [...(byApp.get(app) ?? []), p])
   }
@@ -154,7 +177,13 @@ export function RoleAccessCell({
 
   return (
     <div className="grid min-w-0 gap-1.5">
-      {appOrder.map((appId) => {
+      {!!auth.length && <AppAccessLine info={{ name: "NoovAuth", text: "NoovAuth" }} words={words} onCount={auth.length} total={authPermissions.length} />}
+      {builtin ? <AppAccessLine info={{ name: "Apps", text: "Apps" }} onCount={permissions.length - auth.length}
+        total={apps.flatMap((a) => a.permissions).length} words={apps.map((a) => {
+          const held = byApp.get(a.app) ?? []
+          return { id: a.app, text: `${names.get(a.app)?.text} ${held.length} of ${a.permissions.length}`,
+            detail: held.map((p) => p.slice(a.app.length + 1).replace(":", ": ")).join("; ") || "None" }
+        })} /> : appOrder.map((appId) => {
         const on = byApp.get(appId)!
         const appEntry = apps.find((a) => a.app === appId)
         const info = names.get(appId) ?? { name: appId, text: appId }
@@ -190,7 +219,7 @@ function RolePeopleCell({ people, count, more }: { people?: readonly RolePerson[
   const n = count ?? people?.length
   if (n === undefined || (n === 0 && more)) return <span className="text-muted-foreground">—</span>
   if (n === 0) return <span className="text-muted-foreground">Nobody</span>
-  const label = more ? `${n}+ people` : `${n} ${n === 1 ? "person" : "people"}`
+  const label = more ? `${n.toLocaleString("en-US")}+ people` : `${n} ${n === 1 ? "person" : "people"}`
   const first = people?.[0]
   const content = (
     <span className="inline-flex items-center gap-2 whitespace-nowrap tabular-nums">
@@ -224,12 +253,26 @@ function RolePeopleCell({ people, count, more }: { people?: readonly RolePerson[
         </ul>
         {(people.length > 10 || more) && (
           <p className="mt-2 text-muted-foreground">
-            {more ? "Showing the first 1,000 members." : `And ${people.length - 10} more.`}
+            {more ? "Only part of the list is available." : `And ${people.length - 10} more.`}
           </p>
         )}
       </HoverCardContent>
     </HoverCard>
   )
+}
+
+function summary(row: RoleListRow, names: ReadonlyMap<string, AppNameInfo>) {
+  if (row.instance) return PLATFORM_DESCRIPTION[row.instance]
+  if (row.unavailable) return row.unavailable
+  if (row.builtin === "member") return "Nothing on its own"
+  if (!row.permissions) return "Permissions unavailable"
+  const counts = new Map<string, number>()
+  for (const p of row.permissions) {
+    const id = p.split(":")[0]!
+    const title = authPermissions.includes(p) ? "NoovAuth" : names.get(id)?.text ?? id
+    counts.set(title, (counts.get(title) ?? 0) + 1)
+  }
+  return [...counts].map(([name, n]) => `${name} ${n}`).join(" · ") || "No permissions"
 }
 
 const features = tableFeatures({
@@ -277,7 +320,7 @@ export function RolesTable({
     const words = needle.split(/\s+/).filter(Boolean)
     return rows.filter((r) => {
       const appTexts = [...new Set((r.permissions ?? []).map((p) => names.get(p.split(":")[0]!)?.text ?? p.split(":")[0]!))]
-      const hay = [r.name, ...(r.permissions ?? []), ...appTexts].join(" ").toLowerCase()
+      const hay = [r.name, summary(r, names), r.instance || r.builtin ? "built-in" : "", ...(r.permissions ?? []), ...appTexts].join(" ").toLowerCase()
       return words.every((w) => hay.includes(w))
     })
   }, [rows, needle, names])
@@ -300,10 +343,12 @@ export function RolesTable({
           id: "name",
           header: "Role",
           sortFn: "text",
-          meta: { className: "w-[22%] whitespace-normal", phone: "primary" },
+          meta: { className: "w-[24%] whitespace-normal", phone: "primary" },
           cell: ({ row }) => {
             const r = row.original
-            if (stale) {
+            const badge = (r.instance || r.builtin) && <Badge className="ml-2 max-lg:hidden">Built-in</Badge>
+            if (r.instance) return <><span className="font-medium">{r.name}</span>{badge}</>
+            if (stale && !r.builtin) {
               return (
                 <button
                   type="button"
@@ -315,17 +360,17 @@ export function RolesTable({
               )
             }
             return (
-              <Link
+              <><Link
                 to="/orgs/$orgId/roles/$roleId"
                 params={{ orgId: slug, roleId: r.key }}
                 search={{ tab: "permissions" }}
                 className={cn(
-                  "inline-block max-w-full truncate rounded-sm font-medium hover:underline focus-visible:ring-2 focus-visible:ring-ring touch:inline-flex touch:min-h-11 touch:items-center",
+                  "inline-block max-w-full truncate rounded-sm align-middle font-medium hover:underline focus-visible:ring-2 focus-visible:ring-ring touch:inline-flex touch:min-h-11 touch:items-center",
                   r.monoName && "font-mono text-xs",
                 )}
               >
                 {r.name}
-              </Link>
+              </Link>{badge}</>
             )
           },
         }),
@@ -334,21 +379,19 @@ export function RolesTable({
           header: "Access",
           meta: { className: "whitespace-normal", phone: "secondary" },
           cell: ({ row }) => (
-            <RoleAccessCell
-              permissions={row.original.permissions}
-              apps={apps}
-              names={names}
-              known={known}
-            />
+            <>
+              <div className="max-lg:hidden"><RoleAccessCell row={row.original} apps={apps} names={names} known={known} /></div>
+              <div className="truncate text-xs lg:hidden">{summary(row.original, names)}</div>
+            </>
           ),
         }),
         col.accessor((r) => r.peopleCount ?? r.people?.length ?? -1, {
           id: "people",
           header: "People",
           sortFn: "number",
-          meta: { className: "w-36 whitespace-nowrap", phone: "time" },
+          meta: { className: "w-36 whitespace-nowrap", phone: "status" },
           cell: ({ row }) => (
-            <RolePeopleCell
+            row.original.peopleNote ? <span className="text-xs text-muted-foreground">{row.original.peopleNote}</span> : <RolePeopleCell
               people={row.original.people}
               count={row.original.peopleCount}
               more={row.original.peopleMore}
@@ -356,13 +399,27 @@ export function RolesTable({
           ),
         }),
         col.display({
+          id: "kind", header: () => <span className="sr-only">Kind</span>,
+          meta: { className: "lg:hidden", phone: "time" },
+          cell: ({ row }) => (row.original.builtin || row.original.instance) && <Badge>Built-in</Badge>,
+        }),
+        col.display({
           id: "actions",
           header: () => <span className="sr-only">Actions</span>,
           meta: { className: "w-12 text-right", phone: "menu" },
           cell: ({ row }) => {
             const r = row.original
+            if (r.instance) {
+              const developer = r.instance === "platform_developer"
+              if (!(developer ? me.userRead : me.platformRead)) return null
+              return <RowMenu label={`Actions for ${r.name}`}>
+                <DropdownMenuItem onSelect={() => void navigate({ to: developer ? "/system/users" : "/system/staff" })}>
+                  {developer ? "Users" : "Instance admins"} →
+                </DropdownMenuItem>
+              </RowMenu>
+            }
             return (
-              <RowMenu label={`Actions for ${r.name}`} disabled={stale}>
+              <RowMenu label={`Actions for ${r.name}`} disabled={!r.builtin && stale}>
                 <DropdownMenuItem onClick={() => go(r.key, "permissions")}>Open</DropdownMenuItem>
                 <DropdownMenuItem onClick={() => go(r.key, "people")}>People</DropdownMenuItem>
               </RowMenu>
@@ -370,23 +427,23 @@ export function RolesTable({
           },
         }),
       ]),
-    [apps, names, known, stale, slug, go],
+    [apps, names, known, stale, slug, go, me.platformRead, me.userRead, navigate],
   )
 
   const table = useTable({
     features,
     columns,
     data: filtered,
-    getRowId: (r) => r.key,
-    initialState: { sorting: [{ id: "name", desc: false }] },
+    getRowId: (r) => r.instance ? `instance:${r.instance}` : r.key,
     enableSortingRemoval: false,
   })
 
   return (
     <div className="space-y-3">
-      {(rows.length > 5 || q) && (
-        <ListToolbar search={{ value: q, onChange: setQ, label: "Search roles", placeholder: "Search roles" }} />
-      )}
+      <div className="relative min-w-0 sm:max-w-sm">
+        <Search aria-hidden className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
+        <Input type="search" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search roles" placeholder="Search roles" className="pl-9" />
+      </div>
       <DataTable
         table={table}
         label="Roles"

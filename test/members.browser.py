@@ -290,6 +290,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             fixture("**/v1/apps", [{"app": "warden", "audience": "https://warden.example", "updatedAt": "2026-11-20T00:00:00Z", "permissions": ["warden:device:commissioning", "warden:device:decommission"]}])
             fixture("**/v1/orgs/*/ceiling", {"everything": False, "permissions": []})
             fixture("**/v1/engine/orgs?*", {"items": [], "next": None})
+            fixture("**/v1/engine/staff", {"items": [], "more": False})
             page.route("**/v1/me", me)
             page.route("**/api/auth/organization/*?organizationId=*", native)
             page.route("**/v1/engine/orgs/**", engine)
@@ -504,7 +505,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("platform-org")
             page.goto(origin + "/orgs/noovoleum/roles")
             expect(page.get_by_text("Your access doesn’t include managing roles here.", exact=True)).to_be_visible()
-            expect(page.get_by_role("main").get_by_text(re.compile("Auth roles|Instance owner|Auditor"))).to_have_count(0)  # who runs Auth is not this page's subject
+            expect(page.locator("tbody tr").get_by_text("Instance owner", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="New role", exact=True)).to_have_count(0)
             expect(page.locator("p[role=alert], [data-slot=card-content][role=alert]")).to_have_count(0)
             shot("roles-not-readable")

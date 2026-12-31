@@ -123,8 +123,13 @@ type Source = "native" | "directory" | undefined
 const directory = (me: Me): Source => me.orgRead ? "directory" : undefined
 /** The roles come in one directory answer: queries asking at the same time share one request for it. */
 const readDirectory = (client: QueryClient, me: Me, orgId: string) => client.fetchQuery({ ...directoryDetailQuery("orgs", me.user.id, orgId), staleTime: 0 })
-/** What an instance admin can be, by the stored role. Named apart from an organization's own owner and admin; no
- *  organization page shows them. */
+export const staffQuery = (me: Me) => queryOptions({
+  queryKey: ["staff", me.user.id], enabled: me.platformRead === true, retry: false,
+  queryFn: ({ signal }) => json<{ items: { id: string; name: string; email: string; roles: string[]; suspended: boolean; eligible: boolean }[];
+    more: boolean; owners: number; usable_owners: number; domains: string[] }>("/v1/engine/staff", { signal }),
+})
+
+/** Instance roles are distinct from an organization’s own owner and admin. */
 export const INSTANCE_ROLE: Record<string, string> = {
   platform_owner: "Instance owner", platform_admin: "Instance manager", platform_security: "Security manager",
   platform_auditor: "Auditor", platform_support: "Support", platform_developer: "Developer",

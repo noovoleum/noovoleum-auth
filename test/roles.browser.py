@@ -14,7 +14,7 @@ Covers:
 - Tenant page waits for slow/failed ceiling (read-only + error alert) and translates server refusals to plain sentences
 - Hold-to-delete naming people count
 - Dynamic 2-line permission chips vs "N of M" with HoverCard on desktop, resize, and phone (390px)
-- Built-in roles explanation on ordinary orgs only
+- Built-in and custom roles in the same list
 """
 import base64
 import json
@@ -452,6 +452,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return r.fulfill(json={"ok": True})
                 return r.fulfill(json=None)
 
+            staff = {"items": [{"id": "ratna", "name": "Ratna Wibowo", "roles": ["platform_owner"]},
+                               {"id": "ari", "name": "Ari Example", "roles": ["platform_developer"]}], "more": False}
+            page.route("**/v1/engine/staff", lambda r: r.fulfill(json=staff))
             page.route("**/api/auth/**", handle_auth)
             page.route("**/v1/me", lambda r: r.fulfill(json=me_state))
             page.route("**/v1/me/apps", lambda r: r.fulfill(json=[]))
@@ -497,27 +500,48 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("heading", name="Roles", exact=True)).to_be_visible()
             expect(page.get_by_role("table", name="Roles", exact=True)).to_be_visible()
             expect(page.get_by_text("Built-in roles", exact=True)).to_have_count(0)
-            expect(page.get_by_text("Portal Admin (dev)", exact=True).first).to_be_visible()
-            expect(page.get_by_text(re.compile(r"Portal-admin-dev"))).to_have_count(0)
-            expect(page.get_by_text(re.compile(r"Legacy-tool"))).to_have_count(0)
-            expect(page.get_by_text("Portal Sync (portal-a)")).to_be_visible()
-            expect(page.get_by_text("Portal Sync (portal-b)")).to_be_visible()
-
-            expect(page.get_by_text("Staff: access", exact=True)).to_be_visible()
+            instance = page.locator("tbody tr").filter(has_text="Instance owner")
+            expect(instance.get_by_text("1 person", exact=True)).to_be_visible()
+            expect(page.locator("tbody tr").filter(has_text="Developer").get_by_text("1 person", exact=True)).to_be_visible()
             manager_row = page.locator("tbody tr", has_text="Nexus manager")
-            count_trigger = manager_row.get_by_role("button", name="23 of 24", exact=True)
-            expect(count_trigger).to_be_visible()
-            if not phone:
+            if phone:
+                expect(manager_row.get_by_text("Nexus 23", exact=True)).to_be_visible()
+            else:
+                expect(page.get_by_text("Portal Admin (dev)", exact=True).first).to_be_visible()
+                expect(page.get_by_text(re.compile(r"Portal-admin-dev"))).to_have_count(0)
+                expect(page.get_by_text(re.compile(r"Legacy-tool"))).to_have_count(0)
+                expect(page.get_by_text("Portal Sync (portal-a)", exact=True)).to_be_visible()
+                expect(page.get_by_text("Portal Sync (portal-b)", exact=True)).to_be_visible()
+                expect(page.get_by_text("Staff: access", exact=True)).to_be_visible()
+                count_trigger = manager_row.get_by_role("button", name="23 of 24", exact=True)
                 count_trigger.hover()
                 expect(page.locator('[data-slot="hover-card-content"]').get_by_text("Alerts: view, manage")).to_be_visible()
                 page.mouse.move(0, 0)
             shot("platform-roles-list")
+            for role_name, destination in [("Developer", "Users"), ("Instance owner", "Instance admins")]:
+                page.get_by_role("button", name="Actions for " + role_name, exact=True).click()
+                expect(page.get_by_role("menuitem", name=re.compile(destination))).to_be_visible()
+                page.keyboard.press("Escape")
+            staff["more"] = True
+            page.reload()
+            expect(instance.get_by_text("1+ people", exact=True)).to_be_visible()
+            expect(page.get_by_text("Counts cover only", exact=False)).to_be_visible()
+            shot("staff-partial")
+            staff["more"] = False
+            me_state.update(platformRead=False, orgManage=False)
+            page.reload()
+            expect(instance.get_by_text("Not available", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Actions for Instance owner")).to_have_count(0)
+            shot("staff-unavailable")
+            me_state.update(platformRead=True, orgManage=True)
+            page.reload()
+            expect(count_trigger if not phone else manager_row).to_be_visible()
 
             if width == 1440 and theme == "light":
                 ops_row = page.locator("tbody tr", has_text="Nexus operations")
                 expect(ops_row.get_by_text("Tickets: view, create, assign", exact=True)).to_be_visible()
                 page.set_viewport_size({"width": 390, "height": 900})
-                expect(ops_row.get_by_role("button", name="6 of 24", exact=True)).to_be_visible()
+                expect(ops_row.get_by_text(re.compile("Nexus 6"))).to_be_visible()
                 page.set_viewport_size({"width": 1440, "height": 900})
                 expect(ops_row.get_by_text("Tickets: view, create, assign", exact=True)).to_be_visible()
 
@@ -901,8 +925,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             app_roles.extend(extra_roles)
             page.goto(origin + "/orgs/noovoleum/roles")
             role_search = page.get_by_role("searchbox", name="Search roles", exact=True)
-            if phone:
-                page.get_by_role("button", name="Search roles", exact=True).click()  # behind a button on a phone
             expect(role_search).to_be_visible()
             role_search.fill("ticket")
             expect(page.get_by_role("link", name="Ticket viewer", exact=True)).to_be_visible()
@@ -918,18 +940,58 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(role_search).to_be_visible()
             expect(role_search).to_have_value("ticket")
             role_search.fill("")
-            expect(role_search).to_have_count(0)
+            expect(role_search).to_be_visible()
             app_roles[:] = [x for x in app_roles if not x["id"].startswith("extra_")]
 
-            # 3. Ordinary (tenant) organization: Built-in roles card stays, /v1/apps & ceiling held/failed, M9/m4 plain refusal,
-            #    truncated 100-member list (no exact count, "—" for 0, no number in delete), role named "new",
+            # 3. Ordinary (tenant) organization: built-in rows stay, /v1/apps & ceiling held/failed, M9/m4 plain refusal,
+            #    truncated 1,000-member list (no exact count, "—" for 0, no number in delete), role named "new",
             #    People unsaved leave guard, changed-meanwhile refusal, and M2 deleted elsewhere.
             page.goto(origin + "/orgs/nusantara/roles")
-            expect(page.get_by_text("Built-in roles", exact=True)).to_be_visible()
-            expect(page.get_by_text("full control, with every app it has", exact=False)).to_be_visible()
+            role_list = origin + "/orgs/nusantara/roles"
+            owner_row = page.locator("tbody tr").filter(has=page.get_by_role("link", name="owner", exact=True))
+            expect(owner_row.get_by_text("Built-in", exact=True).filter(visible=True)).to_be_visible()
             expect(page.get_by_role("table", name="Roles", exact=True)).to_be_visible()
-            expect(page.locator("tbody tr", has_text="full_ops").get_by_role("button", name="23 of 24", exact=True)).to_be_visible()
+            full = page.locator("tbody tr", has_text="full_ops")
+            expect(full.get_by_text("Nexus 23", exact=True) if phone else full.get_by_role("button", name="23 of 24", exact=True)).to_be_visible()
             shot("tenant-roles-list")
+            if not phone:
+                owner_row.get_by_role("button", name="Members", exact=True).hover()
+                expect(page.locator('[data-slot="hover-card-content"]')).to_contain_text("change roles")
+                shot("role-hover")
+                page.mouse.move(0, 0)
+            owner_row.get_by_role("button", name="Actions for owner").click()
+            expect(page.get_by_role("menuitem", name="People")).to_be_visible()
+            shot("role-menu")
+            page.keyboard.press("Escape")
+            for state in ("loading", "failed", "empty", "unreadable"):
+                parked = []
+                if state == "unreadable":
+                    page.route("**/v1/me", lambda r: r.fulfill(json={**me_state, "orgs": [], "orgRead": False, "orgManage": False}), times=1)
+                else:
+                    page.route("**/api/auth/organization/list-roles?*", lambda r: parked.append(r) if state == "loading" else r.fulfill(status=500 if state == "failed" else 200, json=[]), times=1)
+                page.reload()
+                expect(owner_row).to_be_visible()
+                if state == "loading":
+                    expect(page.get_by_role("status", name="Loading roles")).to_be_visible()
+                else:
+                    expect(page.get_by_text({"failed": "Could not load custom roles.", "empty": "No custom roles yet", "unreadable": "You can’t see custom roles here"}[state], exact=True)).to_be_visible()
+                shot("custom-" + state)
+                for r in parked:
+                    r.fulfill(json=tenant_roles)
+            for mode, key in [(apps_mode, "apps"), (ceiling_mode, "limit")]:
+                for state in ("hold", "fail"):
+                    mode[0] = state
+                    page.reload()
+                    expect(owner_row.get_by_text("Loading access…" if state == "hold" else "Could not load access", exact=True).filter(visible=True)).to_be_visible()
+                    shot(f"roles-{key}-{state}")
+                    mode[0] = "ok"
+                    while parked_apps:
+                        parked_apps.pop().fulfill(json=APPS)
+                    while parked_ceilings:
+                        r, org = parked_ceilings.pop()
+                        r.fulfill(json=ceilings[org])
+            page.reload()
+            expect(full).to_be_visible()
 
             # Tenant create page at /roles/-/new allows a role called "new", which opens with both tabs and can be deleted.
             page.get_by_role("link", name="New role", exact=True).click()
@@ -954,6 +1016,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 for i in range(1001 - len(members))
             ]
             page.reload()
+            expect(page.get_by_text("1,000+ people", exact=True)).to_be_visible()
+            shot("roles-partial")
             full_ops_row = page.locator("tbody tr", has_text="full_ops")
             expect(full_ops_row.get_by_text("—", exact=True)).to_be_visible()
             expect(full_ops_row.get_by_text("Nobody", exact=True)).to_have_count(0)
