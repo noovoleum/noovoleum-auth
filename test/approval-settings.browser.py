@@ -13,7 +13,7 @@ save goes out with no proof, a looser one asks; a confirmation counts for exactl
 sending the rows, the version and the app's list it started from after the page has read newer ones. `setting_changed` saves nothing,
 reads both lists again and drops the draft; when that list no longer holds the app the page says so and goes to the app that is
 left. Leaving the page or changing `?app=` with unsaved changes asks. Set AUTH_SCREENSHOTS=<dir> for 1440 and 390 captures, light
-and dark; `confirm`, `changed` and `gone` are taken from the window, the rest of the page."""
+and dark; `confirm`, `changed`, `gone` and `group` are taken from the window, the rest of the page."""
 import copy
 import json
 import os
@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
-PNG = bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360000000020001e221bc330000000049454e44ae426082")
+PNG = bytes.fromhex("89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63304e3b0300023501668a9244320000000049454e44ae426082")
 EMAIL = "sari.wijaya@noovoleum.example"
 
 
@@ -75,7 +75,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 errors, saves, posts, asked, gets = [], [], [], [], []
                 asks: dict = {"apps": [{"app": "warden", "name": "Warden", "version": "v1", "choices": []}],
                               "tools": {"warden": {"connected": True, "error": None, "tools": WARDEN}}, "plan": [], "down": False, "post": 0}
-                hold = {"on": False, "held": [], "put": False, "put_held": []}
+                hold = {"on": False, "held": [], "put": False, "put_held": [], "get": False, "get_held": []}
                 page.on("pageerror", lambda e: (errors.append(str(e)), print("PAGEERROR", str(e)[:400], flush=True)))
                 page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "sari", "name": "Sari Wijaya", "email": EMAIL, "platformAdmin": False}, "passkey": True, "pin": True, "orgs": [
                     {"id": "noovoleum", "slug": "noovoleum", "name": "Noovoleum", "role": "member", "permissions": []}]}))
@@ -133,6 +133,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
                 def list_asks(r):
                     gets.append(1)
+                    if hold["get"]:
+                        hold["get_held"].append(r)
+                        return
                     return r.fulfill(status=503, json={"code": "unavailable"}) if asks["down"] else r.fulfill(json=asks["apps"])
                 page.route("**/v1/mcp/asks", list_asks)
                 page.route("**/v1/mcp/asks/*", choose)
@@ -145,9 +148,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         assert "body" in step, ("a scripted answer has no body", step)
                     asks["apps"] = copy.deepcopy(apps) if apps is not None else [{"app": slug, "name": "Auth" if slug == "auth" else "Warden", "version": version, "choices": copy.deepcopy(choices)}]
                     asks["tools"][slug] = copy.deepcopy(tools) if tools is not None else {"connected": True, "error": None, "tools": AUTH if slug == "auth" else WARDEN}
-                    asks["plan"], asks["down"], asks["post"], hold["on"], hold["put"] = list(plan or []), down, post, False, False
+                    asks["plan"], asks["down"], asks["post"], hold["on"], hold["put"], hold["get"] = list(plan or []), down, post, False, False, False
                     hold["held"].clear()
                     hold["put_held"].clear()
+                    hold["get_held"].clear()
 
                 def shot(name, full=True):
                     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), name
@@ -287,7 +291,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(group(warden, "All changes", "Always allow")).to_have_attribute("aria-pressed", "false")
                 checked(warden, "Delete ticket", "Always ask")
                 expect(radio(warden, "Rename ticket", "Blocked")).to_be_disabled()  # the group choice holds the singles of its group
-                shot("group")
+                shot("group", full=False)
                 asks["plan"] = [{"body": {"changes": [{"tool": "", "reads": False, "from": None, "to": "allow", "shown": ["close_ticket", "rename_ticket"], "always": ["delete_ticket"]}], "version": "v1"},
                                  "choices": [R("close_ticket", False, "allow"), R("rename_ticket", False, "allow")], "version": "v2"}]
                 save_btn(warden).click()
@@ -740,10 +744,19 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 radio(warden, "Close ticket", "Always ask").click()
                 asks["plan"] = [{"body": {"changes": [{"tool": "close_ticket", "reads": False, "from": "block", "to": "ask"}], "version": "v1"},
                                  "status": 404, "code": "not_found", "then_apps": [two_apps()[1]]}]
+                reads26 = len(gets)
                 save_btn(warden).click()
                 expect(app()).to_be_visible()
                 expect(warden.get_by_role("alert")).to_be_visible()
                 expect(warden.get_by_role("button", name="Discard", exact=True)).to_be_visible()
+                # The destination (the list that no longer holds Warden) is on screen, and the notice is still there.
+                for _ in range(100):
+                    if len(gets) > reads26:
+                        break
+                    page.wait_for_timeout(50)
+                assert len(gets) > reads26, "the page did not read the settings again"
+                expect(page.locator("nav[aria-label=Apps] a", has_text="Warden")).to_have_count(0)
+                expect(warden.get_by_role("alert")).to_be_visible()
                 shot("gone", full=False)
                 warden.get_by_role("button", name="Discard", exact=True).click()
                 expect(page).to_have_url(origin + "/approvals/settings?app=field")
@@ -772,6 +785,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 save_btn(warden).click()
                 refused()
                 expect(page.get_by_text("No apps yet")).to_be_visible()
+                refused()  # the notice is still there once the destination is on screen
 
                 # 26c. A refusal whose list holds the app again: the editor was on a draft for an app the page had lost. The notice
                 #      says nothing was saved, and the editor shows the app again with the rows the list has now.
@@ -809,9 +823,17 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 start = len(saves)
                 save_btn(warden).click()
                 expect(warden.get_by_role("button", name="Confirm with passkey", exact=True)).to_be_visible()
+                # The 403's read returns no apps: Warden's link has left the DOM (not only hidden on a phone).
+                expect(page.locator("nav[aria-label=Apps] a", has_text="Warden")).to_have_count(0)
                 asks["apps"] = copy.deepcopy(only_warden)  # back on the server; the page has not read the list again
+                hold["get"] = True  # hold the read after the 409
                 warden.get_by_role("button", name="Confirm with passkey", exact=True).click()
                 refused()
+                # While that read is held the page has no list at all, so the editor was mounted anew: "No apps yet" shows.
+                expect(page.get_by_text("No apps yet")).to_be_visible()
+                assert hold["get_held"], hold["get_held"]
+                hold["get"] = False
+                hold["get_held"].pop(0).fulfill(json=asks["apps"])
                 expect(page.get_by_role("article", name="Warden")).to_be_visible()
                 clean(page.get_by_role("article"))
                 refused()
