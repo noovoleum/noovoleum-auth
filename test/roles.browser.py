@@ -988,7 +988,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             if not phone:
                 # At every width the line settles on chips or a count; it never goes back and forth between them.
                 swings = owner_row.get_by_text("8 of 10", exact=True).evaluate("""async (count) => {
-                    const line = count.parentElement.parentElement, chips = line.querySelector("div > span"), frame = () => new Promise(requestAnimationFrame)
+                    const line = count.parentElement.parentElement, chips = line.querySelector(":scope > div > span"), frame = () => new Promise(requestAnimationFrame)
                     const bad = [], seen = new Set()
                     for (let w = 700; w >= 160; w -= 6) {
                         line.style.width = w + "px"
