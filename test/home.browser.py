@@ -141,34 +141,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             phone = width < 800
             context = browser.new_context(viewport={"width": width, "height": 900}, color_scheme=theme, has_touch=phone, is_mobile=phone)
             page = context.new_page()
-            page.clock.install()  # time flows; lets the tests below move it instead of waiting
-            CLOCK["ahead"] = timedelta(0)  # a fresh page starts at the real time; the fixtures follow it
             page.set_default_timeout(5000)
             page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
             errors = []
-            page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
-            asked = []  # every /v1 request, for the member's "nothing asked for"
-            page.on("request", lambda r: asked.append(urlsplit(r.url).path + ("?" + urlsplit(r.url).query if urlsplit(r.url).query else "")) if r.resource_type in ("fetch", "xhr") else None)  # every read, whatever its address: "/null?limit=6" would show here too
+            asked = []  # every read the page makes, for the member's "nothing asked for"
+            unknown = []  # every request that was neither a file of the bundle nor a route named below
             state = {"me": OWNER, "apps": apps(), "proposals": proposals(), "proposals_status": 200, "elevations": elevations(), "clients": clients()}
-
-            def fixture(pattern, body, status=200):
-                page.route(pattern, lambda r: r.fulfill(status=status, json=body))
-
-            fixture("**/api/auth/**", None)
-            fixture("**/v1/me/apps", [])
-            fixture("**/v1/meta", {"issuer": ISSUER, "sso": True, "ssoProvider": "authentik", "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000})
-            fixture("**/v1/setup", {"code": "not_found"}, 404)
-            fixture("**/v1/mcp/connections", [])
-            page.route("**/v1/me", lambda r: r.fulfill(json=state["me"]))
-            page.route("**/v1/me/apps/overview", lambda r: r.fulfill(status=state.get("apps_status", 200), json=state["apps"]))
-            page.route("**/v1/mcp/proposals", lambda r: r.fulfill(status=state["proposals_status"], json=state["proposals"]))
-            page.route("**/v1/engine/elevation-requests", lambda r: r.fulfill(json=state["elevations"]))
-            page.route("**/v1/engine/apps", lambda r: r.fulfill(json=state["clients"]))
-            page.route("**/v1/audit**", lambda r: r.fulfill(json={"items": events(), "next": None}))
-            page.route("**/v1/orgs/*/audit**", lambda r: r.fulfill(json={"items": events(org=True), "next": None}))
-            page.route("**/v1/orgs/*/ceiling", lambda r: r.fulfill(json={"everything": False, "permissions": []}))
-            page.route("**/v1/orgs/*/members", lambda r: r.fulfill(json={"eligible": True, "more": False, "items": []}))
-            unknown = []  # every request the page made that was neither a file of the bundle nor a route named above
             known = re.compile(r"^(?:/api/auth/.*|/v1/meta|/v1/setup|/v1/mcp/connections|/v1/me/apps|/v1/me/apps/overview|/v1/me|/v1/mcp/proposals"
                                r"|/v1/engine/elevation-requests|/v1/engine/apps|/v1/audit|/v1/orgs/nusantara/(?:audit|ceiling|members))$")
 
@@ -179,13 +157,31 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return route.fulfill(status=500, json={"code": "unexpected"})
                 route.fallback()
 
-            page.route(f"{origin}/**", trap)
+            def wire(p):  # the answers a page gets: fixed ones, the state, then the trap over everything
+                p.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
+                p.on("request", lambda r: asked.append(urlsplit(r.url).path + ("?" + urlsplit(r.url).query if urlsplit(r.url).query else "")) if r.resource_type in ("fetch", "xhr") else None)  # whatever its address: "/null?limit=6" would show here too
+                for pattern, body, status in [("**/api/auth/**", None, 200), ("**/v1/me/apps", [], 200),
+                                              ("**/v1/meta", {"issuer": ISSUER, "sso": True, "ssoProvider": "authentik", "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000}, 200),
+                                              ("**/v1/setup", {"code": "not_found"}, 404), ("**/v1/mcp/connections", [], 200)]:
+                    p.route(pattern, lambda r, body=body, status=status: r.fulfill(status=status, json=body))
+                p.route("**/v1/me", lambda r: r.fulfill(json=state["me"]))
+                p.route("**/v1/me/apps/overview", lambda r: r.fulfill(status=state.get("apps_status", 200), json=state["apps"]))
+                p.route("**/v1/mcp/proposals", lambda r: r.fulfill(status=state["proposals_status"], json=state["proposals"]))
+                p.route("**/v1/engine/elevation-requests", lambda r: r.fulfill(json=state["elevations"]))
+                p.route("**/v1/engine/apps", lambda r: r.fulfill(json=state["clients"]))
+                p.route("**/v1/audit**", lambda r: r.fulfill(json={"items": events(), "next": None}))
+                p.route("**/v1/orgs/*/audit**", lambda r: r.fulfill(json={"items": events(org=True), "next": None}))
+                p.route("**/v1/orgs/*/ceiling", lambda r: r.fulfill(json={"everything": False, "permissions": []}))
+                p.route("**/v1/orgs/*/members", lambda r: r.fulfill(json={"eligible": True, "more": False, "items": []}))
+                p.route(f"{origin}/**", trap)
+
+            wire(page)
 
             def shot(name):
                 page.wait_for_function("!document.querySelector('[data-starting-style],[data-ending-style]') && document.getAnimations().every(a => a.playState !== 'running')")
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), f"{name}: horizontal overflow"
-                if screenshots:  # the window, never the whole page; animations are left alone: disabling them for a picture left later transitions stuck
-                    page.screenshot(path=f"{screenshots}/home-{name}-{width}-{theme}.png", animations="allow")
+                if screenshots:  # the window, never the whole page
+                    page.screenshot(path=f"{screenshots}/home-{name}-{width}-{theme}.png", animations="disabled")
 
             def heading(name):
                 return page.get_by_role("heading", name=name, exact=True)
@@ -210,21 +206,17 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.wait_for_load_state("networkidle")
                 asked.clear()
 
-            def open_sidebar(settled=True):  # settled: wait for the drawer's slide, which after a jump of the clock takes as long as the jump
+            def open_sidebar():
                 if phone:
                     page.get_by_role("button", name="Toggle sidebar", exact=True).click()
                     expect(page.get_by_role("dialog", name="Sidebar")).to_be_visible()
-                    if settled:
-                        page.wait_for_function("!document.querySelector('[data-starting-style],[data-ending-style]') && document.getAnimations().every(a => a.playState !== 'running')")  # it slides in
+                    page.wait_for_function("!document.querySelector('[data-starting-style],[data-ending-style]') && document.getAnimations().every(a => a.playState !== 'running')")  # it slides in
                     return page.get_by_role("dialog", name="Sidebar")
                 return page.locator("[data-slot=app-sidebar]")
 
-            def close_sidebar(settled=True):
+            def close_sidebar():
                 if phone:
                     page.keyboard.press("Escape")
-                    if not settled:  # the drawer's way out takes as long as the jump: the clock is moved past it
-                        page.clock.fast_forward(60_000)
-                        CLOCK["ahead"] += timedelta(minutes=1)
                     expect(page.get_by_role("dialog", name="Sidebar")).to_have_count(0)
 
             def same_line(a, b):
@@ -459,16 +451,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             state.update(me=me("member", orgs=False, passkey=False))
             page.reload()
             expect(page.get_by_role("link", name="Account settings", exact=True)).to_have_attribute("href", "/account/security")
-            # 7. Last, with the clock moved: a read made again, a refresh that fails, time passing, a failed refresh of the
-            #    apps. After a jump the page's transitions take as long as the jump, so the drawer is not waited for and
-            #    nothing else that waits for one comes after this.
+            # 7. Last, on a page of its own with the clock: a read made again, a refresh that fails, time passing, a failed
+            #    refresh of the apps. Under the installed clock a page's transitions wait as long as the page is old, so
+            #    nothing that waits for one, and no drawer, comes on this page.
+            page = context.new_page()  # the helpers above look at this one from here on
+            page.clock.install()  # time flows; lets the steps below move it instead of waiting
+            CLOCK["ahead"] = timedelta(0)  # a fresh page starts at the real time; the fixtures follow it
+            page.set_default_timeout(5000)
+            wire(page)
             state.update(me=OWNER, apps=apps(), elevations=elevations(), proposals=proposals(extra=3), proposals_status=200, apps_status=200)
             page.goto(origin + "/")
             expect(waiting()).to_have_count(5)
             expect(needs_you()).to_contain_text("7")
-            nav = open_sidebar(settled=False)
-            expect(nav.get_by_role("link", name="Approvals 5", exact=True)).to_have_attribute("href", "/approvals")  # the five agent asks that are open
-            close_sidebar(settled=False)
+            if not phone:  # the sidebar's count: the five agent asks that are open
+                nav = open_sidebar()
+                expect(nav.get_by_role("link", name="Approvals 5", exact=True)).to_have_attribute("href", "/approvals")
             # 7a. The access requests are read again every fifteen seconds: a request the answer no longer lists, though
             #     it is open and long before its deadline, leaves the list and the count.
             state["elevations"] = {**elevations(), "items": elevations()["items"][1:]}  # without Sinta Wijaya's
@@ -486,22 +483,22 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(alert).to_be_visible()
             expect(waiting()).to_have_count(1)  # the access request: stale agent rows do not push it out
             expect(needs_you()).to_have_text("Needs you")  # how many wait is not known: no count
-            nav = open_sidebar(settled=False)
-            expect(nav.get_by_role("link", name="Approvals", exact=True)).to_be_visible()  # the link stays, without a count
-            close_sidebar(settled=False)
+            if not phone:
+                nav = open_sidebar()
+                expect(nav.get_by_role("link", name="Approvals", exact=True)).to_be_visible()  # the link stays, without a count
             expect(page.get_by_role("link", name="All approvals →", exact=True)).to_have_count(0)
             expect(page.get_by_role("link", name=re.compile(r"^\d+ more access requests?$"))).to_have_count(0)
             state["proposals_status"], state["proposals"], state["elevations"] = 200, proposals(extra=3), elevations()
             alert.get_by_role("button", name="Retry", exact=True).click()
             expect(alert).to_have_count(0)
-            # The access requests come with their next reading, a quarter of a minute at most: the clock goes past it.
+            # The access requests come with their next reading, fifteen seconds at most: the clock goes past it.
             page.clock.fast_forward(60_000)
             CLOCK["ahead"] += timedelta(minutes=1)
             expect(waiting()).to_have_count(5)
             expect(needs_you()).to_contain_text("7")
-            nav = open_sidebar(settled=False)
-            expect(nav.get_by_role("link", name="Approvals 5", exact=True)).to_be_visible()  # the count is back with the read
-            close_sidebar(settled=False)
+            if not phone:
+                nav = open_sidebar()
+                expect(nav.get_by_role("link", name="Approvals 5", exact=True)).to_be_visible()  # the count is back with the read
             # The two beyond the five: one agent ask and one access request, which has its way to the page that lists them.
             expect(page.get_by_role("link", name="1 more access request", exact=True)).to_have_attribute("href", "/system/staff")
             # 7c. Time passes: a row whose deadline passes leaves the list and the count, agent or access request alike.
