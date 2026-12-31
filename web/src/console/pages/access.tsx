@@ -8,7 +8,7 @@ import {
   AppIcon, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, EmptyRow,
   EmptyState, Field, FieldLabel, Input, NativeSelect, cn, toast,
 } from "@noovoleum/ui"
-import { ArrowUpRight, Building2, Fingerprint, LayoutGrid, Mail, Plus, SearchX, Users } from "lucide-react"
+import { ArrowUpRight, Building2, Fingerprint, Mail, Plus, SearchX, Users } from "lucide-react"
 import { PageHeader, SectionHeader, useAddress, useMe } from "../shell"
 import { ConfirmButton } from "../confirm"
 import { meAtom, metaAtom } from "../data"
@@ -34,37 +34,6 @@ export function AppAccessList({ apps }: { apps: readonly App[] }) {
       {app.href ? <Button asChild variant="outline" size="sm"><a href={app.href} referrerPolicy="no-referrer">Open app <ArrowUpRight aria-hidden /></a></Button> : <span className="text-xs text-muted-foreground">No launch link</span>}
     </li>)}
   </ul> : <EmptyRow>No accessible apps.</EmptyRow>
-}
-export function MyApps() {
-  const me = useMe()
-  const [search, setSearch] = useState("")
-  const query = useQuery({ queryKey: ["app-overview", me.user.id], queryFn: ({signal}) => json<App[]>("/v1/me/apps/overview", {signal}), staleTime: 0 })
-  const needle = search.trim().toLowerCase()
-  const filtered = query.data?.filter((a) => `${a.title} ${a.id}`.toLowerCase().includes(needle)) ?? []
-  const firstOrg = me.orgs[0]
-  return <><PageHeader title="My apps" description="Applications you can access across your organizations." />
-    <Input type="search" aria-label="Search my apps" placeholder="Search apps" maxLength={100} value={search} onChange={(e) => setSearch(e.target.value)} className="sm:max-w-xs" />
-    <QueryState pending={query.isPending} pendingLabel="Loading apps" error={query.error} errorTitle="Could not load your apps" onRetry={() => void query.refetch()} retrying={query.isFetching}>
-      {filtered.length ? <AppAccessList apps={filtered} />
-      : query.data?.length ? <EmptyState
-          tone="no-results"
-          icon={SearchX}
-          title="No matching apps"
-          description={`No accessible app matches “${search.trim()}” — clear the search to see all of your apps.`}
-          action={<Button variant="outline" onClick={() => setSearch("")}>Clear search</Button>}
-        />
-      : <EmptyState
-          icon={LayoutGrid}
-          title="No accessible apps yet"
-          description="Apps you can open appear here once your role in an organization includes app permissions."
-          action={firstOrg
-            ? <Button asChild variant="outline"><Link to="/orgs/$orgId/overview" params={{ orgId: firstOrg.slug }}>View organization</Link></Button>
-            : me.appManage
-              ? <Button asChild><Link to="/applications/register" search={{ q: "" }}><Plus aria-hidden />Register application</Link></Button>
-              : <Button asChild variant="outline"><Link to="/account/security">Account settings</Link></Button>}
-        />}
-    </QueryState>
-  </>
 }
 type Draft = { email: string; name: string }
 function AddUserDialog({ close, review, draft, error }: { close: () => void; review: (draft: Draft) => void; draft?: Draft; error?: string }) {

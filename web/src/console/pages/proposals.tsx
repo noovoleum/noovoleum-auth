@@ -22,7 +22,8 @@ const ENDED: Record<Exclude<Status, "open">, { label: string; tone: string; note
   expired: { label: "Expired", tone: "text-muted-foreground" },
   cancelled: { label: "Cancelled", tone: "text-muted-foreground", note: () => "The details or access changed. Nothing ran." },
 }
-const left = (p: Proposal) => {
+/** How long a waiting request has, in words. */
+export const left = (p: Proposal) => {
   const minutes = Math.max(1, Math.ceil((Date.parse(p.expires_at) - Date.now()) / 60_000))
   return minutes > 60 ? `${Math.ceil(minutes / 60)} hours left` : `${minutes} min left`
 }

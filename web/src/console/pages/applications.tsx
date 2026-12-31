@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react"
 import { Link, useBlocker, useNavigate } from "@tanstack/react-router"
-import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { useQuery, useQueryClient, queryOptions } from "@tanstack/react-query"
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
 import { Schema } from "effect"
@@ -54,10 +54,12 @@ const AppUsage = Schema.Struct({
   roles: Schema.optional(Schema.Struct({ total: Schema.Number, items: Schema.Array(AppUsageRole) })),
   people: Schema.optional(Schema.Struct({ total: Schema.Number, items: Schema.Array(AppUsagePerson) })),
 })
-type Client = typeof Client.Type
+export type Client = typeof Client.Type
 type IssuedClient = typeof IssuedClient.Type
 type AppUsage = typeof AppUsage.Type
 const registryKey = ["oauth-applications"] as const
+/** Every registered client, as the Applications page reads it; Home reads the same answer under the same key. */
+export const clientsQuery = queryOptions({ queryKey: registryKey, queryFn: ({ signal }) => request(Clients, undefined, { signal }), retry: false, staleTime: 0 })
 const engineUrl = (app?: string) => `/v1/engine/apps${app ? `/${encodeURIComponent(app)}` : ""}`
 const detailPath = "/applications/clients/$app" as const
 const generalPath = "/applications/clients/$app/general" as const
@@ -163,7 +165,7 @@ async function copy(value: string, label?: string) {
 export function ApplicationsPage({ q }: { q: string }) {
   const { appRead, appManage } = useMe()
   const navigate = useNavigate({ from: "/applications" })
-  const query = useQuery({ queryKey: registryKey, queryFn: ({ signal }) => request(Clients, undefined, { signal }), enabled: appRead === true, retry: false, staleTime: 0 })
+  const query = useQuery({ ...clientsQuery, enabled: appRead === true })
   const needle = q.trim().toLowerCase()
   const hasAny = (query.data?.items.length ?? 0) > 0
   const trulyEmpty = query.isSuccess && !hasAny
@@ -228,7 +230,8 @@ export function ApplicationsPage({ q }: { q: string }) {
 type Tab = "oauth" | "general" | "permissions" | "agents"
 type ClientPageProps = { app: string; q: string; tab: Tab }
 
-const isEmptyDiff = (diff: Client["registry_diff"] | undefined) =>
+/** Nothing staged: the same version and no change of any kind. */
+export const isEmptyDiff = (diff: Client["registry_diff"] | undefined) =>
   !diff || (diff.current_version === diff.candidate_version && !diff.display_name_changed && !diff.added.length && !diff.changed.length && !diff.removed.length && !diff.restores.length)
 
 const stagedBadgeCount = (diff: Client["registry_diff"] | undefined) => {
