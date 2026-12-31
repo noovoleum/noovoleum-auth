@@ -208,7 +208,8 @@ test("give staff access to an app in the Noovoleum organization", async ({ page,
   await openRoles()
   await role.getByRole("link", { name: "Nexus reader", exact: true }).click()
   await hold(page, button(page, "Delete Nexus reader"))
-  await expect(page.getByRole("heading", { name: "No roles yet", exact: true })).toBeVisible()
+  await expect(page.getByText("No app roles yet", { exact: true })).toBeVisible() // the built-in roles stay
+  await expect(role).toHaveCount(0)
 
   await page.getByRole("link", { name: "Members", exact: true }).click()
   await page.getByRole("button", { name: `Actions for ${PEOPLE.putri.email}`, exact: true }).click()

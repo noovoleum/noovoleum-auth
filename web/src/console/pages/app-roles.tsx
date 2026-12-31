@@ -8,13 +8,14 @@ import {
   Alert, AlertDescription, Button, EmptyState, Field, FieldLabel, Input, QueryState, Skeleton, Tabs, TabsContent,
   TabsList, TabsTrigger, toast,
 } from "@noovoleum/ui"
+import { PLATFORM_DESCRIPTION } from "../../../../shared/platform-roles.ts"
 import { platformOrgGrantable, TEMPLATE_MAX } from "../../../../shared/grants.ts"
 import { AssignPicker } from "../components/assign-picker"
 import { countExtraPermissions, extraNoticeText, PermissionPicker, type PickerApp } from "../components/permission-picker"
 import { ConfirmButton } from "../confirm"
 import { allows, appsAtom, ceilingAtom } from "../data"
 import {
-  ApiError, appRolePath, appRolesQuery, changeMemberRoles, json, orgMembersQuery, useRefreshAccess,
+  ApiError, INSTANCE_ROLE, staffQuery, appRolePath, appRolesQuery, changeMemberRoles, json, orgMembersQuery, useRefreshAccess,
   type AppRole, type OrgMember,
 } from "../directory-data"
 import { orgRef, PageHeader, useMe } from "../shell"
@@ -27,7 +28,7 @@ const nameOf = (m: OrgMember) => m.user.name || m.user.email || "Unnamed user"
 const message = (e: unknown) => e instanceof Error ? e.message : "Could not save the change."
 const sortedKey = (xs: Iterable<string>) => [...new Set(xs)].sort().join("\n")
 
-/** Roles in the platform organization. Who administers Auth is set on Instance admins (CONSOLE §0.2) and never shown here; these roles
+/** Roles in the platform organization. Who administers Auth is set on Instance admins (CONSOLE §0.2) and is read-only here; these roles
  *  open apps and can never carry anything that administers Auth. */
 export function PlatformRoles({ orgId }: { orgId: string }) {
   const me = useMe()
@@ -52,6 +53,7 @@ export function PlatformRoles({ orgId }: { orgId: string }) {
   // A fresh installation allows this organization only what administers Auth.
   const noneAllowed = ready && !grantable.some((a) => a.permissions.some(within))
   const stale = roles.fetchStatus !== "idle"
+  const access = AsyncResult.isFailure(apps) || AsyncResult.isFailure(ceiling) ? "Could not load access" : ready ? undefined : "Loading access…"
   const newDisabled = !ready || noneAllowed || stale
   const newButton = newDisabled
     ? <Button disabled><Plus aria-hidden />New role</Button>
@@ -65,6 +67,13 @@ export function PlatformRoles({ orgId }: { orgId: string }) {
     return map
   }, [people.data?.items])
 
+  const staff = useQuery(staffQuery(me))
+  const instance: RoleListRow[] = Object.keys(PLATFORM_DESCRIPTION).map((id) => ({
+    key: id, name: INSTANCE_ROLE[id]!, instance: id,
+    people: me.platformRead && staff.isSuccess ? staff.data.items.filter((m) => m.roles.includes(id)) : undefined,
+    peopleMore: staff.data?.more,
+    peopleNote: !me.platformRead ? "Not available" : staff.isPending ? "Loading…" : staff.isError ? "Unavailable" : undefined,
+  }))
   const tableRows: RoleListRow[] = useMemo(
     () => (roles.data ?? []).map((r) => ({
       key: r.id,
@@ -79,16 +88,23 @@ export function PlatformRoles({ orgId }: { orgId: string }) {
   )
 
   return <>
-    <PageHeader title="Roles" description="What people here can open and do in your apps. A person can hold several." actions={allowed && !!roles.data?.length && newButton} />
+    <PageHeader title="Roles" description="What people here can open and do in your apps. A person can hold several."
+      actions={allowed && roles.isSuccess && newButton}
+      count={allowed && roles.isSuccess ? `${instance.length + tableRows.length} roles · ${instance.length} built-in` : `${instance.length} built-in`} />
     <OrgAppsNote orgId={orgId} pinned />
+    <div className="rounded-lg border bg-muted/50 px-3 py-2 text-[13px] text-muted-foreground">
+      Instance roles are built in. Assign them on {me.platformRead ? <Link className="underline" to="/system/staff">Instance admins</Link> : "Instance admins"},
+      except Developer, which is set under {me.userRead ? <Link className="underline" to="/system/users">Users</Link> : "Users"}.
+      Instance owners and managers can also manage single sign-on for every other organization.
+      {me.platformRead && staff.isSuccess && staff.data.more && " Counts cover only the first 200 instance admins."}
+    </div>
+    <RolesTable orgId={orgId} rows={[...instance, ...(allowed && roles.isSuccess ? tableRows : [])]} apps={grantable} known={registered} stale={stale} access={access} />
     <section className="grid gap-3" aria-label="Roles">
       {!allowed ? <p className="text-sm text-muted-foreground">Your access doesn’t include managing roles here.</p> : <>
         {(AsyncResult.isFailure(apps) || AsyncResult.isFailure(ceiling)) && <p role="alert" className="text-sm text-destructive">Could not load the apps, so roles can’t be created or edited. Reload the page to try again.</p>}
         {ready && !grantable.length && <p role="status" className="text-sm text-muted-foreground">No app has registered permissions yet.</p>}
         <QueryState pending={roles.isPending} pendingLabel="Loading roles" error={roles.error} errorTitle="Could not load roles" onRetry={() => void roles.refetch()} retrying={roles.isFetching}>
-          {roles.data?.length === 0
-            ? <EmptyState icon={KeyRound} title="No roles yet" description="For example “Warden user”, which opens Warden. Create one, then give it to people." action={newButton} />
-            : <RolesTable orgId={orgId} rows={tableRows} apps={grantable} known={registered} stale={stale} />}
+          {roles.data?.length === 0 && <p className="text-sm text-muted-foreground">No app roles yet</p>}
         </QueryState>
       </>}
     </section>

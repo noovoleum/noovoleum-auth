@@ -15,7 +15,8 @@ import {
   SelectItem, SelectTrigger, SelectValue, toast, type Tone,
 } from "@noovoleum/ui"
 import { DataTable, RowMenu, type ColumnMeta } from "@noovoleum/ui/table"
-import { BUILTIN, fromMap, meAtom } from "../data"
+import { may, authPermissions } from "../role-permissions"
+import { fromMap, meAtom } from "../data"
 import { ApiError, appRolesQuery, changeMemberRoles, json, membersReadable, orgMembersQuery, orgRolesQuery, path, rolesSource, useRefreshAccess, type AppRole, type OrgMember, type OrgRole } from "../directory-data"
 import { AssignPicker, type PickItem } from "../components/assign-picker"
 import { ConfirmButton } from "../confirm"
@@ -49,7 +50,7 @@ type AppRoleState = "ready" | "loading" | "failed" | "not-allowed"
 
 function customRoleCounts(roles: OrgRole[]) {
   const counts = new Map<string, number>()
-  for (const r of roles) if (r.permission) counts.set(r.role, fromMap(r.permission).filter((p) => !BUILTIN.has(p.split(":")[0]!)).length)
+  for (const r of roles) if (r.permission) counts.set(r.role, fromMap(r.permission).filter((p) => p !== "ac:read").length)
   return counts
 }
 
@@ -96,7 +97,7 @@ function AddMemberDialog({ orgId, roles, roleCounts, checking, close, added }: {
   const choices = [...new Set(["member", ...(roles ?? [])])].filter((r) => r !== "owner" && !r.startsWith("platform_"))
   const submit = async (event: FormEvent) => {
     event.preventDefault()
-    if (busy) return
+    if (busy || checking || !choices.includes(role)) return
     setBusy(true)
     setError(null)
     try {
@@ -134,7 +135,7 @@ function AddMemberDialog({ orgId, roles, roleCounts, checking, close, added }: {
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       <DialogFooter>
         <Button type="button" variant="outline" disabled={busy} onClick={close}>Cancel</Button>
-        <Button type="submit" disabled={busy || checking || !email.trim()}>{busy ? "Adding…" : "Add member"}</Button>
+        <Button type="submit" disabled={busy || checking || !email.trim() || !choices.includes(role)}>{busy ? "Adding…" : "Add member"}</Button>
       </DialogFooter>
     </form>
   </DialogContent>
@@ -206,7 +207,12 @@ function useMembers(orgId: string) {
   const myRole = org?.role ?? "", pinned = org?.pinned === true
   const admin = !pinned && isOrgAdmin(myRole)
   const query = useQuery(orgMembersQuery(me, orgId))
-  const mayEdit = admin || me.orgManage === true
+  const operator = me.orgManage === true
+  const giveAdmin = admin || operator
+  const create = operator || may(org, "member:create")
+  const update = operator || may(org, "member:update")
+  const remove = operator || may(org, "member:delete")
+  const mayEdit = admin || create || update || remove
   // Undefined until known: a member reads it from their own entry, an operator from the directory answer.
   const active = org ? org.eligible === true : query.isError ? undefined : query.data?.eligible
   // Being read again after a change: what is offered stays in place, but off.
@@ -221,13 +227,14 @@ function useMembers(orgId: string) {
   const appRoleState: AppRoleState = !pinned ? "ready" : !mayReadAppRoles ? "not-allowed"
     : appRoles.isSuccess ? "ready" : appRoles.isError ? "failed" : "loading"
   const rights = (m: OrgMember) => {
-    const other = canEdit && m.user.id !== me.user.id
+    const other = canEdit && m.user.id !== me.user.id && !isStaff(m.role) &&
+      (!isOwner(m.role) || (admin && isOwner(myRole))) && (!tokens(m.role).includes("admin") || giveAdmin)
     return {
-      canSetRole: pinned ? canEdit : other && !isStaff(m.role) && (isOwner(myRole) && admin || !isOwner(m.role)),
-      canRemove: other && !isStaff(m.role) && (!isOwner(m.role) || (admin && isOwner(myRole) && !soleOwner)),
+      canSetRole: update && (pinned ? canEdit : other),
+      canRemove: remove && other && !(isOwner(m.role) && soleOwner),
     }
   }
-  return { me, org, myRole, pinned, query, members, mayEdit, active, canEdit, checking: meWaiting || unknown, readable: membersReadable(me, orgId), appRoles, appRoleState, rights }
+  return { me, org, myRole, pinned, query, members, mayEdit, active, canEdit, create, update, giveAdmin, checking: meWaiting || unknown, readable: membersReadable(me, orgId), appRoles, appRoleState, rights }
 }
 
 const heldOf = (m: OrgMember, pinned: boolean, appRoles: readonly AppRole[] | undefined): Held[] => pinned
@@ -235,15 +242,15 @@ const heldOf = (m: OrgMember, pinned: boolean, appRoles: readonly AppRole[] | un
       .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
   : tenantRoles(m.role).map((id) => ({ id, name: id }))
 
-const appsOf = (permissions: readonly string[]) => [...new Set(permissions.map((p) => p.split(":")[0]!))]
+const appsOf = (permissions: readonly string[]) => [...new Set(permissions.map((p) => authPermissions.includes(p) ? "NoovAuth" : p.split(":")[0]!))]
 const roleGroup = (permissions: readonly string[]) => { const apps = appsOf(permissions); return apps.length === 1 ? apps[0]!.charAt(0).toUpperCase() + apps[0]!.slice(1) : apps.length ? "Several apps" : "Other roles" }
 
 /** One person's roles: search, tick, save. The picks and the running save live here, so a failed read and its retry do not
  *  lose either: the picker comes back as it was. */
 export function MemberRoles({ orgId, memberId }: { orgId: string; memberId: string }) {
   const refresh = useRefreshAccess()
-  const { me, myRole, pinned, query, members, canEdit, checking, readable, appRoles, rights } = useMembers(orgId)
-  const custom = useQuery({ ...orgRolesQuery(me, orgId), enabled: canEdit && !pinned && rolesSource(me, orgId) !== undefined })
+  const { me, myRole, pinned, query, members, canEdit, update, giveAdmin, checking, readable, appRoles, rights } = useMembers(orgId)
+  const custom = useQuery({ ...orgRolesQuery(me, orgId), enabled: canEdit && update && !pinned && rolesSource(me, orgId) !== undefined })
   const [picks, setPicks] = useState<ReadonlyMap<string, boolean>>(new Map())
   const [saving, setSaving] = useState(false)
   const member = members.find((m) => m.id === memberId)
@@ -253,9 +260,9 @@ export function MemberRoles({ orgId, memberId }: { orgId: string; memberId: stri
   const items: PickItem[] = pinned
     ? (appRoles.data ?? []).map((r) => ({ id: r.id, name: r.name, group: roleGroup(r.permissions), detail: r.permissions.join(", ") }))
     : [
-        ...(isOwner(myRole) ? ["owner"] : []).concat("admin").map((r) => ({ id: r, name: r, group: "This organization", detail: BUILTIN_ROLE_DESCRIPTIONS[r] })),
+        ...(isOwner(myRole) ? ["owner"] : []).concat(giveAdmin ? ["admin"] : []).map((r) => ({ id: r, name: r, group: "This organization", detail: BUILTIN_ROLE_DESCRIPTIONS[r] })),
         ...(custom.isSuccess ? custom.data : []).map((r) => {
-          const permissions = fromMap(r.permission ?? {}).filter((p) => !BUILTIN.has(p.split(":")[0]!))
+          const permissions = fromMap(r.permission ?? {}).filter((p) => p !== "ac:read")
           return { id: r.role, name: r.role, group: r.permission ? roleGroup(permissions) : "Custom roles", detail: permissions.join(", ") || describeRole(r.role, counts) }
         }),
       ].sort((a, b) => Number(b.group === "This organization") - Number(a.group === "This organization") || a.group.localeCompare(b.group))
@@ -292,20 +299,20 @@ export function MemberRoles({ orgId, memberId }: { orgId: string; memberId: stri
 export function Members({ orgId }: { orgId: string }) {
   const refresh = useRefreshAccess()
   const [addOpen, setAddOpen] = useState(false)
-  const { me, myRole, pinned, query, members, mayEdit, active, canEdit, checking, appRoles, appRoleState, rights } = useMembers(orgId)
+  const { me, myRole, pinned, query, members, mayEdit, active, canEdit, create, update, giveAdmin, checking, appRoles, appRoleState, rights } = useMembers(orgId)
   const readable = membersReadable(me, orgId)
   // The server takes an add from an operator who may not read the list, so that person still gets the button.
-  const canAdd = canEdit || (mayEdit && !readable)
+  const canAdd = create && (canEdit || (!readable && active !== false))
   // Only editors pick roles, and not every editor may list them: the member list never waits on this read.
   const rolesReadable = rolesSource(me, orgId) !== undefined
-  const rolesEnabled = canEdit && rolesReadable && !pinned
+  const rolesEnabled = canEdit && (create || update) && rolesReadable && !pinned
   const roles = useQuery({ ...orgRolesQuery(me, orgId), enabled: rolesEnabled })
   // A definitions query that never ran is not a failed one: a reader without it goes by the complete member list.
   const tenantKnown = !rolesEnabled || roles.isSuccess
   // Custom definitions count only from a successful read: a failed one offers built-ins alone.
   const custom = roles.isSuccess ? roles.data : undefined
   const roleCounts = customRoleCounts(custom ?? [])
-  const roleNames = [...new Set(["admin", "member", ...(custom ?? []).map((r) => r.role)])]
+  const roleNames = [...new Set([...(giveAdmin ? ["admin"] : []), "member", ...(custom ?? []).map((r) => r.role)])]
   const showSince = members.some((m) => m.createdAt)
   // The whole list is known only when the server says there is no more: counts and an exact total wait for that.
   const complete = query.isSuccess && query.data?.more === false, more = query.isSuccess && query.data?.more === true
@@ -522,7 +529,7 @@ export function Members({ orgId }: { orgId: string }) {
             icon={Users}
             title="No members yet"
             description="Add someone with an existing account so their sign-in tokens include this organization's roles and permissions."
-            action={canEdit
+            action={canAdd
               ? addButton
               : pinned && me.platformRead
                 ? <Button asChild variant="outline"><Link to="/system/staff">{me.staffManage === true ? "Manage instance admins" : "View instance admins"}</Link></Button>

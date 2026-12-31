@@ -9,6 +9,7 @@ import {
   AppShell, CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList, type Crumb,
   type NavGroup, ScopeSelector, type ShellAccount, type ShellApp, Skeleton,
 } from "@noovoleum/ui"
+import { may } from "./role-permissions"
 import { meAtom, myAppsAtom } from "./data"
 import { directoryDetailQuery, INSTANCE_ROLE, orgRole } from "./directory-data"
 import { proposalsQuery, waiting } from "./proposals-data"
@@ -59,7 +60,7 @@ function useCurrentOrg(): { org: Org | undefined; inUrl: boolean; member: boolea
 }
 const outsideOrg = (id: string): Org => ({ id, slug: id, name: "Organization", role: "", permissions: [] })
 export const isOrgAdmin = (role: string) => role.split(",").some((r) => r === "owner" || r === "admin")
-const canReadOrgAudit = (me: Me, org: Org) => isOrgAdmin(org.role) || !!me.auditRead
+export const canReadOrgAudit = (me: Me, org: Org) => !!me.auditRead || may(org, "audit:read")
 const staffLabel = (me: Me) => me.platformOwner ? INSTANCE_ROLE.platform_owner! : me.platformDeveloper ? INSTANCE_ROLE.platform_developer! : null
 
 export function Shell() {

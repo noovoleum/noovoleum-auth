@@ -309,6 +309,20 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             close_sidebar()
             page.unroute("**/v1/me", limited)
 
+            # Only local audit access: sidebar and quick search lead to the same page.
+            observer = {**ORGS[1], "role": "observer", "may": ["audit:read"]}
+            page.route("**/v1/me", local := lambda r: r.fulfill(json={"user": ME["user"], "orgs": [observer]}))
+            page.goto(origin + "/orgs/bpp-th/overview")
+            expect(open_sidebar().get_by_role("link", name="Audit log", exact=True)).to_have_attribute("href", "/orgs/bpp-th/audit")
+            close_sidebar()
+            page.keyboard.press("Control+k")
+            page.get_by_placeholder("Jump to an organisation or page…").fill("Brantika Partners audit")
+            page.get_by_role("option", name="Audit log", exact=True).click()
+            expect(page).to_have_url(origin + "/orgs/bpp-th/audit")
+            page.unroute("**/v1/me", local)
+            page.goto(origin + "/orgs/nusantara/overview")
+            page.wait_for_function("localStorage.getItem('noov.auth.lastOrg.ratna') === 'nusantara'")
+
             # 1h. Nobody without platform access is offered it, and a direct link there shows none of its pages.
             page.route("**/v1/me", tenant := lambda r: r.fulfill(json={"user": ME["user"], "orgs": ORGS}))
             page.goto(origin + "/")

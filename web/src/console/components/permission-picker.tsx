@@ -8,6 +8,7 @@ import {
   DropdownMenuTrigger, HoverCard, HoverCardContent, HoverCardTrigger, Popover, PopoverContent, PopoverTrigger,
   cn,
 } from "@noovoleum/ui"
+import { authPermissions, authRows } from "../role-permissions"
 import { appDisplayNames, splitPermission } from "../data"
 
 const RANK = ["view", "read", "create", "edit", "manage"]
@@ -122,13 +123,16 @@ function BulkMenuItems({ permissions, onSelect }: { permissions: readonly string
 }
 
 /** Locked permission: greyed, cannot be ticked (only unticked if already stored), and explains why on hover, focus, and tap. */
-function LockedAction({ permission, action, selected, readOnly, orgId, canOpenAppsAndFeatures, onUntick }: {
+const notHeld = "You don’t have this yourself, so you can’t give it."
+const missing = "This organization does not have this."
+function LockedAction({ reason, permission, action, selected, readOnly, orgId, canOpenAppsAndFeatures, onUntick }: {
   permission: string
   action: string
   selected: boolean
   readOnly?: boolean
   orgId?: string
   canOpenAppsAndFeatures?: boolean
+  reason?: string
   onUntick: () => void
 }) {
   const [open, setOpen] = useState(false)
@@ -136,7 +140,7 @@ function LockedAction({ permission, action, selected, readOnly, orgId, canOpenAp
 
   return (
     <span className="inline-flex min-h-6 touch:min-h-11 items-center gap-1.5 whitespace-nowrap text-sm text-muted-foreground/75">
-      <Checkbox
+      <Checkbox className="dark:data-disabled:opacity-100 dark:border-muted-foreground/75"
         checked={selected}
         disabled={readOnly || !selected}
         aria-label={permission}
@@ -173,8 +177,8 @@ function LockedAction({ permission, action, selected, readOnly, orgId, canOpenAp
           </button>
         </PopoverTrigger>
         <PopoverContent align="end" className="w-64 p-3 text-xs leading-relaxed">
-          <p className="text-foreground">This organization does not have this feature.</p>
-          {canOpenAppsAndFeatures && orgId ? (
+          <p className="text-foreground">{reason ?? "This organization does not have this feature."}</p>
+          {reason === notHeld ? null : canOpenAppsAndFeatures && orgId ? (
             <Link
               to="/system/organizations/$id/apps"
               params={{ id: orgId }}
@@ -283,6 +287,8 @@ export function PermissionPicker({
   onToggle,
   onToggleMany,
   allowed,
+  tenant,
+  held,
   orgId,
   orgName,
   canOpenAppsAndFeatures,
@@ -303,6 +309,9 @@ export function PermissionPicker({
   onToggle?: (permission: string, on: boolean) => void
   onToggleMany?: (changes: ReadonlyArray<{ permission: string; on: boolean }>) => void
   allowed?: (permission: string) => boolean
+  /** Include the organization’s own permissions. An empty built-in starts folded. */
+  tenant?: "builtin" | "custom"
+  held?: (permission: string) => boolean
   orgId?: string
   /** The organization's name, for the sentence under a feature it may not use. */
   orgName?: string
@@ -313,7 +322,7 @@ export function PermissionPicker({
 }) {
   const [query, setQuery] = useState("")
 
-  const grantableSet = useMemo(() => new Set(apps.flatMap((a) => a.permissions)), [apps])
+  const grantableSet = useMemo(() => new Set([...(tenant ? authPermissions : []), ...apps.flatMap((a) => a.permissions)]), [apps, tenant])
   const displayNameByApp = useMemo(() => {
     const map = new Map<string, string | undefined>()
     for (const a of allApps ?? []) map.set(a.app, a.displayName)
@@ -406,18 +415,27 @@ export function PermissionPicker({
     for (const [app, extras] of [...extraByApp.entries()].sort(([a], [b]) => a.localeCompare(b))) {
       if (!knownApps.has(app)) out.push(buildSection(app, displayNameByApp.get(app), [], undefined, extras))
     }
+    if (tenant) out.unshift({
+      app: "@organization", displayName: "NoovAuth", registeredPermissions: authPermissions, extraPermissions: [],
+      resources: authRows.map(({ title, description, actions }) => ({
+        key: title, id: title, fullResource: title, description, kind: "normal",
+        actions: Object.entries(actions).map(([permission, action]) => ({ permission, action, kind: "normal" })),
+      })),
+    })
     return out
-  }, [apps, grantableSet, registered, selected, stored, hideWildcards, displayNameByApp])
+  }, [apps, grantableSet, registered, selected, stored, hideWildcards, displayNameByApp, tenant])
 
   const names = useMemo(() => appDisplayNames(sections), [sections])
 
   const autoOpenedRef = useRef<Set<string>>(new Set())
   const initializedRef = useRef(false)
   const [openApps, setOpenApps] = useState<Set<string>>(() => {
-    if (!sections.length) return new Set()
+    if (!sections.length) return new Set<string>()
     initializedRef.current = true
     const initial = new Set<string>()
-    if (sections.length <= 3) {
+    if (tenant === "builtin") {
+      for (const s of sections) if (s.registeredPermissions.some((p) => selected.has(p))) initial.add(s.app)
+    } else if (sections.length <= 3) {
       for (const s of sections) initial.add(s.app)
     } else {
       for (const s of sections) {
@@ -478,7 +496,8 @@ export function PermissionPicker({
       .filter((s) => s.resources.length > 0)
   }, [sections, words, names])
 
-  const isAllowed = (p: string) => allowed?.(p) ?? true
+  const reason = (p: string) => allowed && !allowed(p) ? missing : held && !held(p) ? notHeld : undefined
+  const isAllowed = (p: string) => !reason(p)
 
   const applyOne = (p: string, on: boolean) => {
     if (readOnly) return
@@ -507,7 +526,7 @@ export function PermissionPicker({
           : [],
       ),
     ),
-    [filteredSections, allowed],
+    [filteredSections, allowed, held],
   )
 
   return (
@@ -652,7 +671,7 @@ export function PermissionPicker({
                                 (res.kind === "not-grantable" || res.kind === "wildcard") && "text-muted-foreground",
                               )}
                             >
-                              {resourceTitle(res.id)}
+                              {section.app === "@organization" ? res.id : resourceTitle(res.id)}
                             </div>
                             {res.kind === "normal" && (() => {
                               const u = usage?.(section.app, res.id)
@@ -665,10 +684,12 @@ export function PermissionPicker({
                         </div>
 
                         <div className="min-w-0">
-                          <ResourceDescription description={res.description} kind={res.kind} />
+                          {section.app === "@organization"
+                            ? <p className="text-[13px] leading-snug text-muted-foreground">{res.description}</p>
+                            : <ResourceDescription description={res.description} kind={res.kind} />}
                         </div>
 
-                        <div className="flex max-w-full flex-wrap justify-start gap-x-3.5 gap-y-1 rounded-lg border px-2.5 py-1.5 @[560px]:max-w-[19.5rem] @[560px]:justify-end @[560px]:justify-self-end">
+                        <div className={cn("flex max-w-full flex-wrap justify-start gap-x-3.5 gap-y-1 @[560px]:max-w-[19.5rem] @[560px]:justify-end @[560px]:justify-self-end", !tenant && "rounded-lg border px-2.5 py-1.5")}>
                           {res.actions.map(({ action, permission, kind }) => {
                             const checked = selected.has(permission)
                             if (kind !== "normal") {
@@ -698,6 +719,7 @@ export function PermissionPicker({
                                   key={permission}
                                   permission={permission}
                                   action={action}
+                                  reason={tenant ? reason(permission) : undefined}
                                   selected={checked}
                                   readOnly={readOnly}
                                   orgId={orgId}
@@ -714,7 +736,7 @@ export function PermissionPicker({
                                   !readOnly && "cursor-pointer",
                                 )}
                               >
-                                <Checkbox
+                                <Checkbox className={tenant && readOnly ? "data-disabled:opacity-100 dark:border-muted-foreground/75" : undefined}
                                   checked={checked}
                                   disabled={readOnly}
                                   aria-label={permission}
@@ -725,7 +747,14 @@ export function PermissionPicker({
                             )
                           })}
                         </div>
-                        {res.kind === "normal" && res.actions.every((a) => !isAllowed(a.permission)) && (
+                        {tenant && res.kind === "normal" && [missing, notHeld].map((why) => {
+                          const locked = res.actions.filter((a) => reason(a.permission) === why)
+                          return locked.length ? <p key={why} className="border-t border-dashed bg-muted/40 px-2.5 py-2 text-xs text-muted-foreground @[560px]:col-span-3">
+                            <Lock aria-hidden className="mr-1 inline size-3" />
+                            {locked.length < res.actions.length && `${locked.map((a) => niceLabel(a.action)).join(", ")}: `}{why}
+                          </p> : null
+                        })}
+                        {!tenant && res.kind === "normal" && res.actions.every((a) => !isAllowed(a.permission)) && (
                           // Visible without a hover, so a phone reads the reason too; the link only for those who may open the page.
                           <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-dashed bg-muted/40 px-2.5 py-2 text-xs text-muted-foreground @[560px]:col-span-3">
                             <span>{orgName ? `${orgName} may not use this.` : "This organization may not use this."}</span>
