@@ -329,6 +329,13 @@ export async function askTools(s: Session, app: string, signal?: AbortSignal, or
 }
 
 /** For the page that connects an agent: the apps with a change that runs only because the person said so. A read allowed by
- *  choice says nothing about changes. */
-export const appsUnasked = async (c: Reader, userId: string) =>
-  (await c.query<{ app: string }>(`select distinct app from mcp_setting where user_id=$1 and setting='allow' and not reads order by app`, [userId])).rows.map((r) => r.app)
+ *  choice says nothing about changes, and an organization's ask or block on that change means it does not run without asking. */
+export const appsUnasked = async (c: Reader, userId: string) => {
+  const rows: { app: string; tool: string }[] = (await c.query<{ app: string; tool: string }>(`select distinct app,tool from mcp_setting where user_id=$1 and setting='allow' and not reads order by app`, [userId])).rows
+  const entries = await appEntries(userId, c), out: string[] = []
+  for (const app of [...new Set(rows.map((r) => r.app))]) {
+    const decideOne = await policy(c, userId, app, entries)
+    if (rows.some((r) => r.app === app && decideOne(r.tool, "runs").choice === "allow")) out.push(app)
+  }
+  return out
+}

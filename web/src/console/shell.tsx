@@ -50,11 +50,16 @@ export function useAddress(ref: string, address: string | null | undefined) {
 /** How links name an organization: its slug, or the id until that is known. */
 export const orgRef = (me: Me, id: string) => findOrg(me, id)?.slug ?? id
 /** The org this page is about (URL), else the remembered one. `inUrl` is false on non-org routes; `member` is false when
- *  an operator opens an org they don't belong to (its pages still work; we just don't know its name here). */
-function useCurrentOrg(): { org: Org | undefined; inUrl: boolean; member: boolean } {
+ *  an operator opens an org they don't belong to (its pages still work; we just don't know its name here). On Approval
+ *  Settings the organization in the address is the top bar's choice, kept in step with it. */
+export function useCurrentOrg(): { org: Org | undefined; inUrl: boolean; member: boolean } {
   const me = useMe()
   const { orgId } = useParams({ strict: false }) as { orgId?: string }
-  if (!orgId) return { org: rememberedOrg(me), inUrl: false, member: true }
+  const { pathname, search } = useLocation()
+  if (!orgId) {
+    const chosen = pathname === "/approvals/settings" ? (search as { org?: string }).org : undefined
+    return { org: (chosen ? findOrg(me, chosen) : undefined) ?? rememberedOrg(me), inUrl: false, member: true }
+  }
   const fromUrl = findOrg(me, orgId)
   return { org: fromUrl ?? outsideOrg(orgId), inUrl: true, member: !!fromUrl }
 }
@@ -244,6 +249,12 @@ function Frame() {
   const find = React.useCallback(() => setFinding((o) => !o), [])
   React.useEffect(() => { if (inUrl && member && org) remember(me.user.id, org.id) }, [inUrl, member, org, me.user.id])
   React.useEffect(() => {
+    if (pathname !== "/approvals/settings") return
+    const chosen = (search as { org?: string }).org
+    const found = chosen ? findOrg(me, chosen) : undefined
+    if (found) remember(me.user.id, found.id)
+  }, [pathname, search, me])
+  React.useEffect(() => {
     // The address is already /dev while this frame is on its way out.
     if (/^\/dev(\/|$)/.test(pathname)) return
     left.any = { userId: me.user.id, pathname, link: { to: pathname, search, hash } as LinkProps }
@@ -297,9 +308,15 @@ function Frame() {
     ]
   }
 
-  // Switching keeps the page when the other organization has it, else opens its overview.
+  // Switching keeps the page when the other organization has it, else opens its overview. Approval Settings keeps its
+  // side and app: its organization comes from this selector, and the address follows it so a draft asks before it changes.
   const selectOrg = (id: string) => {
     const to = me.orgs.find((o) => o.id === id)!
+    if (pathname === "/approvals/settings") {
+      const here = search as { app?: string; side?: "organization"; org?: string }
+      void navigate({ to: "/approvals/settings", search: { ...here, org: id } })
+      return
+    }
     remember(me.user.id, id)
     const pages = orgEntries(me, to).filter((e) => e.show)
     const here = inUrl ? inOrg.findIndex((e) => isAt(e, pathname)) : -1

@@ -21630,6 +21630,32 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     } finally { for (const id of [child, middle, parent]) await dropOffice(id) }
   }), 120_000)
 
+  test("organization limits: the connect page names an app only when a change still runs without asking", () => at(async () => {
+    await fresh(); await steps.reset(); await none()
+    const org = await office("North", "admin")
+    const unasked = async () => (await pageOf((await offer()).query)).page.unasked
+    try {
+      await holds([bView]) // A is reachable through this organization alone, so its block stops the call
+      await qa(`delete from mcp_setting where user_id=$1`, [me])
+      await qa(`delete from mcp_limit where org_id=$1`, [org])
+      await qa(`insert into mcp_setting(user_id,app,reads,tool,setting) values($1,$2,false,'ticket_close','allow')`, [me, A])
+      expect(await unasked(), "no limit").toEqual([A])
+      await rule(org, "ask", "ticket_close", false)
+      expect(await unasked(), "organization asks").toEqual([])
+      await qa(`delete from mcp_limit where org_id=$1`, [org])
+      await rule(org, "block", "ticket_close", false)
+      expect(await unasked(), "organization blocks").toEqual([])
+      await qa(`delete from mcp_limit where org_id=$1`, [org])
+      await rule(org, "ask", "", false)
+      expect(await unasked(), "group asks").toEqual([])
+      await rule(org, "allow", "ticket_close", false)
+      expect(await unasked(), "exception runs").toEqual([A])
+    } finally {
+      await holds([aView, aEdit, bView])
+      await qa(`delete from mcp_setting where user_id=$1`, [me]); await qa(`delete from mcp_limit where org_id=$1`, [org]); await dropOffice(org)
+    }
+  }), 120_000)
+
   // Rule 18: app agents outlive the sign-in. The last tests here, because they end this person's sessions and then the person.
   type Tokens = { access_token: string; refresh_token: string }
   const inBrowser = async <T,>(who: Jar, f: () => Promise<T>) => { const was = jar; jar = who; try { return await f() } finally { jar = was } }

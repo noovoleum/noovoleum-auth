@@ -121,8 +121,11 @@ const organizationTemplate = createRoute({ getParentRoute: () => shell, path: "/
 const staff = createRoute({ getParentRoute: () => shell, path: "/system/staff", component: PlatformStaff })
 const approvals = createRoute({ getParentRoute: () => shell, path: "/approvals", validateSearch: (search: Record<string, unknown>) => ({ id: typeof search.id === "string" ? search.id.slice(0, 64) : undefined }),
   component: () => <ProposalsPage id={approvals.useSearch().id} /> })
-const asks = createRoute({ getParentRoute: () => shell, path: "/approvals/settings", validateSearch: (search: Record<string, unknown>) => ({ app: typeof search.app === "string" ? search.app.slice(0, 32) : undefined }),
-  component: () => <AsksPage app={asks.useSearch().app} /> })
+const asks = createRoute({ getParentRoute: () => shell, path: "/approvals/settings", validateSearch: (search: Record<string, unknown>) => ({
+  app: typeof search.app === "string" ? search.app.slice(0, 32) : undefined,
+  side: search.side === "organization" ? "organization" as const : undefined,
+  org: typeof search.org === "string" ? search.org.slice(0, 64) : undefined,
+}), component: () => { const s = asks.useSearch(); return <AsksPage app={s.app} side={s.side} org={s.org} /> } })
 const sessions = createRoute({ getParentRoute: () => shell, path: "/system/sessions", component: SessionsPage })
 // Merged System settings (CONSOLE §2 pages 1+10+11): one page, deep-linked by section.
 // The old /system/overview and /system/system paths keep working as redirects.
