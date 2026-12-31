@@ -87,8 +87,8 @@ function AppAccessLine({
   return (
     <div className="flex min-w-0 items-baseline gap-2.5 text-sm">
       <span className="max-w-[45%] shrink-0 truncate whitespace-nowrap text-muted-foreground">
-        {info.name}
-        {info.disambiguate && <span className="ml-1 font-mono text-xs">{info.disambiguate}</span>}
+        {info.text}
+        {info.text === "NoovAuth" && !compact && <span className="ml-1.5 text-xs tabular-nums">{onCount} of {total}</span>}
       </span>
       <div ref={slotRef} className="min-w-0 flex-1">
         <span ref={chipsRef} hidden={compact} className="flex flex-wrap gap-x-1.5 gap-y-1">
@@ -261,15 +261,17 @@ function RolePeopleCell({ people, count, more }: { people?: readonly RolePerson[
   )
 }
 
-function summary(row: RoleListRow, names: ReadonlyMap<string, AppNameInfo>) {
+function summary(row: RoleListRow, names: ReadonlyMap<string, AppNameInfo>, grantable: ReadonlySet<string>) {
   if (row.instance) return PLATFORM_DESCRIPTION[row.instance]
   if (row.unavailable) return row.unavailable
   if (row.builtin === "member") return "Nothing on its own"
+  if (row.builtin === "admin") return "Everything but making owners"
+  if (row.builtin === "owner") return "Everything available here"
   if (!row.permissions) return "Permissions unavailable"
   const counts = new Map<string, number>()
   for (const p of row.permissions) {
     const id = p.split(":")[0]!
-    const title = authPermissions.includes(p) ? "NoovAuth" : names.get(id)?.text ?? id
+    const title = authPermissions.includes(p) ? "NoovAuth" : !grantable.has(p) ? "Unavailable" : names.get(id)?.text ?? id
     counts.set(title, (counts.get(title) ?? 0) + 1)
   }
   return [...counts].map(([name, n]) => `${name} ${n}`).join(" · ") || "No permissions"
@@ -313,6 +315,7 @@ export function RolesTable({
     return [...map.values()]
   }, [apps, rows])
   const names = useMemo(() => appDisplayNames(allAppsForNames), [allAppsForNames])
+  const grantable = useMemo(() => new Set(apps.flatMap((a) => a.permissions)), [apps])
 
   const needle = q.trim().toLowerCase()
   const filtered = useMemo(() => {
@@ -320,10 +323,10 @@ export function RolesTable({
     const words = needle.split(/\s+/).filter(Boolean)
     return rows.filter((r) => {
       const appTexts = [...new Set((r.permissions ?? []).map((p) => names.get(p.split(":")[0]!)?.text ?? p.split(":")[0]!))]
-      const hay = [r.name, summary(r, names), r.instance || r.builtin ? "built-in" : "", ...(r.permissions ?? []), ...appTexts].join(" ").toLowerCase()
+      const hay = [r.name, summary(r, names, grantable), r.instance || r.builtin ? "built-in" : "", ...(r.permissions ?? []), ...appTexts].join(" ").toLowerCase()
       return words.every((w) => hay.includes(w))
     })
-  }, [rows, needle, names])
+  }, [rows, needle, names, grantable])
 
   const go = useCallback(
     (roleKey: string, tab: "permissions" | "people") => {
@@ -381,7 +384,7 @@ export function RolesTable({
           cell: ({ row }) => (
             <>
               <div className="max-lg:hidden"><RoleAccessCell row={row.original} apps={apps} names={names} known={known} /></div>
-              <div className="truncate text-xs lg:hidden">{summary(row.original, names)}</div>
+              <div className="truncate text-xs lg:hidden">{summary(row.original, names, grantable)}</div>
             </>
           ),
         }),
@@ -427,7 +430,7 @@ export function RolesTable({
           },
         }),
       ]),
-    [apps, names, known, stale, slug, go, me.platformRead, me.userRead, navigate],
+    [apps, names, known, grantable, stale, slug, go, me.platformRead, me.userRead, navigate],
   )
 
   const table = useTable({

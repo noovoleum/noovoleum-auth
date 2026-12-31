@@ -203,7 +203,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 {
                     "id": "portal_staff",
                     "name": "Portal staff",
-                    "permissions": ["portal-admin-dev:staff:access"],
+                    "permissions": ["portal-admin-dev:staff:access", "portal-a:feed:read", "portal-b:feed:read"],
                     "version": 1,
                     "members": ["m-ratna"],
                 },
@@ -312,6 +312,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             def shot(name):
                 page.evaluate("document.fonts.ready")
+                page.wait_for_function("!document.querySelector('[data-starting-style],[data-ending-style]')")
                 assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), f"{name} ({width}px {theme}): horizontal overflow"
                 if screenshots:
                     page.screenshot(path=f"{screenshots}/{name}-{width}-{theme}.png", animations="disabled", full_page=True)
@@ -956,6 +957,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             role_list = origin + "/orgs/nusantara/roles"
             owner_row = page.locator("tbody tr").filter(has=page.get_by_role("link", name="owner", exact=True))
             expect(owner_row.get_by_text("Built-in", exact=True).filter(visible=True)).to_be_visible()
+            if not phone:
+                expect(owner_row.get_by_text("8 of 10", exact=True)).to_be_visible()
             expect(page.get_by_role("table", name="Roles", exact=True)).to_be_visible()
             full = page.locator("tbody tr", has_text="full_ops")
             expect(full.get_by_text("Nexus 23", exact=True) if phone else full.get_by_role("button", name="23 of 24", exact=True)).to_be_visible()
@@ -1051,7 +1054,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             me_state.update(orgRead=False, orgManage=False)
             stored = {"ac": ["read"], "audit": ["read"], "nexus:box": ["read", "command"], "team": ["update"],
                       "invitation": ["cancel"], "retired:thing": ["view"], "member": ["create"], "sso:connection": ["read"]}
-            tenant_roles.append({"role": "assistant", "id": "ra", "permission": stored})
+            tenant_roles.append({"role": "assistant", "id": "ra", "permission": deepcopy(stored)})
             page.goto(role_list + "/assistant")
             expect(check("ac:read")).to_have_count(0)
             expect(check("ac:update")).to_be_enabled()
@@ -1059,6 +1062,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert check("sso:connection:manage").is_disabled(), "unheld single sign-on permission"
             expect(page.get_by_text("Whoever manages single sign-on", exact=False)).to_be_visible()
             expect(page.get_by_role("button", name="Delete assistant")).to_have_count(0)
+            expect(auth.get_by_text("You don’t have this yourself", exact=False).first).to_be_visible()
             expect(check("nexus:box:edit")).to_be_disabled()
             shot("role-custom")
             check("nexus:box:command").click()
@@ -1069,10 +1073,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 check(p).click()
                 expect(check(p)).to_be_disabled()
             check("ac:update").click()
+            # A delegate cannot change a role whose old grants exceed their own, even to remove those grants.
+            tenant_update_error[0] = (403, "forbidden")
             save_role.click()
-            expect(save_role).to_have_count(0)
+            expect(page.get_by_role("alert").filter(has_text="You can’t change this role")).to_be_visible()
+            assert check("ac:update").is_checked() and not check("team:update").is_checked()
             assert tenant_updates[-1][2]["was"] == stored, "was must preserve the entire stored map"
             assert sorted(tenant_updates[-1][2]["permission"]["ac"]) == ["read", "update"]
+            page.get_by_role("region", name="Unsaved changes").get_by_role("button", name="Discard").click()
             tenant_roles.pop()
             me_state.update(original)
             limit.pop("blocked")
@@ -1347,7 +1355,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(popover).to_have_count(0)
             # The row under the feature names this organization and, for somebody who may not open the page, only the way to ask.
             tenant_nexus = page.locator('section[aria-label="Nexus"]')
-            expect(tenant_nexus.get_by_text("This organization does not have this.", exact=True)).to_be_visible()
+            expect(tenant_nexus.get_by_text("This organization does not have this.", exact=True).first).to_be_visible()
             expect(tenant_nexus.get_by_role("link", name="Allow in Apps and features →", exact=True)).to_have_count(0)
             me_state["orgRead"] = True
 

@@ -671,7 +671,7 @@ export function PermissionPicker({
                                 (res.kind === "not-grantable" || res.kind === "wildcard") && "text-muted-foreground",
                               )}
                             >
-                              {resourceTitle(res.id)}
+                              {section.app === "@organization" ? res.id : resourceTitle(res.id)}
                             </div>
                             {res.kind === "normal" && (() => {
                               const u = usage?.(section.app, res.id)

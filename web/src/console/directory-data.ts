@@ -89,7 +89,7 @@ export async function answered(url: string, options?: RequestInit): Promise<Resp
     if (code === "member_exists") throw fail("That user is already a member of this organization.")
     if (code === "last_owner") throw fail("The last owner cannot be removed. Make another member an owner first.")
     if (code === "inactive_org") throw fail("This organization is not active.")
-    if (code === "protected_member") throw fail("This membership is protected.")
+    if (code === "protected_member") throw fail("You can’t change this membership. Ask an owner to check the person’s existing access and the roles you chose.")
     if (code === "too_many_roles") throw fail("One person can hold up to 50 roles here.")
     if (code === "org_template_version") throw fail("Someone else changed this template while you were editing. Reload it to see the latest version before saving.")
     if (code === "org_template_name") throw fail("Another template has this name. Choose a different one.")
