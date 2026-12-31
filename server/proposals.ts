@@ -6,7 +6,7 @@ import { needsStrong } from "../shared/step-up.ts"
 import { adminTool, describeChange, proofFor, keyHash } from "./admin-tools.ts"
 import { ManifestError } from "./acl.ts"
 import { writeAudit } from "./audit-write.ts"
-import { asActor, pool, type Actor, type Reader } from "./db.ts"
+import { asActor, pool, readSnapshot, type Actor, type Reader } from "./db.ts"
 import { boundedBody, stepUp, transaction } from "./engine.ts"
 import { mcpConnection, mcpSignedIn, type McpToken } from "./guards.ts"
 import { MCP_ADMIN_TOOLS, MCP_RESOURCE } from "./mcp-resource.ts"
@@ -162,10 +162,10 @@ const isOpen = (p: Row, digest: unknown) => {
 const chosenFor = async (c: Reader, p: Row) => (await settings(c, p.user_id, p.app)).filter((r) => r.tool === p.tool).sort((a, b) => Number(a.reads) - Number(b.reads))
 /** GET /v1/mcp/proposals: this person's own, 30 days. At most 200, but never without one that waits or whose outcome is unknown. Arguments while it can still be decided, and when its outcome is unknown. A row made by a release that knew no critical flag has only its locked one, which says the same. */
 export const listProposals = async (s: Session) => {
-  const rows = await transaction(async (c) => {
+  const rows = await readSnapshot(async (c) => {
     const { rows } = await c.query<Row & { canRemember?: boolean }>(`select * from (select * from mcp_proposal where user_id=$1 and created_at>now()-interval '30 days'
       order by status in ('open','running','unknown') desc,created_at desc,id limit 200) p order by created_at desc,id`, [s.user.id])
-    // Only open requests (at most ten) need the live policy. Release the lock before unsealing arguments.
+    // Only open requests (at most ten) need the live policy. Release the snapshot before unsealing arguments.
     for (const p of rows) if (p.status === "open" && !(p.critical ?? p.locked) && p.expires_at.getTime() > Date.now()) p.canRemember = (await stillAllowed(c, p)).canRemember
     return rows
   })
@@ -230,7 +230,7 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
   }
   if (remember !== undefined && remember !== true) return refuse(400, "invalid_request")
   const cookies: string[] = []
-  const { carried, locked } = await transaction(async (c) => {
+  const { carried, locked } = await readSnapshot(async (c) => {
     const p = await mine(c, s, id)
     isOpen(p, digest)
     if (p.kind === "admin" && !MCP_ADMIN_TOOLS) return refuse(409, "admin_unavailable")

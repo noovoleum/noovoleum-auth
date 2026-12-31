@@ -48,7 +48,7 @@ export async function policy(c: Reader, userId: string, app: string, entries: Or
     const limit = (id: string) => decide(limits[id] ?? [], tool, kind === "reads" ? "reads" : "runs")
     const blocked = ids.filter((id) => limit(id) === "block")
     const kept = orgs.filter((e) => !e.path.some((id) => blocked.includes(id)))
-    const omitted = [...new Map(orgs.filter((e) => !kept.includes(e)).map((e) => [e.id, e.name])).values()]
+    const omitted = [...new Map(orgs.filter((e) => !kept.includes(e)).map((e) => [e.id, e.slug])).values()]
     const asks = ids.filter((id) => limit(id) === "ask" && (platform || kept.some((e) => e.path.includes(id))))
     const choice: Choice = own === "block" || (platform ? blocked.length : !kept.length) ? "block" : asks.length ? "ask" : own
     const canRemember = choice !== "block" && !asks.length && kind !== "always" && !personal.some((r) => !r.tool && r.reads === (kind === "reads"))
@@ -125,11 +125,12 @@ export async function saveSettings(c: Reader, userId: string, app: string, chang
   const { table, key, id } = target(userId, org)
   const rows = await settings(c, userId, app, org)
   const after = applyChanges(rows, changes, org !== undefined)
-  // Existing rows carry at. A newly chosen row, even with the same value, has no time yet.
-  const kept = after.filter((r) => "at" in r)
+  // A group can replace a single choice without dropping its old timestamp. Preserve only untouched rows.
+  const previous = new Map(rows.map((r) => [`${r.reads}:${r.tool}`, r.setting]))
+  const { kept = [], fresh = [] } = Object.groupBy(after, (r) =>
+    "at" in r && previous.get(`${r.reads}:${r.tool}`) === r.setting ? "kept" : "fresh")
   await c.query(`delete from ${table} where ${key}=$1 and app=$2 and (reads,tool) not in
     (select reads,tool from jsonb_to_recordset($3) as k(reads boolean,tool text))`, [id, app, JSON.stringify(kept)])
-  const fresh = after.filter((r) => !("at" in r))
   if (fresh.length) await c.query(`insert into ${table}(${key},app,reads,tool,setting${org ? ',"by"' : ''})
     select $1,$2,reads,tool,setting${org ? ',$4' : ''} from jsonb_to_recordset($3) as r(reads boolean,tool text,setting text)`,
   [id, app, JSON.stringify(fresh), ...(org ? [userId] : [])])
@@ -138,7 +139,7 @@ export async function saveSettings(c: Reader, userId: string, app: string, chang
     { userId, orgId: org, app, ...(tool && { operation: tool }), reads, setting: to, ask: to !== "allow" })
 }
 
-export const listAsks = (s: Session, org?: string) => transaction(async (c) => {
+export const listAsks = (s: Session, org?: string) => readSnapshot(async (c) => {
   const userId = s.user.id, apps = await appsOf(c, await appsFor(c, userId, org))
   const { table, key, id } = target(userId, org)
   const { rows } = await c.query<SavedChoice & { app: string }>(`select app,tool,reads,setting from ${table} where ${key}=$1 order by app,tool`, [id])
@@ -255,7 +256,7 @@ export async function changeAsk(s: Session, r: Request, app: string, org?: strin
  *  ponytail: the five newest that reach the app. What an older one says differently does not show. */
 export async function askTools(s: Session, app: string, signal?: AbortSignal, org?: string) {
   if (!App.safeParse(app).success) return refuse(404, "not_found")
-  const held = await transaction(async (c) => {
+  const held = await readSnapshot(async (c) => {
     if (!(await appsFor(c, s.user.id, org)).some((p) => p.startsWith(`${app}:`))) return refuse(404, "not_found")
     return app === "auth" ? mcpHeld(s.user.id, "admin", c) : null
   })

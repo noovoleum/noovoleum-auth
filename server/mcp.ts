@@ -212,7 +212,7 @@ async function callApps(caller: Caller["Service"], name: string, input: unknown)
       open: (app, _kind, tool, change) => { const counted = !asked.size || asked.has(app); asked.add(app); return inPlace(() => openApp(token, app, counted, tool, change)) },
       // If this fails, the same call only asks once more.
       settled: (mark) => inPlace(() => settled(mark)).catch((e) => console.error("mcp call not settled", e instanceof Error ? e.name : "unknown")),
-      choices: (app) => inPlace(() => transaction(async (c) => {
+      choices: (app) => inPlace(() => readSnapshot(async (c) => {
         // A connection that ended since the gate is a token question, not a permission one: a 401 lets the client renew.
         const live = await mcpConnection(c, token)
         if (live?.kind !== "app") return refuse(401, "not_connected")
