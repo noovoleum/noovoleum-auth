@@ -18260,7 +18260,7 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
       const first = await uidOf()
       expect(first).toMatch(/^[0-9a-f-]{36}$/)
       expect((await call(operatorJar, `/templates/${id}`, "DELETE")).status).toBe(200)
-      expect((await save({ name: "P27 role", permissions: ["nexus:box:write"], version: 1 })).status).toBe(200)
+      expect((await save({ name: "P27 role", permissions: ["nexus:box:command"], version: 1 })).status).toBe(200)
       const second = await uidOf()
       expect(second).not.toBe(first)
       const memberId = (await call(operatorJar, "/members", "POST", { email: memberEmail, role: "member" })).body.id as string
@@ -18354,7 +18354,7 @@ describe("Organization permissions", () => {
         body: JSON.stringify({ ...manifest(3, { bin: ["read"] }), confirm_removals: [`${appName}:box:write`] }) })
       expect(r.status).toBe(200)
     } finally {
-      await qa(`delete from "organizationRole" where "organizationId"=$1`, [org])
+      await qaRepair(`delete from "organizationRole" where "organizationId"=$1`, [org])
       await qa(`delete from member where "organizationId"=$1`, [org])
       await qa(`delete from acl_org_ceiling where org_id=$1`, [org])
       await qa(`update organization set deleted_at=now() where id=$1`, [org])

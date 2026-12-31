@@ -287,11 +287,15 @@ export function MemberRoles({ orgId, memberId }: { orgId: string; memberId: stri
                 ? <EmptyState icon={KeyRound} title="No roles yet" description="Create one first, for example “Warden user”." action={<Button asChild><Link to="/orgs/$orgId/roles" params={{ orgId: orgRef(me, orgId) }}>Go to Roles</Link></Button>} />
                 : <AssignPicker noun={{ one: "role", many: "roles" }} items={items} held={held} disabled={checking} picks={[picks, setPicks]} saving={[saving, setSaving]}
                     save={async (add, remove) => {
-                      const byKey = new Map<string, AppRole>((appRoles.data ?? []).map((r: AppRole) => [appRoleKey(r), r]))
-                      const pick = (keys: string[]) => keys.flatMap((key) => byKey.get(key) ? [byKey.get(key)!] : [])
-                      const addRoles = pick(add), removeRoles = pick(remove)
-                      const uids = Object.fromEntries([...addRoles, ...removeRoles].filter((r: AppRole) => r.uid).map((r: AppRole) => [r.id, r.uid!]))
-                      await changeMemberRoles(orgId, memberId, addRoles.map((r: AppRole) => r.id), removeRoles.map((r: AppRole) => r.id), Object.keys(uids).length ? uids : undefined)
+                      if (pinned) {
+                        const byKey = new Map<string, AppRole>((appRoles.data ?? []).map((r: AppRole) => [appRoleKey(r), r]))
+                        const pick = (keys: string[]) => keys.flatMap((key) => byKey.get(key) ? [byKey.get(key)!] : [])
+                        const addRoles = pick(add), removeRoles = pick(remove)
+                        const uids = Object.fromEntries([...addRoles, ...removeRoles].filter((r: AppRole) => r.uid).map((r: AppRole) => [r.id, r.uid!]))
+                        await changeMemberRoles(orgId, memberId, addRoles.map((r: AppRole) => r.id), removeRoles.map((r: AppRole) => r.id), Object.keys(uids).length ? uids : undefined)
+                      } else {
+                        await changeMemberRoles(orgId, memberId, add, remove)
+                      }
                       toast.success(`Roles of ${memberName(member)} saved`)
                       await refresh()
                     }} />}

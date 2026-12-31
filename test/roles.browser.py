@@ -1129,7 +1129,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             for right in ("ac:create", "ac:delete"):
                 tenant["may"] = [right]
                 page.goto(role_list)
-                assert page.get_by_role("link", name="dispatcher", exact=True).is_visible(), "custom role list: " + right
+                expect(page.get_by_role("link", name="dispatcher", exact=True)).to_be_visible()
 
             tenant["may"] = ["ac:read", "ac:update", "ac:delete", "member:create", "audit:read"]
             tenant_roles.append({"role": "assistant", "id": "ra", "permission": {"audit": ["read"], "nexus:box": ["read"]}})
