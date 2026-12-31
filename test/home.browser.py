@@ -206,6 +206,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             def top(locator):
                 return locator.bounding_box()["y"]
 
+            def fresh_asks():  # let the page on its way out finish its requests, then count from the next load
+                page.wait_for_load_state("networkidle")
+                asked.clear()
+
             def open_sidebar():
                 if phone:
                     page.get_by_role("button", name="Toggle sidebar", exact=True).click()
@@ -358,7 +362,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # The decide right gone, with agents on: the access requests are neither read nor shown. Gone with agents off:
             # no section at all.
             state.update(me={**OWNER, "elevationDecide": False}, proposals_status=200)
-            asked.clear()
+            fresh_asks()
             page.reload()
             expect(waiting()).to_have_count(2)  # the two agent asks
             assert not any(a.startswith("/v1/engine/elevation-requests") for a in asked), "R-home P13: access requests were read without elevationDecide"
@@ -370,7 +374,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # 3. A member with agents switched off (the query answers null): apps and the passkey line only, and nothing
             #    else is even asked for. The asks come first, each its own assertion: a removal check finds its rule by name.
             state.update(me=MEMBER, proposals_status=404)
-            asked.clear()
+            fresh_asks()
             page.goto(origin + "/")
             expect(heading("Home")).to_be_visible()
             expect(titles()).to_have_text(ORDER[:6])
@@ -402,7 +406,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             shot("member")
             # 5. An organization admin: the organization's log, nothing of applications or access requests, nothing waiting.
             state.update(me=ADMIN, elevations={"can_request": False, "items": []})
-            asked.clear()
+            fresh_asks()
             page.goto(origin + "/")
             expect(heading("Home")).to_be_visible()
             page.wait_for_load_state("networkidle")
@@ -421,7 +425,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             for org, rule in (({**ORG, "role": "admin", "eligible": False, "permissions": []}, "R-home P15: the log of an inactive organization was asked for"),
                               ({**ORG, "role": "admin", "pinned": True, "permissions": []}, "R-home P14: the log of the pinned organization was asked for")):
                 state.update(me={**ADMIN, "orgs": [org]})
-                asked.clear()
+                fresh_asks()
                 page.goto(origin + "/")
                 expect(heading("Home")).to_be_visible()
                 expect(titles()).to_have_text(ORDER[:6])
