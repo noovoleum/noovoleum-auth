@@ -88,7 +88,8 @@ function AppAccessLine({
     <div className="flex min-w-0 items-baseline gap-2.5 text-sm">
       <span className="max-w-[45%] shrink-0 truncate whitespace-nowrap text-muted-foreground">
         {info.text}
-        {info.text === "NoovAuth" && !compact && <span className="ml-1.5 text-xs tabular-nums">{onCount} of {total}</span>}
+        {/* Hidden, not gone, when compact: the slot's width decides `compact`, so it must not depend on it. */}
+        {info.text === "NoovAuth" && <span className={cn("ml-1.5 text-xs tabular-nums", compact && "invisible")}>{onCount} of {total}</span>}
       </span>
       <div ref={slotRef} className="min-w-0 flex-1">
         <span ref={chipsRef} hidden={compact} className="flex flex-wrap gap-x-1.5 gap-y-1">

@@ -986,6 +986,22 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(full.get_by_text("Nexus 23", exact=True) if phone else full.get_by_role("button", name="23 of 24", exact=True)).to_be_visible()
             shot("tenant-roles-list")
             if not phone:
+                # At every width the line settles on chips or a count; it never goes back and forth between them.
+                swings = owner_row.get_by_text("8 of 10", exact=True).evaluate("""async (count) => {
+                    const line = count.parentElement.parentElement, chips = line.querySelector("div > span"), frame = () => new Promise(requestAnimationFrame)
+                    const bad = [], seen = new Set()
+                    for (let w = 700; w >= 160; w -= 6) {
+                        line.style.width = w + "px"
+                        for (let i = 0; i < 4; i++) await frame()
+                        let turns = 0, was = chips.hidden
+                        for (let i = 0; i < 8; i++) { await frame(); if (chips.hidden !== was) { turns++; was = chips.hidden } }
+                        seen.add(was)
+                        if (turns) bad.push([w, turns])
+                    }
+                    line.style.width = ""
+                    return { bad, both: seen.size === 2 }
+                }""")
+                assert swings == {"bad": [], "both": True}, ("access line flickers", swings)
                 owner_row.get_by_role("button", name="Members", exact=True).hover()
                 expect(page.locator('[data-slot="hover-card-content"]')).to_contain_text("change roles")
                 shot("role-hover")
