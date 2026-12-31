@@ -966,6 +966,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(notice).to_be_visible()
             expect(redirect_box).to_have_value("https://partner.example/conflict")
             assert writes[-1][2]["was"] == ["https://partner.example/new/callback"], writes[-1]
+            expect(page.get_by_role("button", name="Save redirects", exact=True)).to_be_disabled()  # it would only be refused again
             shot("redirects-conflict-notice")
             for _ in range(100):
                 if parked_redirects:
@@ -1020,6 +1021,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(notice.get_by_role("button", name="Load the current redirect URIs", exact=True)).to_be_enabled()
             expect(redirect_box).to_have_value("https://partner.example/conflict-2")
             expect(redirect_box).to_be_enabled()
+            expect(page.get_by_role("button", name="Save redirects", exact=True)).to_be_disabled()
             flags["redirects_get_fail"] = False
             # Load with the answer held: the box, Save and Cancel are disabled, the draft stays, then the current list arrives.
             flags["redirects_get_hold"] = True

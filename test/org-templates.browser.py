@@ -667,6 +667,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert ceiling_saves[-1] == {"permissions": {"nexus:box": ["read"], "warden:device": ["commissioning"]}, "was": ["nexus:box:read"]}, ceiling_saves[-1]
                 expect(commission).to_be_checked()  # the draft stays
                 expect(bar()).to_contain_text("1 added")
+                expect(bar().get_by_role("button", name="Save", exact=True)).to_be_disabled()  # it would only be refused again
                 shot("ceiling-conflict-notice")
                 # Load with the answer held: nothing can be edited or saved while it loads, and the draft stays.
                 state["ceiling_hold"] = True

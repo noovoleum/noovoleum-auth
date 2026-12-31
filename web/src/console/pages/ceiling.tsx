@@ -247,8 +247,8 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
   const addedCount = draft !== null && base ? known.filter((p) => !covers(base, p) && covers(draft, p)).length : 0
   const removedCount = taken.length + (draft !== null && base ? vanishedStored.filter((p) => base.includes(p) && !draft.includes(p)).length : 0)
   const submit = async () => {
-    if (busy || loadingCurrent) return
-    setBusy(true); setConflict(false)
+    if (busy || loadingCurrent || conflict) return
+    setBusy(true)
     const done = await save({ params: { orgId }, payload: { permissions: toMap(selected), was: loadedWas ?? stored } })
     setBusy(false)
     if (done._tag === "Success") {
@@ -375,7 +375,7 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
       nameChanged={false}
       isNew={false}
       selectedCount={selected.length}
-      canSave={loaded && !ceiling.waiting && !loadingCurrent}
+      canSave={loaded && !ceiling.waiting && !loadingCurrent && !conflict /* it would be refused again: load the current list first */}
       busy={busy}
       onDiscard={() => { setDraft(null); setLoadedWas(null); setConflict(false); setLoadFailed(false); setLoadingCurrent(false); loadBefore.current = null }}
       onSave={() => void submit()}

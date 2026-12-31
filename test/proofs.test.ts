@@ -164,6 +164,23 @@ const blockedBy = async (pid: number, statement = "%") => {
     await Bun.sleep(5)
   }
 }
+/** Change what is stored while `request` already waits for the write lock, then let it go on. */
+const changedWhileWaiting = async <T>(request: () => Promise<T>, sql: string, v: unknown[]): Promise<T> => {
+  const c = await db.connect()
+  let pending: Promise<T> | undefined
+  try {
+    await c.query("begin")
+    await c.query("select set_config('noov.actor', 'test:fixture', true)")
+    const pid = (await c.query<{ pid: number }>("select pg_backend_pid() pid")).rows[0]!.pid
+    await c.query("select revision from acl_revision where one for update")
+    pending = request()
+    void pending.catch(() => {})
+    await blockedBy(pid)
+    await c.query(sql, v)
+    await c.query("commit")
+  } catch (e) { await c.query("rollback"); throw e } finally { c.release() }
+  return pending
+}
 /** Fixture writes follow the same attribution rule as everything else (privileged tables refuse anonymous writes). */
 const qa = async <T = any>(sql: string, v: unknown[] = []) => {
   const c = await db.connect()
@@ -21508,6 +21525,12 @@ test("a ceiling PUT with a stale was is refused under the lock and writes or aud
     const right = await put({ permissions: wanted, was: [...before].reverse() })
     expect([right.status, right.body.code]).toEqual([200, undefined])
     expect(await stored()).toEqual(["nexus:box:command", "warden:run:read"])
+    // The list changes while the save already waits for the lock: the comparison comes after it.
+    const audited = await audit()
+    const late = await changedWhileWaiting(() => put({ permissions: { "nexus:box": ["read"] }, was: ["nexus:box:command", "warden:run:read"] }),
+      `delete from acl_org_ceiling where org_id=$1 and resource='warden:run'`, [org])
+    expect([late.status, late.body.code]).toEqual([409, "ceiling_changed"])
+    expect([await stored(), await audit()]).toEqual([["nexus:box:command"], audited])
     const noWas = await put({ permissions: { "nexus:box": ["read"] } })
     expect([noWas.status, noWas.body.code]).toEqual([200, undefined])
     expect(await stored()).toEqual(["nexus:box:read"])
@@ -21538,14 +21561,20 @@ test("an application PATCH with a stale was is refused under the lock and writes
     const updatedAt = async () => (await q<{ at: string }>(`select "updatedAt"::text at from "oauthClient" where "clientId"=$1`, [created.client_id]))[0]!.at
     const audit = async () => Number((await q<{ id: string }>(`select coalesce(max(id),0)::text id from acl_audit`))[0]!.id)
     const before = await stored(), at = await updatedAt(), max = await audit()
-    // A stale `was` after a real proof: nothing is written or audited.
-    const stale = await patch({ redirects: ["https://stale.test/cb"], was: ["https://someone-else.test/cb"], ...await proofOf(uid) })
+    // A stale `was` is refused before a confirmation is asked for: nothing is written, audited or counted as an attempt.
+    const stale = await patch({ redirects: ["https://stale.test/cb"], was: ["https://someone-else.test/cb"] })
     expect([stale.status, stale.body.code]).toEqual([409, "redirects_changed"])
     expect([await stored(), await updatedAt(), await audit()]).toEqual([before, at, max])
     // The loaded list as a set, in any order, is accepted; then a save without `was` works as before.
     const noWas = await patch({ redirects: ["https://none.test/cb"], ...await proofOf(uid) })
     expect([noWas.status, noWas.body.code]).toEqual([200, undefined])
     expect(await stored()).toEqual(["https://none.test/cb"])
+    // The list changes while the confirmed save already waits for the lock: the comparison comes after it.
+    const audited = await audit(), confirmed = await proofOf(uid)
+    const late = await changedWhileWaiting(() => patch({ redirects: ["https://late.test/cb"], was: ["https://none.test/cb"], ...confirmed }),
+      `update "oauthClient" set "redirectUris"=$2::jsonb where "clientId"=$1`, [created.client_id, JSON.stringify(["https://other.test/cb"])])
+    expect([late.status, late.body.code]).toEqual([409, "redirects_changed"])
+    expect([await stored(), await audit()]).toEqual([["https://other.test/cb"], audited])
     // Two addresses stored, compared as a set: reversed order and a repeat still match.
     const two = await patch({ redirects: ["https://one.test/cb", "https://two.test/cb"], ...await proofOf(uid) })
     expect([two.status, two.body.code]).toEqual([200, undefined])

@@ -2135,6 +2135,11 @@ export async function engine(r: Request) {
             nextWas = b.was as string[]
           }
           if ("registry_url" in b && b.registry_url !== null) { if (typeof b.registry_url !== "string") return err(400,"invalid_request"); registryTarget(b.registry_url) }
+          // A list already out of date costs no confirmation. The comparison under the lock below decides.
+          if (nextWas) {
+            const now = (await pool.query<{ redirects: string[] | null }>(`select c."redirectUris" redirects from acl_app a join "oauthClient" c on c."clientId"=a.client_id where a.app=$1`,[app])).rows[0]
+            if (now && !sameSet(now.redirects ?? [], nextWas)) return err(409,"redirects_changed")
+          }
           const verify = await stepUp(s.userId,s.id,"auth:app:manage", action)
           return transaction(async (c) => {
             await verify(c)

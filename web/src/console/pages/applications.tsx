@@ -1409,12 +1409,12 @@ function Redirects({ client, canEdit, patchApp, onDirty }: { client: Client; can
     if (!removing.length) return submit() // removals go through the hold button only
   }
   async function submit() {
-    if (!canEdit || saving || loading || draft === null) return
+    if (!canEdit || saving || loading || conflict || draft === null) return // after a conflict it would be refused again: load the current list first
     const redirects = redirectLines(draft)
     const invalid = checkRedirects(redirects)
     if (invalid) { setError(invalid); return }
     setSaving(true)
-    setError(""); setConflict(false)
+    setError("")
     const onRedirectError = (e: unknown) => {
       if (e instanceof AppRequestError && e.code === "redirects_changed") { setConflict(true); setError(""); return }
       setError(detailError(e, "Could not confirm the update. Check the saved redirect URIs before trying again."))
@@ -1477,9 +1477,9 @@ function Redirects({ client, canEdit, patchApp, onDirty }: { client: Client; can
         <p id={`${id}-help`} className="text-xs text-muted-foreground">One exact HTTPS URL per line. Removing an address stops sign-ins that use it immediately. An empty list turns off redirect-based sign-in for this client.</p>
         {error && <p id={`${id}-error`} role="alert" className="text-sm text-destructive">{error}</p>}
         <div className="flex flex-wrap justify-end gap-2"><Button type="button" variant="outline" size="sm" disabled={saving || loading} onClick={() => { setDraft(null); setWas(null); setConflict(false); setLoadFailed(false); void cache.invalidateQueries({ queryKey: [...registryKey, client.app] }) }}>Cancel</Button>{removing.length
-          ? <ConfirmButton key={JSON.stringify([removing, redirectLines(draft)])} mode="hold" destructive size="sm" disabled={saving || loading} label="Save redirects"
+          ? <ConfirmButton key={JSON.stringify([removing, redirectLines(draft)])} mode="hold" destructive size="sm" disabled={saving || loading || conflict} label="Save redirects"
               description={`Removes ${removing.length} redirect URI${removing.length > 1 ? "s" : ""}. Sign-ins to ${removing.length > 1 ? "them" : "it"} stop working.`} onConfirm={submit} />
-          : <Button size="sm" disabled={saving || loading}>{saving ? "Saving…" : "Save redirects"}</Button>}</div>
+          : <Button size="sm" disabled={saving || loading || conflict}>{saving ? "Saving…" : "Save redirects"}</Button>}</div>
       </form> : values.length ? <ul aria-label="Redirect URIs" className="divide-y rounded-md border">{values.map((uri) =>
           <li key={uri} className="flex min-h-10 items-center justify-between gap-2 px-3 py-2 font-mono text-xs [overflow-wrap:anywhere]">
             <span className="min-w-0">{uri}</span>
