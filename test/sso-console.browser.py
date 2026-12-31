@@ -187,7 +187,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             def touch_targets(scope, names):
                 if phone:
                     for name in names:
-                        h = scope.get_by_role("button", name=name, exact=True).bounding_box()["height"]
+                        h = scope.get_by_role("button", name=name, exact=True).evaluate("e => e.offsetHeight")  # not the box: a dialog may still be zooming in
                         assert h >= 44, f"{name}: {h}px"
 
             def fill_create(form):
