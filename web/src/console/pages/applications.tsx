@@ -1395,12 +1395,15 @@ function Redirects({ client, canEdit, patchApp, onDirty }: { client: Client; can
   const [error, setError] = useState("")
   const id = useId()
   const values = client.redirects ?? []
+  // What the draft started from: the list `was` sends. A newer answer from the detail read does not move the baseline, so a
+  // removal stays a removal and a late answer cannot make it look like none.
+  const base = was ?? values
   // The old /redirects address arrives here as #redirects, before this section exists for the router to scroll to.
   useEffect(() => { if (window.location.hash === "#redirects") document.getElementById("redirects")?.scrollIntoView() }, [])
-  const dirty = draft !== null && draft !== values.join("\n")
+  const dirty = draft !== null && draft !== base.join("\n")
   useEffect(() => { onDirty(dirty); return () => onDirty(false) }, [dirty, onDirty])
   const kept = draft === null ? null : new Set(redirectLines(draft))
-  const removing = kept === null ? [] : values.filter((uri) => !kept.has(uri))
+  const removing = kept === null ? [] : base.filter((uri) => !kept.has(uri))
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!removing.length) return submit() // removals go through the hold button only
@@ -1419,7 +1422,7 @@ function Redirects({ client, canEdit, patchApp, onDirty }: { client: Client; can
     // ConfirmUserAction refreshes the detail before calling this: do not overwrite fresh data with the captured client.
     const onRedirectSaved = () => { setDraft(null); setWas(null); setConflict(false) }
     try {
-      const applied = await patchApp({ redirects, was: was ?? values }, {
+      const applied = await patchApp({ redirects, was: base }, {
         title: `Update redirect URIs for ${client.display_name ?? client.app}`,
         description: redirects.length ? `Saves ${redirects.length} authorized redirect URI${redirects.length === 1 ? "" : "s"} for this client.` : "Clears all redirect URIs and disables redirect-based sign-in for this client.",
         onSuccess: onRedirectSaved,
@@ -1440,6 +1443,8 @@ function Redirects({ client, canEdit, patchApp, onDirty }: { client: Client; can
     if (loading) return
     setLoading(true); setLoadFailed(false)
     try {
+      // A detail read still on its way (the 409 starts one) is cancelled first, so its old answer cannot land after the fresh one.
+      await cache.cancelQueries({ queryKey: [...registryKey, client.app], exact: true })
       const fresh = await request<Client>(Client, client.app)
       const current = fresh.redirects ?? []
       cache.setQueryData([...registryKey, client.app], fresh)

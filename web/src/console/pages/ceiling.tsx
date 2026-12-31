@@ -142,6 +142,9 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
   )
   const appNames = useMemo(() => appDisplayNames(appList), [appList])
   const stored = AsyncResult.isSuccess(ceiling) ? ceiling.value.permissions : undefined
+  // What the draft compares with: the list it started from. A failed read leaves `stored` unknown, but the draft (and the
+  // question before leaving it) still stands on the list it started from.
+  const base = loadedWas ?? stored
   const selected = draft ?? (stored ? [...stored] : [])
   const covers = (rows: readonly string[], p: string) => everything || allows({ everything: false, permissions: rows }, p)
   const known = useMemo(() => all.flatMap((a) => a.permissions), [all])
@@ -158,10 +161,8 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
     setDraft((prev: string[] | null) => changes.reduce((acc, c) => applyToggle(acc, c.permission, c.on), prev ?? (stored ? [...stored] : [])))
   }
 
-  const vanishedStored = useMemo(
-    () => (stored ?? []).filter((p) => !administersAuth(p) && !p.includes("*") && !knownSet.has(p)),
-    [stored, knownSet],
-  )
+  const vanished = (rows: readonly string[]) => rows.filter((p) => !administersAuth(p) && !p.includes("*") && !knownSet.has(p))
+  const vanishedStored = useMemo(() => vanished(base ?? []), [base, knownSet])
   const effectiveSelected = useMemo(() => {
     const out = new Set<string>()
     for (const p of known) if (!administersAuth(p) && covers(selected, p)) out.add(p)
@@ -169,9 +170,9 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
     return out
   }, [known, knownSet, selected, everything])
 
-  const changed = !!stored && draft !== null && (
-    known.some((p) => covers(stored, p) !== covers(draft, p))
-    || vanishedStored.some((p) => stored.includes(p) !== draft.includes(p))
+  const changed = !!base && draft !== null && (
+    known.some((p) => covers(base, p) !== covers(draft, p))
+    || vanishedStored.some((p) => base.includes(p) !== draft.includes(p))
   )
   // A fresh list has arrived (not the old answer, not the waiting one): replace the draft and go; on a failure all stays.
   useEffect(() => {
@@ -202,7 +203,7 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
   const sameAsStored = (t: OrgTemplate) => {
     if (!stored) return false
     const loaded = templateChanges(t).reduce((rows, c) => applyToggle(rows, c.permission, c.on), [...stored])
-    return known.every((p) => covers(stored, p) === covers(loaded, p)) && vanishedStored.every((p) => stored.includes(p) === loaded.includes(p))
+    return known.every((p) => covers(stored, p) === covers(loaded, p)) && vanished(stored).every((p) => stored.includes(p) === loaded.includes(p))
   }
   const againstScreen = (t: OrgTemplate) => ({
     added: features.filter((p) => t.permissions.includes(p) && !covers(selected, p)).length,
@@ -224,8 +225,8 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
   )
   // What a save takes away: features allowed now that the draft no longer allows, counted as the catalog names them.
   const taken = useMemo(
-    () => draft !== null && stored ? known.filter((p) => covers(stored, p) && !covers(draft, p)) : [],
-    [draft, stored, known, everything],
+    () => draft !== null && base ? known.filter((p) => covers(base, p) && !covers(draft, p)) : [],
+    [draft, base, known, everything],
   )
   const collidingFeatures = useMemo(() => {
     const byLabel = new Map<string, Set<string>>()
@@ -243,8 +244,8 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
     const app = p.split(":")[0]!
     return `${appNames.get(app)?.text ?? app} — ${lbl}`
   }
-  const addedCount = draft !== null && stored ? known.filter((p) => !covers(stored, p) && covers(draft, p)).length : 0
-  const removedCount = taken.length + (draft !== null && stored ? vanishedStored.filter((p) => stored.includes(p) && !draft.includes(p)).length : 0)
+  const addedCount = draft !== null && base ? known.filter((p) => !covers(base, p) && covers(draft, p)).length : 0
+  const removedCount = taken.length + (draft !== null && base ? vanishedStored.filter((p) => base.includes(p) && !draft.includes(p)).length : 0)
   const submit = async () => {
     if (busy || loadingCurrent) return
     setBusy(true); setConflict(false)

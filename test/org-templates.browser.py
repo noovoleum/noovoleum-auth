@@ -667,6 +667,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert ceiling_saves[-1] == {"permissions": {"nexus:box": ["read"], "warden:device": ["commissioning"]}, "was": ["nexus:box:read"]}, ceiling_saves[-1]
                 expect(commission).to_be_checked()  # the draft stays
                 expect(bar()).to_contain_text("1 added")
+                shot("ceiling-conflict-notice")
                 # Load with the answer held: nothing can be edited or saved while it loads, and the draft stays.
                 state["ceiling_hold"] = True
                 notice.get_by_role("button", name="Load the current list", exact=True).click()
@@ -674,6 +675,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(commission).to_be_checked()
                 expect(commission).to_be_disabled()
                 expect(bar()).to_contain_text("1 added")
+                expect(bar().get_by_role("button", name="Save", exact=True)).to_be_disabled()  # nothing is saved while it loads
                 for _ in range(100):
                     if state["parked_ceiling"]:
                         break
@@ -684,6 +686,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(decommission).to_be_checked()  # the current list
                 expect(commission).not_to_be_checked()
                 expect(bar()).to_have_count(0)
+                shot("ceiling-conflict-loaded")
                 # A refused Load keeps the draft and the notice; Retry brings the picker back with the draft, and Load works.
                 state["ceiling"] = {"everything": False, "permissions": ["nexus:box:read"]}
                 page.goto(apps_page)
@@ -698,6 +701,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 notice.get_by_role("button", name="Load the current list", exact=True).click()
                 expect(notice.get_by_text("Could not load the current list. Try again.", exact=True)).to_be_visible()
                 expect(notice.get_by_role("button", name="Load the current list", exact=True)).to_be_enabled()
+                # A failed read leaves the draft guarded: leaving asks first; Stay keeps it, and Retry brings the editor back.
+                page.get_by_role("link", name="Templates", exact=True).first.click()
+                leave = page.get_by_role("alertdialog", name="Leave without saving?")
+                expect(leave).to_contain_text("You have unsaved changes to apps and features. Leaving will discard them.")
+                leave.get_by_role("button", name="Stay", exact=True).click()
+                expect(leave).to_have_count(0)
+                expect(notice).to_be_visible()
                 state["ceiling_fail"] = False
                 page.get_by_role("button", name="Retry", exact=True).click()
                 expect(commission).to_be_checked()

@@ -20614,8 +20614,13 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       expect(await tried(runner.access_token, "ticket_rename", { n: 512 })).toBe("ran")
       expect(await tried(changer.access_token, "ticket_unclear", { n: 513 })).toMatch(WAITS)
       expect(seen.filter((s) => s.name === "ticket_unclear" && (s.args as { n?: number } | undefined)?.n === 513).length).toBe(0)
-      // The same action named in `shown` instead is refused.
-      expect(await put([{ tool: "", reads: false, from: null, to: "allow", shown: ["ticket_unclear"], always: [] }], await version(), await passkey())).toEqual([409, "setting_changed"])
+      // c2. The same action named in `shown` instead of `always`: the server drops a name that always asks and saves the rest.
+      expect(await put([{ tool: "", reads: false, from: null, to: "allow", shown: ["ticket_show", "ticket_close", "ticket_rename", "ticket_unclear"], always: [] }], await version(), await passkey())).toEqual([200, "ok"])
+      const saved = await q<{ tool: string; reads: boolean; setting: string }>(`select tool,reads,setting from mcp_setting where user_id=$1 and app=$2 order by tool`, [me, A])
+      expect(saved.filter((r) => !r.reads && r.tool === "ticket_unclear")).toEqual([])
+      expect(saved.filter((r) => !r.reads && r.setting === "allow").map((r) => r.tool)).toEqual(["ticket_close", "ticket_rename", "ticket_show"])
+      expect(await tried(changer.access_token, "ticket_unclear", { n: 514 })).toMatch(WAITS)
+      expect(seen.filter((s) => s.name === "ticket_unclear" && (s.args as { n?: number } | undefined)?.n === 514).length).toBe(0)
     } finally {
       onList = async () => {}
       await qa(`delete from mcp_setting where user_id=$1`, [me]); await qa(`delete from mcp_proposal where user_id=$1`, [me])

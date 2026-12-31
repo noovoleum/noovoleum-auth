@@ -958,34 +958,58 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             flags["redirects_conflict"] = True
             hold(page.get_by_role("button", name="Save redirects", exact=True))
             expect(redir_step_up).to_be_visible()
+            # The detail read the 409 starts is held back: its answer is the old list [A].
+            flags["redirects_get_hold"] = True
             redir_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
             expect(redir_step_up).to_have_count(0)
             notice = page.get_by_role("alert").filter(has_text="Somebody else changed the redirect URIs of this client. Nothing was saved.")
             expect(notice).to_be_visible()
             expect(redirect_box).to_have_value("https://partner.example/conflict")
             assert writes[-1][2]["was"] == ["https://partner.example/new/callback"], writes[-1]
-            # Load with the answer held: the box, Save and Cancel are disabled, the draft stays, then the current list arrives.
-            flags["redirects_get_hold"] = True
-            notice.get_by_role("button", name="Load the current redirect URIs", exact=True).click()
-            expect(notice.get_by_role("button", name="Loading…", exact=True)).to_be_disabled()
-            expect(redirect_box).to_have_value("https://partner.example/conflict")
-            expect(redirect_box).to_be_disabled()
-            expect(page.get_by_role("button", name="Cancel", exact=True)).to_be_disabled()
-            expect(page.get_by_role("button", name="Save redirects", exact=True)).to_be_disabled()
+            shot("redirects-conflict-notice")
             for _ in range(100):
                 if parked_redirects:
                     break
                 page.wait_for_timeout(50)
-            assert parked_redirects, "the client read did not start"
-            parked_redirects.pop(0).fulfill(json=apps["partner-portal"])
-            expect(redirect_box).to_have_value("https://partner.example/other/callback")
+            assert parked_redirects, "the detail read after the 409 did not start"
+            old_read = parked_redirects.pop(0)
+            # Load answers the current list [A, B]; the old [A] released after it changes nothing.
+            apps["partner-portal"]["redirects"] = ["https://partner.example/other/callback", "https://partner.example/extra"]
+            notice.get_by_role("button", name="Load the current redirect URIs", exact=True).click()
+            expect(redirect_box).to_have_value("https://partner.example/other/callback\nhttps://partner.example/extra")
             expect(notice).to_have_count(0)
-            expect(redirect_box).to_be_enabled()
-            expect(page.get_by_role("button", name="Cancel", exact=True)).to_be_enabled()
-            # A refused Load keeps the draft and the notice; the same action works again.
+            shot("redirects-conflict-loaded")
+            try:
+                old_read.fulfill(json={**apps["partner-portal"], "redirects": ["https://partner.example/other/callback"]})
+            except Exception:
+                pass  # the Load cancelled it
+            # A read that answers the old list [A] after Load does not move the baseline: deleting B is still a removal.
+            apps["partner-portal"]["redirects"] = ["https://partner.example/other/callback"]
+            with page.expect_request(detail_url):
+                page.evaluate(reconnect)
+            redir_section = page.locator("#redirects")
+            expect(redir_section.get_by_text("1", exact=True)).to_be_visible()  # the list now says [A]
+            redirect_box.fill("https://partner.example/other/callback")  # delete B
+            save_redir = page.get_by_role("button", name="Save redirects", exact=True)
+            expect(save_redir).to_have_attribute("title", "Press and hold to confirm")
+            expect(page.get_by_text("Press and hold to confirm. Removes 1 redirect URI. Sign-ins to it stop working.", exact=True)).to_be_visible()
+            app_tabs = page.get_by_role("navigation", name="Application sections")
+            leave = page.get_by_role("alertdialog", name="Leave without saving?")
+            app_tabs.get_by_role("link", name="General", exact=True).click()
+            expect(leave).to_contain_text("You have unsaved changes to this application.")
+            leave.get_by_role("button", name="Stay", exact=True).click()
+            expect(leave).to_have_count(0)
+            expect(redirect_box).to_have_value("https://partner.example/other/callback")
+            page.get_by_role("button", name="Cancel", exact=True).click()
+            # A refused Load keeps the draft and the notice; the same action works again, held and then answered.
             apps["partner-portal"]["redirects"] = ["https://partner.example/new/callback"]
-            flags["redirects_conflict"] = True
+            page.goto(origin + "/applications/clients/partner-portal")
+            edit = page.get_by_role("button", name="Edit redirect URIs", exact=True)
+            expect(edit).to_be_visible()
+            edit.click()
+            redirect_box = page.get_by_label("Allowed callback URLs (one per line)", exact=True)
             redirect_box.fill("https://partner.example/conflict-2")
+            flags["redirects_conflict"] = True
             hold(page.get_by_role("button", name="Save redirects", exact=True))
             expect(redir_step_up).to_be_visible()
             redir_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
@@ -999,10 +1023,32 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(redirect_box).to_have_value("https://partner.example/conflict-2")
             expect(redirect_box).to_be_enabled()
             flags["redirects_get_fail"] = False
+            # Load with the answer held: the box, Save and Cancel are disabled, the draft stays, then the current list arrives.
+            flags["redirects_get_hold"] = True
             notice.get_by_role("button", name="Load the current redirect URIs", exact=True).click()
+            expect(notice.get_by_role("button", name="Loading…", exact=True)).to_be_disabled()
+            expect(redirect_box).to_have_value("https://partner.example/conflict-2")
+            expect(redirect_box).to_be_disabled()
+            expect(page.get_by_role("button", name="Cancel", exact=True)).to_be_disabled()
+            expect(page.get_by_role("button", name="Save redirects", exact=True)).to_be_disabled()
+            for _ in range(100):
+                if parked_redirects:
+                    break
+                page.wait_for_timeout(50)
+            assert parked_redirects, "the client read did not start"
+            parked_redirects.pop(0).fulfill(json=apps["partner-portal"])
             expect(redirect_box).to_have_value("https://partner.example/other/callback")
             expect(notice).to_have_count(0)
-            page.get_by_role("button", name="Cancel", exact=True).click()
+            expect(redirect_box).to_be_enabled()
+            expect(page.get_by_role("button", name="Cancel", exact=True)).to_be_enabled()
+            # The next save sends the list Load brought as `was`.
+            redirect_box.fill("https://partner.example/other/callback\nhttps://partner.example/extra")
+            page.get_by_role("button", name="Save redirects", exact=True).click()
+            expect(redir_step_up).to_be_visible()
+            redir_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
+            expect(redir_step_up).to_have_count(0)
+            expect(redirect_box).to_have_count(0)  # saved: the editor closed
+            assert writes[-1] == ("PATCH", "partner-portal", {"redirects": ["https://partner.example/other/callback", "https://partner.example/extra"], "was": ["https://partner.example/other/callback"], "method": "totp", "code": "000000"}), writes[-1]
             apps["partner-portal"]["redirects"] = ["https://partner.example/new/callback"]  # back for the later steps
             page.get_by_role("navigation", name="Application sections").get_by_role("link", name="Permissions", exact=True).click()
             expect(page.get_by_role("heading", name="Permission source", exact=True)).to_be_visible()
@@ -1379,7 +1425,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(board.get_by_role("heading", name="Colors", exact=True)).to_be_visible()
             page.goto(origin + "/applications/clients/partner-portal")
             expect(page.get_by_text("You don’t have permission to view applications.")).to_be_visible()
-            assert len(writes) == (41 if theme == "light" else 40), writes  # +7: agent client confirmations; +6: step-up preflight+confirm on audience, launch URL, scopes, add-only redirects, replace redirects; +4: preflight+confirm on two stale `was` cases; +4: preflight on rotate/register, preflight+confirm on revoke-old
+            assert len(writes) == (43 if theme == "light" else 42), writes  # +7: agent client confirmations; +6: step-up preflight+confirm on audience, launch URL, scopes, add-only redirects, replace redirects; +6: preflight+confirm on two stale `was` cases and the save after Load; +4: preflight on rotate/register, preflight+confirm on revoke-old
             assert not errors, errors
             page.close()
             print(f"PASS console {width}px {theme}: My apps, directories, scopes, registration and rotation clipboard, redirects and read-only access")
