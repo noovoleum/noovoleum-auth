@@ -823,6 +823,35 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.reload()
             expect(page.get_by_role("heading", name="Nexus operations", exact=True)).to_be_visible()
 
+            # A role first read as gone, then made anew: the sentence keeps Reload role on Permissions.
+            nexus_ops = next(x for x in app_roles if x["id"] == "nexus_ops")
+            app_roles[:] = [x for x in app_roles if x["id"] != "nexus_ops"]
+            reconnect()
+            page.get_by_role("tab", name=re.compile(r"^Permissions")).click()
+            expect(page.get_by_text("This role was deleted elsewhere.", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Reload role", exact=True)).to_have_count(0)
+            app_roles.append({"id": "nexus_ops", "uid": "u-nexus_ops_3", "name": "Nexus operations", "permissions": ["nexus:tickets:view"], "version": 1, "members": []})
+            reconnect()
+            expect(page.get_by_text("This role was deleted and made anew.", exact=True).filter(visible=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Reload role", exact=True).filter(visible=True)).to_be_visible()
+            nexus_ops = next(x for x in app_roles if x["id"] == "nexus_ops")
+            nexus_ops.clear(); nexus_ops.update(original_role)
+            page.reload()
+            expect(page.get_by_role("heading", name="Nexus operations", exact=True)).to_be_visible()
+
+            # A save refused because the role was made anew on the server: the sentence and Reload role appear, nothing is written.
+            page.get_by_role("checkbox", name="nexus:box:command", exact=True).click()
+            template_puts.clear()
+            nexus_ops.update(uid="u-nexus_ops_4", permissions=["nexus:tickets:view"], version=1)
+            page.get_by_role("button", name="Save role", exact=True).click()
+            expect(page.get_by_text("This role was deleted and made anew.", exact=True).filter(visible=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Reload role", exact=True).filter(visible=True)).to_be_visible()
+            assert len(template_puts) == 1 and template_puts[0][1].get("uid") == "u-nexus_ops", template_puts
+            assert nexus_ops["permissions"] == ["nexus:tickets:view"] and nexus_ops["version"] == 1, nexus_ops
+            nexus_ops.clear(); nexus_ops.update(original_role)
+            page.reload()
+            expect(page.get_by_role("heading", name="Nexus operations", exact=True)).to_be_visible()
+
             # The people cannot be read, so the picker is off the page; meanwhile another administrator gives Budi the role.
             # The pick is true now and nothing is unsaved: leaving does not ask.
             nexus_ops = next(x for x in app_roles if x["id"] == "nexus_ops")

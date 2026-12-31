@@ -1263,7 +1263,6 @@ export const changeMemberRoles = async (c: Reader, actor: string, org: string, m
   const target = rows.find((row) => row.id === member)
   if (!target) return err(404,"not_found")
   if (pinned) {
-    if ((await c.query(`select id from acl_template where org_id=$1 and id=any($2)`,[org,add])).rowCount !== add.length) return err(400,"invalid_role")
     if (uids !== undefined) {
       const changed = [...add, ...remove]
       const rows = (await c.query<{ id: string; uid: string }>(`select id,uid from acl_template where org_id=$1 and id=any($2)`,[org,changed])).rows
@@ -1271,6 +1270,7 @@ export const changeMemberRoles = async (c: Reader, actor: string, org: string, m
       if (changed.some((id) => !Object.hasOwn(uids, id))) return err(400,"invalid_request")
       if (changed.some((id) => seen.get(id) !== (uids as Record<string, string>)[id])) return err(409,"template_changed")
     }
+    if ((await c.query(`select id from acl_template where org_id=$1 and id=any($2)`,[org,add])).rowCount !== add.length) return err(400,"invalid_role")
     await changeAppRoles(c,actor,org,member,add,remove)
     return { ok:true }
   }

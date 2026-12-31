@@ -18240,7 +18240,7 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
     }
   }, 120_000)
   test("an app role deleted and made anew keeps its id but not its uid; a member change with the old uid is refused", async () => {
-    const host = new URL(ORIGIN).host, suffix = randomBytes(5).toString("hex"), id = `p27_role_${suffix}`
+    const host = new URL(ORIGIN).host, suffix = randomBytes(5).toString("hex"), id = `p27_role_${suffix}`, gone = `p27_gone_${suffix}`
     const pin = await ORG("noovoleum")
     const savedCeiling: Record<string, string[]> = {}
     for (const x of await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])) (savedCeiling[x.resource] ??= []).push(x.action)
@@ -18291,11 +18291,24 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
       for (const uids of [[first], { [id]: 1 }, {}]) expect((await change({ add: [id], uids })).status).toBe(400)
       expect((await change({ add: [id] })).status).toBe(200)
       expect(await q(`select 1 from acl_attachment where org_id=$1 and template_id=$2 and member_id=$3`, [pin, id, memberId])).toHaveLength(1)
+      // Removing alone with a stale uid is refused and removes nothing.
+      const beforeStale = [await audits(), await events()]
+      expect(await change({ remove: [id], uids: { [id]: first } })).toMatchObject({ status: 409, body: { code: "template_changed" } })
+      expect(await q(`select 1 from acl_attachment where org_id=$1 and template_id=$2 and member_id=$3`, [pin, id, memberId])).toHaveLength(1)
+      expect([await audits(), await events()]).toEqual(beforeStale)
+      // Adding the uid of a role deleted meanwhile answers 409, not an unexplained invalid_role.
+      expect((await call(operatorJar, `/templates/${gone}`, "PUT", { name: "P27 gone", permissions: ["nexus:box:read"], version: 1 })).status).toBe(200)
+      const goneUid = ((await call(operatorJar, "/templates")).body.items as { id: string; uid: string }[]).find((t) => t.id === gone)!.uid
+      expect((await call(operatorJar, `/templates/${gone}`, "DELETE")).status).toBe(200)
+      const beforeGone = [await audits(), await events()]
+      expect(await change({ add: [gone], uids: { [gone]: goneUid } })).toMatchObject({ status: 409, body: { code: "template_changed" } })
+      expect(await q(`select 1 from acl_attachment where org_id=$1 and template_id=$2 and member_id=$3`, [pin, gone, memberId])).toEqual([])
+      expect([await audits(), await events()]).toEqual(beforeGone)
       // The current uid is accepted, for adding and for taking away.
       expect((await change({ remove: [id], uids: { [id]: second } })).status).toBe(200)
       expect((await change({ add: [id], uids: { [id]: second } })).status).toBe(200)
     } finally {
-      await qa(`delete from acl_template where org_id=$1 and id=$2`, [pin, id])
+      await qa(`delete from acl_template where org_id=$1 and id=any($2)`, [pin, [id, gone]])
       await qa(`delete from member where "organizationId"=$1 and "userId"=any($2)`, [pin, [operator, staffUser]])
       await cli("ceiling", "noovoleum", JSON.stringify(savedCeiling))
     }

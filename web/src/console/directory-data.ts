@@ -92,7 +92,7 @@ export async function answered(url: string, options?: RequestInit): Promise<Resp
     if (code === "protected_member") throw fail("You can’t change this membership. Ask an owner to check the person’s existing access and the roles you chose.")
     if (code === "too_many_roles") throw fail("One person can hold up to 50 roles here.")
     if (code === "org_template_version") throw fail("Someone else changed this template while you were editing. Reload it to see the latest version before saving.")
-    if (code === "template_changed") throw fail("This role was deleted and made anew. Reload to see the latest roles.")
+    if (code === "template_changed") throw fail("This role was deleted or made anew. Reload to see the latest roles.")
     if (code === "org_template_name") throw fail("Another template has this name. Choose a different one.")
     if (code === "too_many_org_templates") throw fail("There can be at most 100 templates. Delete one first.")
     if (code === "invalid_org_template") throw fail("This template can’t be saved: check its name, its description (up to 200 characters) and that every feature is one an app registers.")

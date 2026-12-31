@@ -169,6 +169,7 @@ export function PlatformRolePage({ orgId, roleId, tab }: { orgId: string; roleId
     // Same id and name, another role: the old word was deleted and made anew under the same id. Never save the old
     // draft or picks into it; Reload role stays available to adopt the new role.
     if (role.uid && snapshot.uid && role.uid !== snapshot.uid) {
+      setDeletedElsewhere(false)
       setConflict("This role was deleted and made anew.")
       return
     }
