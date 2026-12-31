@@ -9,7 +9,7 @@ import { activeUser, asActor, pool, readSnapshot, type Reader, transaction } fro
 export { transaction }
 import { checkPin, hasFactor, hashPin, pinStands, storePin, validPin } from "./pin.ts"
 import { easyPin, needsStrong } from "../shared/step-up.ts"
-import { assertPlatformOwners, chains, ELEVATION_DECIDE, ELEVATION_REQUEST, ManifestError, orgAccess, pathCeiling, platformOrgId, platformRoleGrants, ceiling, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, rolePermissions, tenantAdmin, orgMay, mayGive, mayChange, permissionMap, storedPermissions, roleRefusal, ROLE_NAME, PLATFORM_ROLES, roleTokens, unsafeText } from "./acl.ts"
+import { assertPlatformOwners, chains, ELEVATION_DECIDE, ELEVATION_REQUEST, ManifestError, orgAccess, pathCeiling, platformOrgId, platformRoleGrants, ceiling, applyRegistryCandidate, registerApp, setCustomPermissions, platformCapability, platformPermissions, rolePermissions, tenantAdmin, orgMay, mayGive, mayChange, permissionMap, storedPermissions, roleRefusal, ROLE_NAME, PLATFORM_ROLES, roleTokens, unsafeText, sameSet } from "./acl.ts"
 import { approvalOwnedWrite, platformOrgGrantable, TEMPLATE_MAX, tenantGrantable } from "../shared/grants.ts"
 import { cleanRedirect, endAgents, hashSecret, hasPassword, mailedCode, platformRosterReader, stripLoopbackRedirectPort, tick, totpVerified, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { changelog } from "./changelog.ts"
@@ -2119,7 +2119,7 @@ export async function engine(r: Request) {
         if (r.method === "PATCH" && p.length === 2) {
           // Validate static body shapes after the auth:app:manage capability check and before step-up, so malformed
           // inputs never debit the shared 5-per-5-minute attempt counter (matching users/settings/staff step-up routes).
-          if (Object.keys(b).some((k) => !["disabled","redirects","registry_url","launch_url","display_name","scopes","audience","method","code"].includes(k))) return err(400,"invalid_request")
+          if (Object.keys(b).some((k) => !["disabled","redirects","registry_url","launch_url","display_name","scopes","audience","method","code","was"].includes(k))) return err(400,"invalid_request")
           const nextAud = "audience" in b ? safeURL(b.audience) : undefined
           if (nextAud !== undefined && reservedAudience(nextAud)) return err(400,"invalid_audience")
           const nextDisplayName = "display_name" in b ? appDisplayName(b.display_name) : undefined
@@ -2127,12 +2127,29 @@ export async function engine(r: Request) {
           const nextLaunchUrl = "launch_url" in b ? launchUrl(b.launch_url) : undefined
           if ("disabled" in b && typeof b.disabled !== "boolean") return err(400,"invalid_request")
           const nextRedirects = "redirects" in b ? redirects(b.redirects) : undefined
+          // `was` is the list the page had loaded, compared with what is stored as it is. Not a new list: an address today's
+          // rule refuses (or writes differently) must not stop a page from replacing it.
+          let nextWas: string[] | undefined
+          if ("was" in b) {
+            if (!Array.isArray(b.was) || b.was.length > 1000 || !b.was.every((s: unknown) => typeof s === "string" && s.length <= 2048)) return err(400, "invalid_request")
+            nextWas = b.was as string[]
+          }
           if ("registry_url" in b && b.registry_url !== null) { if (typeof b.registry_url !== "string") return err(400,"invalid_request"); registryTarget(b.registry_url) }
+          // A list already out of date costs no confirmation. The comparison under the lock below decides.
+          if (nextWas) {
+            const now = (await pool.query<{ redirects: string[] | null }>(`select c."redirectUris" redirects from acl_app a join "oauthClient" c on c."clientId"=a.client_id where a.app=$1`,[app])).rows[0]
+            if (now && !sameSet(now.redirects ?? [], nextWas)) return err(409,"redirects_changed")
+          }
           const verify = await stepUp(s.userId,s.id,"auth:app:manage", action)
           return transaction(async (c) => {
             await verify(c)
             const a = (await c.query<{ client_id: string | null; audience: string }>(`select client_id,audience from acl_app where app=$1 for update`,[app])).rows[0]
             if (!a) return err(404,"not_found")
+            if (nextWas !== undefined) {
+              if (!a.client_id) return err(404,"not_found")
+              const stored = (await c.query<{ redirects: string[] | null }>(`select "redirectUris" redirects from "oauthClient" where "clientId"=$1 for update`,[a.client_id])).rows[0]?.redirects ?? []
+              if (!sameSet(stored, nextWas)) return err(409,"redirects_changed")
+            }
             if (nextAud !== undefined) {
               if (!a.client_id) return err(404,"not_found")
               if (nextAud !== a.audience) {

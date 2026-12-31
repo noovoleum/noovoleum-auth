@@ -6,6 +6,7 @@ import { guide } from "./guide.ts"
 export class Unauthorized extends Schema.TaggedError<Unauthorized>()("Unauthorized", { message: Schema.String }, { httpApiStatus: 401 }) {}
 export class Forbidden extends Schema.TaggedError<Forbidden>()("Forbidden", { message: Schema.String }, { httpApiStatus: 403 }) {}
 export class InvalidRequest extends Schema.TaggedError<InvalidRequest>()("InvalidRequest", { message: Schema.String, code: Schema.optional(Schema.String) }, { httpApiStatus: 400 }) {}
+export class Conflict extends Schema.TaggedError<Conflict>()("Conflict", { message: Schema.String, code: Schema.optional(Schema.String) }, { httpApiStatus: 409 }) {}
 
 /** `{ "<resource>": ["<action>", ...] }`, e.g. `{ "box": ["read", "command"] }`. */
 export const PermissionMap = Schema.Record(Schema.String, Schema.Array(Schema.String))
@@ -94,7 +95,7 @@ export const RegisterApp = Schema.Struct({
 })
 export const Ceiling = Schema.Struct({ everything: Schema.Boolean, permissions: Schema.Array(Schema.String),
   blocked: Schema.optional(Schema.Array(Schema.String)) })
-export const SetCeiling = Schema.Struct({ permissions: PermissionMap })
+export const SetCeiling = Schema.Struct({ permissions: PermissionMap, was: Schema.optional(Schema.Array(Schema.String)) })
 export const AuditEntry = Schema.Struct({
   at: Schema.String, actor: Schema.String, what: Schema.String, type: Schema.String, class: Schema.String, subject: Schema.String, detail: Schema.Unknown,
   /** Stable person filter when actor is displayed as an address. */
@@ -169,7 +170,7 @@ export class ConsoleGroup extends HttpApiGroup.make("console")
       .annotate(OpenApi.Description, "Returns every registered app's active permissions, optional display name, and published per-resource descriptions."),
     HttpApiEndpoint.get("ceiling", "/v1/orgs/:orgId/ceiling", { params: OrgId, success: Ceiling, error: Forbidden })
       .annotate(OpenApi.Summary, "What an org may ever grant (its members, or platform staff who can read organizations)"),
-    HttpApiEndpoint.put("setCeiling", "/v1/orgs/:orgId/ceiling", { params: OrgId, payload: SetCeiling, success: Ceiling, error: Forbidden })
+    HttpApiEndpoint.put("setCeiling", "/v1/orgs/:orgId/ceiling", { params: OrgId, payload: SetCeiling, success: Ceiling, error: [Forbidden, Conflict] })
       .annotate(OpenApi.Summary, "Replace an org ceiling (instance admin)"),
     HttpApiEndpoint.get("audit", "/v1/audit", { query: AuditQuery, success: AuditPage, error: [Forbidden, InvalidRequest] })
       .annotate(OpenApi.Summary, "Filtered access-control changes, keyset-paged (instance admin)"),

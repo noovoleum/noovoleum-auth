@@ -1076,20 +1076,25 @@ export async function replaceCeiling(c: Reader, orgId: string, permissions: Perm
   await writeAudit(c, actor, "ceiling", { orgId, permissions }, attribution)
 }
 
-/** Returns why it was refused, or nothing. A person (`attribution`) can never take from the platform org what its admins act
- *  by: that would lock all of them out at once. The operator CLI can. */
-export async function setCeiling(orgId: string, permissions: Perms, actor: string, attribution?: { userId: string; email: string }) {
+/** Returns why it was refused, or a conflict when `was` (the list the page loaded) is no longer the stored list, or nothing.
+ *  A person (`attribution`) can never take from the platform org what its admins act by: that would lock all of them out at
+ *  once. The operator CLI can. The comparison is under the write lock, after the capability check, and writes nothing. */
+export async function setCeiling(orgId: string, permissions: Perms, actor: string, attribution?: { userId: string; email: string }, was?: readonly string[]): Promise<{ refused?: string; conflict?: "ceiling_changed" } | undefined> {
   const c = await pool.connect()
   try {
     await c.query("begin")
     await c.query(`select revision from acl_revision where one for update`)
-    if (attribution && !await platformCapability(attribution.userId,"auth:org.ceiling:manage",c)) { await c.query("rollback");return "Current ceiling capability required" }
+    if (attribution && !await platformCapability(attribution.userId,"auth:org.ceiling:manage",c)) { await c.query("rollback");return { refused: "Current ceiling capability required" } }
+    if (was !== undefined) {
+      const now = (await ceiling(orgId, c)).rows.map((r: { resource: string; action: string }) => `${r.resource}:${r.action}`)
+      if (!sameSet(now, was)) { await c.query("rollback"); return { conflict: "ceiling_changed" as const } }
+    }
     const before = attribution && orgId === await platformOrgId(c) ? await ceiling(orgId, c) : undefined
     await replaceCeiling(c, orgId, permissions, actor, attribution)
     const after = before && await ceiling(orgId, c)
     if (before && after && PLATFORM_ROLES.platform_owner!.some((p) => before.allowed(...split(p)) && !after.allowed(...split(p)))) {
       await c.query("rollback")
-      return "This would remove access from the people who run Auth"
+      return { refused: "This would remove access from the people who run Auth" }
     }
     await c.query("commit")
   } catch (e) {
@@ -1098,6 +1103,12 @@ export async function setCeiling(orgId: string, permissions: Perms, actor: strin
   } finally {
     c.release()
   }
+}
+
+/** Two lists of names are the same set: order and repeats do not matter. */
+export const sameSet = (a: readonly string[], b: readonly string[]) => {
+  const x = new Set(a), y = new Set(b)
+  return x.size === y.size && [...x].every((v) => y.has(v))
 }
 
 export async function ceiling(orgId: string, c: Reader = pool) {

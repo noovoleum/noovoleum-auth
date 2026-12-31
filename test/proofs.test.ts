@@ -164,6 +164,23 @@ const blockedBy = async (pid: number, statement = "%") => {
     await Bun.sleep(5)
   }
 }
+/** Take `lock`, change what is stored once `request` waits for it, then let the request go on. */
+const changedWhileWaiting = async <T>(lock: string, request: () => Promise<T>, sql: string, v: unknown[]): Promise<T> => {
+  const c = await db.connect()
+  let pending: Promise<T> | undefined
+  try {
+    await c.query("begin")
+    await c.query("select set_config('noov.actor', 'test:fixture', true)")
+    const pid = (await c.query<{ pid: number }>("select pg_backend_pid() pid")).rows[0]!.pid
+    await c.query(lock)
+    pending = request()
+    void pending.catch(() => {})
+    await blockedBy(pid)
+    await c.query(sql, v)
+    await c.query("commit")
+  } catch (e) { await c.query("rollback"); throw e } finally { c.release() }
+  return pending
+}
 /** Fixture writes follow the same attribution rule as everything else (privileged tables refuse anonymous writes). */
 const qa = async <T = any>(sql: string, v: unknown[] = []) => {
   const c = await db.connect()
@@ -21054,6 +21071,80 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     expect((await change({ tool: "10.0.0.1", from: null, to: true }))[0]).toBe(400)
   }), 180_000)
 
+  test("two connections that disagree about one action: it stands in both groups and each group's rule decides", () => at(async () => {
+    await fresh(); await none(); await steps.reset()
+    await qa(`delete from mcp_setting where user_id=$1`, [me])
+    const passkey = async () => withPasskey(await softPasskey(me))
+    // One connection per browser sign-in: a second approval in the same sign-in takes the place of the earlier one.
+    const inSession = async <T,>(who: Jar, f: () => Promise<T>) => { const was = jar; jar = who; try { return await f() } finally { jar = was } }
+    const of = (name: string) => toolsIn(A).find((t) => t.name === name)!
+    const runs = { annotations: { destructiveHint: false } }, always = { annotations: {}, _meta: { "com.noovoleum/undoable": false } }
+    // Each connection sees the same actions in its own group: the read-only connection reads what it may read, the runner runs
+    // what it may run, and the connection with both may still always ask for some of them.
+    const readTools = [{ ...of("ticket_show"), annotations: read }, { ...of("ticket_unclear"), annotations: read }]
+    const runnerTools = [{ ...of("ticket_show"), ...runs }, { ...of("ticket_close") }, { ...of("ticket_rename"), ...runs }]
+    const changeTools = [{ ...of("ticket_show"), ...runs }, { ...of("ticket_close") }, { ...of("ticket_rename"), ...always }, { ...of("ticket_unclear"), ...always }]
+    onList = async (id) => {
+      const orgs = JSON.stringify(seen.at(-1)!.claims.orgs)
+      const tools = orgs.includes(aEdit) ? (orgs.includes(aView) ? changeTools : runnerTools) : readTools
+      return Response.json({ jsonrpc: "2.0", id, result: { resultType: "complete", tools } })
+    }
+    const version = async () => ((await (await req(host, "/v1/mcp/asks", { jar })).json()) as { app: string; version: string }[]).find((a) => a.app === A)!.version
+    const put = async (changes: object[], at?: string, more: object = {}) => {
+      const r = await req(host, `/v1/mcp/asks/${A}`, { method: "PUT", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ changes, ...(at !== undefined && { version: at }), ...more }) })
+      return [r.status, (await r.json() as { code?: string }).code ?? "ok"] as [number, string]
+    }
+    try {
+      const reader = await inSession(spare[0]!, () => connect([aView], passkey)), runner = await inSession(spare[1]!, () => connect([aEdit], passkey)), changer = await connect([aView, aEdit], passkey)
+      const page = await (await req(host, `/v1/mcp/asks/${A}`, { method: "POST", jar, headers: { origin: ORIGIN } })).json() as { connected: boolean; tools: { tool: string; title: string; kind: string; kinds?: string[] }[] }
+      const tool = (name: string) => page.tools.find((t) => t.tool === name)!
+      // The answer names every kind seen, and shows the least strict in each group: reads+runs, runs+always, reads+always.
+      expect(tool("ticket_show")).toMatchObject({ kind: "runs", kinds: ["reads", "runs"] })
+      expect(tool("ticket_rename")).toMatchObject({ kind: "runs", kinds: ["runs", "always"] })
+      expect(tool("ticket_unclear")).toMatchObject({ kind: "runs", kinds: ["reads", "always"] })
+      expect(tool("ticket_close").kinds).toBeUndefined()
+      // An action one connection reads and another always asks ([reads, always]) is never allowed as a change.
+      expect(await put([{ tool: "ticket_unclear", reads: false, from: null, to: "allow" }], await version())).toEqual([409, "setting_changed"])
+      // [runs, always] is shown as runs and may be allowed: the runner runs it, the connection that always asks still asks.
+      expect(await put([{ tool: "ticket_rename", reads: false, from: null, to: "allow" }], await version(), await passkey())).toEqual([200, "ok"])
+      expect(await tried(runner.access_token, "ticket_rename", { n: 505 })).toBe("ran")
+      expect(await tried(changer.access_token, "ticket_rename", { n: 506 })).toMatch(WAITS)
+      expect(seen.filter((s) => s.name === "ticket_rename" && (s.args as { n?: number } | undefined)?.n === 506).length).toBe(0)
+      // Blocking Changes: in token order the reader still runs it, the connections that change it are blocked.
+      expect(await put([{ tool: "", reads: false, from: null, to: "block" }])).toEqual([200, "ok"])
+      expect([await tried(reader.access_token, "ticket_show", { n: 501 }), await tried(runner.access_token, "ticket_show", { n: 502 }), await tried(changer.access_token, "ticket_show", { n: 503 })]).toEqual(["ran", "blocked", "blocked"])
+      // Blocking Reads too: all three are blocked.
+      expect(await put([{ tool: "", reads: true, from: null, to: "block" }])).toEqual([200, "ok"])
+      expect([await tried(reader.access_token, "ticket_show", { n: 507 }), await tried(runner.access_token, "ticket_show", { n: 508 }), await tried(changer.access_token, "ticket_show", { n: 509 })]).toEqual(["blocked", "blocked", "blocked"])
+      // A real group allow with a version and mixed kinds: every action of the group must be named.
+      // a. Reads allow omitting a read another connection only runs is refused; the block stays and the reader is still blocked.
+      const blockedVersion = await version()
+      expect(await put([{ tool: "", reads: true, from: "block", to: "allow", shown: ["ticket_unclear"], always: [] }], blockedVersion, await passkey())).toEqual([409, "setting_changed"])
+      expect(await version()).toBe(blockedVersion)
+      expect(await tried(reader.access_token, "ticket_show", { n: 510 })).toBe("blocked")
+      // b. With every read named the allow is saved: the reader runs it.
+      expect(await put([{ tool: "", reads: true, from: "block", to: "allow", shown: ["ticket_show", "ticket_unclear"], always: [] }], blockedVersion, await passkey())).toEqual([200, "ok"])
+      expect(await tried(reader.access_token, "ticket_show", { n: 511 })).toBe("ran")
+      // c. A Changes allow names the action that always asks in `always`: accepted, and the connection that always asks still asks.
+      const allowedVersion = await version()
+      expect(await put([{ tool: "", reads: false, from: "block", to: "allow", shown: ["ticket_show", "ticket_close", "ticket_rename"], always: ["ticket_unclear"] }], allowedVersion, await passkey())).toEqual([200, "ok"])
+      expect(await tried(runner.access_token, "ticket_rename", { n: 512 })).toBe("ran")
+      expect(await tried(changer.access_token, "ticket_unclear", { n: 513 })).toMatch(WAITS)
+      expect(seen.filter((s) => s.name === "ticket_unclear" && (s.args as { n?: number } | undefined)?.n === 513).length).toBe(0)
+      // c2. The same action named in `shown` instead of `always`: the server drops a name that always asks and saves the rest.
+      expect(await put([{ tool: "", reads: false, from: null, to: "allow", shown: ["ticket_show", "ticket_close", "ticket_rename", "ticket_unclear"], always: [] }], await version(), await passkey())).toEqual([200, "ok"])
+      const saved = await q<{ tool: string; reads: boolean; setting: string }>(`select tool,reads,setting from mcp_setting where user_id=$1 and app=$2 order by tool`, [me, A])
+      expect(saved.filter((r) => !r.reads && r.tool === "ticket_unclear")).toEqual([])
+      expect(saved.filter((r) => !r.reads && r.setting === "allow").map((r) => r.tool)).toEqual(["ticket_close", "ticket_rename", "ticket_show"])
+      expect(await tried(changer.access_token, "ticket_unclear", { n: 514 })).toMatch(WAITS)
+      expect(seen.filter((s) => s.name === "ticket_unclear" && (s.args as { n?: number } | undefined)?.n === 514).length).toBe(0)
+    } finally {
+      onList = async () => {}
+      await qa(`delete from mcp_setting where user_id=$1`, [me]); await qa(`delete from mcp_proposal where user_id=$1`, [me])
+      await qa(`delete from mcp_connection where user_id=$1`, [me]); await qa(`delete from "oauthRefreshToken" where "userId"=$1`, [me])
+    }
+  }), 180_000)
+
   // The page shows what a save will do with applyChanges (shared/approval-setting.ts) before it is sent. This pins that function to
   // the real route: for each kind of change the rows the route stores and what applyChanges gives are the rows written out here.
   // It brings its own connection, and runs before the last test, which takes this person's sessions away.
@@ -21460,6 +21551,110 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
   }), 300_000)
 
 })
+
+// ---- leftovers 2: a stale whole-list save is refused, without writing or auditing anything -------------------------------
+test("a ceiling PUT with a stale was is refused under the lock and writes or audits nothing", async () => {
+  const host = new URL(ORIGIN).host
+  const pin = await ORG("noovoleum"), org = await ORG("cendana")
+  const savedPlatform = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+  const savedOrg = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [org])
+  const table = (rows: readonly { resource: string; action: string }[]) => { const m: Record<string, string[]> = {}; for (const r of rows) (m[r.resource] ??= []).push(r.action); return JSON.stringify(m) }
+  const tag = randomBytes(4).toString("hex"), email = `leftovers-ceiling-${tag}@noov.test`
+  const uid = await cli("user", email, "Ceiling Writer"), member = randomUUID()
+  try {
+    await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [member, pin, uid])
+    const jar = await signIn(host, email)
+    const stored = async () => (await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1 order by resource,action`, [org])).map((r) => `${r.resource}:${r.action}`)
+    const audit = async () => Number((await q<{ id: string }>(`select coalesce(max(id),0)::text id from acl_audit`))[0]!.id)
+    const put = async (body: object) => {
+      const r = await req(host, `/v1/orgs/${org}/ceiling`, { method: "PUT", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
+      return { status: r.status, body: await r.json() as { code?: string; _tag?: string } }
+    }
+    const before = await stored(), max = await audit()
+    const staleWas = before.includes("nexus:box:command") ? before.filter((p) => p !== "nexus:box:command") : [...before, "nexus:box:command"]
+    const stale = await put({ permissions: { "nexus:box": ["command"] }, was: staleWas })
+    expect([stale.status, stale.body.code]).toEqual([409, "ceiling_changed"])
+    expect([await stored(), await audit()]).toEqual([before, max])
+    // The loaded list as a set, in any order, is accepted; then a save without `was` works as before.
+    const wanted = { "nexus:box": ["command"], "warden:run": ["read"] }
+    const right = await put({ permissions: wanted, was: [...before].reverse() })
+    expect([right.status, right.body.code]).toEqual([200, undefined])
+    expect(await stored()).toEqual(["nexus:box:command", "warden:run:read"])
+    // The list changes while the save already waits for the lock: the comparison comes after it.
+    const audited = await audit()
+    const late = await changedWhileWaiting("select revision from acl_revision where one for update", () => put({ permissions: { "nexus:box": ["read"] }, was: ["nexus:box:command", "warden:run:read"] }),
+      `delete from acl_org_ceiling where org_id=$1 and resource='warden:run'`, [org])
+    expect([late.status, late.body.code]).toEqual([409, "ceiling_changed"])
+    expect([await stored(), await audit()]).toEqual([["nexus:box:command"], audited])
+    const noWas = await put({ permissions: { "nexus:box": ["read"] } })
+    expect([noWas.status, noWas.body.code]).toEqual([200, undefined])
+    expect(await stored()).toEqual(["nexus:box:read"])
+  } finally {
+    await qa(`delete from member where id=$1`, [member]).catch(() => {})
+    await cli("ceiling", "noovoleum", table(savedPlatform)).catch(() => {})
+    await cli("ceiling", "cendana", table(savedOrg)).catch(() => {})
+  }
+}, 120_000)
+
+test("an application PATCH with a stale was is refused under the lock and writes or audits nothing", async () => {
+  const host = new URL(ORIGIN).host
+  const pin = await ORG("noovoleum")
+  const savedPlatform = await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])
+  const table = (rows: readonly { resource: string; action: string }[]) => { const m: Record<string, string[]> = {}; for (const r of rows) (m[r.resource] ??= []).push(r.action); return JSON.stringify(m) }
+  const tag = randomBytes(4).toString("hex"), email = `leftovers-redirects-${tag}@noov.test`, app = `lred${tag}`
+  const uid = await cli("user", email, "Redirects Writer"), member = randomUUID()
+  try {
+    await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [member, pin, uid])
+    const created = JSON.parse(await cli("app", "create", app, "--audience", `https://${app}.test/api`, "--redirect", `https://${app}.test/cb`)) as { client_id: string }
+    const jar = await signIn(host, email)
+    const patch = async (body: object) => {
+      const r = await req(host, `/v1/engine/apps/${app}`, { method: "PATCH", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify(body) })
+      return { status: r.status, body: await r.json() as { code?: string } }
+    }
+    const stored = async () => JSON.parse((await q<{ redirects: string }>(`select "redirectUris"::text redirects from "oauthClient" where "clientId"=$1`, [created.client_id]))[0]!.redirects) as string[]
+    const updatedAt = async () => (await q<{ at: string }>(`select "updatedAt"::text at from "oauthClient" where "clientId"=$1`, [created.client_id]))[0]!.at
+    const audit = async () => Number((await q<{ id: string }>(`select coalesce(max(id),0)::text id from acl_audit`))[0]!.id)
+    const before = await stored(), at = await updatedAt(), max = await audit()
+    // A stale `was` is refused before a confirmation is asked for: nothing is written, audited or counted as an attempt.
+    const stale = await patch({ redirects: ["https://stale.test/cb"], was: ["https://someone-else.test/cb"] })
+    expect([stale.status, stale.body.code]).toEqual([409, "redirects_changed"])
+    expect([await stored(), await updatedAt(), await audit()]).toEqual([before, at, max])
+    // The loaded list as a set, in any order, is accepted; then a save without `was` works as before.
+    const noWas = await patch({ redirects: ["https://none.test/cb"], ...await proofOf(uid) })
+    expect([noWas.status, noWas.body.code]).toEqual([200, undefined])
+    expect(await stored()).toEqual(["https://none.test/cb"])
+    // The list changes while the save, already confirmed, waits for its lock: the comparison comes after it. The confirmation
+    // takes the ACL lock too, so this holds the application's row, which only the save locks. The fixture's own write would
+    // need the ACL lock the save holds by then: no triggers in that transaction.
+    const audited = await audit(), confirmed = await proofOf(uid)
+    const late = await changedWhileWaiting(`set local session_replication_role = replica; select 1 from acl_app where app='${app}' for update`,
+      () => patch({ redirects: ["https://late.test/cb"], was: ["https://none.test/cb"], ...confirmed }),
+      `update "oauthClient" set "redirectUris"=$2::jsonb where "clientId"=$1`, [created.client_id, JSON.stringify(["https://other.test/cb"])])
+    expect([late.status, late.body.code]).toEqual([409, "redirects_changed"])
+    expect([await stored(), await audit()]).toEqual([["https://other.test/cb"], audited])
+    // Two addresses stored, compared as a set: reversed order and a repeat still match.
+    const two = await patch({ redirects: ["https://one.test/cb", "https://two.test/cb"], ...await proofOf(uid) })
+    expect([two.status, two.body.code]).toEqual([200, undefined])
+    expect(await stored()).toEqual(["https://one.test/cb", "https://two.test/cb"])
+    const rightSet = await patch({ redirects: ["https://three.test/cb"], was: ["https://two.test/cb", "https://one.test/cb", "https://two.test/cb"], ...await proofOf(uid) })
+    expect([rightSet.status, rightSet.body.code]).toEqual([200, undefined])
+    expect(await stored()).toEqual(["https://three.test/cb"])
+    // `was` is compared as stored, not as a new list: a stored address today's rule refuses (http) can be replaced from the page.
+    await qa(`update "oauthClient" set "redirectUris"=$2::jsonb where "clientId"=$1`, [created.client_id, JSON.stringify(["http://legacy.test/cb", "https://keep.test/cb"])])
+    const legacy = await patch({ redirects: ["https://clean.test/cb"], was: ["http://legacy.test/cb", "https://keep.test/cb"], ...await proofOf(uid) })
+    expect([legacy.status, legacy.body.code]).toEqual([200, undefined])
+    expect(await stored()).toEqual(["https://clean.test/cb"])
+    const badWas = await patch({ redirects: ["https://clean.test/cb"], was: [42], ...await proofOf(uid) })
+    expect([badWas.status, badWas.body.code]).toEqual([400, "invalid_request"])
+    expect(await stored()).toEqual(["https://clean.test/cb"])
+  } finally {
+    await qa(`delete from member where id=$1`, [member]).catch(() => {})
+    await qa(`delete from acl_app where app=$1`, [app]).catch(() => {})
+    await cli("ceiling", "noovoleum", table(savedPlatform)).catch(() => {})
+  }
+}, 120_000)
 
 describe("Application usage read", () => {
   test("counts and short lists respect org ceilings, role grants, user status, and per-kind read rights", async () => {
