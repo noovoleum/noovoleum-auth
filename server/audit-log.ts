@@ -42,7 +42,7 @@ const groups = {
     "platform.elevation.expired", "role.changed", "permission.updated", "permission.added", "permission.removed"],
   agents: ["mcp.connected", "mcp.disconnected", "mcp.refused", "mcp.call", "mcp.proposed", "mcp.approved", "mcp.denied",
     "mcp.expired", "mcp.cancelled", "mcp.outcome", "mcp.actions_read"],
-  settings: ["ceiling", "org.deleted", "org.restored", "org.reparented", "organization.status", "organization.rename",
+  settings: ["ceiling", "org_template.create", "org_template.update", "org_template.delete", "org.deleted", "org.restored", "org.reparented", "organization.status", "organization.rename",
     "settings.updated", "register", "app.created", "app.audience", "app.directory", "app.mcp_url", "mcp.ask_changed",
     "app.custom_permissions", "registry.pull", "registry.pull_error", "registry.apply", "key_rotation.requested",
     "key_rotation.completed", "key_rotation.failed", "sso.connection.created", "sso.connection.updated", "sso.connection.challenge",

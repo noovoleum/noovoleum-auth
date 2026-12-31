@@ -5016,6 +5016,9 @@ describe("P25 step-up v2: a critical action takes a passkey, an authenticator co
       await check("PUT /v1/engine/orgs/:org/templates/:id", "session", { name: "Role", permissions: [], version: 1 }, 200, { id: "sample" })
       for (const method of ["PUT", "DELETE"]) await check(`${method} /v1/engine/orgs/:org/templates/:id/members/:member`, "session", {}, 200, { id: "sample" })
       await check("DELETE /v1/engine/orgs/:org/templates/:id", "session", {}, 200, { id: "sample" })
+      const sampleTemplate = randomUUID()
+      await check("PUT /v1/engine/org-templates/:id", "session", { name: "Sample template", description: "", permissions: ["sso:connection:read"], version: 1 }, 200, { id: sampleTemplate })
+      await check("DELETE /v1/engine/org-templates/:id", "session", {}, 200, { id: sampleTemplate })
       await check("DELETE /v1/engine/orgs/:org/members/:member", "session")
       await check("PATCH /v1/engine/orgs/:id", "plain", { status: "suspended" }, 200, { id: org })
       await check("PATCH /v1/engine/orgs/:id", "window", { status: "active" }, 403, { id: org })
@@ -21447,4 +21450,301 @@ describe("Organization usage read", () => {
     expect(answer.roles.items.map((r: { id: string; org_slug: string }) => [r.id, r.org_slug])).toEqual([["tpl_c", cSlug], ["c_view", cSlug], ["tpl_p", pSlug], ["p_ops", pSlug], ["p_sub", pSlug], ["p_view", pSlug], ["p_wide", pSlug]]) // by name
     expect(answer.organizations.items.map((o: { id: string; allowed: number }) => `${o.id}:${o.allowed}`).sort()).toEqual([`${orgs[cSlug]!}:2`, `${orgs[pSlug]!}:3`, `${orgs[uSlug]!}:1`].sort())
   }, 120_000)
+})
+
+describe("Organization templates", () => {
+  const hex = randomBytes(4).toString("hex")
+  const host = new URL(ORIGIN).host
+  const app = `otpl${hex}`, aud = `https://${app}.test`
+  const read = `${app}:box:read`, write = `${app}:box:write`, telemetry = `${app}:telemetry:read`
+  const slugs = { exact: `otpl-exact-${hex}`, star: `otpl-star-${hex}`, all: `otpl-all-${hex}`, more: `otpl-more-${hex}`, less: `otpl-less-${hex}`, gone: `otpl-gone-${hex}`, reads: `otpl-reads-${hex}`, auth: `otpl-auth-${hex}`, full: `otpl-full-${hex}` }
+  const names = { exact: "Templates Exact", star: "Templates Star", all: "Templates All", more: "Templates More", less: "Templates Less", gone: "Templates Gone", reads: "Templates Reads", auth: "Templates Auth", full: "Templates Full" } as const
+  const people: Record<string, { id: string; email: string }> = {}
+  const orgs: Record<keyof typeof slugs, string> = {} as Record<keyof typeof slugs, string>
+  let platform = "", savedCeiling: { resource: string; action: string }[] = [], third: { id: string; role: string } | undefined
+  const mk = async (tag: string, name: string) => { const email = `otpl-${tag}-${hex}@noov.test`; people[tag] = { id: await cli("user", email, name), email }; return people[tag]! }
+  const setPlatformCeiling = (perms: Record<string, string[]>) => cli("ceiling", "noovoleum", JSON.stringify(perms))
+  const ceiling = (slug: string, perms: Record<string, string[]>) => cli("ceiling", slug, JSON.stringify(perms))
+  /** The engine's three routes; a body makes it a PUT. */
+  const api = (jar: Jar | undefined, path = "", body?: Record<string, unknown>) => req(host, `/v1/engine/org-templates${path}`, {
+    method: body ? "PUT" : path ? "DELETE" : "GET", jar, headers: { ...json(0), origin: ORIGIN }, ...(body && { body: JSON.stringify(body) }),
+  })
+  const outcome = async (r: Response) => [r.status, (await r.json()).code] as [number, string | undefined]
+  const template = (name: string, permissions: string[], version = 1) => ({ name, description: "", permissions, version })
+  const revision = async () => (await q<{ r: string }>(`select revision::text r from acl_revision where one`))[0]!.r
+  const listed = async (jar: Jar) => {
+    const r = await api(jar)
+    expect(r.status).toBe(200)
+    expect(r.headers.get("cache-control")).toBe("no-store")
+    return (await r.json()).items as { id: string; name: string; description: string; permissions: string[]; version: number; updated_at: string; organizations: { id: string; name: string; slug: string }[] }[]
+  }
+
+  beforeAll(async () => {
+    platform = await ORG("noovoleum")
+    savedCeiling = await q(`select resource, action from acl_org_ceiling where org_id=$1`, [platform])
+    for (const [tag, name] of [["owner", "Template Owner"], ["manager", "Template Manager"], ["support", "Template Support"], ["auditor", "Template Auditor"], ["founder", "Template Founder"]]) await mk(tag!, name!)
+    await cli("app", "create", app, "--audience", aud, "--redirect", `${aud}/cb`)
+    await qa(`insert into acl_permission(app, resource, action) values ($1, $2, 'read'), ($1, $2, 'write'), ($1, $3, 'read')`, [app, `${app}:box`, `${app}:telemetry`])
+    for (const [key, slug] of Object.entries(slugs)) orgs[key as keyof typeof slugs] = await cli("org", slug, names[key as keyof typeof slugs], people.founder!.email)
+    // At most three owners: earlier proofs on this database can leave that many, so the third steps aside. One with a passkey stays.
+    ;[third] = await q<{ id: string; role: string }>(`select id,role from member m where "organizationId"=$1 and role ~ '(^|,)platform_owner(,|$)'
+      order by exists(select 1 from passkey p where p."userId"=m."userId") desc,id offset 2`, [platform])
+    if (third) await qa(`update member set role='member' where id=$1`, [third.id])
+    await cli("member", "noovoleum", people.owner!.email, "platform_owner") // the fixture's own owner is a tenant owner only
+    await qa(`insert into member(id, "organizationId", "userId", role, "createdAt") values ($1, $2, $3, 'platform_admin', now()), ($4, $2, $5, 'platform_support', now()), ($6, $2, $7, 'platform_auditor', now())`,
+      [randomUUID(), platform, people.manager!.id, randomUUID(), people.support!.id, randomUUID(), people.auditor!.id])
+  }, 180_000)
+
+  afterAll(async () => {
+    await qa(`delete from org_template where name = any($1::text[])`, [["Manager’s", "Owner’s", "Owner’s edit", "Padded", "Waiting", "Waiting delete", "Template two", "Template three", "Template reads", "Between runs", "Between"].flat()])
+    await qa(`delete from member where "organizationId"=$1 and "userId"=any($2::text[])`, [platform, Object.values(people).map((p) => p.id)])
+    if (third) await qa(`update member set role=$2 where id=$1`, [third.id, third.role])
+    for (const org of Object.values(orgs)) {
+      await qa(`delete from acl_org_ceiling where org_id=$1`, [org])
+      await qa(`delete from organization where id=$1`, [org])
+    }
+    const [appRow] = await q<{ client_id: string | null }>(`select client_id from acl_app where app=$1`, [app])
+    await qa(`delete from acl_app where app=$1`, [app])
+    if (appRow?.client_id) await qa(`delete from "oauthClient" where "clientId"=$1`, [appRow.client_id])
+    await qa(`delete from "oauthResource" where identifier=$1`, [aud])
+    await qa(`delete from "user" where id=any($1::text[])`, [Object.values(people).map((p) => p.id)])
+    await setPlatformCeiling(Object.fromEntries(Object.entries(Object.groupBy(savedCeiling, (r) => r.resource)).map(([k, rows]) => [k, rows!.map((r) => r.action)])))
+  }, 120_000)
+
+  test("rights: instance owners and managers write, support and auditors read only, an organization's owner gets 403 on all three", async () => {
+    await setPlatformCeiling({ "auth:org": ["read"], "auth:org.ceiling": ["manage"], "auth:user": ["read"] })
+    const manager = await signIn(host, people.manager!.email), support = await signIn(host, people.support!.email), auditor = await signIn(host, people.auditor!.email)
+    const founder = await signIn(host, people.founder!.email), owner = await signIn(host, people.owner!.email) // an instance owner of this describe's own
+    const id = randomUUID()
+    expect((await api(undefined)).status).toBe(401)
+    expect(await outcome(await api(undefined, `/${id}`, template("Signed out", [read])))).toEqual([401, "unauthorized"])
+    expect(await outcome(await api(undefined, `/${id}`))).toEqual([401, "unauthorized"])
+    // The organization's own owner holds no instance capability.
+    for (const r of [await api(founder), await api(founder, `/${id}`, template("Founder tries", [read])), await api(founder, `/${id}`)]) expect(await outcome(r)).toEqual([403, "forbidden"])
+    for (const jar of [support, auditor]) {
+      expect(await outcome(await api(jar, `/${id}`, template("Read only tries", [read])))).toEqual([403, "forbidden"])
+      expect(await outcome(await api(jar, `/${id}`))).toEqual([403, "forbidden"])
+      expect((await api(jar)).status).toBe(200)
+    }
+    expect(await q(`select 1 from org_template where id=$1`, [id])).toEqual([])
+    // A cookie write from another origin is refused before anything runs.
+    expect(await outcome(await req(host, `/v1/engine/org-templates/${id}`, { method: "PUT", jar: manager, headers: { ...json(0), origin: "https://elsewhere.test" }, body: JSON.stringify(template("Elsewhere", [read])) }))).toEqual([403, "invalid_origin"])
+    const made = await api(manager, `/${id}`, template("Manager’s", [read]))
+    expect([made.status, await made.json()]).toEqual([200, { id, version: 1 }])
+    const second = randomUUID()
+    expect((await api(owner, `/${second}`, template("Owner’s", [write]))).status).toBe(200)
+    expect((await api(owner, `/${id}`, template("Owner’s edit", [read], 2))).status).toBe(200)
+    expect((await api(manager, `/${id}`)).status).toBe(200)
+    expect((await api(owner, `/${second}`)).status).toBe(200)
+  }, 120_000)
+
+  test("each refusal writes nothing; names are trimmed, permissions sorted and unique; the version, the name and the limit hold", async () => {
+    await setPlatformCeiling({ "auth:org": ["read"], "auth:org.ceiling": ["manage"], "auth:user": ["read"] })
+    await qa(`delete from org_template`)
+    const manager = await signIn(host, people.manager!.email)
+    const id = randomUUID(), before = await q(`select id from org_template order by id`)
+    const refused = async (path: string, body: unknown, expected: [number, string]) => {
+      expect([JSON.stringify(body), ...await outcome(await api(manager, path, body as Record<string, unknown>))]).toEqual([JSON.stringify(body), ...expected])
+    }
+    for (const body of [
+      template("   ", [read]), template("n".repeat(81), [read]), { name: 5, description: "", permissions: [read], version: 1 }, { ...template("X", [read]), name: "bad\u0007name" }, { ...template("X", [read]), name: "lone\uD800" },
+      { ...template("X", [read]), description: "d".repeat(201) }, { ...template("X", [read]), description: null }, { ...template("X", [read]), description: 7 },
+      template("X", []), { name: "X", description: "", permissions: "read", version: 1 }, { name: "X", description: "", permissions: [42], version: 1 }, template("X", [read, "unregistered:thing:read"]), template("X", ["*"]), template("X", [`${app}:box:*`]),
+      { ...template("X", [read]), permissions: ["nexus:box:re\u0000ad"] },
+      template("X", ["auth:org:read"]), template("X", ["platform:thing:read"]), template("X", ["system:thing:read"]),
+      template("X", [read], 0), template("X", [read], 1.5), { ...template("X", [read]), version: "1" }, { ...template("X", [read]), extra: 1 }, { name: "X", permissions: [read] },
+    ]) await refused(`/${id}`, body, [400, "invalid_org_template"])
+    await refused("/not-a-uuid", template("X", [read]), [400, "invalid_org_template"])
+    expect(await outcome(await api(manager, "/not-a-uuid"))).toEqual([400, "invalid_org_template"])
+    expect(await outcome(await api(manager, `/${id}/extra`, template("X", [read])))).toEqual([404, "not_found"])
+    expect(await outcome(await api(manager, `/${id}`, template("X", [read], 2)))).toEqual([409, "org_template_version"])
+    expect(await q(`select id from org_template order by id`)).toEqual(before)
+    expect(await q(`select 1 from acl_audit where detail->>'templateId'=$1`, [id])).toEqual([])
+    // Normalized on the way in.
+    const made = await api(manager, `/${id}`, { ...template("  Padded  ", [write, read, read]), description: "  Padded description  " })
+    expect([made.status, await made.json()]).toEqual([200, { id, version: 1 }])
+    expect(await q(`select name, description, permissions, version from org_template where id=$1`, [id])).toEqual([{ name: "Padded", description: "Padded description", permissions: [read, write], version: 1 }])
+    expect(await q(`select description from org_template where id=$1`, [id])).not.toEqual([{}])
+    // The version: only the current one plus one.
+    await refused(`/${id}`, template("Padded", [read], 1), [409, "org_template_version"])
+    await refused(`/${id}`, template("Padded", [read], 3), [409, "org_template_version"])
+    expect((await api(manager, `/${id}`, template("Padded", [read], 2))).status).toBe(200)
+    // The name: unique whatever the case; free again once the other one is gone; gone answers 404.
+    const other = randomUUID()
+    await refused(`/${other}`, template("PADDED", [read]), [409, "org_template_name"])
+    expect(await outcome(await api(manager, `/${id}`))).toEqual([200, undefined])
+    expect(await outcome(await api(manager, `/${id}`))).toEqual([404, "not_found"])
+    expect((await api(manager, `/${other}`, template("Padded", [read]))).status).toBe(200)
+    // Two saves with the same version: one wins under the lock.
+    const [first, second] = await Promise.all([api(manager, `/${other}`, template("Padded", [write], 2)), api(manager, `/${other}`, template("Padded", [telemetry], 2))])
+    expect([first.status, second.status].sort()).toEqual([200, 409])
+    expect([(await q(`select version from org_template where id=$1`, [other]))[0]!.version]).toEqual([2])
+    expect(await outcome(await api(manager, `/${other}`))).toEqual([200, undefined])
+    // The limit of a hundred is for new templates only; a change to one of them still goes through.
+    await qa(`insert into org_template(id, name, permissions, version) select gen_random_uuid(), 'Limit ' || g, $1::jsonb, 1 from generate_series(1, 100) g`, [JSON.stringify([read])])
+    await refused(`/${randomUUID()}`, template("Over the limit", [read]), [409, "too_many_org_templates"])
+    const [anyRow] = await q<{ id: string }>(`select id::text id from org_template where name='Limit 1'`)
+    expect((await api(manager, `/${anyRow!.id}`, template("Limit 1", [write], 2))).status).toBe(200)
+    await qa(`delete from org_template where name like 'Limit %'`)
+  }, 120_000)
+
+  test("the right is checked under the access lock: taken away while the write waits, nothing is written", async () => {
+    await setPlatformCeiling({ "auth:org": ["read"], "auth:org.ceiling": ["manage"], "auth:user": ["read"] })
+    const manager = await signIn(host, people.manager!.email)
+    const evidence = (await q<{ n: number }>(`select count(*)::int n from audit_event where tbl='org_template'`))[0]!.n
+    const lock = await db.connect()
+    let action: Promise<Response> | undefined
+    try {
+      await lock.query("begin")
+      await lock.query(`select set_config('noov.actor','test:fixture',true)`)
+      const { rows: [row] } = await lock.query(`select pg_backend_pid() pid from acl_revision where one for update`)
+      action = api(manager, `/${randomUUID()}`, template("Waiting", [read]))
+      void action.catch(() => {})
+      await blockedBy(row!.pid as number, "%acl_revision%")
+      await lock.query(`update member set role='platform_support' where "userId"=$1 and "organizationId"=$2`, [people.manager!.id, platform])
+      await lock.query("commit")
+      expect(await outcome(await action!)).toEqual([403, "forbidden"])
+      expect(await q(`select 1 from org_template where name='Waiting'`)).toEqual([])
+      expect((await q<{ n: number }>(`select count(*)::int n from audit_event where tbl='org_template'`))[0]!.n).toBe(evidence)
+    } finally {
+      await lock.query("rollback").catch(() => {})
+      lock.release()
+      await action?.catch(() => {})
+      await qa(`update member set role='platform_admin' where "userId"=$1 and "organizationId"=$2`, [people.manager!.id, platform])
+    }
+    // The same for a delete that waits: the row is still there.
+    const id = randomUUID()
+    expect((await api(manager, `/${id}`, template("Waiting delete", [read]))).status).toBe(200)
+    const keeper = await db.connect()
+    let removal: Promise<Response> | undefined
+    try {
+      await keeper.query("begin")
+      await keeper.query(`select set_config('noov.actor','test:fixture',true)`)
+      await keeper.query(`select revision from acl_revision where one for update`)
+      removal = api(manager, `/${id}`)
+      void removal.catch(() => {})
+      await blockedBy((await keeper.query(`select pg_backend_pid() pid`)).rows[0]!.pid as number, "%acl_revision%")
+      await keeper.query(`update member set role='platform_support' where "userId"=$1 and "organizationId"=$2`, [people.manager!.id, platform])
+      await keeper.query("commit")
+      expect(await outcome(await removal!)).toEqual([403, "forbidden"])
+      expect((await q(`select 1 from org_template where id=$1`, [id])).length).toBe(1)
+    } finally {
+      await keeper.query("rollback").catch(() => {})
+      keeper.release()
+      await removal?.catch(() => {})
+      await qa(`update member set role='platform_admin' where "userId"=$1 and "organizationId"=$2`, [people.manager!.id, platform])
+      await api(manager, `/${id}`)
+    }
+  }, 120_000)
+
+  test("the same features now: exact rows, a `*` row, one more, one less, a deleted organization and one with everything", async () => {
+    await setPlatformCeiling({ "auth:org": ["read"], "auth:org.ceiling": ["manage"], "auth:user": ["read"] })
+    const manager = await signIn(host, people.manager!.email)
+    await ceiling(slugs.exact, { [`${app}:box`]: ["read", "write"], "auth:org": ["read"] }) // what administers Auth does not count
+    await ceiling(slugs.star, { [`${app}:box`]: ["*"] })
+    await ceiling(slugs.all, { "*": ["*"] })
+    await ceiling(slugs.more, { [`${app}:box`]: ["read", "write"], [`${app}:telemetry`]: ["read"] })
+    await ceiling(slugs.less, { [`${app}:box`]: ["read"] })
+    await ceiling(slugs.gone, { [`${app}:box`]: ["read", "write"] })
+    await ceiling(slugs.reads, { "*": ["read"] })
+    await ceiling(slugs.auth, { "auth:org": ["read"] })
+    // The whole catalog without what administers Auth, as single rows: what a template of everything names.
+    const whole = (await q<{ p: string }>(`select resource||':'||action p from acl_permission where resource||':'||action !~ '^(auth|platform|system):'`)).map((r) => r.p).sort()
+    await ceiling(slugs.full, Object.fromEntries(Object.entries(Object.groupBy(whole, (p) => p.slice(0, p.lastIndexOf(":")))).map(([resource, own]) => [resource, own!.map((p) => p.slice(p.lastIndexOf(":") + 1))])))
+    await qa(`update organization set deleted_at=now() where id=$1`, [orgs.gone])
+    try {
+      await qa(`delete from org_template`)
+      const two = randomUUID(), three = randomUUID(), readsOnly = randomUUID(), everything = randomUUID()
+      // A `*:read` row covers every read feature every app registers, so the template that matches it names them all.
+      const everyRead = (await q<{ p: string }>(`select resource||':'||action p from acl_permission where action='read' and resource||':'||action !~ '^(auth|platform|system):'`)).map((r) => r.p).sort()
+      expect((await api(manager, `/${two}`, template("Template two", [write, read]))).status).toBe(200)
+      expect((await api(manager, `/${three}`, template("Template three", [read, write, telemetry]))).status).toBe(200)
+      expect((await api(manager, `/${readsOnly}`, template("Template reads", everyRead))).status).toBe(200)
+      expect((await api(manager, `/${everything}`, template("Template whole", whole))).status).toBe(200)
+      const items = await listed(manager)
+      expect(items.map((t) => t.id)).toEqual([readsOnly, three, two, everything]) // by name
+      const of = (id: string) => items.find((t) => t.id === id)!.organizations
+      const org = (key: keyof typeof slugs) => ({ id: orgs[key], name: names[key], slug: slugs[key] })
+      // Exact rows and a `*` row allow the same two features; one more (the three), one less (read alone) and a deleted one do not count.
+      expect(of(two)).toEqual([org("exact"), org("star")])
+      expect(of(three)).toEqual([org("more")])
+      expect(of(readsOnly)).toEqual([org("reads")])
+      // A template of the whole catalog is listed for the organization that allows exactly that as single rows, and never
+      // for the one with `*:*`: what that one has grows with every app, it is not "exactly" anything.
+      expect(of(everything)).toEqual([org("full")])
+      expect(JSON.stringify(items)).not.toMatch(/noovoleum|Templates Gone|Templates Less|Templates All|Templates Auth/)
+      expect(items[0]).toMatchObject({ name: "Template reads", description: "", permissions: everyRead, version: 1 })
+      expect(typeof items[0]!.updated_at).toBe("string")
+      // A name no app registers any more is not a feature: the template keeps it, the list does not count it.
+      await qa(`delete from acl_permission where app=$1 and resource=$2 and action='write'`, [app, `${app}:box`])
+      try {
+        const after = await listed(manager)
+        const nowOf = (id: string) => after.find((t) => t.id === id)!.organizations
+        expect(nowOf(two)).toEqual([org("exact"), org("less"), org("star")]) // read alone now
+        expect(nowOf(three)).toEqual([org("more")])
+        expect(nowOf(readsOnly)).toEqual([org("reads")])
+        expect(nowOf(everything)).toEqual([org("full")]) // both sides lose the name alike
+      } finally { await qa(`insert into acl_permission(app, resource, action) values ($1, $2, 'write')`, [app, `${app}:box`]) }
+      // Who may not read organizations gets nothing; the answer is the organizations read's.
+      expect((await api(await signIn(host, people.founder!.email))).status).toBe(403)
+      expect((await api(undefined)).status).toBe(401)
+    } finally {
+      await qa(`update organization set deleted_at=null where id=$1`, [orgs.gone])
+    }
+  }, 120_000)
+
+  test("a template write moves no access revision and leaves exactly one audit event", async () => {
+    await setPlatformCeiling({ "auth:org": ["read"], "auth:org.ceiling": ["manage"], "auth:user": ["read"] })
+    await qa(`delete from org_template`)
+    const manager = await signIn(host, people.manager!.email)
+    const id = randomUUID()
+    await api(manager) // the session's own bookkeeping, if any, is done before the count
+    const before = await revision()
+    expect((await api(manager, `/${id}`, template("Between", [read]))).status).toBe(200)
+    expect((await api(manager, `/${id}`, { ...template("Between", [write], 2), description: "Changed" })).status).toBe(200)
+    expect((await api(manager, `/${id}`)).status).toBe(200)
+    expect(await revision()).toBe(before)
+    const events = await q<{ what: string; actor: string; detail: Record<string, unknown> }>(`select what, actor, detail from acl_audit where detail->>'templateId'=$1 order by id`, [id])
+    expect(events.map((e) => [e.what, e.actor])).toEqual([["org_template.create", `user:${people.manager!.id}`], ["org_template.update", `user:${people.manager!.id}`], ["org_template.delete", `user:${people.manager!.id}`]])
+    expect(events.map((e) => e.detail)).toEqual([
+      { templateId: id, permissions: { [`${app}:box`]: ["read"] } },
+      { templateId: id, permissions: { [`${app}:box`]: ["write"] } },
+      { templateId: id, permissions: { [`${app}:box`]: ["write"] } },
+    ])
+    // One audit-class outbox row per write, the semantic one: it has the raw row's id, and no raw row is left beside it.
+    const rows = await q<{ class: string; type: string; data: Record<string, unknown> }>(`select class, type, data from event_outbox where class='audit' and data->>'template_id'=$1 order by at`, [id])
+    expect(rows.map((r) => [r.class, r.type, r.data.permissions, typeof r.data.audit_event_id === "number"])).toEqual([
+      ["audit", "org_template.create", { [`${app}:box`]: ["read"] }, true], ["audit", "org_template.update", { [`${app}:box`]: ["write"] }, true], ["audit", "org_template.delete", { [`${app}:box`]: ["write"] }, true],
+    ])
+    expect((await q<{ n: number }>(`select count(*)::int n from event_outbox where class='audit' and (data->>'template_id'=$1 or (data->>'table'='org_template' and data->>'row_id'=$1))`, [id]))[0]!.n).toBe(3)
+    // The evidence rows are there too, one per write, as for every audited table, and each outbox row names its own.
+    expect((await q<{ id: number }>(`select id::int from audit_event where tbl='org_template' and row_id=$1 order by id`, [id])).map((r) => r.id)).toEqual(rows.map((r) => r.data.audit_event_id as number))
+    // The audit page lists them under settings.
+    const { auditFilters, selectAuditPage } = await import("../server/audit-log.ts")
+    let names: unknown
+    await selectAuditPage({ query: async (_, args) => { names = args?.[0]; return { rows: [], rowCount: 0 } } }, auditFilters({ group: "settings" }))
+    expect(names).toEqual(expect.arrayContaining(["org_template.create", "org_template.update", "org_template.delete"]))
+  }, 120_000)
+
+  test("migration 16 from a version 15 state, run twice", async () => {
+    await qa(`drop table org_template`)
+    await qa(`update noov_schema_version set version=15`)
+    await cli("migrate")
+    const { MIGRATION_VERSION } = await import("../server/acl.ts")
+    expect(MIGRATION_VERSION).toBe(16)
+    expect((await q(`select version from noov_schema_version where one`))[0]!.version).toBe(MIGRATION_VERSION)
+    expect((await q<{ indexdef: string }>(`select indexdef from pg_indexes where tablename='org_template' and indexname='org_template_name'`))[0]!.indexdef).toBe("CREATE UNIQUE INDEX org_template_name ON public.org_template USING btree (lower(name))")
+    expect((await q(`select tgname from pg_trigger where tgname='noov_audit' and tgrelid='org_template'::regclass`)).map((t) => t.tgname)).toEqual(["noov_audit"])
+    // Audited as privileged: a write nobody owns is refused; the constraints hold whatever writes.
+    await expect(q(`insert into org_template(id,name,permissions,version) values($1,'Unowned','["a:b:c"]',1)`, [randomUUID()])).rejects.toThrow("unattributed write to org_template")
+    await expect(qa(`insert into org_template(id,name,permissions,version) values($1,'','["a:b:c"]',1)`, [randomUUID()])).rejects.toThrow()
+    await expect(qa(`insert into org_template(id,name,permissions,version) values($1,'Empty','[]',1)`, [randomUUID()])).rejects.toThrow()
+    await expect(qa(`insert into org_template(id,name,permissions,version) values($1,'Version','["a:b:c"]',0)`, [randomUUID()])).rejects.toThrow()
+    // Again: a template made since stays as it is.
+    const id = randomUUID()
+    await qa(`insert into org_template(id,name,description,permissions,version) values($1,'Between runs','Kept','["a:b:c"]',3)`, [id])
+    await cli("migrate")
+    expect(await q(`select name, description, permissions, version from org_template where id=$1`, [id])).toEqual([{ name: "Between runs", description: "Kept", permissions: ["a:b:c"], version: 3 }])
+    await qa(`delete from org_template where id=$1`, [id])
+  }, 180_000)
 })
