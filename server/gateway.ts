@@ -103,7 +103,12 @@ async function opened<T>(caller: GatewayCaller, app: string, kind: Kind, tool: s
   let outcome = "ok", to: Opened | undefined
   try { to = await caller.open(app, kind, tool, change); return await f(to) }
   catch (e) { const known = refusal(e); recorded.add(known); outcome = known.code; throw known }
-  finally { if (outcome !== "needs_approval") await caller.done(app, kind, tool, outcome, tool ? to?.orgIds : undefined) }
+  finally {
+    if (outcome !== "needs_approval") {
+      if (tool && to?.orgIds) await caller.done(app, kind, tool, outcome, to.orgIds)
+      else await caller.done(app, kind, tool, outcome)
+    }
+  }
 }
 /** The app itself says that it did not do it. */
 const answeredNo = (e: unknown) => e instanceof ManifestError && (e.code === "app_refused" || e.code === "app_error")

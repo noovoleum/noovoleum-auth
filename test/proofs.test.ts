@@ -18986,7 +18986,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
       expect(await save("proposal_get", true, null, "block"), "result route has no setting").toBe("invalid_request")
       expect(await save("", true, null, "ask")).toBe(200)
       const p = (await tool(t, "apps_list")).value.proposal
-      expect(p, "platform read asks").toBeString()
+      expect(typeof p, "platform read asks").toBe("string")
       expect(await names(), "result listed under ask").toContain("proposal_get")
       expect((await outcome(t, p)).status, "result under ask").toBe("open")
       const shown = (await requests()).find((r) => r.id === p)
@@ -18995,7 +18995,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
       expect(await save("", true, "ask", "block")).toBe(200)
       expect(await names(), "only results under block").toEqual(["proposal_get"])
       expect((await tool(t, "apps_list")).value.error, "platform read blocked").toBe("blocked")
-      expect((await outcome(t, p)).result.items.length, "result under block").toBeGreaterThan(0)
+      expect((await outcome(t, p)).result?.items?.length ?? 0, "result under block").toBeGreaterThan(0)
       const proof = { method: "pin", code: "824617" }
       expect((await req(host, "/v1/step-up/pin", { method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ pin: proof.code, ...await steps.next() }) })).status).toBe(200)
       delete jar["__Host-noov.confirm.strong"]
@@ -21412,11 +21412,11 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       expect((await limits(org, A)).data.tools.length).toBeGreaterThan(0)
       expect(seen.map((s) => [s.method, s.claims.azp, s.claims.orgs.map((o: any) => [o.id, o.scope, o.roles, o.permissions])]), "settings token scope")
         .toEqual([["tools/list", ORIGIN, [[org, "org", [], [aView]]]]])
-      const write = await changedWhileWaiting("select revision from acl_revision where one for update", () => limits(org, A, body),
+      expect(await put("", null, "block"), "strict without proof or version").toBe(200)
+      const write = await changedWhileWaiting("select revision from acl_revision where one for update", () => limits(org, A, { changes: [{ ...body.changes[0], tool: "ticket_close" }] }),
         `update member set role='member' where "organizationId"=$1 and "userId"=$2`, [org, me])
       expect(write.status, "lost admin under lock").toBe(403)
       await qa(`update member set role='owner' where "organizationId"=$1 and "userId"=$2`, [org, me])
-      expect(await put("", null, "block"), "strict without proof or version").toBe(200)
       expect((await q(`select "by" from mcp_limit where org_id=$1`, [org]))[0].by, "limit author").toBe(me)
       expect(await put("ticket_show", null, "block", { version: before.version }), "stale version").toBe("setting_changed")
       expect(await put("", "ask", "block"), "stale row").toBe("setting_changed")
