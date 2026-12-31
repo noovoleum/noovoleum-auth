@@ -1,7 +1,7 @@
 // Requests for instance roles (D8), around the Instance admins list: the pending ones above it by decision deadline, the
 // recent closed ones below. Decisions reuse the console's step-up and deliberate-confirmation organisms.
 import { useEffect, useState, type ReactNode } from "react"
-import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { useQuery, useQueryClient, queryOptions } from "@tanstack/react-query"
 import { createColumnHelper, rowSortingFeature, tableFeatures, useTable } from "@tanstack/react-table"
 import { QueryState, Badge, Button, toast } from "@noovoleum/ui"
 import { DataTable } from "@noovoleum/ui/table"
@@ -10,7 +10,7 @@ import { INSTANCE_ROLE, json, useRefreshAccess } from "../directory-data"
 import { SectionHeader, useMe } from "../shell"
 import { ConfirmUserAction, type UserAction } from "./access"
 
-type Elevation = {
+export type Elevation = {
   id: string
   subject: { id: string; name: string; email: string }
   requester: { id: string; name: string }
@@ -27,7 +27,10 @@ type Elevation = {
   can_deny: boolean
   can_cancel: boolean
 }
-type Elevations = { can_request: boolean; items: Elevation[] }
+export type Elevations = { can_request: boolean; items: Elevation[] }
+/** The pending and recent requests, under the key the Instance admins page and Home share. */
+export const elevationsQuery = (user: string) => queryOptions({ queryKey: ["elevation-requests", user], retry: false,
+  queryFn: ({ signal }) => json<Elevations>("/v1/engine/elevation-requests", { signal }) })
 
 const STATUS_LABEL: Record<Elevation["status"], string> = { pending: "Pending", approved: "Approved", denied: "Denied", cancelled: "Cancelled", expired: "Expired" }
 const REQUEST_REFUSALS = ["invalid_request", "invalid_roles", "request_pending", "no_change", "inactive_user", "instance_admin_domain", "no_approval_needed",
@@ -38,7 +41,7 @@ const formatTime = (at: string) => timeFormat.format(new Date(at))
 const elevationFeatures = tableFeatures({ rowSortingFeature, columnMeta: {} as { className?: string } })
 const elevationHelper = createColumnHelper<typeof elevationFeatures, Elevation>()
 
-function countdown(deadline: string, now: number) {
+export function countdown(deadline: string, now: number) {
   const seconds = Math.floor((new Date(deadline).getTime() - now) / 1000)
   if (seconds <= 0) return { text: "Overdue", tone: "text-destructive", detail: "expiry is closing it" }
   const hours = Math.floor(seconds / 3600)
@@ -90,8 +93,7 @@ export function AccessRequests({ children }: { children: ReactNode }) {
   const me = useMe()
   const cache = useQueryClient()
   const canSee = me.platformRead === true
-  const query = useQuery({ queryKey: ["elevation-requests", me.user.id], enabled: canSee, retry: false,
-    queryFn: ({ signal }) => json<Elevations>("/v1/engine/elevation-requests", { signal }) })
+  const query = useQuery({ ...elevationsQuery(me.user.id), enabled: canSee })
   const [action, setAction] = useState<UserAction>()
   const [notice, setNotice] = useState("")
   const items = query.data?.items ?? []

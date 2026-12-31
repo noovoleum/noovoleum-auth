@@ -7,7 +7,8 @@ import { Consent } from "./consent"
 import { Setup, getSetup } from "./setup"
 import { findOrg, Shell, useAddress, useMe } from "./shell"
 import { ApiError, directoryDetailQuery } from "./directory-data"
-import { Directory, DirectoryDetail, MyApps } from "./pages/access"
+import { Directory, DirectoryDetail } from "./pages/access"
+import { Home } from "./pages/home"
 import { AccountDevices, AccountGeneral, AccountSecurity } from "./pages/account-security"
 import { AccountConnections } from "./pages/connections"
 import { Overview } from "./pages/overview"
@@ -36,7 +37,7 @@ const consent = createRoute({ getParentRoute: () => root, path: "/consent", comp
 const setup = createRoute({ getParentRoute: () => root, path: "/setup", loader: ({ abortController }) => getSetup(abortController.signal, true),
   component: () => <Setup status={setup.useLoaderData()} /> })
 const shell = createRoute({ getParentRoute: () => root, id: "shell", component: Shell })
-const index = createRoute({ getParentRoute: () => shell, path: "/", component: MyApps })
+const index = createRoute({ getParentRoute: () => shell, path: "/", component: Home })
 const account = createRoute({ getParentRoute: () => shell, path: "/account", component: AccountGeneral })
 const accountSecurity = createRoute({ getParentRoute: () => shell, path: "/account/security", component: AccountSecurity })
 const accountDevices = createRoute({ getParentRoute: () => shell, path: "/account/devices", component: AccountDevices })

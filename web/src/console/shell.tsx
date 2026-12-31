@@ -4,7 +4,7 @@ import { Link, Navigate, Outlet, useNavigate, useParams, useLocation, type LinkP
 import { useAtomValue } from "@effect/atom-react"
 import { useQuery } from "@tanstack/react-query"
 import { AsyncResult, Atom } from "effect/reactivity"
-import { AppWindow, ArrowLeft, Boxes, BookOpen, Building2, FileCode2, Fingerprint, Gauge, History, KeyRound, LayoutGrid, LayoutTemplate, Lock, MonitorSmartphone, Palette, Plug, ScrollText, ServerCog, Settings, ShieldCheck, UserCog, UserRound, Users, type LucideIcon } from "lucide-react"
+import { AppWindow, ArrowLeft, Boxes, BookOpen, Building2, FileCode2, Fingerprint, Gauge, History, House, KeyRound, LayoutTemplate, Lock, MonitorSmartphone, Palette, Plug, ScrollText, ServerCog, Settings, ShieldCheck, UserCog, UserRound, Users, type LucideIcon } from "lucide-react"
 import {
   AppShell, CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList, type Crumb,
   type NavGroup, ScopeSelector, type ShellAccount, type ShellApp, Skeleton,
@@ -51,7 +51,7 @@ export function useAddress(ref: string, address: string | null | undefined) {
 export const orgRef = (me: Me, id: string) => findOrg(me, id)?.slug ?? id
 /** The org this page is about (URL), else the remembered one. `inUrl` is false on non-org routes; `member` is false when
  *  an operator opens an org they don't belong to (its pages still work; we just don't know its name here). */
-function useCurrentOrg(): { org: Org | undefined; inUrl: boolean; member: boolean } {
+export function useCurrentOrg(): { org: Org | undefined; inUrl: boolean; member: boolean } {
   const me = useMe()
   const { orgId } = useParams({ strict: false }) as { orgId?: string }
   if (!orgId) return { org: rememberedOrg(me), inUrl: false, member: true }
@@ -60,6 +60,8 @@ function useCurrentOrg(): { org: Org | undefined; inUrl: boolean; member: boolea
 }
 const outsideOrg = (id: string): Org => ({ id, slug: id, name: "Organization", role: "", permissions: [] })
 export const isOrgAdmin = (role: string) => role.split(",").some((r) => r === "owner" || r === "admin")
+/** The organization's log: a platform audit reader, or whoever holds audit:read in it (role-permissions.ts `may`: an
+ *  active organization that is not the pinned one; the server decides the same, acl.ts tenantAdmin). */
 export const canReadOrgAudit = (me: Me, org: Org) => !!me.auditRead || may(org, "audit:read")
 const staffLabel = (me: Me) => me.platformOwner ? INSTANCE_ROLE.platform_owner! : me.platformDeveloper ? INSTANCE_ROLE.platform_developer! : null
 
@@ -124,7 +126,7 @@ export const developerEntries = (me: Me | undefined): Entry[] => [
 ]
 
 const personalEntries: Entry[] = [
-  { title: "My apps", icon: LayoutGrid, at: "/", exact: true, link: { to: "/" }, show: true },
+  { title: "Home", icon: House, at: "/", exact: true, link: { to: "/" }, show: true, keywords: ["my apps", "apps", "approvals"] },
 ]
 /** There only while Auth has an MCP address; without one the server answers 404, which the query gives as null. */
 const approvalsEntry: Entry = { title: "Approvals", icon: ShieldCheck, at: "/approvals", link: { to: "/approvals", search: { id: undefined } }, show: true, keywords: ["agents", "proposals"] }
@@ -183,7 +185,7 @@ export const canOpenSection = (me: Me, section: SystemSection) =>
 // Where "Back to app" returns to, and who was there: `any` from Developer, `app` from the platform area. In memory only.
 type Place = { userId: string; pathname: string; link: LinkProps }
 const left: { any?: Place; app?: Place } = {}
-/** Back there if this person can still open it: access may be gone, or somebody else signed in. Otherwise My apps. */
+/** Back there if this person can still open it: access may be gone, or somebody else signed in. Otherwise Home. */
 function backLink(me: Me | undefined, from: Place | undefined): LinkProps {
   if (!me || from?.userId !== me.user.id) return { to: "/" }
   const { pathname, link } = from
@@ -310,16 +312,17 @@ function Frame() {
 
   return (
     <>
-      <AppShell app={AUTH_APP} apps={apps} appsFooter={<Link to="/">All my apps</Link>}
+      <AppShell app={AUTH_APP} apps={apps} appsFooter={<Link to="/">Home</Link>}
         crumbs={trail()} onSearch={find} account={accountOf(me)}
         scope={!platform && !account && (me.orgs.length > 0 || (inUrl && me.orgRead)) && (
           <ScopeSelector label="organization" onSelect={selectOrg}
             items={me.orgs.map((o) => ({ id: o.id, name: o.name, image: o.image, detail: role(o), keywords: [o.slug] }))}
             current={org && { id: org.id, name: orgName!, image: org.image, detail: member ? role(org) : me.orgRead ? "Viewing as instance admin" : "Not a member" }} />
         )}
-        // My apps is in the app selector; Account settings are in the account menu.
+        // The Personal group always holds Home; Approvals, with its count, follows while agents are on (proposals.data).
+        // Account settings are in the account menu.
         nav={platform ? [backNav(me, left.app), { name: PLATFORM, items: toNav(inPlatform, pathname) }] : account ? [backNav(me, left.app), { name: ACCOUNT, items: toNav(inAccount, pathname) }] : [
-          ...(proposals.data ? [{ name: "Personal", items: toNav([approvalsEntry], pathname).map((n) => ({ ...n, count: waiting(proposals.data!).length })) }] : []),
+          { name: "Personal", items: [...toNav(personalEntries, pathname), ...(proposals.data ? toNav([approvalsEntry], pathname).map((n) => ({ ...n, count: proposals.isSuccess ? waiting(proposals.data!).length : undefined })) : [])] },  // the count only from a read that succeeded, as on Home
           { name: "Organization", items: toNav(inOrg.filter((e) => !e.settings), pathname) },
           { name: "Settings", label: "Settings", items: toNav(inOrg.filter((e) => e.settings), pathname) },
           { name: "More", bottom: true, items: [

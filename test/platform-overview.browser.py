@@ -80,6 +80,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             fixture("**/v1/setup", {"code": "not_found"}, 404)
             fixture("**/v1/admin/overview", overview())
             page.route("**/v1/me", lambda r: r.fulfill(json=me(True)))
+            # What Home asks for besides Me (test/home.browser.py covers the page); here it only needs answers.
+            page.route("**/v1/me/apps/overview", lambda r: r.fulfill(json=[]))
+            page.route("**/v1/audit**", lambda r: r.fulfill(json={"items": [], "next": None}))
+            page.route("**/v1/engine/apps", lambda r: r.fulfill(json={"items": []}))
 
             def shot(name):
                 page.wait_for_function("!document.querySelector('[data-starting-style],[data-ending-style]') && document.getAnimations().every(a => a.playState !== 'running')")
@@ -100,7 +104,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             # 1. Nav: General last in the Instance settings area when the capability is present.
             page.goto(origin + "/")
-            expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
+            expect(page.get_by_role("heading", name="Home", exact=True)).to_be_visible()
             nav = open_sidebar()
             nav.get_by_role("link", name="Instance settings", exact=True).click()
             expect(page).to_have_url(origin + "/system/organizations")
@@ -140,7 +144,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 return r.fulfill(json=me(platform_read=False))
             page.route("**/v1/me", read_only)
             page.goto(origin + "/")
-            expect(page.get_by_role("heading", name="My apps", exact=True)).to_be_visible()
+            expect(page.get_by_role("heading", name="Home", exact=True)).to_be_visible()
             nav = open_sidebar()
             nav.get_by_role("link", name="Instance settings", exact=True).click()
             expect(page).to_have_url(origin + "/system/organizations")
