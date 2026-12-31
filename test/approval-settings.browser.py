@@ -774,6 +774,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 refused()
                 expect(page).to_have_url(origin + "/approvals/settings?app=field")
                 expect(app("Field ⟨U+202E⟩work")).to_be_visible()
+                refused()  # the notice is still there once the destination is on screen
 
                 # 26b. The same with no app left: the notice stays on screen over the empty page.
                 state([R("close_ticket", False, "block")])

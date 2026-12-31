@@ -1389,6 +1389,8 @@ function Redirects({ client, canEdit, patchApp, onDirty }: { client: Client; can
   // The list the draft started from: `was` sends it so a save never overwrites a change made after this page read it.
   const [was, setWas] = useState<string[] | null>(null)
   const [conflict, setConflict] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [loadFailed, setLoadFailed] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState("")
   const id = useId()
@@ -1404,7 +1406,7 @@ function Redirects({ client, canEdit, patchApp, onDirty }: { client: Client; can
     if (!removing.length) return submit() // removals go through the hold button only
   }
   async function submit() {
-    if (!canEdit || saving || draft === null) return
+    if (!canEdit || saving || loading || draft === null) return
     const redirects = redirectLines(draft)
     const invalid = checkRedirects(redirects)
     if (invalid) { setError(invalid); return }
@@ -1432,11 +1434,18 @@ function Redirects({ client, canEdit, patchApp, onDirty }: { client: Client; can
     } catch (e) { onRedirectError(e) }
     finally { setSaving(false) }
   }
-  // Load the list as it stands now: the draft becomes it and the notice goes.
+  // Load the list as it stands now: the draft, `was` and the notice stay until a fresh read of this client has succeeded,
+  // and nothing that is typed meanwhile is overwritten.
   const loadCurrent = async () => {
-    await cache.invalidateQueries({ queryKey: [...registryKey, client.app] })
-    const current = cache.getQueryData<Client>([...registryKey, client.app])?.redirects ?? values
-    setDraft(current.join("\n")); setWas([...current]); setConflict(false); setError("")
+    if (loading) return
+    setLoading(true); setLoadFailed(false)
+    try {
+      const fresh = await request<Client>(Client, client.app)
+      const current = fresh.redirects ?? []
+      cache.setQueryData([...registryKey, client.app], fresh)
+      setDraft(current.join("\n")); setWas([...current]); setConflict(false); setError("")
+    } catch { setLoadFailed(true) }
+    finally { setLoading(false) }
   }
   return <section id="redirects" className="overflow-hidden rounded-lg border bg-card" aria-labelledby={`${id}-title`}>
     <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3">
@@ -1447,22 +1456,25 @@ function Redirects({ client, canEdit, patchApp, onDirty }: { client: Client; can
         </div>
         <p className="mt-0.5 text-xs text-muted-foreground">Exact HTTPS callback addresses allowed after sign-in.</p>
       </div>
-      {canEdit && draft === null && <Button type="button" variant="outline" size="sm" onClick={() => { setError(""); setConflict(false); setWas([...values]); setDraft(values.join("\n")) }}>Edit redirect URIs</Button>}
+      {canEdit && draft === null && <Button type="button" variant="outline" size="sm" onClick={() => { setError(""); setConflict(false); setLoadFailed(false); setWas([...values]); setDraft(values.join("\n")) }}>Edit redirect URIs</Button>}
     </div>
     <div className="p-4">
       {conflict && <div role="alert" className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-tone-warning/40 bg-tone-warning/10 px-3 py-2 text-sm">
-        <span>Somebody else changed the redirect URIs of this client. Nothing was saved.</span>
-        <Button type="button" variant="outline" size="sm" onClick={() => void loadCurrent()}>Load the current redirect URIs</Button>
+        <div className="min-w-0">
+          <span>Somebody else changed the redirect URIs of this client. Nothing was saved.</span>
+          {loadFailed && <p className="mt-0.5">Could not load the current list. Try again.</p>}
+        </div>
+        <Button type="button" variant="outline" size="sm" disabled={loading} onClick={() => void loadCurrent()}>{loading ? "Loading…" : "Load the current redirect URIs"}</Button>
       </div>}
       {canEdit && draft !== null ? <form onSubmit={save} className="space-y-3">
         <Label htmlFor={id}>Allowed callback URLs (one per line)</Label>
-        <Textarea id={id} className="min-h-24 font-mono text-xs" value={draft} disabled={saving} onChange={(event) => { setDraft(event.target.value); setError("") }} aria-invalid={!!error} aria-describedby={`${id}-help${error ? ` ${id}-error` : ""}`} />
+        <Textarea id={id} className="min-h-24 font-mono text-xs" value={draft} disabled={saving || loading} onChange={(event) => { setDraft(event.target.value); setError("") }} aria-invalid={!!error} aria-describedby={`${id}-help${error ? ` ${id}-error` : ""}`} />
         <p id={`${id}-help`} className="text-xs text-muted-foreground">One exact HTTPS URL per line. Removing an address stops sign-ins that use it immediately. An empty list turns off redirect-based sign-in for this client.</p>
         {error && <p id={`${id}-error`} role="alert" className="text-sm text-destructive">{error}</p>}
-        <div className="flex flex-wrap justify-end gap-2"><Button type="button" variant="outline" size="sm" disabled={saving} onClick={() => { setDraft(null); setWas(null); setConflict(false); void cache.invalidateQueries({ queryKey: [...registryKey, client.app] }) }}>Cancel</Button>{removing.length
-          ? <ConfirmButton key={JSON.stringify([removing, redirectLines(draft)])} mode="hold" destructive size="sm" disabled={saving} label="Save redirects"
+        <div className="flex flex-wrap justify-end gap-2"><Button type="button" variant="outline" size="sm" disabled={saving || loading} onClick={() => { setDraft(null); setWas(null); setConflict(false); setLoadFailed(false); void cache.invalidateQueries({ queryKey: [...registryKey, client.app] }) }}>Cancel</Button>{removing.length
+          ? <ConfirmButton key={JSON.stringify([removing, redirectLines(draft)])} mode="hold" destructive size="sm" disabled={saving || loading} label="Save redirects"
               description={`Removes ${removing.length} redirect URI${removing.length > 1 ? "s" : ""}. Sign-ins to ${removing.length > 1 ? "them" : "it"} stop working.`} onConfirm={submit} />
-          : <Button size="sm" disabled={saving}>{saving ? "Saving…" : "Save redirects"}</Button>}</div>
+          : <Button size="sm" disabled={saving || loading}>{saving ? "Saving…" : "Save redirects"}</Button>}</div>
       </form> : values.length ? <ul aria-label="Redirect URIs" className="divide-y rounded-md border">{values.map((uri) =>
           <li key={uri} className="flex min-h-10 items-center justify-between gap-2 px-3 py-2 font-mono text-xs [overflow-wrap:anywhere]">
             <span className="min-w-0">{uri}</span>

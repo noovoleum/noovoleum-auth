@@ -68,9 +68,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             apps = {name: {"app": name, "client_id": f"54f636a{i}-a98d-4255-93e6-b46fe36cb892", "audience": f"https://api.{name}.example", "disabled": name == "reporting-export", "scopes": ["openid", "offline_access", "profile", "email"], "machine_scopes": ["apps:register", "decisions"], "grant_types": ["authorization_code", "refresh_token", "client_credentials"], "token_auth_method": "client_secret_basic", "require_pkce": True, "skip_consent": True, "redirects": ["https://partner.example/auth/callback", "https://partner.example/integrations/identity/oidc/callback/long-path"]}
                     for i, name in enumerate(("dispatch-console", "inventory-sync", "partner-portal", "reporting-export"))}
             writes = []
+            parked_redirects = []
             pending_registration = []
             register_probes = []
-            flags = {"load_error": False, "uncertain": False, "rotation_refresh_status": 0, "disable_replies": [503, 409], "agent_replies": [409, 503], "redirects_conflict": False}
+            flags = {"load_error": False, "uncertain": False, "rotation_refresh_status": 0, "disable_replies": [503, 409], "agent_replies": [409, 503], "redirects_conflict": False, "redirects_get_hold": False, "redirects_get_fail": False}
             rotation_refreshes = []
             registry_pulls = []
             rotation_failure = {(1440, "light"): 503, (1440, "dark"): 401, (390, "light"): 403, (390, "dark"): 404}[width, theme]
@@ -229,6 +230,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return
                 if not authority["appRead"]:
                     return r.fulfill(status=403, json={"error": "forbidden"})
+                if app == "partner-portal" and flags["redirects_get_fail"]:
+                    return r.fulfill(status=503, json={"error": "fixture_unavailable"})
+                if app == "partner-portal" and flags["redirects_get_hold"]:
+                    flags["redirects_get_hold"] = False
+                    parked_redirects.append(r)
+                    return
                 if app == "partner-portal" and (status := flags["rotation_refresh_status"]):
                     rotation_refreshes.append(status)
                     return r.fulfill(status=status, json={"error": "fixture_refresh_failure"})
@@ -957,6 +964,41 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(notice).to_be_visible()
             expect(redirect_box).to_have_value("https://partner.example/conflict")
             assert writes[-1][2]["was"] == ["https://partner.example/new/callback"], writes[-1]
+            # Load with the answer held: the box, Save and Cancel are disabled, the draft stays, then the current list arrives.
+            flags["redirects_get_hold"] = True
+            notice.get_by_role("button", name="Load the current redirect URIs", exact=True).click()
+            expect(notice.get_by_role("button", name="Loading…", exact=True)).to_be_disabled()
+            expect(redirect_box).to_have_value("https://partner.example/conflict")
+            expect(redirect_box).to_be_disabled()
+            expect(page.get_by_role("button", name="Cancel", exact=True)).to_be_disabled()
+            expect(page.get_by_role("button", name="Save redirects", exact=True)).to_be_disabled()
+            for _ in range(100):
+                if parked_redirects:
+                    break
+                page.wait_for_timeout(50)
+            assert parked_redirects, "the client read did not start"
+            parked_redirects.pop(0).fulfill(json=apps["partner-portal"])
+            expect(redirect_box).to_have_value("https://partner.example/other/callback")
+            expect(notice).to_have_count(0)
+            expect(redirect_box).to_be_enabled()
+            expect(page.get_by_role("button", name="Cancel", exact=True)).to_be_enabled()
+            # A refused Load keeps the draft and the notice; the same action works again.
+            apps["partner-portal"]["redirects"] = ["https://partner.example/new/callback"]
+            flags["redirects_conflict"] = True
+            redirect_box.fill("https://partner.example/conflict-2")
+            hold(page.get_by_role("button", name="Save redirects", exact=True))
+            expect(redir_step_up).to_be_visible()
+            redir_step_up.get_by_label("Authenticator code", exact=True).press_sequentially("000000")
+            expect(redir_step_up).to_have_count(0)
+            expect(notice).to_be_visible()
+            expect(redirect_box).to_have_value("https://partner.example/conflict-2")
+            flags["redirects_get_fail"] = True
+            notice.get_by_role("button", name="Load the current redirect URIs", exact=True).click()
+            expect(notice.get_by_text("Could not load the current list. Try again.", exact=True)).to_be_visible()
+            expect(notice.get_by_role("button", name="Load the current redirect URIs", exact=True)).to_be_enabled()
+            expect(redirect_box).to_have_value("https://partner.example/conflict-2")
+            expect(redirect_box).to_be_enabled()
+            flags["redirects_get_fail"] = False
             notice.get_by_role("button", name="Load the current redirect URIs", exact=True).click()
             expect(redirect_box).to_have_value("https://partner.example/other/callback")
             expect(notice).to_have_count(0)
@@ -1337,7 +1379,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(board.get_by_role("heading", name="Colors", exact=True)).to_be_visible()
             page.goto(origin + "/applications/clients/partner-portal")
             expect(page.get_by_text("You don’t have permission to view applications.")).to_be_visible()
-            assert len(writes) == (39 if theme == "light" else 38), writes  # +7: agent client confirmations; +6: step-up preflight+confirm on audience, launch URL, scopes, add-only redirects, replace redirects; +2: preflight+confirm on a stale `was`; +4: preflight on rotate/register, preflight+confirm on revoke-old
+            assert len(writes) == (41 if theme == "light" else 40), writes  # +7: agent client confirmations; +6: step-up preflight+confirm on audience, launch URL, scopes, add-only redirects, replace redirects; +4: preflight+confirm on two stale `was` cases; +4: preflight on rotate/register, preflight+confirm on revoke-old
             assert not errors, errors
             page.close()
             print(f"PASS console {width}px {theme}: My apps, directories, scopes, registration and rotation clipboard, redirects and read-only access")

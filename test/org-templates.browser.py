@@ -656,19 +656,57 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # says so and offers to load the current list.
                 state["ceiling"] = {"everything": False, "permissions": ["nexus:box:read"]}
                 page.goto(apps_page)
-                page.get_by_role("checkbox", name="warden:device:commissioning", exact=True).click()
+                commission = page.get_by_role("checkbox", name="warden:device:commissioning", exact=True)
+                decommission = page.get_by_role("checkbox", name="warden:device:decommission", exact=True)
+                commission.click()
                 expect(bar()).to_contain_text("1 added")
                 state["ceiling_conflict"] = True
                 bar().get_by_role("button", name="Save", exact=True).click()
                 notice = page.get_by_role("alert").filter(has_text="Somebody else changed the apps and features of this organization. Nothing was saved.")
                 expect(notice).to_be_visible()
                 assert ceiling_saves[-1] == {"permissions": {"nexus:box": ["read"], "warden:device": ["commissioning"]}, "was": ["nexus:box:read"]}, ceiling_saves[-1]
-                expect(page.get_by_role("checkbox", name="warden:device:commissioning", exact=True)).to_be_checked()  # the draft stays
+                expect(commission).to_be_checked()  # the draft stays
                 expect(bar()).to_contain_text("1 added")
+                # Load with the answer held: nothing can be edited or saved while it loads, and the draft stays.
+                state["ceiling_hold"] = True
+                notice.get_by_role("button", name="Load the current list", exact=True).click()
+                expect(notice.get_by_role("button", name="Loading…", exact=True)).to_be_disabled()
+                expect(commission).to_be_checked()
+                expect(commission).to_be_disabled()
+                expect(bar()).to_contain_text("1 added")
+                for _ in range(100):
+                    if state["parked_ceiling"]:
+                        break
+                    page.wait_for_timeout(50)
+                assert state["parked_ceiling"], "the ceiling read did not start"
+                state["parked_ceiling"].pop(0).fulfill(json=state["ceiling"])
+                expect(notice).to_have_count(0)
+                expect(decommission).to_be_checked()  # the current list
+                expect(commission).not_to_be_checked()
+                expect(bar()).to_have_count(0)
+                # A refused Load keeps the draft and the notice; Retry brings the picker back with the draft, and Load works.
+                state["ceiling"] = {"everything": False, "permissions": ["nexus:box:read"]}
+                page.goto(apps_page)
+                commission = page.get_by_role("checkbox", name="warden:device:commissioning", exact=True)
+                decommission = page.get_by_role("checkbox", name="warden:device:decommission", exact=True)
+                commission.click()
+                state["ceiling_conflict"] = True
+                bar().get_by_role("button", name="Save", exact=True).click()
+                expect(notice).to_be_visible()
+                expect(commission).to_be_checked()
+                state["ceiling_fail"] = True
+                notice.get_by_role("button", name="Load the current list", exact=True).click()
+                expect(notice.get_by_text("Could not load the current list. Try again.", exact=True)).to_be_visible()
+                expect(notice.get_by_role("button", name="Load the current list", exact=True)).to_be_enabled()
+                state["ceiling_fail"] = False
+                page.get_by_role("button", name="Retry", exact=True).click()
+                expect(commission).to_be_checked()
+                expect(bar()).to_contain_text("1 added")
+                expect(notice).to_be_visible()
                 notice.get_by_role("button", name="Load the current list", exact=True).click()
                 expect(notice).to_have_count(0)
-                expect(page.get_by_role("checkbox", name="warden:device:decommission", exact=True)).to_be_checked()  # the current list
-                expect(page.get_by_role("checkbox", name="warden:device:commissioning", exact=True)).not_to_be_checked()
+                expect(decommission).to_be_checked()
+                expect(commission).not_to_be_checked()
                 expect(bar()).to_have_count(0)
                 # Who may only read, and an organization with everything: no buttons.
                 state["manage"] = False

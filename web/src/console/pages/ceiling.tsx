@@ -1,6 +1,6 @@
 // What an organization has: the apps and features its roles can be made of (its ceiling, CONTRACT §3.5). An instance admin sets
 // it from the organization's page (CONSOLE §2 page 3); the organization itself only sees which apps it has. A plan would fill it in.
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { Link } from "@tanstack/react-router"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useAtomRefresh, useAtomSet, useAtomValue } from "@effect/atom-react"
@@ -123,6 +123,10 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
   // The list the draft started from: what `was` sends, so a save never overwrites a change made after this page read it.
   const [loadedWas, setLoadedWas] = useState<string[] | null>(null)
   const [conflict, setConflict] = useState(false)
+  // Loading the current list: the draft, `was` and the notice stay until a fresh list has arrived; `refresh()` returns at once.
+  const [loadingCurrent, setLoadingCurrent] = useState(false)
+  const [loadFailed, setLoadFailed] = useState(false)
+  const loadBefore = useRef<typeof ceiling | null>(null)
   const [busy, setBusy] = useState(false)
   const loaded = AsyncResult.isSuccess(apps) && AsyncResult.isSuccess(ceiling)
   const everything = AsyncResult.isSuccess(ceiling) && ceiling.value.everything
@@ -169,10 +173,27 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
     known.some((p) => covers(stored, p) !== covers(draft, p))
     || vanishedStored.some((p) => stored.includes(p) !== draft.includes(p))
   )
+  // A fresh list has arrived (not the old answer, not the waiting one): replace the draft and go; on a failure all stays.
+  useEffect(() => {
+    if (!loadingCurrent) return
+    if (ceiling.waiting || ceiling === loadBefore.current) return
+    if (AsyncResult.isSuccess(ceiling)) {
+      const rows = [...ceiling.value.permissions]
+      setLoadedWas(rows); setDraft(rows); setConflict(false); setLoadFailed(false)
+    } else if (AsyncResult.isFailure(ceiling)) setLoadFailed(true)
+    setLoadingCurrent(false)
+  }, [loadingCurrent, ceiling])
+  const loadCurrent = () => {
+    if (loadingCurrent) return
+    loadBefore.current = ceiling
+    setLoadFailed(false)
+    setLoadingCurrent(true)
+    refresh()
+  }
   const canEdit = !!me.ceilingManage && !everything
   // A load starts from the stored rows and goes through the apps' features: it waits until both have arrived and are not being
   // read again, and for an idle editor.
-  const ready = canEdit && loaded && !apps.waiting && !ceiling.waiting && !busy
+  const ready = canEdit && loaded && !apps.waiting && !ceiling.waiting && !busy && !loadingCurrent
 
   // Templates: counted over the registered features without those that administer Auth, which is also what a load touches.
   const features = useMemo(() => known.filter((p) => !administersAuth(p)), [known])
@@ -225,6 +246,7 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
   const addedCount = draft !== null && stored ? known.filter((p) => !covers(stored, p) && covers(draft, p)).length : 0
   const removedCount = taken.length + (draft !== null && stored ? vanishedStored.filter((p) => stored.includes(p) && !draft.includes(p)).length : 0)
   const submit = async () => {
+    if (busy || loadingCurrent) return
     setBusy(true); setConflict(false)
     const done = await save({ params: { orgId }, payload: { permissions: toMap(selected), was: loadedWas ?? stored } })
     setBusy(false)
@@ -242,8 +264,6 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
     if (error?._tag === "Conflict" && error.code === "ceiling_changed") { setConflict(true); return }
     toast.error(error?._tag === "Forbidden" ? error.message : "Could not save apps and features")
   }
-  // Load the list as it stands now: the draft is dropped and the notice goes.
-  const loadCurrent = () => { refresh(); setDraft(null); setLoadedWas(null); setConflict(false) }
 
   // One entry per role (this org, below it, or subtree custom role from above), named with its organization when it is
   // another one, and linked only where a page for it exists (an app role has one in the platform organization only).
@@ -312,14 +332,17 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
     {leaveDialog}
     <PageHeader title={APPS_AND_FEATURES} description="What this organization can use. No role there can allow more than this."
       actions={canEdit && loaded && <div className="flex flex-wrap gap-2">
-        {shown.length > 0 && <Button variant="outline" onClick={() => { setChoice(null); setStarting(true); void templates.refetch() }}>Start from template</Button>}
-        <Button variant="outline" onClick={() => { setTemplateName(""); setTemplateDescription(""); setTemplateError(null); setSavingTemplate(true) }}>Save as template</Button>
+        {shown.length > 0 && <Button variant="outline" disabled={loadingCurrent} onClick={() => { setChoice(null); setStarting(true); void templates.refetch() }}>Start from template</Button>}
+        <Button variant="outline" disabled={loadingCurrent} onClick={() => { setTemplateName(""); setTemplateDescription(""); setTemplateError(null); setSavingTemplate(true) }}>Save as template</Button>
       </div>} />
     {sameNow && <p className="text-sm text-muted-foreground">Same features as the template <Link to="/system/organization-templates/$id" params={{ id: sameNow.id }} className="underline underline-offset-4 hover:text-foreground">{sameNow.name}</Link>.</p>}
     {everything && <Alert><AlertDescription>This organization has everything, including apps added later.</AlertDescription></Alert>}
     {conflict && <Alert variant="destructive"><AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-      <span>Somebody else changed the apps and features of this organization. Nothing was saved.</span>
-      <Button type="button" variant="outline" size="sm" onClick={loadCurrent}>Load the current list</Button>
+      <div className="min-w-0">
+        <span>Somebody else changed the apps and features of this organization. Nothing was saved.</span>
+        {loadFailed && <p className="mt-0.5">Could not load the current list. Try again.</p>}
+      </div>
+      <Button type="button" variant="outline" size="sm" disabled={loadingCurrent} onClick={loadCurrent}>{loadingCurrent ? "Loading…" : "Load the current list"}</Button>
     </AlertDescription></Alert>}
     {!me.ceilingManage && <p className="text-sm text-muted-foreground">You can view this. Changing it needs the Instance manager or Instance owner role.</p>}
     {usage.isError && !usage.isFetching && <div role="alert" className="flex flex-wrap items-center gap-3 text-sm">
@@ -340,7 +363,7 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
           selected={effectiveSelected}
           stored={vanishedStored}
           hideWildcards
-          readOnly={!canEdit || busy || ceiling.waiting}
+          readOnly={!canEdit || busy || ceiling.waiting || loadingCurrent}
           onToggle={toggle}
           onToggleMany={toggleMany}
           usage={usageOf}
@@ -351,9 +374,9 @@ export function OrgAppsPage({ orgId }: { orgId: string }) {
       nameChanged={false}
       isNew={false}
       selectedCount={selected.length}
-      canSave={loaded && !ceiling.waiting}
+      canSave={loaded && !ceiling.waiting && !loadingCurrent}
       busy={busy}
-      onDiscard={() => { setDraft(null); setLoadedWas(null); setConflict(false) }}
+      onDiscard={() => { setDraft(null); setLoadedWas(null); setConflict(false); setLoadFailed(false); setLoadingCurrent(false); loadBefore.current = null }}
       onSave={() => void submit()}
       saveLabel="Save"
       reach={reach}
