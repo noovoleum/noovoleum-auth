@@ -121,7 +121,7 @@ const organizationTemplate = createRoute({ getParentRoute: () => shell, path: "/
 const staff = createRoute({ getParentRoute: () => shell, path: "/system/staff", component: PlatformStaff })
 const approvals = createRoute({ getParentRoute: () => shell, path: "/approvals", validateSearch: (search: Record<string, unknown>) => ({ id: typeof search.id === "string" ? search.id.slice(0, 64) : undefined }),
   component: () => <ProposalsPage id={approvals.useSearch().id} /> })
-const asks = createRoute({ getParentRoute: () => shell, path: "/approvals/settings", validateSearch: (search: Record<string, unknown>) => ({
+const asks = createRoute({ getParentRoute: () => shell, path: "/approvals/settings", validateSearch: (search: Record<string, unknown>): { app?: string; side?: "organization"; org?: string } => ({
   app: typeof search.app === "string" ? search.app.slice(0, 32) : undefined,
   side: search.side === "organization" ? "organization" as const : undefined,
   org: typeof search.org === "string" ? search.org.slice(0, 64) : undefined,

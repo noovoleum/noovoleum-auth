@@ -70,3 +70,26 @@ export function applyChanges(rows: readonly SavedChoice[], changes: readonly Cho
   }
   return out
 }
+
+/** P21. One organization's limit as the personal side sees it: the setting for the action and which of the person's
+ *  organizations here it covers. A limit on a parent organization covers the organizations below it on the person's paths. */
+export type LimitRule = { id: string; setting: Choice; covers: readonly string[] }
+
+/** P21, one rule for the gate and the page: the organizations no block covers stay; none left is a block; an ask that covers a
+ *  kept organization needs approval; a block beside a kept one is only a note on the page. `own` is the person's own choice. */
+export function personalAnswer(orgs: readonly string[], limits: readonly LimitRule[], own: Choice): { choice: Choice; kept: string[]; asks: string[] } {
+  const blocked = limits.filter((l) => l.setting === "block")
+  const kept = orgs.filter((id) => !blocked.some((l) => l.covers.includes(id)))
+  const asks = limits.filter((l) => l.setting === "ask" && l.covers.some((id) => kept.includes(id))).map((l) => l.id)
+  const choice: Choice = own === "block" || !kept.length ? "block" : asks.length ? "ask" : own
+  return { choice, kept, asks }
+}
+
+/** P20: why "Members choose" for a single action on the Organization side is disabled, if at all. Without a stored group rule
+ *  it is always possible: it removes a limit or a draft and needs no list from the app. */
+export function orgAllowReason(hasGroup: boolean, answered: boolean, named: boolean, name: string): string | null {
+  if (!hasGroup) return null
+  if (!answered) return `Connect an agent to ${name} to make this exception`
+  if (!named) return `${name} no longer offers this action`
+  return null
+}

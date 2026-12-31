@@ -78,6 +78,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.add_init_script("""PublicKeyCredential.parseRequestOptionsFromJSON = (o) => o
                     navigator.credentials.get = async ({ publicKey }) => ({ toJSON: () => ({ id: 'key-1', challenge: publicKey.challenge }) })""")
                 errors, posts, mails, asked, state = [], [], [], [], {"items": proposals(), "recent": 0}
+                asks = {"choices": [{"tool": "warden_ticket_update_title", "reads": False, "setting": "ask"}]}
                 page.on("pageerror", lambda e: errors.append(str(e)))
                 page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "sari", "name": "Sari Wijaya", "email": EMAIL, "platformAdmin": False}, "passkey": True, "pin": True, "orgs": [
                     {"id": "noovoleum", "slug": "noovoleum", "name": "Noovoleum", "role": "member", "permissions": []}]}))
@@ -87,6 +88,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.route("**/v1/me/apps", lambda r: r.fulfill(json=[]))
                 page.route("**/v1/me/apps/overview", lambda r: r.fulfill(json=[]))
                 page.route("**/v1/mcp/proposals", lambda r: r.fulfill(json=state["items"]) if state["items"] is not None else r.fulfill(status=404, json={"code": "not_found"}))
+                page.route("**/v1/mcp/asks", lambda r: r.fulfill(json=[{"app": "warden", "name": "Warden", "version": "v1", "choices": asks["choices"]}]))
+                page.route("**/v1/mcp/asks/*", lambda r: r.fulfill(json={"connected": True, "error": None,
+                    "tools": [{"tool": "warden_ticket_update_title", "title": "Rename ticket", "kind": "asks"}]}))
 
                 def mail(r):
                     mails.append(r.request.post_data_json)
@@ -107,6 +111,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     if body.get("code") == "000000":
                         return r.fulfill(status=403, json={"code": "step_up_pin_wrong", "left": 4})
                     status = "denied" if body["decision"] == "deny" else "done"
+                    if body.get("remember") and state.get("remembered", True):
+                        asks["choices"] = [{"tool": "warden_ticket_update_title", "reads": False, "setting": "allow"}]
                     state["items"] = [{k: v for k, v in p.items() if k not in ("digest", "arguments")} | {"status": status, "finished_at": iso()} if p["id"] == id else p for p in state["items"]]
                     r.fulfill(json={"status": status, **({"remembered": state.get("remembered", True)} if body.get("remember") else {})})
 
@@ -376,6 +382,25 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         expect(card).to_contain_text("Named here: warden:ticket:merge")
                         expect(card).to_contain_text("Person: \"Devi Lestari\" · devi@example.test · Active")
                     shot("admin-" + kind)
+
+                # 9. "Don't ask again" refreshes the cached approval settings list when it is already in memory.
+                state.update(items=rename(), recent=0, remembered=True)
+                asks["choices"] = [{"tool": "warden_ticket_update_title", "reads": False, "setting": "ask"}]
+                page.goto(origin + "/approvals/settings?app=warden")
+                expect(page.get_by_role("heading", name="Warden")).to_be_visible()
+                expect(page.get_by_role("radio", name="Always ask", exact=True)).to_be_checked()
+                page.get_by_role("link", name="Requests", exact=True).click()
+                expect(page).to_have_url(origin + "/approvals")
+                page.get_by_role("region", name="Waiting for you").get_by_role("link", name="Rename ticket").click()
+                card = page.get_by_role("article", name="Rename ticket")
+                card.get_by_text("Don’t ask again for this action").click()
+                card.get_by_role("button", name="Approve").click()
+                card.get_by_role("button", name="Confirm with passkey", exact=True).click()
+                expect(card.get_by_role("status").first).to_have_text("Done")
+                page.go_back()
+                page.get_by_role("link", name="Approval Settings", exact=True).click()
+                expect(page.get_by_role("heading", name="Warden")).to_be_visible()
+                expect(page.get_by_role("radio", name="Always allow", exact=True)).to_be_checked()
 
                 # 8. Nothing yet, and no MCP address at all.
                 state["items"] = []

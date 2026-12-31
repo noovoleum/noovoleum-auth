@@ -552,12 +552,16 @@ export function UnsavedBar({
 }
 
 /** Asks before leaving a page with unsaved changes. Switching tabs on the same path is never blocked, unless `search` says a change
- *  of the address is a different page too. */
-export function useUnsavedLeaveGuard(dirty: boolean, message = "You have unsaved changes to this role. Leaving will discard them.", options?: { search?: boolean }) {
+ *  of the address is a different page too; `ignore` names search keys that are not part of this page's identity. */
+export function useUnsavedLeaveGuard(dirty: boolean, message = "You have unsaved changes to this role. Leaving will discard them.", options?: { search?: boolean; ignore?: string[] }) {
   const bypassRef = useRef(false)
+  const sameSearch = (a: object, b: object) => {
+    const norm = (s: object) => JSON.stringify(Object.keys(s).filter((k) => !options?.ignore?.includes(k)).sort().map((k) => [k, (s as Record<string, unknown>)[k]]))
+    return norm(a) === norm(b)
+  }
   const blocker = useBlocker({
     shouldBlockFn: ({ current, next }) => dirty && !bypassRef.current
-      && (current.pathname !== next.pathname || (!!options?.search && JSON.stringify(current.search) !== JSON.stringify(next.search))),
+      && (current.pathname !== next.pathname || (!!options?.search && !sameSearch(current.search, next.search))),
     withResolver: true,
     enableBeforeUnload: () => dirty && !bypassRef.current,
   })

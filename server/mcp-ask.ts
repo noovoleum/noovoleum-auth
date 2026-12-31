@@ -4,7 +4,7 @@ import { createHash, createHmac, randomUUID } from "node:crypto"
 import { isIP } from "node:net"
 import { z } from "zod"
 import { adminTool, id as orgId, TOOLS } from "./admin-tools.ts"
-import { applyChanges, decide, kindIn, type Choice, type SavedChoice } from "../shared/approval-setting.ts"
+import { applyChanges, decide, kindIn, personalAnswer, type Choice, type SavedChoice } from "../shared/approval-setting.ts"
 import { ceiling, chains, ManifestError, platformOrgId, type OrgEntry } from "./acl.ts"
 import { platformOrgGrantable, tenantGrantable } from "../shared/grants.ts"
 import { writeAudit } from "./audit-write.ts"
@@ -40,19 +40,21 @@ export async function policy(c: Reader, userId: string, app: string, entries: Or
   const orgs = forApp(entries, app)
   const platform = app === "auth" ? await platformOrgId(c) ?? refuse(503, "unavailable") : null
   const ids = platform ? [platform] : [...new Set(orgs.flatMap((e) => e.path))]
-  const limits = Object.groupBy((await c.query<SavedChoice & { org_id: string }>(
-    `select org_id,tool,reads,setting from mcp_limit where org_id=any($1) and app=$2`, [ids, app])).rows, (r) => r.org_id)
+  const limitRows = (await c.query<SavedChoice & { org_id: string }>(
+    `select org_id,tool,reads,setting from mcp_limit where org_id=any($1) and app=$2`, [ids, app])).rows
+  const pathOf = new Map(orgs.map((e) => [e.id, e.path]))
+  const here = platform ? [platform] : [...pathOf.keys()]
   return (tool: string, kind: Asks) => {
     const own = decide(personal, tool, kind)
     // The default for an organization is no limit, even on a destructive action. Only the person's choice can waive its default.
-    const limit = (id: string) => decide(limits[id] ?? [], tool, kind === "reads" ? "reads" : "runs")
-    const blocked = ids.filter((id) => limit(id) === "block")
-    const kept = orgs.filter((e) => !e.path.some((id) => blocked.includes(id)))
+    const limit = (id: string) => decide(limitRows.filter((r: SavedChoice & { org_id: string }) => r.org_id === id), tool, kind === "reads" ? "reads" : "runs")
+    const rules = ids.map((id) => ({ id, setting: limit(id), covers: platform ? [platform] : here.filter((oid) => pathOf.get(oid)!.includes(id)) }))
+    const answer = personalAnswer(here, rules, own)
+    const kept = orgs.filter((e) => answer.kept.includes(e.id))
+    const blocked = rules.filter((r) => r.setting === "block").map((r) => r.id)
     const omitted = [...new Map(orgs.filter((e) => !kept.includes(e)).map((e) => [e.id, e.slug])).values()]
-    const asks = ids.filter((id) => limit(id) === "ask" && (platform || kept.some((e) => e.path.includes(id))))
-    const choice: Choice = own === "block" || (platform ? blocked.length : !kept.length) ? "block" : asks.length ? "ask" : own
-    const canRemember = choice !== "block" && !asks.length && kind !== "always" && !personal.some((r) => !r.tool && r.reads === (kind === "reads"))
-    return { choice, kept, omitted, asks, blocked, canRemember }
+    const canRemember = answer.choice !== "block" && !answer.asks.length && kind !== "always" && !personal.some((r: SavedChoice) => !r.tool && r.reads === (kind === "reads"))
+    return { choice: answer.choice, kept, omitted, asks: answer.asks, blocked, canRemember }
   }
 }
 /** A destructive call that runs by choice leaves this before it is sent, and takes it away when the app gave a clear answer. What
@@ -147,7 +149,7 @@ export const listAsks = (s: Session, org?: string) => readSnapshot(async (c) => 
   const platform = await platformOrgId(c)
   const paths = (app: string) => app === "auth" ? (platform ? [[platform]] : []) : forApp(entries, app).map((e) => e.path)
   const ids = org ? [] : [...new Set(apps.flatMap((a) => paths(a.app)).flat())]
-  const limits = !ids.length ? [] : (await c.query<SavedChoice & { app: string; org_id: string; name: string }>(
+  const limits: (SavedChoice & { app: string; org_id: string; name: string })[] = !ids.length ? [] : (await c.query<SavedChoice & { app: string; org_id: string; name: string }>(
     `select l.org_id,l.app,l.reads,l.tool,l.setting,o.name from mcp_limit l join organization o on o.id=l.org_id where org_id=any($1) order by o.name,org_id,tool`, [ids])).rows
   const manage = new Set<string>()
   for (const id of new Set(limits.map((l) => l.org_id))) {
@@ -159,14 +161,17 @@ export const listAsks = (s: Session, org?: string) => readSnapshot(async (c) => 
     const base = { ...a, version: versionOf(choices), choices }
     if (org) return base
     const here = paths(a.app)
+    const held = forApp(entries, a.app)
+    const orgs = [...new Set(held.map((e) => e.id))].sort()
+    const pathOf = new Map(held.map((e) => [e.id, e.path]))
     const reaches = Object.entries(Object.groupBy(limits.filter((l) => l.app === a.app && here.some((p) => p.includes(l.org_id))), (l) => l.org_id))
-      .map(([orgId, group]) => ({ orgId, name: group![0]!.name, only: here.every((p) => p.includes(orgId)), canManage: manage.has(orgId),
+      .map(([orgId, group]) => ({ orgId, name: group![0]!.name, covers: orgs.filter((id) => pathOf.get(id)!.includes(orgId)), canManage: manage.has(orgId),
         choices: group!.map(({ tool, reads, setting }) => ({ tool, reads, setting })) }))
     const every = choices.some((r) => !r.reads && !r.tool)
     // For the older console, where turning "every change" off restores the defaults: what is kept below it is not a choice there.
     return { ...base, every,
       settings: every ? [] : choices.filter((r) => !r.reads && r.tool).map(({ tool, setting }) => ({ tool, ask: setting !== "allow" })),
-      ...(reaches.length && { limits: reaches }) }
+      ...(reaches.length && { orgs, limits: reaches }) }
   }), { headers: noStore })
 })
 

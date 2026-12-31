@@ -21540,7 +21540,8 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     const name = "Please visit the north office.", org = await office(name, "admin")
     const clear = () => qa(`delete from mcp_limit where app=$1`, [A])
     const personal = async () => (await req(host, "/v1/mcp/asks", { jar })).text()
-    const reach = async () => JSON.parse(await personal()).find((x: any) => x.app === A).limits
+    const appRow = async () => JSON.parse(await personal()).find((x: any) => x.app === A)
+    const reach = async () => (await appRow()).limits
     const sent = () => seen.filter((x) => x.method === "tools/call")
     try {
       await qa(`delete from mcp_setting where user_id=$1`, [me])
@@ -21549,7 +21550,8 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       const original = [A, B].sort().map((app) => ({ app, name: app, version: createHash("sha256").update("[]").digest("hex").slice(0, 12), choices: [], every: false, settings: [] }))
       expect(empty, "personal bytes").toBe(JSON.stringify(original))
       await rule(org, "block", "")
-      expect(await reach(), "personal limits").toEqual([{ orgId: org, name, only: false, canManage: true, choices: [{ tool: "", reads: true, setting: "block" }] }])
+      expect((await appRow()).orgs, "personal organizations").toEqual([org, pin].sort())
+      expect(await reach(), "personal limits").toEqual([{ orgId: org, name, covers: [org], canManage: true, choices: [{ tool: "", reads: true, setting: "block" }] }])
       const invoke = async () => (await rpc(t, "tools/call", { name: "call", arguments: { app: A, tool: "ticket_show" } })).body.result.content.map((c: any) => c.text)
       const partial = await invoke()
       expect(sent().at(-1)?.claims.orgs.map((e: any) => e.id), "filtered token").toEqual([pin])
@@ -21600,7 +21602,8 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       }
       await holds([bView])
       await rule(org, "block", "ticket_show", false)
-      expect((await reach())[0].only, "sole organization").toBe(true)
+      expect((await appRow()).orgs, "sole organization list").toEqual([org])
+      expect((await reach())[0].covers, "sole organization").toEqual([org])
       expect((await call(t, A, "ticket_show")).error, "old restriction follows tool").toBe("blocked")
     } finally {
       onList = async () => {}; await clear(); await dropOffice(org); await holds([aView, aEdit, bView])

@@ -92,8 +92,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 def org_row(org, name, role="owner", eligible=True, pinned=False):
                     return {"id": org, "slug": org, "name": name, "role": role, "eligible": eligible, "pinned": pinned, "permissions": []}
 
-                def L(org, name, choices, only=False, can_manage=True):
-                    return {"orgId": org, "name": name, "only": only, "canManage": can_manage, "choices": copy.deepcopy(choices)}
+                def L(org, name, choices, covers=None, can_manage=True):
+                    return {"orgId": org, "name": name, "covers": copy.deepcopy(covers if covers is not None else [org]), "canManage": can_manage, "choices": copy.deepcopy(choices)}
 
                 page.on("pageerror", lambda e: (errors.append(str(e)), print("PAGEERROR", str(e)[:400], flush=True)))
                 page.route("**/v1/me", lambda r: r.fulfill(json=me))
@@ -203,7 +203,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     return r.fulfill(json={"ok": True, "choices": row["choices"], "version": row["version"]})
                 page.route(re.compile(r"/v1/mcp/limits/"), org_choose)
 
-                def state(choices, tools=None, plan=None, down=False, apps=None, slug="warden", version="v1", post=0, limits=None):
+                def state(choices, tools=None, plan=None, down=False, apps=None, slug="warden", version="v1", post=0, limits=None, orgs=None):
                     """A fresh copy of the data for one step: saved rows, the app's list and the scripted answers. Every scripted answer
                     names the exact body of the request it answers, and the case before must have used all of its own."""
                     assert not asks["plan"], ("the case before left scripted answers", asks["plan"])
@@ -214,6 +214,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     row = {"app": slug, "name": "Auth" if slug == "auth" else "Warden", "version": version, "choices": copy.deepcopy(choices)}
                     if limits is not None:
                         row["limits"] = copy.deepcopy(limits)
+                        row["orgs"] = copy.deepcopy(orgs) if orgs is not None else sorted({x for l in limits for x in [l["orgId"], *l["covers"]]})
                     asks["apps"] = copy.deepcopy(apps) if apps is not None else [row]
                     asks["tools"][slug] = copy.deepcopy(tools) if tools is not None else {"connected": True, "error": None, "tools": AUTH if slug == "auth" else WARDEN}
                     asks["plan"], asks["down"], asks["post"], hold["on"], hold["put"], hold["get"] = list(plan or []), down, post, False, False, False
@@ -1176,6 +1177,20 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(app().get_by_role("heading", name="Warden")).to_be_visible()
                 assert org_fx["calls"] == [], org_fx["calls"]
 
+                # An organization named in the address that this person cannot find is never replaced by the remembered one.
+                state([])
+                as_me(orgs=[org_row("north", "Northstar Ops", "owner")])
+                org_state("north", [R("close_ticket", False, "block")])
+                open_org("ghost")
+                expect(page.get_by_text("This organization cannot be opened here.", exact=True)).to_be_visible()
+                expect(page.get_by_role("group", name="Whose settings")).to_have_count(0)
+                assert org_fx["calls"] == [], org_fx["calls"]
+                shot("org-unknown")
+                page.get_by_role("link", name="Personal", exact=True).click()
+                expect(app().get_by_role("heading", name="Warden")).to_be_visible()
+                assert params() == {"app": "warden"}, params()
+                assert org_fx["calls"] == [], org_fx["calls"]
+
                 state([])
                 as_me(orgs=[org_row("north", "Northstar Ops", "owner")])
                 org_state("north", [], get_status=403)
@@ -1185,9 +1200,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 assert org_fx["gets"] == ["north"], org_fx["gets"]
                 shot("org-denied")
 
-                # 35. Personal side with organization limits: an ask locks the looser choice; a block locks only when it covers
-                #     every organization here, else it is a note; several organizations count by the strictest.
-                state([R("close_ticket", False, "allow")], limits=[L("north", "Northstar Ops", [R("close_ticket", False, "ask")], only=True)])
+                # 35. Personal side with organization limits: an ask locks the looser choice; a block locks only when no kept
+                #     organization is left, else it is a note; several organizations count by the strictest.
+                state([R("close_ticket", False, "allow")], limits=[L("north", "Northstar Ops", [R("close_ticket", False, "ask")])])
                 as_me(orgs=[org_row("north", "Northstar Ops", "owner")])
                 org_state("north", [])
                 open_app()
@@ -1206,7 +1221,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 clean(warden)
                 checked(warden, "Close ticket", "Blocked")
 
-                state([R("close_ticket", False, "allow")], limits=[L("north", "Northstar Ops", [R("close_ticket", False, "block")], only=True, can_manage=False)])
+                state([R("close_ticket", False, "allow")], limits=[L("north", "Northstar Ops", [R("close_ticket", False, "block")], can_manage=False)])
                 as_me(orgs=[org_row("north", "Northstar Ops", "owner")])
                 open_app()
                 warden = app()
@@ -1217,13 +1232,16 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(warden.get_by_role("link", name="Northstar Ops", exact=True)).to_have_count(0)
                 shot("personal-block")
 
-                state([R("close_ticket", False, "allow")], limits=[L("north", "Northstar Ops", [R("close_ticket", False, "block")], only=False, can_manage=False)])
+                # The block covers one organization and another is kept: it is a note. The name is not a link when the person
+                # is not a member of that organization, even when the server says they may manage it.
+                state([R("close_ticket", False, "allow")], limits=[L("north", "Northstar Ops", [R("close_ticket", False, "block")])], orgs=["north", "south"])
                 open_app()
                 warden = app()
                 checked(warden, "Close ticket", "Always allow")
                 expect(radio(warden, "Close ticket", "Always allow")).to_be_enabled()
                 expect(warden.get_by_text("Blocked in Northstar Ops", exact=True)).to_be_visible()
                 expect(warden.get_by_text("Set by Northstar Ops", exact=True)).to_have_count(0)
+                expect(warden.get_by_role("link", name="Northstar Ops", exact=True)).to_have_count(0)
                 shot("personal-block-note")
                 radio(warden, "Close ticket", "Always ask").click()
                 asks["plan"] = [{"body": {"changes": [{"tool": "close_ticket", "reads": False, "from": "allow", "to": "ask"}], "version": "v1"},
@@ -1242,17 +1260,37 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(radio(warden, "Close ticket", "Always allow")).to_be_disabled()
                 checked(warden, "Close ticket", "Always ask")
                 shot("personal-several")
-                state([R("close_ticket", False, "allow")], limits=[L("north", "Northstar Ops", [R("close_ticket", False, "ask")], only=False),
-                                                                   L("south", "Southwind Ops", [R("close_ticket", False, "block")], only=True)])
+                # An ask of an organization that a block covers away does not count.
+                state([R("close_ticket", False, "allow")], limits=[L("north", "Northstar Ops", [R("close_ticket", False, "ask")], covers=["north"]),
+                                                                   L("south", "Southwind Ops", [R("close_ticket", False, "block")], covers=["north"])], orgs=["north", "east"])
+                open_app()
+                warden = app()
+                checked(warden, "Close ticket", "Always allow")
+                expect(radio(warden, "Close ticket", "Always allow")).to_be_enabled()
+                expect(warden.get_by_text("Blocked in Southwind Ops", exact=True)).to_be_visible()
+                expect(warden.get_by_text("Set by Northstar Ops", exact=True)).to_have_count(0)
+                # Two blocks that each cover one organization leave none kept: Blocked and locked.
+                state([R("close_ticket", False, "allow")], limits=[L("north", "Northstar Ops", [R("close_ticket", False, "block")], covers=["north"]),
+                                                                   L("south", "Southwind Ops", [R("close_ticket", False, "block")], covers=["south"])], orgs=["north", "south"])
                 open_app()
                 warden = app()
                 checked(warden, "Close ticket", "Blocked")
                 expect(radio(warden, "Close ticket", "Always allow")).to_be_disabled()
                 expect(radio(warden, "Close ticket", "Always ask")).to_be_disabled()
-                expect(warden.get_by_text("Set by Southwind Ops", exact=True)).to_be_visible()
-                expect(warden.get_by_text("Set by Northstar Ops", exact=True)).to_have_count(0)
+                expect(warden.get_by_text("Set by Northstar Ops, Southwind Ops", exact=True)).to_be_visible()
+                expect(warden.get_by_text("Blocked in ", exact=False)).to_have_count(0)
+                shot("personal-two-blocks")
+                # An ask that covers a kept organization locks; a block beside the kept one is a note.
+                state([R("close_ticket", False, "allow")], limits=[L("north", "Northstar Ops", [R("close_ticket", False, "ask")], covers=["north"]),
+                                                                   L("south", "Southwind Ops", [R("close_ticket", False, "block")], covers=["east"])], orgs=["north", "east"])
+                open_app()
+                warden = app()
+                checked(warden, "Close ticket", "Always ask")
+                expect(radio(warden, "Close ticket", "Always allow")).to_be_disabled()
+                expect(warden.get_by_text("Set by Northstar Ops", exact=True)).to_be_visible()
+                expect(warden.get_by_text("Blocked in Southwind Ops", exact=True)).to_be_visible()
 
-                state([R("close_ticket", False, "allow")], limits=[L("north", "Northstar Ops", [R("close_ticket", False, "ask")], only=True)])
+                state([R("close_ticket", False, "allow")], limits=[L("north", "Northstar Ops", [R("close_ticket", False, "ask")])])
                 as_me(orgs=[org_row("north", "Northstar Ops", "owner")])
                 org_state("north", [])
                 open_app()
@@ -1385,7 +1423,36 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 expect(warden.get_by_text("Connect an agent to Warden to see its actions. A saved choice can still be made stricter.")).to_be_visible()
                 assert org_fx["saves"][-2][2] == ga, org_fx["saves"][-2]
 
+                # Without a group rule, "Members choose" removes a draft and needs no list.
+                state([])
+                as_me(orgs=[org_row("north", "Northstar Ops", "owner")])
+                org_state("north", [])
+                open_org("north")
+                warden = app()
+                radio(warden, "Rename ticket", "Always ask").click()
+                expect(warden.get_by_text("1 change not saved")).to_be_visible()
+                expect(radio(warden, "Rename ticket", "Members choose")).to_be_enabled()
+                radio(warden, "Rename ticket", "Members choose").click()
+                clean(warden)
+                checked(warden, "Rename ticket", "Members choose")
+
                 # 37. A draft on the Organization side: changing the organization, the side or the app asks; leaving switches.
+                # On the Personal side the top bar's organization is not part of the page: changing it keeps the draft and
+                # asks neither the list nor the app.
+                state([])
+                as_me(orgs=[org_row("north", "Northstar Ops", "owner"), org_row("south", "Southwind Ops", "owner")])
+                open_app()
+                warden = app()
+                radio(warden, "Rename ticket", "Blocked").click()
+                expect(warden.get_by_text("1 change not saved")).to_be_visible()
+                n_get, n_post = len(gets), len(posts)
+                switch_org("Southwind Ops")
+                expect(warden.get_by_text("1 change not saved")).to_be_visible()
+                expect(page.get_by_role("alertdialog")).to_have_count(0)
+                assert len(gets) == n_get and len(posts) == n_post, (gets[n_get:], posts[n_post:])
+                assert params().get("org") == "south", params()
+                expect(page.get_by_role("banner").get_by_role("button", name="Switch organization (current: Southwind Ops)", exact=True)).to_be_visible()
+
                 state([])
                 as_me(orgs=[org_row("north", "Northstar Ops", "owner"), org_row("south", "Southwind Ops", "owner")])
                 org_state("north", [R("close_ticket", False, "block")])

@@ -14,7 +14,7 @@ import { Link, Navigate, useBlocker, useNavigate } from "@tanstack/react-router"
 import { Ban, ChevronLeft, CircleCheck, Hand, Lock, ShieldCheck, Users } from "lucide-react"
 import { Button, EmptyState, Input, QueryState, RadioGroup, RadioOption, cn } from "@noovoleum/ui"
 import { useIsMobile } from "@/hooks/use-mobile"
-import { applyChanges, decide, kindIn, type Asks, type Choice, type ChoiceChange, type SavedChoice, type SettingChange } from "../../../../shared/approval-setting.ts"
+import { applyChanges, decide, kindIn, orgAllowReason, personalAnswer, type Asks, type Choice, type ChoiceChange, type SavedChoice, type SettingChange } from "../../../../shared/approval-setting.ts"
 import { idUnlessSame } from "../components/grant-picker"
 import { ApiError, json } from "../directory-data"
 import { isOrgAdmin, useCurrentOrg, useMe } from "../shell"
@@ -23,17 +23,17 @@ import { ApprovalsHeader, plain } from "./proposals"
 import { useUnsavedLeaveGuard } from "./role-parts"
 
 type Stored = SavedChoice
-type Limit = { orgId: string; name: string; only: boolean; canManage: boolean; choices: Stored[] }
-type AppRow = { app: string; name: string; version: string; choices: Stored[]; limits?: Limit[] }
+type Limit = { orgId: string; name: string; covers: string[]; canManage: boolean; choices: Stored[] }
+type AppRow = { app: string; name: string; version: string; choices: Stored[]; orgs?: string[]; limits?: Limit[] }
 type Action = { tool: string; title: string; kind: Asks; kinds?: Asks[] }
 type Actions = { connected: boolean; error: string | null; tools: Action[] }
 /** One choice waiting to be saved: `from` is worked out when Save is pressed, `shown` is fixed when a group is set to allow. */
 type Draft = ChoiceChange
 /** What the person started from, taken at the first change: the rows and their version, the app's list (and whether it answered),
- *  the organization limits that reach the person, and the choices so far. */
-type Edit = { name: string; rows: Stored[]; version: string; tools: Action[]; answered: boolean; listError: boolean; limits?: Limit[]; changes: Draft[] }
+ *  the organization limits that reach the person (and the organizations they cover), and the choices so far. */
+type Edit = { name: string; rows: Stored[]; version: string; tools: Action[]; answered: boolean; listError: boolean; orgs?: string[]; limits?: Limit[]; changes: Draft[] }
 /** What the editor draws: the frozen edit while there is one, the queries otherwise. */
-type View = { app: string; name: string; rows: Stored[]; version: string; tools: Action[]; answered: boolean; reading: boolean; listError: boolean; limits?: Limit[]; changes: Draft[] }
+type View = { app: string; name: string; rows: Stored[]; version: string; tools: Action[]; answered: boolean; reading: boolean; listError: boolean; orgs?: string[]; limits?: Limit[]; changes: Draft[] }
 type Side = "personal" | "organization"
 type NamedOrg = { orgId: string; name: string; canManage: boolean }
 
@@ -69,14 +69,15 @@ const COPY: Record<Side, Copy> = {
 }
 
 const listQuery = (user: string, side: Side, orgId: string | undefined) => queryOptions({
-  queryKey: ["mcp-asks", user, side, orgId ?? ""], retry: false,
+  queryKey: side === "organization" ? ["mcp-asks", user, "organization", orgId ?? ""] : ["mcp-asks", user, "personal"], retry: false,
   queryFn: ({ signal }) => side === "organization"
     ? json<AppRow[]>(`/v1/mcp/limits/${encodeURIComponent(orgId ?? "")}`, { signal })
     : json<AppRow[]>("/v1/mcp/asks", { signal }),
 })
 // Every read asks the app itself and is recorded, so only when the page opens, after a save, or when the person asks again.
+// The personal side never has an organization in its key.
 const actionsQuery = (user: string, side: Side, orgId: string | undefined, app: string) => queryOptions({
-  queryKey: ["mcp-asks", user, side, orgId ?? "", "actions", app], retry: false, staleTime: 60_000, refetchOnWindowFocus: false, refetchOnReconnect: false,
+  queryKey: side === "organization" ? ["mcp-asks", user, "organization", orgId ?? "", "actions", app] : ["mcp-asks", user, "personal", "actions", app], retry: false, staleTime: 60_000, refetchOnWindowFocus: false, refetchOnReconnect: false,
   queryFn: ({ signal }) => json<Actions>(side === "organization"
     ? `/v1/mcp/limits/${encodeURIComponent(orgId ?? "")}/${encodeURIComponent(app)}`
     : `/v1/mcp/asks/${encodeURIComponent(app)}`, { method: "POST", signal }),
@@ -147,14 +148,15 @@ function Editor({ app, side, org, live, retryActions, onEditing, onRefused }: { 
   useBlocker({ shouldBlockFn: block, enableBeforeUnload: block })
   const view: View | null = edit ? { app, ...edit, reading: false } : live && { ...live, changes: [] }
   const name = plain(view?.name ?? ""), dirty = !!edit
-  // Leaving is any change of path or of ?app=, ?side= or ?org=; the editor goes with its key, and the draft with it.
-  const leave = useUnsavedLeaveGuard(dirty && !busy, `You have unsaved changes to the approval settings for ${name}. Leaving will discard them.`, { search: true })
+  // Leaving is any change of path or of ?app= or ?side=; on the Organization side also ?org=. The personal side never
+  // depends on the top bar's organization, so a change of ?org= there is not leaving.
+  const leave = useUnsavedLeaveGuard(dirty && !busy, `You have unsaved changes to the approval settings for ${name}. Leaving will discard them.`, { search: true, ignore: organization ? [] : ["org"] })
   // The page keeps this app on screen while the edit is here, also after the app has left the list.
   useEffect(() => { onEditing(dirty ? app : null) }, [app, dirty, onEditing])
   useEffect(() => () => onEditing(null), [onEditing])
   if (!view) return null // the app is gone and nothing is being edited; no hook may stand below this line
 
-  const { rows, version, tools, answered, reading, listError, changes: draft } = view
+  const { rows, version, tools, answered, reading, listError, orgs, changes: draft } = view
   const limits = view.limits
   const preview = applyChanges(rows, draft, organization)
   const named = new Set(tools.map((t) => t.tool))
@@ -172,17 +174,19 @@ function Editor({ app, side, org, live, retryActions, onEditing, onRefused }: { 
     named.has(t.tool) ? decide(table, t.tool, organization ? (reads ? "reads" : "runs") : t.kind)
       : storedFor(table, reads, t.tool) ?? (organization ? "allow" : null)
   const before = (reads: boolean, t: Action) => valueIn(rows, reads, t), valueOf = (reads: boolean, t: Action) => valueIn(preview, reads, t)
-  // The strictest limit of every organization that reaches this action on the personal side: an ask locks what is looser than
-  // ask; a block locks everything looser than block only when it covers every organization the person has here, else it is a
-  // note; several organizations count by the strictest, named at most two with "+N", all of them in the title.
+  // The strictest limit of every organization that reaches this action on the personal side, decided by the same rule as the
+  // gate (P21): kept organizations are those no block covers; none kept locks Blocked; an ask covering a kept one locks at
+  // least Always ask; a block beside a kept one is a note. Several organizations count by the strictest, named at most two
+  // with "+N", all of them in the title; a name links only when this person may set that organization's limits there.
   const limitInfo = (reads: boolean, tool: string): { floor: Choice; label: NamedOrg[]; note: NamedOrg[] } => {
-    if (organization || !limits?.length) return { floor: "allow", label: [], note: [] }
+    if (organization || !limits?.length || !orgs) return { floor: "allow", label: [], note: [] }
     const sets = limits.map((l) => ({ ...l, setting: decide(l.choices, tool, reads ? "reads" : "runs") })).filter((l) => l.setting !== "allow")
     if (!sets.length) return { floor: "allow", label: [], note: [] }
-    const blockers = sets.filter((l) => l.setting === "block"), askers = sets.filter((l) => l.setting === "ask")
-    const onlyBlock = blockers.some((l) => l.only)
-    const floor: Choice = onlyBlock ? "block" : askers.length ? "ask" : "allow"
-    const toNamed = (l: Limit) => ({ orgId: l.orgId, name: l.name, canManage: l.canManage })
+    const answer = personalAnswer(orgs, sets.map((l) => ({ id: l.orgId, setting: l.setting, covers: l.covers })), "allow")
+    const kept = new Set(answer.kept)
+    const blockers = sets.filter((l) => l.setting === "block"), askers = sets.filter((l) => l.setting === "ask" && l.covers.some((id) => kept.has(id)))
+    const floor: Choice = answer.choice
+    const toNamed = (l: Limit) => ({ orgId: l.orgId, name: l.name, canManage: l.canManage && me.orgs.some((o: { id: string }) => o.id === l.orgId) })
     return { floor, label: (floor === "block" ? blockers : floor === "ask" ? askers : []).map(toNamed),
       note: floor !== "block" ? blockers.map(toNamed) : [] }
   }
@@ -207,7 +211,7 @@ function Editor({ app, side, org, live, retryActions, onEditing, onRefused }: { 
   const change = (next: Draft[]) => {
     if (!next.length) { setEdit(null); return }
     setEdit((old) => old ? { ...old, changes: next }
-      : view && { name: view.name, rows: view.rows, version: view.version, tools: view.tools, answered: view.answered, listError: view.listError, limits: view.limits, changes: next })
+      : view && { name: view.name, rows: view.rows, version: view.version, tools: view.tools, answered: view.answered, listError: view.listError, orgs: view.orgs, limits: view.limits, changes: next })
   }
   const keep = (next: Draft[]) => change(sameRows(applyChanges(rows, next, organization), rows) ? [] : next)
   const setGroup = (reads: boolean, to: Choice) => {
@@ -265,16 +269,9 @@ function Editor({ app, side, org, live, retryActions, onEditing, onRefused }: { 
   const personalAllowWhy = (t: Action) => !answered ? `Connect an agent to ${name} to allow this`
     : t.kind === "always" ? "This action always asks first"
     : !named.has(t.tool) ? `${name} no longer offers this action` : undefined
-  // On the organization side "Members choose" for a single action is an exception when a group rule is stored or no row is
-  // stored yet, and the server checks the live list for it; clearing an existing single limit needs no list.
-  const orgAllowWhy = (reads: boolean, t: Action) => {
-    const from = rows.find((r) => r.reads === reads && r.tool === t.tool)?.setting ?? null
-    const hasGroup = rows.some((r) => r.reads === reads && !r.tool)
-    if (from !== null && !hasGroup) return undefined
-    if (!answered) return `Connect an agent to ${name} to make this exception`
-    if (!named.has(t.tool)) return `${name} no longer offers this action`
-    return undefined
-  }
+  // On the Organization side "Members choose" for a single action is an exception only when a group rule is stored, and the
+  // server checks the live list for it. Without a group rule it removes a limit or a draft and needs no list.
+  const orgAllowWhy = (reads: boolean, t: Action) => orgAllowReason(rows.some((r) => r.reads === reads && !r.tool), answered, named.has(t.tool), name)
   const id = idUnlessSame(app, view.name)
   const needle = q.trim().toLowerCase()
   const held = busy || reading
@@ -389,7 +386,10 @@ export function AsksPage({ app, side: requested, org: orgParam }: { app?: string
   const mayManage = !!org && org.eligible === true && (!!me.orgManage || (!org.pinned && isOrgAdmin(org.role)))
   const side: Side = requested === "organization" && mayManage ? "organization" : "personal"
   const organization = side === "organization"
-  const query = useQuery(listQuery(me.user.id, side, org?.id))
+  // An organization named in the address that this person cannot find is never replaced by another: say so, send no limits
+  // request, and offer the personal side.
+  const blocked = requested === "organization" && orgParam !== undefined && !org
+  const query = useQuery({ ...listQuery(me.user.id, side, org?.id), enabled: !blocked })
   const all = query.data ?? []
   const narrow = useIsMobile(), several = all.length > 1, first = all[0]?.app
   const chosen = all.find((a) => a.app === app)
@@ -399,14 +399,22 @@ export function AsksPage({ app, side: requested, org: orgParam }: { app?: string
   const [refused, setRefused] = useState("")
   const onEditing = useCallback((who: string | null) => { setEditing(who); if (who) setRefused("") }, [])
   const held = !!app && editing === app
-  const actions = useQuery({ ...actionsQuery(me.user.id, side, org?.id, app ?? ""), enabled: !!app })
+  const actions = useQuery({ ...actionsQuery(me.user.id, side, org?.id, app ?? ""), enabled: !!app && !blocked })
   const answered = !actions.isPending && !actions.isError && !!actions.data?.connected && !actions.data.error
   const live: Omit<View, "changes"> | null = chosen ? { app: chosen.app, name: chosen.name, rows: chosen.choices, version: chosen.version, tools: answered ? actions.data?.tools ?? [] : [], answered,
-    reading: actions.isFetching, listError: !!actions.error || !!actions.data?.error, limits: organization ? undefined : chosen.limits } : null
+    reading: actions.isFetching, listError: !!actions.error || !!actions.data?.error, orgs: organization ? undefined : chosen.orgs, limits: organization ? undefined : chosen.limits } : null
   // The address is the only source: without ?app= (or with one not in the list) a wide screen goes to the first app's address, and a
   // phone with several apps shows the list.
   const listed = narrow && several && !chosen && !held
-  const kept = organization ? { side: "organization" as const, org: org?.id } : orgParam ? { org: orgParam } : {}
+  const kept = organization ? { side: "organization" as const, org: org?.id } : {}
+  if (blocked) return <>
+    <ApprovalsHeader />
+    <div className="max-w-xl rounded-lg border bg-card p-4 md:p-6">
+      <h2 className="text-lg font-semibold">This organization cannot be opened here.</h2>
+      <p className="mt-1 text-sm text-muted-foreground">It is not one of your organizations, or the address no longer names one you can open.</p>
+      <p className="mt-3 text-sm"><Link to="/approvals/settings" search={{ app }} className="font-medium underline underline-offset-2">Personal</Link></p>
+    </div>
+  </>
   if (query.data && !chosen && !held && !listed && first) return <Navigate to="/approvals/settings" search={{ app: first, ...kept }} replace />
   const queryError = organization && query.error instanceof ApiError && query.error.status === 403
     ? new Error(`You don’t have permission to change the limits for ${plain(org?.name ?? "this organization")}.`) : query.error
@@ -432,7 +440,7 @@ export function AsksPage({ app, side: requested, org: orgParam }: { app?: string
           </nav>
           <div className={cn(several && !chosen && !held && "max-md:hidden")}>
             {several && <Link to="/approvals/settings" search={{ app: undefined, ...kept }} className="mb-2 inline-flex min-h-11 items-center gap-1 text-sm text-muted-foreground md:hidden"><ChevronLeft aria-hidden className="size-4" />Apps</Link>}
-            {app && (chosen || held) && <Editor key={`${side}:${org?.id ?? ""}:${app}`} app={app} side={side} org={org} live={live} retryActions={() => void actions.refetch()} onEditing={onEditing} onRefused={setRefused} />}
+            {app && (chosen || held) && <Editor key={organization ? `organization:${org?.id ?? ""}:${app}` : `personal:${app}`} app={app} side={side} org={org} live={live} retryActions={() => void actions.refetch()} onEditing={onEditing} onRefused={setRefused} />}
           </div>
         </div>}
     </QueryState>

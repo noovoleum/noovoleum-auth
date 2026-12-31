@@ -58,7 +58,10 @@ export function useCurrentOrg(): { org: Org | undefined; inUrl: boolean; member:
   const { pathname, search } = useLocation()
   if (!orgId) {
     const chosen = pathname === "/approvals/settings" ? (search as { org?: string }).org : undefined
-    return { org: (chosen ? findOrg(me, chosen) : undefined) ?? rememberedOrg(me), inUrl: false, member: true }
+    // An organization named on Approval Settings is never replaced by the remembered one: an address that names one we
+    // cannot find must not show another organization's limits.
+    if (chosen !== undefined) return { org: findOrg(me, chosen), inUrl: false, member: true }
+    return { org: rememberedOrg(me), inUrl: false, member: true }
   }
   const fromUrl = findOrg(me, orgId)
   return { org: fromUrl ?? outsideOrg(orgId), inUrl: true, member: !!fromUrl }

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { applyChanges, decide, kindIn, type Choice, type SavedChoice } from "../shared/approval-setting.ts"
+import { applyChanges, decide, kindIn, orgAllowReason, personalAnswer, type Choice, type SavedChoice } from "../shared/approval-setting.ts"
 
 const row = (reads: boolean, tool: string, setting: Choice): SavedChoice => ({ tool, reads, setting })
 /** Rows as a set keyed by group and tool: order does not matter, what they say does. */
@@ -60,4 +60,28 @@ test("P16: an action two connections see differently stands in both groups, each
   expect(decide([row(false, "close", "allow")], "close", kindIn({ kind: "asks", kinds: ["asks", "always"] }, false)!)).toBe("allow")
   // One single row in either group still holds both (P12 `prior`).
   expect(decide([row(false, "close", "block")], "close", "reads")).toBe("block")
+})
+
+test("P21 personalAnswer: kept organizations, asks that cover one, blocks that together leave none", () => {
+  const r = (id: string, setting: Choice, covers: string[]) => ({ id, setting, covers })
+  expect(personalAnswer(["a", "b"], [], "allow")).toEqual({ choice: "allow", kept: ["a", "b"], asks: [] })
+  expect(personalAnswer(["a", "b"], [], "ask")).toEqual({ choice: "ask", kept: ["a", "b"], asks: [] })
+  // A block covers what it lists; an ask on a kept organization asks; a block beside a kept one is not a lock.
+  expect(personalAnswer(["a", "b"], [r("a", "block", ["a"]), r("b", "ask", ["b"])], "allow")).toEqual({ choice: "ask", kept: ["b"], asks: ["b"] })
+  expect(personalAnswer(["a", "b"], [r("a", "block", ["a"])], "allow")).toEqual({ choice: "allow", kept: ["b"], asks: [] })
+  // Two blocks that each cover one organization leave none kept.
+  expect(personalAnswer(["a", "b"], [r("a", "block", ["a"]), r("b", "block", ["b"])], "allow")).toEqual({ choice: "block", kept: [], asks: [] })
+  // An ask of an organization that a block covers does not count.
+  expect(personalAnswer(["a", "b"], [r("a", "ask", ["a"]), r("p", "block", ["a"])], "allow")).toEqual({ choice: "allow", kept: ["b"], asks: [] })
+  // A parent limit covers the organizations below it.
+  expect(personalAnswer(["a", "b"], [r("p", "ask", ["a", "b"])], "allow")).toEqual({ choice: "ask", kept: ["a", "b"], asks: ["p"] })
+  // The person's own block still blocks.
+  expect(personalAnswer(["a"], [], "block")).toEqual({ choice: "block", kept: ["a"], asks: [] })
+})
+
+test("orgAllowReason: without a stored group rule Members choose needs no list", () => {
+  expect(orgAllowReason(false, false, false, "Warden")).toBeNull()
+  expect(orgAllowReason(true, false, true, "Warden")).toBe("Connect an agent to Warden to make this exception")
+  expect(orgAllowReason(true, true, false, "Warden")).toBe("Warden no longer offers this action")
+  expect(orgAllowReason(true, true, true, "Warden")).toBeNull()
 })
