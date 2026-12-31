@@ -726,9 +726,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     park_create[0] = False
                     parked_creates.append(r)
                     return
-                r.fulfill(json=None)
+                r.fulfill(json={"id": "r1"})
 
-            page.route("**/api/auth/organization/create-role", handle_create_role)
+            page.route("**/v1/engine/orgs/nusantara/roles/*", handle_create_role)
 
             def create_role(name):
                 page.get_by_role("link", name="New role", exact=True).click()
@@ -746,7 +746,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             assert parked_creates, "create-role was never sent"
             expect(page.get_by_role("button", name="Saving…", exact=True)).to_be_disabled()
             expect(page.get_by_label("Name", exact=True)).to_be_disabled()
-            parked_creates.pop().fulfill(json=None)
+            parked_creates.pop().fulfill(json={"id": "r2"})
             wait_parked("the roles")
             page.wait_for_timeout(200)
             expect(page.get_by_role("status", name="Loading roles", exact=True)).to_be_visible()
@@ -774,7 +774,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             release()
             expect(page).to_have_url(origin + "/orgs/nusantara/roles")
             expect(dispatcher_link).to_be_visible()
-            page.unroute("**/api/auth/organization/create-role", handle_create_role)
+            page.unroute("**/v1/engine/orgs/nusantara/roles/*", handle_create_role)
             # Nor does leaving the page via browser back before the new copy is in, and going forward again.
             rosters["brantika"].append(member("ratna", "owner"))
             page.goto(origin + "/orgs/brantika/roles")
@@ -789,9 +789,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 if park_after_update[0]:
                     park_after_update[0] = False
                     hold_next[0] = "roles"
-                r.fulfill(json=None)
+                r.fulfill(json={"id": "r1"})
 
-            page.route("**/api/auth/organization/update-role", handle_update_role)
+            page.route("**/v1/engine/orgs/nusantara/roles/dispatcher", handle_update_role)
             page.get_by_role("button", name="Save role", exact=True).click()
             wait_parked("the roles")
             page.go_back()
@@ -804,7 +804,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("button", name="dispatcher", exact=True)).to_be_disabled()
             release()
             expect(dispatcher_link).to_be_visible()
-            page.unroute("**/api/auth/organization/update-role", handle_update_role)
+            page.unroute("**/v1/engine/orgs/nusantara/roles/dispatcher", handle_update_role)
             rosters["brantika"].pop()
 
             # A platform operator who is not a member works through the engine: the same list, and never on owners.
