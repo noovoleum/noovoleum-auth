@@ -321,6 +321,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page).to_have_url(origin + "/orgs/bpp-th/audit")
             page.unroute("**/v1/me", local)
             page.goto(origin + "/orgs/nusantara/overview")
+            page.wait_for_function("localStorage.getItem('noov.auth.lastOrg.ratna') === 'nusantara'")
 
             # 1h. Nobody without platform access is offered it, and a direct link there shows none of its pages.
             page.route("**/v1/me", tenant := lambda r: r.fulfill(json={"user": ME["user"], "orgs": ORGS}))
