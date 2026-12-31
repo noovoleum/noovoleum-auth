@@ -494,6 +494,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             state["proposals_status"], state["proposals"], state["elevations"] = 200, proposals(extra=3), elevations()
             alert.get_by_role("button", name="Retry", exact=True).click()
             expect(alert).to_have_count(0)
+            # The access requests come with their next reading, a quarter of a minute at most: the clock goes past it.
+            page.clock.fast_forward(60_000)
+            CLOCK["ahead"] += timedelta(minutes=1)
             expect(waiting()).to_have_count(5)
             expect(needs_you()).to_contain_text("7")
             nav = open_sidebar(settled=False)
@@ -502,6 +505,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # The two beyond the five: one agent ask and one access request, which has its way to the page that lists them.
             expect(page.get_by_role("link", name="1 more access request", exact=True)).to_have_attribute("href", "/system/staff")
             # 7c. Time passes: a row whose deadline passes leaves the list and the count, agent or access request alike.
+            #     From a fresh page, so that only the jump below is at play.
+            state.update(proposals=proposals(extra=3), elevations=elevations())
+            page.goto(origin + "/")
+            expect(waiting()).to_have_count(5)
+            expect(needs_you()).to_contain_text("7")
             page.clock.fast_forward(19 * 60_000)
             CLOCK["ahead"] += timedelta(minutes=19)
             expect(waiting()).to_have_count(5)  # p2, x0, x1, x2, e6
