@@ -184,24 +184,52 @@ check("an app that never finishes stops at the time limit, and a caller who left
   assert.equal(seen.slow!.length, before + 1)
 })
 
-check("cut after dispatch is unknown, not cancelled", async () => {
-  const blocked = held(), { caller, log } = person(["waiting"], { script: true })
-  apps.waiting = blocked.app
+/** One call from a runner that never finishes: what Auth says about it in its own words. */
+async function scripted(caller: GatewayCaller, app: string, gate = async () => caller, ms = 3000) {
   const runner = httpServer((req, res) => {
     req.on("error", () => {})
-    req.once("data", () => res.write('{"id":1,"op":"call","args":["waiting","show"]}\n'))
+    req.once("data", () => res.write(JSON.stringify({ id: 1, op: "call", args: [app, "show"] }) + "\n"))
   })
   await new Promise<void>((ok) => runner.listen(0, "127.0.0.1", ok))
   try {
     const url = new URL(`http://127.0.0.1:${(runner.address() as AddressInfo).port}/run`), key = generateKeyPairSync("ed25519").privateKey
-    const r = await execute({ url, key }, caller.person, { code: "" }, new AbortController().signal, async () => caller, async () => {}, 1000)
-    assert.equal(blocked.waiting.length, 1)
-    const first = r.content[0]
+    const [first] = (await execute({ url, key }, caller.person, { code: "" }, new AbortController().signal, gate, async () => {}, ms)).content
     assert.ok(first?.type === "text")
-    const summary = JSON.parse(first.text)
+    return JSON.parse(first.text)
+  } finally { runner.closeAllConnections(); runner.close() }
+}
+check("cut after dispatch is unknown, not cancelled", async () => {
+  const blocked = held(), { caller, log } = person(["waiting"], { script: true })
+  apps.waiting = blocked.app
+  try {
+    const summary = await scripted(caller, "waiting", undefined, 1000)
+    assert.equal(blocked.waiting.length, 1)
     assert.deepEqual([summary.error.code, summary.calls[0].outcome, log.at(-1)], ["timeout", "unknown", "done waiting call show unknown"])
     assert.match(summary.warning, /may have happened/)
-  } finally { blocked.release(); runner.closeAllConnections(); runner.close() }
+  } finally { blocked.release() }
+})
+check("in a script, a sent call without a clear answer is unknown", async () => {
+  const database = async () => { throw new Error("database") }
+  for (const [reply, script, direct] of [
+    [(_, res) => res.destroy(), "unknown", "app_unavailable"],
+    [(_, res) => send(res, "no"), "unknown", "app_response_invalid"],
+    [(_, res) => res.writeHead(403).end(), "app_refused", "app_refused"],
+  ] as [Parameters<typeof plain>[1], string, string][]) {
+    apps.unclear = plain(one, reply)
+    assert.deepEqual([await person(["unclear"], { script: true }).call("unclear"), await person(["unclear"]).call("unclear")], [script, direct])
+  }
+  apps.unclear = plain(one)
+  const { caller } = person(["unclear"], { script: true, done: async (_, kind) => { if (kind === "call") await database() } })
+  const lost = await scripted(caller, "unclear", undefined, 1000)
+  assert.deepEqual(lost.calls, [{ app: "unclear", tool: "show", outcome: "unknown" }], "its record failed after it ran")
+})
+check("a database failure in a script is ours, and the list of proposals may be short", async () => {
+  apps.asks = plain([{ name: "show", inputSchema: schema }])
+  const { caller } = person(["asks"], { script: true, done: async (_, _kind, _tool, outcome) => { if (outcome === "needs_approval") throw new Error("database") } })
+  const stored = await scripted(caller, "asks")
+  assert.deepEqual([stored.error.code, stored.proposals_complete, stored.calls[0].outcome], ["unavailable", false, "unavailable"])
+  const closed = await scripted(caller, "asks", async () => { throw new Error("database") })
+  assert.deepEqual([closed.error.code, closed.calls], ["unavailable", []])
 })
 
 // ---- the gateway's tools ------------------------------------------------------------------------------------------------

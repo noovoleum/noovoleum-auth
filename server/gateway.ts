@@ -276,7 +276,7 @@ async function call(caller: GatewayCaller, name: string, toolName: string, args:
   const from = appOf(caller, name)
   if (Buffer.byteLength(JSON.stringify(args)) > 64 * 1024) return refuse(413, "arguments_too_large")
   const sent = JSON.stringify(args), key = keyOf(caller, name)
-  let list!: List, t!: Listed, kind!: Asks
+  let list!: List, t!: Listed, kind!: Asks, left = false
   try {
     // One place from the list to the answer, so nothing is read about the tool before a wait of up to ten seconds: the list is the
     // kept one while it is young enough, else asked for here. What may destroy something never runs by choice on what the app said
@@ -289,7 +289,7 @@ async function call(caller: GatewayCaller, name: string, toolName: string, args:
       if (kind === "asks" && list === kept) { list = await fetchList(caller, name, signal); t = toolIn(list.tools, toolName); kind = kindOf(t) }
       if (signal?.aborted) return refuse(499, "cancelled") // the client left while the list was on its way: nothing is opened, nothing proposed
       return opened(caller, name, "call", toolName, async (to) => {
-        let unclear = false, sent = false
+        let unclear = false
         try {
           if (to.url !== list.url) {
             if (lists.get(key)?.url === list.url) drop(key)
@@ -299,18 +299,25 @@ async function call(caller: GatewayCaller, name: string, toolName: string, args:
           }
           if (signal?.aborted) return refuse(499, "cancelled") // the client left during the check: nothing is sent, so the mark goes
           unclear = true
-          const r = await callTool({ ...to, sent: () => { sent = true; to.sent?.() } }, toolName, args, signal)
+          const r = await callTool({ ...to, sent: () => { left = true; to.sent?.() } }, toolName, args, signal)
           unclear = false
           return { from, r, omitted: to.omitted }
         } catch (e) {
           if (answeredNo(e)) unclear = false
-          if (caller.script && sent && unclear && signal?.aborted) return refuse(502, "unknown")
+          if (caller.script && left && unclear) return refuse(502, "unknown") // whatever cut it off: no clear answer, as for an approved call (P5)
           throw e
         }
         finally { if (to.mark && !unclear) await caller.settled(to.mark) }
       }, { kind, args: sent })
     }, { signal })
-  } catch (e) { if (!(e instanceof ManifestError && e.code === "needs_approval")) throw e } // nothing was sent
+  } catch (e) {
+    if (caller.script && left && !(e instanceof ManifestError)) { // our own failure after it was sent, such as its record
+      const unknown = new ManifestError(502, "unknown")
+      recorded.add(unknown)
+      throw unknown
+    }
+    if (!(e instanceof ManifestError && e.code === "needs_approval")) throw e // nothing was sent
+  }
   if (signal?.aborted) return refuse(499, "cancelled") // nobody is there to give the person the link
   const answer = await caller.propose({ app: name, tool: toolName, title: t.title, definition: definitionOf(list.url, t), args: sent, locked: kind === "always", reads: kind === "reads" })
   await caller.done(name, "call", toolName, "needs_approval")

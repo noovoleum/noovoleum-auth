@@ -21833,6 +21833,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
 
   test("organization limits: live sweep cancels a proposal with no remaining organization", () => at(async () => {
     await fresh(); await steps.reset(); await none()
+    await qa(`delete from mcp_setting where user_id=$1`, [me]) // an earlier test may leave "allow" for this action
     const t = (await connect([aEdit])).access_token
     try {
       const id = await tried(t, "ticket_rename", {})
@@ -22047,7 +22048,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" },
     })
     const port = await freePort(), url = `http://127.0.0.1:${port}`
-    const runner = spawnServer([NODE, "dist/server/server/runner.js"], { PORT: String(port), SCRIPT_RUNNER_PUBLIC_KEY: publicKey })
+    const runner = spawnServer([NODE, "dist/server/server/runner.js"], { PATH: process.env.PATH, PORT: String(port), SCRIPT_RUNNER_PUBLIC_KEY: publicKey })
     let enabled: Child | undefined
     try {
       await waitHealthy(url, "script runner", runner)

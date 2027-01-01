@@ -14,8 +14,8 @@ const bridge = String.raw`(() => {
     done = encode({ done: true, error: "script_error", kind, line, message: String(e?.message ?? e).slice(0, 4096) })
   }
   for (const op of ["search", "describe", "call"]) globalThis[op] = (...args) => new Promise((resolve, reject) => {
-    const message = encode({ id: ++id, op, args })
-    queue.push({ message, resolve, reject })
+    const body = encode(args) // first: it can throw, or make a request of its own in a toJSON
+    queue.push({ message: '{"id":' + ++id + ',"op":"' + op + '","args":' + body + "}", resolve, reject })
   })
   return line => {
     if (line) {

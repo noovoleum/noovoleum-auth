@@ -85,6 +85,14 @@ check("bad arguments count and can be caught", async () => {
   assert.deepEqual(r.calls, [])
   assert.deepEqual(record.at(-1), ["ok", 7])
 })
+check("arguments that cannot be sent use no number", async () => {
+  const r = await run(`let name, inner
+    try { await call("desk", "show", { n: 1n }) } catch (e) { name = e.name }
+    const outer = call("desk", "show", { toJSON() { inner = search("ticket"); return {} } }).catch((e) => e.code)
+    return [name, await outer, (await inner).tools.length]`)
+  assert.deepEqual(r.value, ["TypeError", "no_permission", 0])
+  assert.deepEqual(record.at(-1), ["ok", 2])
+})
 check("optional arguments", async () => {
   const r = await run(`const values = []
     for (const empty of [null, undefined]) {

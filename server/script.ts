@@ -59,7 +59,7 @@ export async function execute(runner: Runner, person: string, input: unknown, cl
   const calls: { app: string; tool: string; outcome: string }[] = [], proposals: Record<string, string>[] = []
   const apps = new Map<string, GatewayApp>(), omitted = new Set<string>()
   const timeout = AbortSignal.timeout(ms), signal = AbortSignal.any([client, timeout])
-  let requests = 0, admitted = false, error: string | undefined, value: unknown = null
+  let requests = 0, admitted = false, complete = true, error: string | undefined, value: unknown = null
   let kind: string | undefined, lineNumber: number | undefined, detail: string | undefined
   try {
     const { code } = source.safeParse(input).data ?? stop("invalid_arguments")
@@ -112,7 +112,8 @@ export async function execute(runner: Runner, person: string, input: unknown, cl
             result = plain(answer.r)
           } else stop("runner_invalid")
         } catch (e) {
-          if (!(e instanceof ManifestError)) throw e
+          if (!(e instanceof ManifestError)) { signal.throwIfAborted(); throw new ManifestError(503, "unavailable") }
+          if (e.code === "unavailable") complete = false // the database may have stored a proposal before it failed
           if (e.code === "runner_invalid") throw e
           call.outcome = e.code
           if (e.code === "already_ran" && typeof e.extra.proposal === "string") proposals.push({ status: e.code, proposal: e.extra.proposal })
@@ -135,7 +136,7 @@ export async function execute(runner: Runner, person: string, input: unknown, cl
     error = client.aborted ? "cancelled" : timeout.aborted ? "timeout" : e instanceof ManifestError ? e.code : "runner_invalid"
   } finally { if (admitted) running.delete(person) }
   await audit(error ?? "ok", requests)
-  const summary = { calls, proposals, proposals_complete: true, omitted: [...omitted], error: error && { code: error, kind, line: lineNumber },
+  const summary = { calls, proposals, proposals_complete: complete, omitted: [...omitted], error: error && { code: error, kind, line: lineNumber },
     ...(calls.some(c => c.outcome === "unknown") && { warning: "An unknown call may have happened. Check before retrying." }) }
   return new McpSchema.CallToolResult({ isError: !!error, content: [text(summary),
     { type: "text", text: `${labelText([...apps.values()])}\n${JSON.stringify({ message: detail, value: error ? null : value })}` }] })
