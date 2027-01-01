@@ -17342,6 +17342,8 @@ describe("f elevation: owner and platform-role elevation requests (AUTH-47, Deci
       await attempt(() => qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,$5) on conflict(id) do nothing`,
         [row.id, row.organizationId, row.userId, row.role, row.createdAt]))
     }
+    // The enrolled owners are gone again: without a usable one left, the next describe could add no owner.
+    await attempt(() => qaRepair(`update noov_platform p set owner_enrolled=false where (select usable from noov_count_platform_owners(p.org_id)) < 1`))
     await app.end().catch(() => {})
     if (errors.length) throw new AggregateError(errors, "f elevation teardown failed")
   }, 60_000)
