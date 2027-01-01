@@ -140,6 +140,7 @@ const OURS: Record<string, Class> = {
   "POST /v1/engine/sso/connections/:providerId/delete": "public-v1", "GET /v1/engine/sso/connections/:providerId/sp-metadata": "public-v1",
   "POST /v1/engine/sso/link": "public-v1", "GET /v1/engine/sso/link/callback": "public-v1",
   "PATCH /v1/engine/me": "public-v1", "GET /v1/engine/me/avatar": "public-v1", "PUT /v1/engine/me/avatar": "public-v1", "DELETE /v1/engine/me/avatar": "public-v1",
+  "GET /v1/engine/me/sessions": "public-v1", "POST /v1/engine/me/sessions/:id/end": "public-v1",
   "GET /v1/engine/orgs/:id/avatar": "public-v1", "PUT /v1/engine/orgs/:id/avatar": "public-v1", "DELETE /v1/engine/orgs/:id/avatar": "public-v1",
   "GET /v1/engine/users": "public-v1", "POST /v1/engine/users": "public-v1", "GET /v1/engine/users/:id": "public-v1", "PATCH /v1/engine/users/:id": "public-v1",
   "GET /v1/engine/users/:id/avatar": "public-v1",

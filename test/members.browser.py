@@ -119,13 +119,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                        "noovoleum": [member("dewi", "platform_owner"), member("ratna", "platform_security")]}
             custom_roles = [{"id": "r1", "role": "dispatcher", "permission": {"nexus:box": ["read"]}, "createdAt": "2026-11-22T11:30:00Z"}]
             brantika_roles = []
-            app_roles = [{"id": "nexus_viewer", "name": "Nexus viewer", "permissions": ["nexus:box:read"], "version": 1, "members": []},
-                         {"id": "warden_user", "name": "Warden user", "permissions": ["warden:app:open"], "version": 1, "members": []}]
+            app_roles = [{"id": "nexus_viewer", "uid": "u-nexus_viewer", "name": "Nexus viewer", "permissions": ["nexus:box:read"], "version": 1, "members": []},
+                         {"id": "warden_user", "uid": "u-warden_user", "name": "Warden user", "permissions": ["warden:app:open"], "version": 1, "members": []}]
             closed, viewer = set(), {"id": "ratna"}
             slugs = {org: org for org in rosters}
             writes, reads, member_reads, refused = [], [], [], []
             # `hold` names what to keep waiting ("me", or the nth directory read); `parked` keeps the answer as it was when asked.
             hold_next, parked, down, members_down, templates_down, delete_refused, delete_offline = [None], [], [False], [False], [False], [False], [False]
+            role_changed_refuse = [None]
             # A refusal the suite makes on purpose, and one that keeps its place in the reads it allows.
             members_forbidden = [False]
             # The list served although the fixture would refuse it: the page's own key is what is under test.
@@ -241,13 +242,22 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     (closed.add if body["status"] == "suspended" else closed.discard)(org)
                     return answer(r, "save", {"ok": True})
                 if parts[-1] == "roles":
-                    assert method == "PATCH" and set(body) == {"add", "remove"} and body["add"] + body["remove"], writes[-1]
+                    assert method == "PATCH" and {"add", "remove"} <= set(body) <= {"add", "remove", "uids"} and body["add"] + body["remove"], writes[-1]
                     if not operator and not tenant and "member:update" not in (viewer.get("may") or []):
                         return refuse(r, 403, "forbidden")
                     if org in closed:
                         return refuse(r, 409, "inactive_org")
                     target = next(m for m in rosters[org] if m["id"] == parts[2])
                     if org == "noovoleum":
+                        for role in app_roles:
+                            if role["id"] in body["add"] + body["remove"]:
+                                assert body.get("uids", {}).get(role["id"]) == role["uid"], writes[-1]
+                        if role_changed_refuse[0] in body["add"] + body["remove"]:
+                            role_changed_refuse[0] = None
+                            for role in app_roles:
+                                if role["id"] in body["add"] + body["remove"]:
+                                    role["uid"] = role["uid"] + "_new"
+                            return r.fulfill(status=409, content_type="application/problem+json", body=json.dumps({"code": "template_changed"}))
                         def apply_app_roles():
                             for role in app_roles:
                                 role["members"] = [m for m in role["members"] if not (m == parts[2] and role["id"] in body["remove"])] + ([parts[2]] if role["id"] in body["add"] else [])
@@ -643,7 +653,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.get_by_role("option", name=re.compile("^Warden user")).click()
                 page.get_by_role("button", name="Save roles", exact=True).click()
                 expect(page.get_by_text("No changes", exact=True)).to_be_visible()
-                assert writes.pop() == ("PATCH", f"noovoleum/members/{'m-sari' if email.startswith('sari') else 'm-ratna'}/roles", {"add": ["warden_user"], "remove": []}), writes
+                assert writes.pop() == ("PATCH", f"noovoleum/members/{'m-sari' if email.startswith('sari') else 'm-ratna'}/roles", {"add": ["warden_user"], "remove": [], "uids": {"warden_user": "u-warden_user"}}), writes
                 page.get_by_role("link", name="All members", exact=True).click()
             expect(held_by("Sari Wulandari")).to_have_text(["Warden user"])
             expect(held_by("Ratna Wibowo")).to_have_text(["Warden user"])
@@ -660,7 +670,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.get_by_role("option", name=re.compile("^Dewi")).click()
             page.get_by_role("button", name="Save people", exact=True).click()
             expect(page.get_by_text("No changes", exact=True)).to_be_visible()
-            assert [w[1:] for w in writes] == [("noovoleum/members/m-dewi/roles", {"add": ["warden_user"], "remove": []}), ("noovoleum/members/m-sari/roles", {"add": [], "remove": ["warden_user"]})], writes
+            assert [w[1:] for w in writes] == [("noovoleum/members/m-dewi/roles", {"add": ["warden_user"], "remove": [], "uids": {"warden_user": "u-warden_user"}}), ("noovoleum/members/m-sari/roles", {"add": [], "remove": ["warden_user"], "uids": {"warden_user": "u-warden_user"}})], writes
             page.get_by_role("link", name="Roles", exact=True).last.click()
             expect(page).to_have_url(origin + "/orgs/noovoleum/roles")
             visit("/orgs/noovoleum/members")
@@ -1707,12 +1717,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             # App roles go by their ID: two with one name stay apart, and an app role called owner is not an owner.
             rosters["noovoleum"][:] = [member("dewi", "platform_owner"), member("ratna", "platform_owner")]
             app_roles[:] = [
-                {"id": "nexus_viewer", "name": "Nexus viewer", "permissions": ["nexus:box:read"], "version": 1, "members": ["m-ratna"]},
-                {"id": "nexus_viewer_2", "name": "Nexus viewer", "permissions": ["nexus:box:write"], "version": 1, "members": ["m-dewi"]},
-                {"id": "owner", "name": "owner", "permissions": ["nexus:box:read"], "version": 1, "members": ["m-dewi"]},
-                {"id": "star", "name": "*", "permissions": [], "version": 1, "members": ["m-dewi"]},
-                {"id": "everyone", "name": "All roles", "permissions": [], "version": 1, "members": []},
-                {"id": "literal", "name": "Nexus viewer (nexus_viewer)", "permissions": [], "version": 1, "members": []},
+                {"id": "nexus_viewer", "uid": "u-nexus_viewer", "name": "Nexus viewer", "permissions": ["nexus:box:read"], "version": 1, "members": ["m-ratna"]},
+                {"id": "nexus_viewer_2", "uid": "u-nexus_viewer_2", "name": "Nexus viewer", "permissions": ["nexus:box:write"], "version": 1, "members": ["m-dewi"]},
+                {"id": "owner", "uid": "u-owner", "name": "owner", "permissions": ["nexus:box:read"], "version": 1, "members": ["m-dewi"]},
+                {"id": "star", "uid": "u-star", "name": "*", "permissions": [], "version": 1, "members": ["m-dewi"]},
+                {"id": "everyone", "uid": "u-everyone", "name": "All roles", "permissions": [], "version": 1, "members": []},
+                {"id": "literal", "uid": "u-literal", "name": "Nexus viewer (nexus_viewer)", "permissions": [], "version": 1, "members": []},
             ]
             sign_in_as("ratna", platformRead=True, orgRead=True, orgManage=True)
             page.goto(origin + "/orgs/noovoleum/members")
@@ -1774,13 +1784,67 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.locator("tbody tr[data-slot=table-row]")).to_have_count(10)
             rosters["noovoleum"][:] = [member("dewi", "platform_owner"), member("ratna", "platform_owner")]
             app_roles[:] = [
-                {"id": "nexus_viewer", "name": "Nexus viewer", "permissions": ["nexus:box:read"], "version": 1, "members": ["m-ratna"]},
-                {"id": "nexus_viewer_2", "name": "Nexus viewer", "permissions": ["nexus:box:write"], "version": 1, "members": ["m-dewi"]},
-                {"id": "owner", "name": "owner", "permissions": ["nexus:box:read"], "version": 1, "members": ["m-dewi"]},
-                {"id": "star", "name": "*", "permissions": [], "version": 1, "members": ["m-dewi"]},
+                {"id": "nexus_viewer", "uid": "u-nexus_viewer", "name": "Nexus viewer", "permissions": ["nexus:box:read"], "version": 1, "members": ["m-ratna"]},
+                {"id": "nexus_viewer_2", "uid": "u-nexus_viewer_2", "name": "Nexus viewer", "permissions": ["nexus:box:write"], "version": 1, "members": ["m-dewi"]},
+                {"id": "owner", "uid": "u-owner", "name": "owner", "permissions": ["nexus:box:read"], "version": 1, "members": ["m-dewi"]},
+                {"id": "star", "uid": "u-star", "name": "*", "permissions": [], "version": 1, "members": ["m-dewi"]},
             ]
             reconnect()
             expect(page.locator("tbody tr[data-slot=table-row]")).to_have_count(2)
+
+            # A pick belongs to the role's incarnation (uid): a role deleted and made anew drops the old pick with the
+            # picker's missing-choice notice, and the next save carries the new uid.
+            rosters["noovoleum"][:] = [member("dewi", "platform_owner"), member("ratna", "platform_owner")]
+            app_roles[:] = [
+                {"id": "nexus_viewer", "uid": "u-nexus_viewer", "name": "Nexus viewer", "permissions": ["nexus:box:read"], "version": 1, "members": []},
+                {"id": "warden_user", "uid": "u-warden_user", "name": "Warden user", "permissions": ["warden:app:open"], "version": 1, "members": []},
+            ]
+            sign_in_as("ratna", platformRead=True, orgRead=True, orgManage=True)
+            writes.clear()
+            page.goto(origin + "/orgs/noovoleum/members/m-dewi")
+            expect(page.get_by_role("heading", name="Dewi Anggraini", exact=True)).to_be_visible()
+            page.get_by_role("option", name=re.compile("^Warden user")).click()
+            expect(page.get_by_text("1 added, not saved yet", exact=True)).to_be_visible()
+            app_roles[:] = [
+                {"id": "nexus_viewer", "uid": "u-nexus_viewer", "name": "Nexus viewer", "permissions": ["nexus:box:read"], "version": 1, "members": []},
+                {"id": "warden_user", "uid": "u-warden_user_2", "name": "Warden user", "permissions": ["warden:app:open"], "version": 1, "members": []},
+            ]
+            reconnect()
+            expect(page.get_by_text("1 role you picked is no longer in this list. Undo to start again.", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Save roles", exact=True)).to_be_disabled()
+            assert writes == [], writes
+            shot("app-role-made-anew-pick")
+            page.get_by_role("button", name="Undo", exact=True).click()
+            expect(page.get_by_text("No changes", exact=True)).to_be_visible()
+            page.get_by_role("option", name=re.compile("^Warden user")).click()
+            page.get_by_role("button", name="Save roles", exact=True).click()
+            expect(page.get_by_text("No changes", exact=True)).to_be_visible()
+            assert writes == [("PATCH", "noovoleum/members/m-dewi/roles", {"add": ["warden_user"], "remove": [], "uids": {"warden_user": "u-warden_user_2"}})], writes
+            writes.clear()
+
+            # A refused save (the role was made anew on the server) refreshes the list: the pick becomes a missing choice
+            # and the same 409 cannot be sent again.
+            app_roles[:] = [
+                {"id": "nexus_viewer", "uid": "u-nexus_viewer", "name": "Nexus viewer", "permissions": ["nexus:box:read"], "version": 1, "members": []},
+                {"id": "warden_user", "uid": "u-warden_user", "name": "Warden user", "permissions": ["warden:app:open"], "version": 1, "members": []},
+            ]
+            reconnect()
+            page.get_by_role("option", name=re.compile("^Warden user")).click()
+            expect(page.get_by_text("1 added, not saved yet", exact=True)).to_be_visible()
+            role_changed_refuse[0] = "warden_user"
+            page.get_by_role("button", name="Save roles", exact=True).click()
+            expect(page.get_by_text("1 role you picked is no longer in this list. Undo to start again.", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Save roles", exact=True)).to_be_disabled()
+            assert len(writes) == 1 and writes[0][1] == "noovoleum/members/m-dewi/roles", writes
+            page.get_by_role("button", name="Undo", exact=True).click()
+            expect(page.get_by_text("No changes", exact=True)).to_be_visible()
+            writes.clear()
+            app_roles[:] = [
+                {"id": "nexus_viewer", "uid": "u-nexus_viewer", "name": "Nexus viewer", "permissions": ["nexus:box:read"], "version": 1, "members": ["m-ratna"]},
+                {"id": "nexus_viewer_2", "uid": "u-nexus_viewer_2", "name": "Nexus viewer", "permissions": ["nexus:box:write"], "version": 1, "members": ["m-dewi"]},
+                {"id": "owner", "uid": "u-owner", "name": "owner", "permissions": ["nexus:box:read"], "version": 1, "members": ["m-dewi"]},
+                {"id": "star", "uid": "u-star", "name": "*", "permissions": [], "version": 1, "members": ["m-dewi"]},
+            ]
 
             # The app roles could not be read: no counts, no "No roles", and the reason above the list.
             templates_down[0] = True
@@ -1807,8 +1871,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(page.get_by_role("combobox", name="Filter by role", exact=True)).to_have_count(0)
             shot("app-roles-not-allowed")
             app_roles[:] = [
-                {"id": "nexus_viewer", "name": "Nexus viewer", "permissions": ["nexus:box:read"], "version": 1, "members": []},
-                {"id": "warden_user", "name": "Warden user", "permissions": ["warden:app:open"], "version": 1, "members": []},
+                {"id": "nexus_viewer", "uid": "u-nexus_viewer", "name": "Nexus viewer", "permissions": ["nexus:box:read"], "version": 1, "members": []},
+                {"id": "warden_user", "uid": "u-warden_user", "name": "Warden user", "permissions": ["warden:app:open"], "version": 1, "members": []},
             ]
             rosters["noovoleum"][:] = [member("dewi", "platform_owner"), member("ratna", "platform_security")]
 
@@ -1981,8 +2045,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             delete_refused[0] = False
             rosters["noovoleum"][:] = [member("dewi", "platform_owner"), member("ratna", "platform_security")]
             app_roles[:] = [
-                {"id": "nexus_viewer", "name": "Nexus viewer", "permissions": ["nexus:box:read"], "version": 1, "members": []},
-                {"id": "warden_user", "name": "Warden user", "permissions": ["warden:app:open"], "version": 1, "members": []},
+                {"id": "nexus_viewer", "uid": "u-nexus_viewer", "name": "Nexus viewer", "permissions": ["nexus:box:read"], "version": 1, "members": []},
+                {"id": "warden_user", "uid": "u-warden_user", "name": "Warden user", "permissions": ["warden:app:open"], "version": 1, "members": []},
             ]
 
             # A successful removal whose refresh fails: the search field is gone with the list, so the focus goes to the

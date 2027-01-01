@@ -202,6 +202,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             app_roles = [
                 {
                     "id": "portal_staff",
+                    "uid": "u-portal_staff",
                     "name": "Portal staff",
                     "permissions": ["portal-admin-dev:staff:access", "portal-a:feed:read", "portal-b:feed:read"],
                     "version": 1,
@@ -209,6 +210,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 },
                 {
                     "id": "nexus_ops",
+                    "uid": "u-nexus_ops",
                     "name": "Nexus operations",
                     "permissions": [
                         "nexus:alerts:view", "nexus:box:read", "nexus:inventory:view",
@@ -221,6 +223,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 },
                 {
                     "id": "nexus_manager",
+                    "uid": "u-nexus_manager",
                     "name": "Nexus manager",
                     "permissions": list(MANY_NEXUS),
                     "version": 1,
@@ -228,6 +231,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 },
                 {
                     "id": "ticket_viewer",
+                    "uid": "u-ticket_viewer",
                     "name": "Ticket viewer",
                     "permissions": ["nexus:tickets:view"],
                     "version": 1,
@@ -405,6 +409,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     tid = parts[2]
                     if method == "PUT":
                         template_puts.append((tid, body))
+                        existing = next((x for x in app_roles if x["id"] == tid), None)
+                        if existing and body.get("uid") != existing["uid"]:
+                            return r.fulfill(status=409, content_type="application/problem+json", body=json.dumps({"code": "template_changed"}))
                         if force_version_conflict[0]:
                             force_version_conflict[0] = False
                             for item in app_roles:
@@ -424,7 +431,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                             existing["permissions"] = body["permissions"]
                             existing["version"] = body["version"]
                         else:
-                            app_roles.append({"id": tid, "name": body["name"], "permissions": body["permissions"], "version": body["version"], "members": []})
+                            app_roles.append({"id": tid, "uid": f"u-{tid}-{len(app_roles)}", "name": body["name"], "permissions": body["permissions"], "version": body["version"], "members": []})
                         return r.fulfill(json={"id": tid, "version": body["version"]})
                     if method == "DELETE":
                         app_roles[:] = [x for x in app_roles if x["id"] != tid]
@@ -435,6 +442,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     if patch_refuse[0] == mid:
                         return r.fulfill(status=403, content_type="application/problem+json", body=json.dumps({"code": "forbidden"}))
                     if org == "noovoleum":
+                        for role in app_roles:
+                            if role["id"] in body["add"] + body["remove"]:
+                                assert body.get("uids", {}).get(role["id"]) == role["uid"], body
                         for role in app_roles:
                             role["members"] = [m for m in role["members"] if not (m == mid and role["id"] in body["remove"])] + ([mid] if role["id"] in body["add"] and mid not in role["members"] else [])
                     else:
@@ -777,6 +787,71 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             page.reload()
             expect(page.get_by_role("heading", name="Nexus operations", exact=True)).to_be_visible()
 
+            # A role deleted and made anew under the same id (new uid): the old draft and picks cannot be saved into it.
+            nexus_ops = next(x for x in app_roles if x["id"] == "nexus_ops")
+            original_role = deepcopy(nexus_ops)
+            page.get_by_role("checkbox", name="nexus:box:command", exact=True).click()
+            page.get_by_role("tab", name=re.compile(r"^People")).click()
+            page.get_by_role("option", name=re.compile("^Budi")).click()
+            expect(page.get_by_text("1 added, not saved yet", exact=True)).to_be_visible()
+            template_puts.clear(); member_patches.clear()
+            nexus_ops.update(uid="u-nexus_ops_2", name="Nexus operations", permissions=["nexus:tickets:view"], version=1, members=[])
+            reconnect()
+            expect(page.get_by_text("This role was deleted and made anew.", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Save people", exact=True)).to_be_disabled()
+            expect(page.get_by_role("option", name=re.compile("^Budi"))).to_have_attribute("aria-disabled", "true")
+            shot("role-made-anew")
+            page.get_by_role("tab", name=re.compile(r"^Permissions")).click()
+            expect(page.get_by_text("This role was deleted and made anew.", exact=True).filter(visible=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Delete Nexus operations", exact=True)).to_have_count(0)
+            expect(page.get_by_role("button", name="Save role", exact=True)).to_be_disabled()
+            page.get_by_role("button", name="Reload role", exact=True).filter(visible=True).click()
+            expect(page.get_by_role("checkbox", name="nexus:tickets:view", exact=True)).to_be_checked()
+            expect(page.get_by_role("checkbox", name="nexus:box:command", exact=True)).not_to_be_checked()
+            expect(page.get_by_role("button", name="Delete Nexus operations", exact=True)).to_be_visible()
+            page.get_by_role("tab", name=re.compile(r"^People")).click()
+            expect(page.get_by_text("No changes", exact=True)).to_be_visible()
+            expect(page.get_by_role("option", name=re.compile("^Budi"))).to_have_attribute("aria-checked", "false")
+            page.get_by_role("tab", name=re.compile(r"^Permissions")).click()
+            page.get_by_role("checkbox", name="nexus:box:read", exact=True).click()
+            template_puts.clear(); member_patches.clear()
+            page.get_by_role("button", name="Save role", exact=True).click()
+            expect(page.get_by_role("region", name="Unsaved changes", exact=True)).to_have_count(0)
+            assert len(template_puts) == 1 and template_puts[0][1].get("uid") == "u-nexus_ops_2", template_puts
+            assert member_patches == [], member_patches
+            nexus_ops.clear(); nexus_ops.update(original_role)
+            page.reload()
+            expect(page.get_by_role("heading", name="Nexus operations", exact=True)).to_be_visible()
+
+            # A role first read as gone, then made anew: the sentence keeps Reload role on Permissions.
+            nexus_ops = next(x for x in app_roles if x["id"] == "nexus_ops")
+            app_roles[:] = [x for x in app_roles if x["id"] != "nexus_ops"]
+            reconnect()
+            page.get_by_role("tab", name=re.compile(r"^Permissions")).click()
+            expect(page.get_by_text("This role was deleted elsewhere.", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Reload role", exact=True)).to_have_count(0)
+            app_roles.append({"id": "nexus_ops", "uid": "u-nexus_ops_3", "name": "Nexus operations", "permissions": ["nexus:tickets:view"], "version": 1, "members": []})
+            reconnect()
+            expect(page.get_by_text("This role was deleted and made anew.", exact=True).filter(visible=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Reload role", exact=True).filter(visible=True)).to_be_visible()
+            nexus_ops = next(x for x in app_roles if x["id"] == "nexus_ops")
+            nexus_ops.clear(); nexus_ops.update(original_role)
+            page.reload()
+            expect(page.get_by_role("heading", name="Nexus operations", exact=True)).to_be_visible()
+
+            # A save refused because the role was made anew on the server: the sentence and Reload role appear, nothing is written.
+            page.get_by_role("checkbox", name="nexus:box:command", exact=True).click()
+            template_puts.clear()
+            nexus_ops.update(uid="u-nexus_ops_4", permissions=["nexus:tickets:view"], version=1)
+            page.get_by_role("button", name="Save role", exact=True).click()
+            expect(page.get_by_text("This role was deleted and made anew.", exact=True).filter(visible=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Reload role", exact=True).filter(visible=True)).to_be_visible()
+            assert len(template_puts) == 1 and template_puts[0][1].get("uid") == "u-nexus_ops", template_puts
+            assert nexus_ops["permissions"] == ["nexus:tickets:view"] and nexus_ops["version"] == 1, nexus_ops
+            nexus_ops.clear(); nexus_ops.update(original_role)
+            page.reload()
+            expect(page.get_by_role("heading", name="Nexus operations", exact=True)).to_be_visible()
+
             # The people cannot be read, so the picker is off the page; meanwhile another administrator gives Budi the role.
             # The pick is true now and nothing is unsaved: leaving does not ask.
             nexus_ops = next(x for x in app_roles if x["id"] == "nexus_ops")
@@ -912,7 +987,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             ceiling_mode[0] = "ok"
 
             # m1: Stored `*` alone renders with resource title "Every resource" and removable "Every action" checkbox.
-            app_roles.append({"id": "star_only", "name": "Star only", "permissions": ["*"], "version": 1, "members": []})
+            app_roles.append({"id": "star_only", "uid": "u-star_only", "name": "Star only", "permissions": ["*"], "version": 1, "members": []})
             page.goto(origin + "/orgs/noovoleum/roles/star_only")
             expect(page.get_by_role("heading", name="Star only", exact=True)).to_be_visible()
             star_sec = page.locator('section[aria-label="*"]')
@@ -929,7 +1004,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
 
             # RolesTable search field stays visible while holding text even if rows drops to <= 5.
             extra_roles = [
-                {"id": f"extra_{i}", "name": f"Extra role {i}", "permissions": ["nexus:tickets:view"], "version": 1, "members": []}
+                {"id": f"extra_{i}", "uid": f"u-extra_{i}", "name": f"Extra role {i}", "permissions": ["nexus:tickets:view"], "version": 1, "members": []}
                 for i in range(3)
             ]
             app_roles.extend(extra_roles)
@@ -1096,6 +1171,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.goto(role_list)
                 expect(page.get_by_text(re.compile("^\\d+ roles · 3 built-in$|You can’t see custom roles here")).first).to_be_visible()
                 assert page.get_by_role("link", name="dispatcher", exact=True).is_visible(), "custom role list: " + right
+            # Only ac:create, and only ac:delete: each still reads the list.
+            for right in ("ac:create", "ac:delete"):
+                tenant["may"] = [right]
+                page.goto(role_list)
+                expect(page.get_by_role("link", name="dispatcher", exact=True)).to_be_visible()
 
             tenant["may"] = ["ac:read", "ac:update", "ac:delete", "member:create", "audit:read"]
             tenant_roles.append({"role": "assistant", "id": "ra", "permission": {"audit": ["read"], "nexus:box": ["read"]}})

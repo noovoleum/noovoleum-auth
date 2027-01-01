@@ -68,7 +68,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 page.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.theme = {json.dumps(theme)}")
                 errors = []
                 page.on("pageerror", lambda error: errors.append(f"{type(error).__name__}: {error}"))
-                state = {"manage": True, "staff": staff_fixture(), "refuse": None, "late": None, "hold": False, "more": False, "users_down": False,
+                state = {"manage": True, "staff": staff_fixture(), "refuse": None, "late": None, "hold": False, "more": False, "users_down": False, "staff_down": False,
                          # No requests here: this suite only files them; the approvals suite has the queue.
                          "elevations": [],
                          # The platform organization's member list, as the roster read answers it.
@@ -101,6 +101,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 def staff_read(r):
                     if state["hold"]:
                         return held.append(r)
+                    if state["staff_down"]:
+                        return r.fulfill(**problem("unavailable", 503))
                     return r.fulfill(json={"items": state["staff"], "more": state["more"],
                                            "owners": sum("platform_owner" in m["roles"] for m in state["staff"]), "usable_owners": 2, "domains": ["noovoleum.example", "nusantara.example", "cendana.example"]})
 
@@ -387,6 +389,30 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 find_user.click()
                 expect(page.get_by_role("dialog", name="Add instance admin")).to_be_visible()
                 state["staff"] = saved_staff
+
+                # 4e. Loading and failed staff reads: neither shows a list or write controls; Retry reads again.
+                state["hold"] = True
+                page.goto(origin + "/system/staff")
+                for _ in range(500):
+                    if held:
+                        break
+                    page.wait_for_timeout(10)
+                assert len(held) == 1, held
+                expect(page.get_by_role("status", name="Loading instance admins")).to_be_visible()
+                expect(page.get_by_role("button", name="Change roles")).to_have_count(0)
+                shot("staff-loading")
+                state["hold"] = False
+                held.pop().fulfill(json={"items": state["staff"], "more": False, "owners": 2, "usable_owners": 2,
+                                         "domains": ["noovoleum.example", "nusantara.example", "cendana.example"]})
+                expect(row("Devi Lestari")).to_be_visible()
+                state["staff_down"] = True
+                page.goto(origin + "/system/staff")
+                expect(page.get_by_text("Could not load instance admins", exact=True)).to_be_visible()
+                expect(page.get_by_role("button", name="Change roles")).to_have_count(0)
+                shot("staff-failed")
+                state["staff_down"] = False
+                page.get_by_role("button", name="Retry", exact=True).click()
+                expect(row("Devi Lestari")).to_be_visible()
 
                 # 5. A reader without staff management: the list, no write controls, and a sentence saying why.
                 state["manage"] = False

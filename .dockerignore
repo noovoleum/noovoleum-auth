@@ -5,6 +5,7 @@
 !vite.config.ts
 !components.json
 !README.md
+!NOTICE
 !clients/
 !clients/README.md
 !contract/

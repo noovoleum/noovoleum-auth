@@ -22,9 +22,19 @@ import { passkeyMayBeSaved, signInLock } from "./signin-lock.ts"
 import { microsoftSignIn } from "./microsoft.ts"
 import { codeEmail, magicLinkEmail } from "./code-email.ts"
 import { emailMagicLinks } from "./magic-link.ts"
+import { parseCookies } from "better-call"
+import { locate } from "./geo.ts"
 
 const env = process.env
 const list = (v?: string) => (v ? v.split(",").map((s) => s.trim()).filter(Boolean) : [])
+/** The browser's device label cookie: a UUID only, anything else is null. A label, never a trust input. On HTTPS it is
+ *  `__Host-` like our other cookies, so no sibling subdomain can set it for this host. */
+const UUID36 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const deviceCookie = (ctx: { headers?: Headers; request?: Request; context?: { baseURL?: string } } | null | undefined): string | null => {
+  const header = ctx?.headers?.get?.("cookie") ?? ctx?.request?.headers?.get?.("cookie") ?? ""
+  const value = parseCookies(header).get(`${ctx?.context?.baseURL?.startsWith("https:") ? "__Host-" : ""}noov_device_id`)
+  return value && UUID36.test(value) ? value : null
+}
 /** App audiences + the two machine audiences (§8.1, §7.4). */
 export const configuredResources = [...list(env.RESOURCES), `${origin}/v1/apps`, `${origin}/v1/decisions`, ...(MCP_RESOURCE ? [MCP_RESOURCE] : [])]
 /** oauthResource is a privileged (audited) table. The provider seeds it from plugin init, outside any actor, which the
@@ -272,7 +282,7 @@ export const auth = betterAuth({
   // CONSOLE §0/§5: native routes outside the allow-list are off (exact paths; BA does not glob, api/index.mjs:169).
   // Console/admin actions go through /v1 adapters or the CLI. /token = the jwt plugin's session->JWT endpoint.
   disabledPaths: [
-    "/token",
+    "/token", "/list-sessions",
     "/oauth2/client/rotate-secret", "/oauth2/client/rotate-keys", // M4: would collapse the two-secret pair
     "/oauth2/create-client", "/oauth2/update-client", "/oauth2/delete-client", "/oauth2/register",
     "/oauth2/update-consent", "/oauth2/delete-consent", // OIDC-PARITY C4/§7: no native consent mutators
@@ -298,8 +308,15 @@ export const auth = betterAuth({
   socialProviders,
   // Browser session at noovoleum-auth: 7 days, extended once a day while used.
   // OIDC-PARITY §2.2: authMethod records how the session was made; input: false, so no route writes it from a body.
+  // deviceId is the browser's label; city, region and country come from the session's own address (server/geo.ts).
   session: { expiresIn: 7 * 24 * 3600, updateAge: 24 * 3600,
-    additionalFields: { authMethod: { type: "string", required: false, input: false } } },
+    additionalFields: {
+      authMethod: { type: "string", required: false, input: false },
+      deviceId: { type: "string", required: false, input: false },
+      city: { type: "string", required: false, input: false },
+      region: { type: "string", required: false, input: false },
+      country: { type: "string", required: false, input: false },
+    } },
   databaseHooks: {
     session: { create: { before: async (session, ctx) => {
       // AUTH-13: the mapped refusal at the session-create choke point — a deleted subject never gets a session
@@ -310,13 +327,14 @@ export const auth = betterAuth({
       // transaction the read below and the insert are separate, so a deletion committing in between still reaches the
       // trigger as a 500 — the trigger (engine-store.ts) stays as the database's last line.
       if (!await activeUser(session.userId)) throw new APIError("UNAUTHORIZED", { message: "This account can no longer be used to sign in", code: "INACTIVE_SUBJECT" })
-      return { data: { ...session, authMethod: await sessionAuthMethod(ctx, session.userId) } }
+      return { data: { ...session, authMethod: await sessionAuthMethod(ctx, session.userId), deviceId: deviceCookie(ctx), ...locate(session.ipAddress) } }
     } } },
   },
   advanced: {
     ...(env.COOKIE_DOMAIN && { crossSubDomainCookies: { enabled: true, domain: env.COOKIE_DOMAIN } }),
-    // Rate limits key on the client IP. Only the edge in front of this deployment may set the header it names
-    // (cf-connecting-ip behind Cloudflare Tunnel); unset = Better Auth's x-forwarded-for default.
+    // Rate limits key on the client IP, and Devices shows it. Only the edge in front of this deployment may set the header
+    // it names (cf-connecting-ip behind Cloudflare Tunnel); unset = Better Auth's x-forwarded-for default, which names
+    // several addresses behind two proxies, and Better Auth then stores none.
     ...(env.CLIENT_IP_HEADER && { ipAddress: { ipAddressHeaders: [env.CLIENT_IP_HEADER.toLowerCase()] } }),
   },
   hooks: { before: beforeHook, after: afterHook },

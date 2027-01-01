@@ -5039,6 +5039,7 @@ describe("P25 step-up v2: a critical action takes a passkey, an authenticator co
       await check("POST /v1/audit/export", "window")
       await check("POST /v1/orgs/:orgId/audit/export", "window")
       await check("POST /v1/engine/system/key-rotation-requests", "window", { alg: "ES256" })
+      await check("POST /v1/engine/me/sessions/:id/end", "plain", {}, 200, { id: await sessionOf(await signIn(A_HOST, operator)) })
       await check("PATCH /v1/engine/me", "session", { username: `window-${hex}` })
       await check("POST /v1/engine/orgs", "session", { name: "New", slug: `new-${hex}` }, 201)
       await check("PUT /v1/orgs/:orgId/ceiling", "session", { permissions: {} })
@@ -9779,6 +9780,7 @@ describe("F5 account: self-service sign-in methods, sessions and name", () => {
     expect(await set(a.jar, { username: `d-${hex}-more` })).toEqual([409, "username_limit"])
     expect((await set(a.jar, { username: `d-${hex}` }))[0]).toBe(200)
     const logged = await q(`select detail from acl_audit where what='user.username_changed' and actor=$1`, [`user:${a.id}`])
+    expect((await (await req(A_HOST, "/v1/me", { jar: a.jar })).json()).user.usernamesUsed).toBe(10)
     expect(logged).toHaveLength(11)
     expect(logged[0]).toEqual({ detail: { userId: a.id } }) // no name in the log
     if (/^[a-z0-9][a-z0-9-]{0,37}[a-z0-9]$/.test(b.id)) expect(await set(a.jar, { username: b.id })).toEqual([409, "username_taken"])
@@ -9786,27 +9788,170 @@ describe("F5 account: self-service sign-in methods, sessions and name", () => {
 
   test("my sessions: list, sign out one device, sign out the others; never another user's", async () => {
     const email = `f5-${hex}-sess@noov.test`, id = await cli("user", email, "F5 sess")
-    const here = await signIn(A_HOST, email), second = await signIn(A_HOST, email), third = await signIn(A_HOST, email)
-    const stranger = await signIn(A_HOST, `f5-${hex}-name@noov.test`)
-    const list = async (who: Jar) => (await (await req(A_HOST, "/api/auth/list-sessions", { jar: who })).json()) as { id: string; token: string }[]
-    const mine = await list(here)
-    expect(mine).toHaveLength(3)
-    // Another user's token revokes nothing.
-    expect((await auth("/revoke-session", { token: mine[0]!.token }, stranger)).status).toBe(200)
-    expect(await list(here)).toHaveLength(3)
-    // One device: the one `second` holds.
-    const secondId = ((await (await req(A_HOST, "/api/auth/get-session", { jar: second })).json()).session as { id: string }).id
-    const other = mine.find((s) => s.id === secondId)!
-    // One device.
-    expect((await auth("/revoke-session", { token: other.token }, here)).status).toBe(200)
-    expect(await q(`select 1 from session where "userId"=$1`, [id])).toHaveLength(2)
-    // The others.
+    const here = await signIn(A_HOST, email)
+    const path = "/v1/engine/me/sessions"
+    const sid = async (jar: Jar) => (await (await req(A_HOST, "/api/auth/get-session", { jar })).json()).session.id as string
+    const another = async () => sid(await signIn(A_HOST, email))
+    const current = await sid(here), other = await another(), last = await another(), expired = await another()
+    const foreign = await sid((await passwordless("foreign")).who)
+    const end = (target: string) => req(A_HOST, `${path}/${target}/end`, { method: "POST", jar: here, headers: { ...json(0), origin: ORIGIN }, body: "{}" })
+    expect((await req(A_HOST, "/api/auth/list-sessions", { jar: here })).status).toBe(404)
+    expect((await req(A_HOST, path)).status).toBe(401)
+    // A session id is not a credential: sent where the signed session token belongs it is refused.
+    const [cookieName] = Object.keys(here)
+    expect((await req(A_HOST, path, { headers: { cookie: `${cookieName}=${current}` } })).status).toBe(401)
+    await qa(`update session set "expiresAt"=now()-interval '1 minute' where id=$1`, [expired])
+    await qa(`update session set "createdAt"=now()-interval '30 hours', "expiresAt"=now()+interval '5 days',
+      "ipAddress"='192.0.2.91', "userAgent"='Firefox/123 Windows 192.0.2.91' where id=$1`, [current])
+    const response = await req(A_HOST, path, { jar: here }), body = await response.text()
+    expect(response.status).toBe(200)
+    expect(response.headers.getSetCookie()).toEqual([])
+    for (const { token } of await q<{ token: string }>(`select token from session where "userId"=$1 or id=$2`, [id, foreign])) expect(body.includes(token)).toBe(false)
+    expect(body.includes(foreign)).toBe(false)
+    const mine = JSON.parse(body) as { id: string; current: boolean; browser: string; created_at: string; expires_at: string;
+      ip: string | null; city: string | null; region: string | null; country: string | null; device_id: string | null }[]
+    expect(mine.map((s) => s.id).sort()).toEqual([current, other, last].sort())
+    expect(mine[0]).toEqual({ id: current, current: true, browser: "Firefox on Windows", created_at: expect.any(String), expires_at: expect.any(String),
+      ip: "192.0.2.91", city: null, region: null, country: null, device_id: null })
+    expect(mine.slice(1).every((s) => !s.current && s.city === null && s.region === null && s.country === null && s.device_id === null
+      && (s.ip === null || typeof s.ip === "string"))).toBe(true)
+    for (const target of [foreign, randomUUID(), expired]) expect(await outcome(await end(target))).toEqual([404, "not_found"])
+    expect(await outcome(await end(current))).toEqual([409, "current"])
+    expect((await end(other)).status).toBe(200)
+    expect(await outcome(await end(other))).toEqual([404, "not_found"])
+    expect((await q(`select id from session where id=any($1)`, [[foreign, current, other, last]])).map((r) => r.id).sort()).toEqual([foreign, current, last].sort())
+    expect(await q(`select actor from acl_audit where what='session.ended' and detail->>'sessionId'=$1`, [other])).toEqual([{ actor: `user:${id}` }])
     expect((await auth("/revoke-other-sessions", {}, here)).status).toBe(200)
-    const remaining = await q<{ id: string }>(`select id from session where "userId"=$1`, [id])
-    expect(remaining).toHaveLength(1)
-    expect((await req(A_HOST, "/v1/me", { jar: here })).status).toBe(200)
-    void third
+    expect(await q(`select id from session where "userId"=$1 and "expiresAt">now()`, [id])).toEqual([{ id: current }])
   })
+
+  test("a sign-in stores city, region and country from its address; private, unknown and a missing database are null", async () => {
+    const port = await freePort()
+    const places = { "203.0.113.5": { city: "Jakarta", region: "DKI Jakarta", country: "Indonesia" },
+      "10.0.0.1": { city: "Local", region: "Local", country: "Local" }, "100.64.0.1": { city: "Local", region: "Local", country: "Local" },
+      "0000:0000:0000:0000:0000:0000:0000:0001": { city: "Local", region: "Local", country: "Local" }, "0000:0000:0000:0000:0000:0000:0000:0000": { city: "Local", region: "Local", country: "Local" },
+      "::ffff:10.0.0.1": { city: "Local", region: "Local", country: "Local" } }
+    const srv = await spawn(port, { GEOIP_MAP: JSON.stringify(places), GEOIP_DB: "" })
+    try {
+      reqBase = `http://127.0.0.1:${port}`
+      const email = `f5-${hex}-geo@noov.test`, id = await cli("user", email, "F5 geo")
+      const signInFrom = async (ip: string) => {
+        const jar: Jar = {}
+        const r = await req(A_HOST, "/api/auth/sign-in/email", { method: "POST", jar,
+          headers: { ...json(0), origin: `http://${A_HOST}`, "x-forwarded-for": ip }, body: JSON.stringify({ email, password: PW }) })
+        expect(r.status).toBe(200)
+        return (await (await req(A_HOST, "/api/auth/get-session", { jar })).json()).session.id as string
+      }
+      const known = await signInFrom("203.0.113.5")
+      expect((await q(`select city, region, country from session where id=$1`, [known]))[0]).toEqual({ city: "Jakarta", region: "DKI Jakarta", country: "Indonesia" })
+      // A private, shared or loopback address stays null even if the lookup maps it, in the spelling Better Auth stores
+      // (IPv4-mapped becomes dotted IPv4, other IPv6 is expanded and cut to its first 64 bits); an unknown address is null.
+      for (const ip of ["10.0.0.1", "100.64.0.1", "0000:0000:0000:0000:0000:0000:0000:0001", "::ffff:10.0.0.1", "198.51.100.7"]) {
+        const sid = await signInFrom(ip)
+        expect((await q(`select city, region, country from session where id=$1`, [sid]))[0]).toEqual({ city: null, region: null, country: null })
+      }
+      const jar = await signIn(A_HOST, email)
+      const rows = await (await req(A_HOST, "/v1/engine/me/sessions", { jar })).json() as { id: string; city: string | null; region: string | null; country: string | null }[]
+      expect(rows.find((r) => r.id === known)).toMatchObject({ city: "Jakarta", region: "DKI Jakarta", country: "Indonesia" })
+      expect(rows.filter((r) => r.id !== known).every((r) => r.city === null && r.region === null && r.country === null)).toBe(true)
+      expect((await q(`select 1 from session where "userId"=$1`, [id])).length).toBeGreaterThan(0)
+    } finally { reqBase = BASE; await stopServer(srv) }
+    // No database file: sign-in works and the place columns are null, with one log line.
+    const port2 = await freePort()
+    const srv2 = await spawn(port2, { GEOIP_DB: "/nonexistent/dbip-city-lite.mmdb", GEOIP_MAP: "" })
+    try {
+      reqBase = `http://127.0.0.1:${port2}`
+      const email = `f5-${hex}-nodb@noov.test`, id = await cli("user", email, "F5 nodb")
+      for (const ip of ["203.0.113.5", "203.0.113.6"]) {
+        const jar: Jar = {}
+        const r = await req(A_HOST, "/api/auth/sign-in/email", { method: "POST", jar,
+          headers: { ...json(0), origin: `http://${A_HOST}`, "x-forwarded-for": ip }, body: JSON.stringify({ email, password: PW }) })
+        expect(r.status).toBe(200)
+        const sid = (await (await req(A_HOST, "/api/auth/get-session", { jar })).json()).session.id as string
+        expect((await q(`select city, region, country from session where id=$1`, [sid]))[0]).toEqual({ city: null, region: null, country: null })
+      }
+      expect((await q(`select id from session where "userId"=$1`, [id])).length).toBe(2)
+      const log = serverTail.get(srv2!)?.tail.err ?? ""
+      expect(log.match(/geoip: city database not loaded/g)?.length).toBe(1)
+    } finally { reqBase = BASE; await stopServer(srv2) }
+  })
+
+  test("a sign-in stores the device cookie's UUID once; malformed values and later cookies change nothing", async () => {
+    const email = `f5-${hex}-device@noov.test`, id = await cli("user", email, "F5 device")
+    const path = "/v1/engine/me/sessions"
+    // This server is HTTPS, so the browser's label cookie is __Host-noov_device_id, as the console sets it.
+    const DEVICE = "__Host-noov_device_id"
+    const signInWith = async (device?: string, name: string = DEVICE) => {
+      const jar: Jar = device ? { [name]: device } : {}
+      const r = await req(A_HOST, "/api/auth/sign-in/email", { method: "POST", jar,
+        headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ email, password: PW }) })
+      expect(r.status).toBe(200)
+      return { jar, id: (await (await req(A_HOST, "/api/auth/get-session", { jar })).json()).session.id as string }
+    }
+    const device = randomUUID()
+    const { jar, id: sid } = await signInWith(device)
+    expect((await q(`select "deviceId" from session where id=$1`, [sid]))[0]).toEqual({ deviceId: device })
+    for (const bad of ["not-a-uuid", "a".repeat(37), randomUUID().replace(/-/g, ""), `${device}x`]) {
+      const one = await signInWith(bad)
+      expect((await q(`select "deviceId" from session where id=$1`, [one.id]))[0]).toEqual({ deviceId: null })
+    }
+    // A cookie under the plain name, which a sibling subdomain could set, is not read on an HTTPS server.
+    const tossed = await signInWith(randomUUID(), "noov_device_id")
+    expect((await q(`select "deviceId" from session where id=$1`, [tossed.id]))[0]).toEqual({ deviceId: null })
+    // No row is updated after creation: a later request with another device cookie changes neither the label nor the row.
+    const before = await q(`select id,"deviceId","updatedAt" from session where "userId"=$1 order by id`, [id])
+    const listed = await req(A_HOST, path, { headers: { cookie: cookie({ ...jar, [DEVICE]: randomUUID() }) } })
+    expect(listed.status).toBe(200)
+    expect((await listed.json() as { id: string; device_id: string | null }[]).find((s) => s.id === sid)?.device_id).toBe(device)
+    expect(await q(`select id,"deviceId","updatedAt" from session where "userId"=$1 order by id`, [id])).toEqual(before)
+    // No route body writes the four fields: the provider refuses them and the row stays as it was made.
+    const written = await req(A_HOST, "/api/auth/update-session", { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` },
+      body: JSON.stringify({ city: "Jakarta", country: "Indonesia", deviceId: randomUUID() }) })
+    expect(written.status).toBe(400)
+    expect((await q(`select "deviceId", city, country from session where id=$1`, [sid]))[0]).toEqual({ deviceId: device, city: null, country: null })
+  })
+
+  test("migration: schema 17 adds session deviceId, city, region and country as nullable text, keeping rows", async () => {
+    const database = `f5_session_${randomBytes(8).toString("hex")}`
+    const url = new URL(DB)
+    url.pathname = `/${database}`
+    const migration = { DATABASE_URL: url.href, RUN_MIGRATIONS: "1" }
+    await db.query(`create database ${database}`)
+    const scratch = new pg.Pool({ connectionString: url.href })
+    const write = async (sql: string, values: unknown[] = []) => {
+      const c = await scratch.connect()
+      try {
+        await c.query("begin")
+        await c.query("select set_config('noov.actor','test:fixture',true)")
+        const r = await c.query(sql, values)
+        await c.query("commit")
+        return r
+      } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
+    }
+    try {
+      await sh([NODE, "dist/server/server/cli.js", "migrate"], migration)
+      const userId = await sh([NODE, "dist/server/server/cli.js", "user", `f5-${hex}-upgrade@noov.test`, "F5 upgrade"], migration)
+      // Put the copy back at schema 17: the four columns gone, a row written in the old shape.
+      await scratch.query(`alter table session drop column "deviceId", drop column city, drop column region, drop column country`)
+      await scratch.query(`update noov_schema_version set version=17 where one`)
+      const [sessionId, token] = [randomUUID(), randomUUID()]
+      await write(`insert into session(id,token,"userId","expiresAt","createdAt","updatedAt") values($1,$2,$3,now()+interval '7 days',now(),now())`, [sessionId, token, userId])
+      await sh([NODE, "dist/server/server/cli.js", "migrate"], migration)
+      const { MIGRATION_VERSION } = await import("../server/acl.ts")
+      expect((await scratch.query(`select version from noov_schema_version where one`)).rows[0].version).toBe(MIGRATION_VERSION)
+      const columns = (await scratch.query(`select column_name, is_nullable, data_type from information_schema.columns
+        where table_name='session' and column_name = any($1) order by column_name`, [["deviceId", "city", "region", "country"]])).rows
+      expect(columns).toEqual(["city", "country", "deviceId", "region"].map((column_name) => ({ column_name, is_nullable: "YES", data_type: "text" })))
+      expect((await scratch.query(`select id,token,"deviceId",city,region,country from session where id=$1`, [sessionId])).rows)
+        .toEqual([{ id: sessionId, token, deviceId: null, city: null, region: null, country: null }])
+      // Undo: drop the four nullable columns (the old rows stay).
+      await scratch.query(`alter table session drop column "deviceId", drop column city, drop column region, drop column country`)
+      expect((await scratch.query(`select id from session where id=$1`, [sessionId])).rows).toEqual([{ id: sessionId }])
+    } finally {
+      await scratch.end()
+      await db.query(`drop database ${database}`)
+    }
+  }, 120_000)
 })
 
 // ---- F4: audit filters, keyset paging, masking and export ---------------------------------------------------------
@@ -18240,6 +18385,82 @@ describe("P26 platform org app access: templates grant apps there, never Auth ad
       await cli("ceiling", "noovoleum", JSON.stringify(savedCeiling))
     }
   }, 120_000)
+  test("an app role deleted and made anew keeps its id but not its uid; a member change with the old uid is refused", async () => {
+    const host = new URL(ORIGIN).host, suffix = randomBytes(5).toString("hex"), id = `p27_role_${suffix}`, gone = `p27_gone_${suffix}`
+    const pin = await ORG("noovoleum")
+    const savedCeiling: Record<string, string[]> = {}
+    for (const x of await q<{ resource: string; action: string }>(`select resource,action from acl_org_ceiling where org_id=$1`, [pin])) (savedCeiling[x.resource] ??= []).push(x.action)
+    const call = async (jar: Jar, path: string, method = "GET", body?: unknown) => {
+      const r = await req(host, `/v1/engine/orgs/${pin}${path}`, { method, jar, headers: { ...json(0), origin: ORIGIN }, ...(body !== undefined && { body: JSON.stringify(body) }) })
+      return { status: r.status, body: await r.json() as any }
+    }
+    const operatorEmail = `p27-op-${suffix}@noov.test`, memberEmail = `p27-m-${suffix}@noov.test`
+    const operator = await cli("user", operatorEmail, "P27 Operator"), staffUser = await cli("user", memberEmail, "P27 Staff")
+    await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'platform_admin',now())`, [randomUUID(), pin, operator])
+    const operatorJar = await signIn(A_HOST, operatorEmail)
+    try {
+      await cli("ceiling", "noovoleum", JSON.stringify({ "*": ["*"] }))
+      const save = (body: unknown) => call(operatorJar, `/templates/${id}`, "PUT", body)
+      expect((await save({ name: "P27 role", permissions: ["nexus:box:read"], version: 1 })).status).toBe(200)
+      const uidOf = async () => ((await call(operatorJar, "/templates")).body.items as { id: string; uid: string }[]).find((t) => t.id === id)!.uid
+      const first = await uidOf()
+      expect(first).toMatch(/^[0-9a-f-]{36}$/)
+      expect((await call(operatorJar, `/templates/${id}`, "DELETE")).status).toBe(200)
+      expect((await save({ name: "P27 role", permissions: ["nexus:box:command"], version: 1 })).status).toBe(200)
+      const second = await uidOf()
+      expect(second).not.toBe(first)
+      const roleRow = async () => (await q<{ permissions: string[]; version: number }>(`select permissions,version from acl_template where org_id=$1 and id=$2`, [pin, id]))[0]!
+      const roleAudits = async () => (await q<{ n: number }>(`select count(*)::int n from acl_audit where what in ('role.create','role.update') and detail->>'role'=$1`, [`template_${id}`]))[0]!.n
+      const rowBefore = await roleRow(), auditsBefore = await roleAudits()
+      // A save that names the old incarnation is refused before the version check, with nothing written or audited.
+      expect(await save({ name: "P27 role", permissions: ["nexus:box:read"], version: 2, uid: first })).toMatchObject({ status: 409, body: { code: "template_changed" } })
+      expect(await roleRow()).toEqual(rowBefore)
+      expect(await roleAudits()).toBe(auditsBefore)
+      const missing = `p27_missing_${suffix}`
+      expect(await call(operatorJar, `/templates/${missing}`, "PUT", { name: "P27 missing", permissions: ["nexus:box:read"], version: 1, uid: second })).toMatchObject({ status: 409, body: { code: "template_changed" } })
+      expect(await q(`select 1 from acl_template where org_id=$1 and id=$2`, [pin, missing])).toEqual([])
+      // The right incarnation is saved; deleting stays by name.
+      expect((await save({ name: "P27 role", permissions: ["nexus:box:read"], version: 2, uid: second })).status).toBe(200)
+      expect(await roleRow()).toMatchObject({ version: 2 })
+      const memberId = (await call(operatorJar, "/members", "POST", { email: memberEmail, role: "member" })).body.id as string
+      const change = (body: unknown) => call(operatorJar, `/members/${memberId}/roles`, "PATCH", body)
+      const tenant = await ORG("cendana"), tenantMember = (await q<{ id: string }>(`select id from member where "organizationId"=$1 and "userId"=$2`, [tenant, ids["staff@cendana.test"]!]))[0]!.id
+      expect((await req(host, `/v1/engine/orgs/${tenant}/members/${tenantMember}/roles`, { method: "PATCH", jar: operatorJar, headers: { ...json(0), origin: ORIGIN }, body: JSON.stringify({ add: ["member"], uids: { member: second } }) })).status).toBe(400)
+      const audits = async () => (await q<{ n: number }>(`select count(*)::int n from acl_audit where what='member.app_roles' and detail->>'userId'=$1`, [staffUser]))[0]!.n
+      const events = async () => (await q<{ n: number }>(`select count(*)::int n from event_outbox where class='audit' and type='org.member.app_roles_changed' and data->>'user_id'=$1`, [staffUser]))[0]!.n
+      const before = [await audits(), await events()]
+      // The old uid no longer names this role: refused under the lock, nothing written or audited.
+      expect(await change({ add: [id], uids: { [id]: first } })).toMatchObject({ status: 409, body: { code: "template_changed" } })
+      expect(await q(`select 1 from acl_attachment where org_id=$1 and template_id=$2 and member_id=$3`, [pin, id, memberId])).toEqual([])
+      expect([await audits(), await events()]).toEqual(before)
+      // A malformed uids map is refused; without the field everything is as before.
+      for (const uids of [[first], { [id]: 1 }, {}]) expect((await change({ add: [id], uids })).status).toBe(400)
+      expect((await change({ add: [id] })).status).toBe(200)
+      expect(await q(`select 1 from acl_attachment where org_id=$1 and template_id=$2 and member_id=$3`, [pin, id, memberId])).toHaveLength(1)
+      // Removing alone with a stale uid is refused and removes nothing.
+      const beforeStale = [await audits(), await events()]
+      expect(await change({ remove: [id], uids: { [id]: first } })).toMatchObject({ status: 409, body: { code: "template_changed" } })
+      expect(await q(`select 1 from acl_attachment where org_id=$1 and template_id=$2 and member_id=$3`, [pin, id, memberId])).toHaveLength(1)
+      expect([await audits(), await events()]).toEqual(beforeStale)
+      // Adding the uid of a role deleted meanwhile answers 409, not an unexplained invalid_role.
+      expect((await call(operatorJar, `/templates/${gone}`, "PUT", { name: "P27 gone", permissions: ["nexus:box:read"], version: 1 })).status).toBe(200)
+      const goneUid = ((await call(operatorJar, "/templates")).body.items as { id: string; uid: string }[]).find((t) => t.id === gone)!.uid
+      expect((await call(operatorJar, `/templates/${gone}`, "DELETE")).status).toBe(200)
+      const beforeGone = [await audits(), await events()]
+      expect(await change({ add: [gone], uids: { [gone]: goneUid } })).toMatchObject({ status: 409, body: { code: "template_changed" } })
+      expect(await q(`select 1 from acl_attachment where org_id=$1 and template_id=$2 and member_id=$3`, [pin, gone, memberId])).toEqual([])
+      expect([await audits(), await events()]).toEqual(beforeGone)
+      // The current uid is accepted, for adding and for taking away.
+      expect((await change({ remove: [id], uids: { [id]: second } })).status).toBe(200)
+      expect(await q(`select 1 from acl_attachment where org_id=$1 and template_id=$2 and member_id=$3`, [pin, id, memberId])).toEqual([])
+      expect((await change({ add: [id], uids: { [id]: second } })).status).toBe(200)
+      expect(await q(`select 1 from acl_attachment where org_id=$1 and template_id=$2 and member_id=$3`, [pin, id, memberId])).toHaveLength(1)
+    } finally {
+      await qa(`delete from acl_template where org_id=$1 and id=any($2)`, [pin, [id, gone]])
+      await qa(`delete from member where "organizationId"=$1 and "userId"=any($2)`, [pin, [operator, staffUser]])
+      await cli("ceiling", "noovoleum", JSON.stringify(savedCeiling))
+    }
+  }, 120_000)
 })
 
 // ---- MCP: Auth's admin actions for a client that acts as the person (contract/designs/auth-mcp.md) ---------------------
@@ -18251,6 +18472,70 @@ describe("Organization permissions", () => {
     expect(storedPermissions('{"audit":["read"],"ac":0}')).toBeNull()
     expect(storedPermissions('{"audit":["read"]}')).toEqual({ audit: ["read"] })
   })
+
+  test("a role whose stored map cannot be read grants nothing and names nobody in the token", async () => {
+    const host = new URL(ORIGIN).host, tag = randomBytes(4).toString("hex"), slug = `badmap-${tag}`
+    const ownerEmail = `badmap-owner-${tag}@noov.test`, holderEmail = `badmap-holder-${tag}@noov.test`
+    await cli("user", ownerEmail, "Bad Map Owner")
+    const org = await cli("org", slug, "Bad map", ownerEmail)
+    const holder = await cli("user", holderEmail, "Bad Map Holder")
+    let appName = ""
+    try {
+      await cli("ceiling", slug, JSON.stringify({ "*": ["*"] }))
+      const role = (name: string, raw: string) => qaRepair(`insert into "organizationRole"(id,"organizationId",role,permission,"createdAt","appliesToDescendants") values($1,$2,$3,$4,now(),false)`,
+        [randomUUID(), org, name, raw])
+      await role("good", JSON.stringify({ "nexus:box": ["read"] }))
+      await role("empty", "{}")
+      await role("bad", "{}")
+      await qa(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,'good,empty,bad',now())`, [randomUUID(), org, holder])
+      const jar = await signIn(A_HOST, holderEmail)
+      const me = async () => {
+        const r = await req(host, "/v1/me", { jar })
+        return { status: r.status, body: await r.json() as { orgs: { id: string; permissions: string[]; may?: string[] }[] } }
+      }
+      const claims = async () => (decodeJwt((await login(jar, nexus)).access_token) as { orgs: { id: string; roles: string[]; permissions: string[] }[] }).orgs.find((o) => o.id === org)!
+      for (const [label, raw] of [["broken", "{"], ["list", '["warden:run:read"]'], ["mixed", '{"warden:run":["read"],"ac":0}']] as const) {
+        await qaRepair(`update "organizationRole" set permission=$2 where "organizationId"=$1 and role='bad'`, [org, raw])
+        const page = await me()
+        expect([label, page.status]).toEqual([label, 200])
+        const entry = page.body.orgs.find((o) => o.id === org)!
+        expect([label, entry.permissions, entry.may]).toEqual([label, ["nexus:box:read"], ["ac:read"]])
+        const claim = await claims()
+        expect([label, claim.roles, claim.permissions]).toEqual([label, ["empty", "good"], ["nexus:box:read"]])
+        const wardenUrl = await authorize(A_HOST, jar, warden, pkce().challenge)
+        expect([label, wardenUrl.searchParams.get("code"), wardenUrl.searchParams.get("error_description")]).toEqual([label, null, "no_app_access"])
+      }
+      // A valid map is unchanged: the name is in the token and the grant counts.
+      await qaRepair(`update "organizationRole" set permission=$2 where "organizationId"=$1 and role='bad'`, [org, JSON.stringify({ "warden:run": ["read"] })])
+      const valid = await me()
+      expect(valid.body.orgs.find((o) => o.id === org)!.permissions).toEqual(["nexus:box:read", "warden:run:read"])
+      expect((await claims()).roles).toEqual(["bad", "empty", "good"])
+      expect((await authorize(A_HOST, jar, warden, pkce().challenge)).searchParams.get("code")).toBeTruthy()
+      // A catalog save with a removal while such a row exists: an unreadable role grants nothing and does not stop it.
+      appName = `badcat${tag}`
+      const a = JSON.parse(await cli("app", "create", appName, "--audience", `https://${appName}.test`))
+      const tok = (await token({ id: a.client_id, secret: a.client_secret }, { grant_type: "client_credentials", scope: "apps:register", resource: `${ORIGIN}/v1/apps` })).body.access_token
+      const headers = { ...json(0), authorization: `Bearer ${tok}` }
+      const manifest = (v: number, permissions: Record<string, string[]>) => ({ manifest_version: v, display_name: appName,
+        permissions: Object.fromEntries(Object.entries(permissions).map(([r, actions]) => [r, { actions }])) })
+      let r = await req(host, `/v1/apps/${appName}`, { method: "PUT", headers: { ...headers, "if-none-match": "*" }, body: JSON.stringify(manifest(1, { box: ["read", "write"] })) })
+      expect(r.status).toBe(200)
+      await qaRepair(`update "organizationRole" set permission=$2 where "organizationId"=$1 and role='bad'`, [org, JSON.stringify({ [`${appName}:box`]: 0, ac: ["read"] })])
+      r = await req(host, `/v1/apps/${appName}`, { method: "PUT", headers: { ...headers, "if-match": r.headers.get("etag")! },
+        body: JSON.stringify({ ...manifest(2, { box: ["write"] }), confirm_removals: [`${appName}:box:read`] }) })
+      expect(r.status).toBe(200)
+      expect(await q(`select 1 from acl_permission where app=$1 and action='read'`, [appName])).toEqual([])
+      await qaRepair(`update "organizationRole" set permission='{' where "organizationId"=$1 and role='bad'`, [org])
+      r = await req(host, `/v1/apps/${appName}`, { method: "PUT", headers: { ...headers, "if-match": r.headers.get("etag")! },
+        body: JSON.stringify({ ...manifest(3, { bin: ["read"] }), confirm_removals: [`${appName}:box:write`] }) })
+      expect(r.status).toBe(200)
+    } finally {
+      await qaRepair(`delete from "organizationRole" where "organizationId"=$1`, [org])
+      await qaRepair(`delete from member where "organizationId"=$1`, [org])
+      await qa(`delete from acl_org_ceiling where org_id=$1`, [org])
+      await qa(`update organization set deleted_at=now() where id=$1`, [org])
+    }
+  }, 120_000)
 
   test("delegation checks the member, existing grants, replacements and linked app roles", async () => {
     const host = new URL(ORIGIN).host, tag = randomBytes(4).toString("hex"), pin = await ORG("noovoleum")
@@ -21914,8 +22199,10 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     try {
       // One device: the agents approved there, by the person or by an admin; the others go on.
       const lost = spare.shift()!, here = await agentIn(jar)
-      const there = await agentIn(lost), token = (await q<{ token: string }>(`select token from session where id=$1`, [await sidOf(lost)]))[0]!.token
-      expect((await own("/revoke-session", { token })).status).toBe(200)
+      const there = await agentIn(lost)
+      expect((await req(host, `/v1/engine/me/sessions/${await sidOf(lost)}/end`, {
+        method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: "{}",
+      })).status).toBe(200)
       expect([await goesOn(there), await goesOn(here)]).toEqual([ENDED, GOES_ON])
       const seized = spare.shift()!, taken = await agentIn(seized)
       expect(await asBoss(`sessions/${await sidOf(seized)}/end`, {})).toBe(200)

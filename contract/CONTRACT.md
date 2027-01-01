@@ -652,7 +652,20 @@ refresh or code exchange that failed halfway may have used its token or code, so
    exists stays listed there whatever the domains say, so it can be removed like any other provider, never as the last
    way to sign in.
 8. `GET /v1/me/apps` returns `{id, title, href}[]` for the signed-in session. It lists active registered apps with an explicit HTTPS launch URL and at least one current effective permission for the user. No match returns `[]`. The launch URL is platform-managed (`auth:app:manage`) in Registered apps, separate from the OAuth audience, callback URLs and permission manifest. Clearing the URL hides the app from the launcher without changing app access. Each destination still enforces its own access.
-9. Account self-deletion (required by UU PDP) must exist before the public self-serve launch; it is
+9. `GET /v1/engine/me/sessions` returns only the signed-in person's live sessions, current first. Each item is
+   `{id, created_at, expires_at, browser, current, ip, city, region, country, device_id}`, each of the last five a
+   string or null. `browser` is a browser and system label, not a raw user agent. `ip` is the session's stored client
+   address as the provider keeps it; an IPv6 address is expanded and cut to its first 64 bits, which places a city and
+   keeps the host part private. `city`, `region` and `country` are English place names looked up locally at session creation from the
+   offline DB-IP City Lite database (CC BY 4.0, see `NOTICE`; no address leaves the server); a private, shared or local
+   address in any spelling, an unknown address or a missing database gives null for all three. `device_id` is a UUID the browser keeps
+   in the first-party `noov_device_id` cookie (`__Host-noov_device_id` on HTTPS), read once at session creation; anything
+   else is null, and a SAML sign-in, a cross-site POST that carries no same-site cookie, has none. It is a label
+   only, never a trust, step-up or permission input. No token is returned. Schema 18 adds the four nullable session
+   columns `deviceId`, `city`, `region` and `country`. `POST /v1/engine/me/sessions/:id/end` with `{}` and Auth's `Origin` ends one
+   other live session of this person, including the agents approved there (§7). It returns `409 current` for this
+   session and the same `404 not_found` for a foreign, expired or unknown id. Both routes accept any live sign-in.
+10. Account self-deletion (required by UU PDP) must exist before the public self-serve launch; it is
    designed separately.
 
 ## 12. Consumer obligations (what the packages implement)

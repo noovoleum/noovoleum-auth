@@ -253,9 +253,17 @@ note ("Blocked in <organization>").
     verify a code through that route again.
     Account settings has four pages. General: name (`/update-user`, 1–120 characters), username
     (`PATCH /v1/engine/me`, unique, 2–39 of `a-z0-9-`; everyone starts with one made from their name and keeps every one they have had, at most ten) and picture
-    (`PUT|DELETE /v1/engine/me/avatar`, PNG up to 256 × 256, re-encoded); the email address is read-only. Security and Devices let a person remove
+    (`PUT|DELETE /v1/engine/me/avatar`, PNG up to 256 × 256, re-encoded); the email address is read-only. Before changing a username, General shows the old and new names,
+    explains that earlier links still work and shows `user.usernamesUsed` from `/v1/me`. This is a question, not a proof of identity.
+    Changing only the display name asks nothing. Security and Devices let a person remove
     passkeys, unlink Google/Microsoft, list their sessions and sign out one or all others. Signing out one device also disconnects the apps and
-    agents approved in that sign-in. "Sign out everywhere else" ends the connections of app clients (those have no session of their own and
+    agents approved in that sign-in. Devices reads `GET /v1/engine/me/sessions` (current session first, then newest) and
+    shows each sign-in's browser and system, location (city, region or country as known, else —), IP address, and
+    "This device" when its device label matches this browser's cookie; a row opens to show the copyable session ID and
+    device ID, never the session token. It
+    uses `POST /v1/engine/me/sessions/:id/end` with `{}` and the `plain` rule: no identity confirmation, the same locked
+    checks on the signed-in person, session-end audit and grant cleanup as other session endings. The provider's
+    `/api/auth/list-sessions` is disabled. "Sign out everywhere else" ends the connections of app clients (those have no session of their own and
     otherwise outlive a sign-in); an admin client's connection ends with the session it was approved in. Connections (`/account/connections`, only
     where Auth has an MCP address) lists what acts as the person, apps, agents and automations in one table, the latest use first: when and in
     which browser it was approved, when it was last used, what it was given in words (see only, or what it can do), and a way to disconnect it.
@@ -266,7 +274,7 @@ note ("Blocked in <organization>").
     `/passkey/delete-passkey` refuse (`403 last_sign_in_method`) when nothing else would let the account sign in: another
     linked account, a passkey, a password, or the email code (only where `/v1/meta` `emailCode` is true). A linked account counts only while its provider
     is configured on this installation. Without a mail sender, recovery for an account left with no way to sign in is an
-    operator action. Self-service removals need a live session; only `/unlink-account` and `/list-sessions` need a fresh
+    operator action. Self-service removals need a live session; only `/unlink-account` needs a fresh
     one (signed in within 24 hours). Removals by one account run one at a time, check and delete in one transaction; one
     that cannot start within the five-second lock timeout (ten-second statement timeout) answers a retryable
     `503 sign_in_change_busy` and removes nothing.

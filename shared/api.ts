@@ -43,7 +43,7 @@ export const OrgAccess = Schema.Struct({
   permissions: Schema.Array(Schema.String),
 })
 export const Me = Schema.Struct({
-  user: Schema.Struct({ id: Schema.String, email: Schema.String, name: Schema.String, username: Schema.optional(Schema.String), image: Schema.optional(Schema.String), platformAdmin: Schema.Boolean }),
+  user: Schema.Struct({ id: Schema.String, email: Schema.String, name: Schema.String, username: Schema.optional(Schema.String), usernamesUsed: Schema.optional(Schema.Number), image: Schema.optional(Schema.String), platformAdmin: Schema.Boolean }),
   orgs: Schema.Array(OrgAccess),
   platformOwner: Schema.optional(Schema.Boolean),
   platformDeveloper: Schema.optional(Schema.Boolean),
@@ -92,6 +92,12 @@ export const PersonalApp = Schema.Struct({ id: Schema.String, title: Schema.Stri
    *  which not every sign-in writes. Only on the person's own list; an administrator's view of somebody else carries no
    *  such field. */
   last_used: Schema.optional(Schema.NullOr(Schema.String)) })
+/** `GET /v1/engine/me/sessions`: the signed-in person's live sessions, current first. `ip`, `city`, `region` and
+ *  `country` come from the session's own address; `device_id` is the browser's label, never a trust or permission input. */
+export type MySession = {
+  id: string; created_at: string; expires_at: string; browser: string; current: boolean
+  ip: string | null; city: string | null; region: string | null; country: string | null; device_id: string | null
+}
 export const RegisterApp = Schema.Struct({
   manifest_version: Schema.Number, display_name: Schema.String,
   permissions: Schema.Record(Schema.String, Schema.Struct({ actions: Schema.Array(Schema.String), description: Schema.optional(Schema.String) })),
