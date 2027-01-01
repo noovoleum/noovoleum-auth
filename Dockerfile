@@ -16,6 +16,7 @@ COPY . .
 ARG CREATED
 RUN VITE_CREATED="$CREATED" bun run build && test -s dist/web/index.html && test -s dist/web/scalar.js \
     && test -s dist/server/server/cli.js && test -s dist/developer/design/design.html && test -s dist/developer/docs/docs.html \
+    && test -s dist/server/server/runner.js && test -s dist/server/server/runner-child.js \
     && test ! -e dist/web/apps.html && test ! -e dist/server/demo \
     && test -z "$(find dist -name '*.node' -print -quit)"
 

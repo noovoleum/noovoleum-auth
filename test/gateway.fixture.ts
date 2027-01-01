@@ -1,6 +1,9 @@
 // Run by gateway.test.ts: node gateway.fixture.ts <key> <certificate>. One HTTPS server plays every app, told apart by path.
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
+import { generateKeyPairSync } from "node:crypto"
+import { createServer as httpServer } from "node:http"
+import { execute } from "../server/script.ts"
 import type { IncomingHttpHeaders, ServerResponse } from "node:http"
 import { createServer } from "node:https"
 import type { AddressInfo } from "node:net"
@@ -62,7 +65,7 @@ function person(names: string[], change: Partial<GatewayCaller> = {}) {
     return r
   }
   const texts = (r: McpSchema.CallToolResult) => r.content.map((c) => c.type === "text" ? c.text : c.type)
-  return { log, use,
+  return { log, use, caller,
     call: async (app: string, tool = "show", args: Record<string, unknown> = {}, signal?: AbortSignal) => {
       const r = await use("call", { app, tool, arguments: args }, signal)
       const own = r.content.length === 1 && texts(r)[0]!.startsWith("{") ? JSON.parse(texts(r)[0]!) as { error?: string; status?: string } : {}
@@ -179,6 +182,56 @@ check("an app that never finishes stops at the time limit, and a caller who left
   await until(() => closed === 3)
   assert.equal(await code(callTool(to("slow"), "show", {}, gone.signal)), "cancelled")
   assert.equal(seen.slow!.length, before + 1)
+})
+
+/** One call from a runner that never finishes: what Auth says about it in its own words. */
+async function scripted(caller: GatewayCaller, app: string, gate = async () => caller, ms = 3000) {
+  const runner = httpServer((req, res) => {
+    req.on("error", () => {})
+    req.once("data", () => res.write(JSON.stringify({ id: 1, op: "call", args: [app, "show"] }) + "\n"))
+  })
+  await new Promise<void>((ok) => runner.listen(0, "127.0.0.1", ok))
+  try {
+    const url = new URL(`http://127.0.0.1:${(runner.address() as AddressInfo).port}/run`), key = generateKeyPairSync("ed25519").privateKey
+    const [first] = (await execute({ url, key }, caller.person, { code: "" }, new AbortController().signal, gate, async () => {}, ms)).content
+    assert.ok(first?.type === "text")
+    return JSON.parse(first.text)
+  } finally { runner.closeAllConnections(); runner.close() }
+}
+check("cut after dispatch is unknown, not cancelled", async () => {
+  const blocked = held(), { caller, log } = person(["waiting"], { script: true })
+  apps.waiting = blocked.app
+  try {
+    const summary = await scripted(caller, "waiting", undefined, 1000)
+    assert.equal(blocked.waiting.length, 1)
+    assert.deepEqual([summary.error.code, summary.calls[0].outcome, log.at(-1)], ["timeout", "unknown", "done waiting call show unknown"])
+    assert.match(summary.warning, /may have happened/)
+  } finally { blocked.release() }
+})
+check("in a script, a sent call without a clear answer is unknown", async () => {
+  const database = async () => { throw new Error("database") }
+  for (const [reply, script, direct] of [
+    [(_, res) => res.destroy(), "unknown", "app_unavailable"],
+    [(_, res) => send(res, "no"), "unknown", "app_response_invalid"],
+    [(_, res) => res.writeHead(403).end(), "app_refused", "app_refused"],
+  ] as [Parameters<typeof plain>[1], string, string][]) {
+    apps.unclear = plain(one, reply)
+    assert.deepEqual([await person(["unclear"], { script: true }).call("unclear"), await person(["unclear"]).call("unclear")], [script, direct])
+  }
+  apps.unclear = plain(one)
+  const { caller } = person(["unclear"], { script: true, done: async (_, kind) => { if (kind === "call") await database() } })
+  const lost = await scripted(caller, "unclear", undefined, 1000)
+  assert.deepEqual(lost.calls, [{ app: "unclear", tool: "show", outcome: "unknown" }], "its record failed after it ran")
+  assert.deepEqual(printed.splice(0), ["mcp gateway failed Error"])
+})
+check("a database failure in a script is ours, and the list of proposals may be short", async () => {
+  apps.asks = plain([{ name: "show", inputSchema: schema }])
+  const { caller } = person(["asks"], { script: true, done: async (_, _kind, _tool, outcome) => { if (outcome === "needs_approval") throw new Error("database") } })
+  const stored = await scripted(caller, "asks")
+  assert.deepEqual([stored.error.code, stored.proposals_complete, stored.calls[0].outcome], ["unavailable", false, "unavailable"])
+  const closed = await scripted(caller, "asks", async () => { throw new Error("database") })
+  assert.deepEqual([closed.error.code, closed.calls], ["unavailable", []])
+  assert.deepEqual(printed.splice(0), ["mcp gateway failed Error", "mcp gateway failed Error"])
 })
 
 // ---- the gateway's tools ------------------------------------------------------------------------------------------------

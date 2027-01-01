@@ -25,7 +25,7 @@ const AUDIT_KEYS = new Set([
   "affects_descendants", "session_id", "parent_id", "previous_parent_id", "apps", "from", "to", "action_set", "actor_set", "q_set",
   "sink", "epoch", "first_seq", "last_seq", "url", "expires_at", "change_id", "detection", "detection_key", "lag_seconds",
   "type_set", "class_set", "subject_set", "group_set", "provider_id", "domain", "issuer", "previous_domain", "domain_verified", "secret_rotated", "certificate_rotated", "links", "account_subject",
-  "protocol", "idp_entity_id", "decision_deadline", "slug", "previous_slug", "mcp_client", "mcp_client_name", "mcp_tool", "ask", "reads", "setting", "asked", "asked_others",
+  "protocol", "idp_entity_id", "decision_deadline", "slug", "previous_slug", "mcp_client", "mcp_client_name", "mcp_tool", "requests", "ask", "reads", "setting", "asked", "asked_others",
   "reset", "passkeys", "purpose", "method", "fresh", "template_id",
 ])
 const CONTRACT_KEYS = new Set([
@@ -143,6 +143,7 @@ const valueRules: Record<string, ValueRule> = {
   group_set: bool,
   ask: bool, reads: bool, setting: text,
   asked: permissionMap,
+  requests: count,
   asked_others: count,
   mcp_client: text,
   mcp_client_name: text,
@@ -202,6 +203,7 @@ const auditEventRules: Record<string, EventRule> = {
   "app.disabled": { required: ["app"] },
   "mcp.connected": { required: ["user_id", "permissions"] },
   "mcp.disconnected": { required: ["user_id"] },
+  "mcp.script": { required: ["user_id", "status", "requests"] },
   "mcp.refused": { required: ["user_id", "error"] },
   "mcp.call": { required: ["user_id", "app", "status"], values: { operation: text } },
   "mcp.proposed": { required: ["user_id", "app"], values: { operation: text } },

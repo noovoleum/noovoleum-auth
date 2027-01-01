@@ -43,6 +43,7 @@ test("audit groups reject unknown keys and select exact evidence names", async (
     const db: Reader = { query: async (_, args) => { names = args?.[0]; return { rows: [], rowCount: 0 } } }
     await selectAuditPage(db, auditFilters({ group }))
     expect(names).toContain(name)
+    if (group === "agents") expect(names).toContain("mcp.script")
   }
 })
 
