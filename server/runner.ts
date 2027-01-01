@@ -42,7 +42,12 @@ createServer({ maxHeaderSize: 4096 }, async (req, res) => {
     deadline.addEventListener("abort", kill, { once: true })
     res.once("close", kill)
     const closed = new Promise<number | null>((resolve) => child.once("close", (code) => resolve(code)))
-    child.once("error", () => res.destroy())
+    // An asynchronous spawn failure has no running child. Do not wait on its pipes or advertise admission.
+    try { await once(child, "spawn") } catch {
+      busy = false
+      return res.writeHead(502).end()
+    }
+    child.on("error", () => res.destroy())
     child.stdin.on("error", kill)
     child.stderr.on("error", kill).resume() // never send diagnostics or source to the log
     res.writeHead(200, { "content-type": "application/x-ndjson" }).flushHeaders()
@@ -52,7 +57,7 @@ createServer({ maxHeaderSize: 4096 }, async (req, res) => {
         if (!child.stdin.write(line.toString() + "\n")) await once(child.stdin, "drain", { signal: deadline })
       }
     }
-    void feed().catch(kill)
+    void feed().catch(() => res.destroy()) // a broken request and a client disconnect have one close handler
     let error: string | undefined
     try {
       for await (const line of lines(child.stdout)) {

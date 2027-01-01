@@ -364,6 +364,10 @@ export async function runApproved(person: string, open: () => Promise<Opened>, p
 /** Only the direct MCP answer carries media. In code mode a single text item can itself be JSON. */
 export function plain(r: AppResult) {
   const content = contentOf(r), media = new Set<string>(), items: unknown[] = []
+  if (r.isError) {
+    const message = content.flatMap((c) => c.type === "text" ? [c.text] : []).join("\n").slice(0, 4096)
+    throw new ManifestError(502, "app_error", message || "app_error")
+  }
   for (const c of content) {
     if (c.type !== "text") { media.add(c.type); continue }
     try { items.push(JSON.parse(c.text)) } catch { items.push(c.text) }
@@ -388,9 +392,6 @@ const TOOLS: Record<string, Tool> = {
 }
 export const gatewayTools: readonly McpSchema.Tool[] = Object.entries(TOOLS).map(([name, t]) => new McpSchema.Tool({ name, description: t.description,
   inputSchema: z.toJSONSchema(t.input) as McpSchema.ToolJson, annotations: { readOnlyHint: t.readOnly, destructiveHint: false, idempotentHint: t.readOnly, openWorldHint: true } }))
-
-/** Check the wire request before taking the gate or including names in Auth's summary. */
-export const validOperation = (name: "search" | "describe" | "call", input: unknown) => TOOLS[name]!.input.safeParse(input).success
 
 /** Both entry points use the same schemas, operations and refusal records. */
 export async function invoke(caller: GatewayCaller, name: string, input: unknown, signal?: AbortSignal) {

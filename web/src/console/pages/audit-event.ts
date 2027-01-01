@@ -47,7 +47,7 @@ const actions: Record<string, string> = {
   "app.custom_permissions": "changed custom permissions", "registry.pull": "fetched a permission list",
   "registry.pull_error": "failed to fetch a permission list", "registry.apply": "applied a permission list",
   "mcp.connected": "connected an agent", "mcp.disconnected": "disconnected an agent", "mcp.refused": "was refused an agent request",
-  "mcp.call": "attempted an agent action", "mcp.proposed": "requested approval", "mcp.approved": "approved an agent request",
+  "mcp.script": "requested an agent script", "mcp.call": "attempted an agent action", "mcp.proposed": "requested approval", "mcp.approved": "approved an agent request",
   "mcp.denied": "denied an agent request", "mcp.expired": "recorded an expired agent request", "mcp.cancelled": "cancelled an agent request",
   "mcp.outcome": "recorded an agent result", "mcp.ask_changed": "changed an approval setting", "mcp.actions_read": "looked up app actions",
   "audit.exported": "exported audit events", "audit.pii_erased": "recorded a personal data erasure", "audit.split": "separated personal data from audit events",

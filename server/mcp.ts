@@ -303,7 +303,14 @@ export async function mcp(r: Request): Promise<Response> {
   catch (e) { console.error("mcp signing keys failed", e instanceof Error ? e.name : "unknown"); return json(503, "unavailable", { "retry-after": "10" }) }
   if (!token) return unauthorized()
   let body: string
-  try { body = (await boundedBody(r, runner && r.headers.get("mcp-name") === "execute" ? 256 * 1024 : 64 * 1024)).toString("utf8") } catch (e) { return e instanceof ManifestError ? json(413, "too_large") : json(400, "invalid_request") }
+  try {
+    const bytes = await boundedBody(r, runner && r.headers.get("mcp-name") === "execute" ? 256 * 1024 : 64 * 1024)
+    body = bytes.toString("utf8")
+    if (bytes.length > 64 * 1024) {
+      const message = JSON.parse(body)
+      if (message?.method !== "tools/call" || message.params?.name !== "execute") return json(413, "too_large")
+    }
+  } catch (e) { return e instanceof ManifestError ? json(413, "too_large") : json(400, "invalid_request") }
   return inTurn((leave) => answer(token, r, body, leave).catch((e) => {
     console.error("mcp request failed", e instanceof Error ? e.name : "unknown")
     return json(503, "unavailable")

@@ -4,7 +4,7 @@ import { request, type IncomingMessage } from "node:http"
 import { setTimeout as sleep } from "node:timers/promises"
 import { McpSchema } from "effect/ai"
 import { z } from "zod"
-import { invoke, labelText, plain, validOperation, type GatewayApp, type GatewayCaller } from "./gateway.ts"
+import { invoke, labelText, plain, type GatewayApp, type GatewayCaller } from "./gateway.ts"
 import { ManifestError } from "./manifest-error.ts"
 import { lines, proof } from "./script-wire.ts"
 
@@ -26,7 +26,7 @@ const stop = (code: string): never => { throw new ManifestError(400, code) }
 const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
 const text = (value: unknown) => ({ type: "text" as const, text: JSON.stringify(value) })
 const parse = (line: Buffer) => JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(line))
-const message = z.strictObject({ id: z.int(), op: z.enum(["search", "describe", "call"]), args: z.array(z.unknown()).min(1).max(3) })
+const message = z.strictObject({ id: z.int(), op: z.enum(["search", "describe", "call"]), args: z.array(z.unknown()) })
 const finished = z.union([
   z.strictObject({ done: z.literal(true), value: z.unknown() }),
   z.strictObject({ done: z.literal(true), error: z.enum(["script_error", "compute_limit", "runner_timeout", "runner_output_limit"]),
@@ -44,7 +44,7 @@ async function connect(runner: Runner, code: string, signal: AbortSignal, wait: 
     const response = await new Promise<IncomingMessage>((ok, no) => {
       req.once("response", ok).on("error", no).once("close", () => no(new Error()))
       req.write(line); req.write("\n")
-    })
+    }).catch(() => stop("runner_unavailable"))
     if (response.statusCode === 200) return { req, response }
     req.destroy()
     if (response.statusCode !== 503) return stop("runner_unavailable")
@@ -86,18 +86,21 @@ export async function execute(runner: Runner, person: string, input: unknown, cl
           continue // require EOF, not another message
         }
         const { id, op, args } = message.safeParse(packet).data ?? stop("runner_invalid")
-        if (id !== requests + 1 || (op === "search" ? args.length > 2 : op === "describe" ? args.length !== 2 : args.length < 2)) stop("runner_invalid")
+        if (id !== requests + 1) stop("runner_invalid")
         if (requests >= 50) stop("too_many_requests")
         requests++
         if (args.some((a) => size(a) > 64 * 1024)) stop("arguments_too_large")
-        const [a, b, c] = args, params = op === "search" ? { query: a, app: b } : { app: a, tool: b, ...(op === "call" && { arguments: c }) }
-        if (!validOperation(op, params)) stop("runner_invalid")
+        const [a, b, c] = args
+        // Wrong arguments are ordinary tool errors. Send excess arguments through the same schema as missing ones.
+        const params = args.length > (op === "call" ? 3 : 2) ? null : op === "search" ? { query: a, app: b ?? undefined }
+          : { app: a, tool: b, ...(op === "call" && { arguments: c ?? undefined }) }
         const call = { app: a as string, tool: b as string, outcome: "ok" }
-        let result: unknown
+        let result: unknown, entered = false
         try {
           const caller = await gate(op, signal)
           signal.throwIfAborted()
-          for (const app of caller.apps) if (op === "search" ? b === undefined || app.app === b : app.app === a) apps.set(app.app, app)
+          entered = true
+          for (const app of caller.apps) if (op === "search" ? b == null || app.app === b : app.app === a) apps.set(app.app, app)
           const answer = await invoke(caller, op, params, signal)
           if ("apps" in answer) result = answer.value
           else if ("proposal" in answer) {
@@ -106,18 +109,17 @@ export async function execute(runner: Runner, person: string, input: unknown, cl
             result = { ...answer.proposal, url: answer.proposal.approve_at }
           } else if ("r" in answer) {
             for (const org of answer.omitted ?? []) omitted.add(org)
-            if (answer.r.isError) stop("app_error")
             result = plain(answer.r)
           } else stop("runner_invalid")
         } catch (e) {
           if (!(e instanceof ManifestError)) throw e
-          if (e.code === "invalid_arguments" || e.code === "runner_invalid") stop("runner_invalid")
+          if (e.code === "runner_invalid") throw e
           call.outcome = e.code
           if (e.code === "already_ran" && typeof e.extra.proposal === "string") proposals.push({ status: e.code, proposal: e.extra.proposal })
-          if (op === "call") calls.push(call)
+          if (entered && op === "call" && e.code !== "invalid_arguments") calls.push(call)
           if (e.code === "not_connected" || e.code === "unavailable") throw e
           signal.throwIfAborted()
-          req.write(JSON.stringify({ id, error: e.code }) + "\n")
+          req.write(JSON.stringify({ id, error: e.code, ...(e.code === "app_error" && { message: e.message }) }) + "\n")
           continue
         }
         if (op === "call") calls.push(call)

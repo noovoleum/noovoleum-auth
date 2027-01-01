@@ -1,6 +1,6 @@
 // A fresh process for one script. Only strings cross the WASM boundary. No host callbacks, module loader or host promises.
 import variant from "@jitl/quickjs-singlefile-mjs-release-sync"
-import { newQuickJSWASMModuleFromVariant } from "quickjs-emscripten-core"
+import { newQuickJSWASMModuleFromVariant, newVariant } from "quickjs-emscripten-core"
 import { lines } from "./script-wire.ts"
 
 // The async function has global scope, not access to the queue. Even Promise.all goes over the wire one request at a time.
@@ -26,7 +26,7 @@ const bridge = String.raw`(() => {
           body().then(value => { done = encode({ done: true, value: value ?? null }) }).catch(fail)
         } catch (e) { fail(e) }
       } else if (reply.ok) answer.resolve(reply.value)
-      else answer.reject(Object.assign(new Error(reply.error), { code: reply.error }))
+      else answer.reject(Object.assign(new Error(reply.message ?? reply.error), { code: reply.error }))
       answer = undefined
       return ""
     }
@@ -36,7 +36,9 @@ const bridge = String.raw`(() => {
 })()`
 
 async function run() {
-  const vm = (await newQuickJSWASMModuleFromVariant(variant)).newContext(), rt = vm.runtime
+  // QuickJS checks individual allocations. Bound the engine, stack and all buffers together to 80 MiB.
+  const bounded = newVariant(variant, { wasmMemory: new WebAssembly.Memory({ initial: 256, maximum: 1280 }) })
+  const vm = (await newQuickJSWASMModuleFromVariant(bounded)).newContext(), rt = vm.runtime
   rt.setMemoryLimit(64 * 1024 * 1024)
   rt.setMaxStackSize(512 * 1024)
   let until = performance.now() + 5000

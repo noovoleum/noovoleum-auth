@@ -74,6 +74,32 @@ check("data", async () => {
   assert.deepEqual(r.value, [empty, empty, true, "no_permission"])
   assert.deepEqual(record.at(-1), ["ok", 3])
 })
+check("bad arguments count and can be caught", async () => {
+  const r = await run(`const errors = []
+    for (const f of [() => call("desk"), () => search(""), () => call("desk", "show", "text"), () => describe(),
+      () => search(true), () => search("ok", "aa", {}), () => call("desk", "show", {}, 4)]) {
+      try { await f() } catch (e) { errors.push(e.code) }
+    }
+    return errors`)
+  assert.deepEqual(r.value, Array(7).fill("invalid_arguments"))
+  assert.deepEqual(r.calls, [])
+  assert.deepEqual(record.at(-1), ["ok", 7])
+})
+check("optional arguments", async () => {
+  const r = await run(`const values = []
+    for (const empty of [null, undefined]) {
+      values.push((await search("ticket", empty)).tools.length)
+      try { await call("desk", "show", empty) } catch (e) { values.push(e.code) }
+    }
+    return values`)
+  assert.deepEqual(r.value, [0, "no_permission", 0, "no_permission"])
+})
+check("unavailable runner", async () => {
+  const s = createServer(), n = await port(s)
+  s.close(); await once(s, "close")
+  const offline = runnerConfig(`http://127.0.0.1:${n}`, privateKey)!
+  assert.equal((await run("return 1", offline)).error, "runner_unavailable")
+})
 check("limits", async () => {
   const first = `try { await call("desk", "show") } catch {}`
   const prefix = `return 42; //`
@@ -138,7 +164,11 @@ check("runner backstop", async () => {
   copyFileSync("dist/server/server/runner-child.js", child)
   const server = createServer(), n = await port(server), here = `http://127.0.0.1:${n}`
   server.close(); await once(server, "close")
-  const timer = "const timeout = AbortSignal.timeout.bind(AbortSignal); AbortSignal.timeout = ms => timeout(ms===30000?1600:ms)"
+  const timer = `import cp from "node:child_process"; import { syncBuiltinESMExports } from "node:module"
+    const timeout = AbortSignal.timeout.bind(AbortSignal); AbortSignal.timeout = ms => timeout(ms===30000?1600:ms)
+    const spawn = cp.spawn; let first = true
+    cp.spawn = (file, ...args) => { const fail = first; first = false; return spawn(fail ? file+"-missing" : file, ...args) }
+    syncBuiltinESMExports()`
   const proc = spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(timer)}`, file], { env: { PORT: String(n), SCRIPT_RUNNER_PUBLIC_KEY: publicKey } })
   let printed = ""
   proc.stderr.on("data", (d) => { printed += d })
@@ -148,7 +178,8 @@ check("runner backstop", async () => {
       if (await fetch(here + "/healthz").then(r => r.ok, () => false)) break
       await sleep(30)
     }
-    assert.equal((await run("return 42", at)).value, 42)
+    assert.equal((await run("return 1", at)).error, "runner_unavailable", "spawn failed")
+    assert.equal((await run("return 42", at)).value, 42, "spawn released place")
     const regex = await run(`return /^(a+)+$/.test("a".repeat(70)+"b")`, at, 4000)
     assert.equal(regex.error, "runner_timeout", "non-polling work")
     writeFileSync(child, `process.stderr.write("private"); process.stdout.write("x".repeat(1048577)); setInterval(()=>{}, 1000)`)
@@ -156,6 +187,11 @@ check("runner backstop", async () => {
     assert.equal(long.error, "runner_output_limit", "unterminated child output")
     assert.equal(printed, "", "stderr")
   } finally { proc.kill(); rmSync(dir, { recursive: true, force: true }) }
+})
+check("aggregate allocation", async () => {
+  // Stop after 80 even in a test build missing the bound.
+  const r = await run(`const a = []; try { while (a.length < 80) a.push(new ArrayBuffer(1024*1024)) } catch {} return a.length`)
+  assert.ok(r.value >= 50 && r.value < 80, `1 MiB buffers: ${r.value}`)
 })
 check("resources", async () => {
   assert.equal((await run("return new ArrayBuffer(66*1024*1024).byteLength")).error, "script_error", "heap bound")
@@ -194,7 +230,7 @@ check("child and cancellation", async () => {
 check("protocol", async () => {
   const done = { done: true, value: 1 }, good = { id: 1, op: "search", args: ["ok"] }
   for (const bad of [{ ...good, id: 2 }, { ...good, extra: true }, { ...good, op: "other" }, { ...good, op: "execute" }, { ...good, op: "proposal_get" },
-    { ...good, args: [true] }, { ...good, args: ["ok", "aa", {}] }, { done: true, error: "untrusted" }, { done: true }, { done: true, value: 0, error: "script_error" }]) {
+    { ...good, args: {} }, { done: true, error: "untrusted" }, { done: true }, { done: true, value: 0, error: "script_error" }]) {
     gates = 0
     reply = (res) => res.end(JSON.stringify(bad) + "\n" + JSON.stringify(done) + "\n")
     assert.deepEqual([(await run("", other)).error, gates], ["runner_invalid", 0], JSON.stringify(bad))

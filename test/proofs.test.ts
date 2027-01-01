@@ -20310,6 +20310,8 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     if (garbled && m.method === "tools/call") return new Response("no")
     const instead = m.method === "tools/call" && await onCall(m.params.arguments)
     if (instead) return instead
+    if ((m.params.arguments as { refuse?: boolean } | undefined)?.refuse) return Response.json({ jsonrpc: "2.0", id: m.id,
+      result: { isError: true, content: [{ type: "text", text: `${SECRET}:`.padEnd(5000, "!") }] } })
     if ((m.params.arguments as { large?: boolean } | undefined)?.large) return Response.json({ jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: "\u0001".repeat(90 * 1024) }] } })
     return Response.json({ jsonrpc: "2.0", id: m.id, result: m.method === "tools/list" ? { resultType: "complete", tools: toolsIn(app), ...(paged && { nextCursor: "2" }) }
       : { resultType: "complete", content: [{ type: "text", text: `${m.params.name} ran, ${SECRET}-result` }] } })
@@ -22060,6 +22062,10 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       reqBase = `http://127.0.0.1:${http}`
       await waitHealthy(reqBase, "code mode", enabled)
       expect(await names(), "app list").toContain("execute")
+      const oversized = await req(MCP_HOST, "/mcp", { method: "POST", headers: { ...json(0), accept: "application/json, text/event-stream",
+        "mcp-protocol-version": "2026-07-28", "mcp-method": "tools/call", "mcp-name": "execute", authorization: `Bearer ${t}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "call", arguments: { pad: " ".repeat(65536) }, _meta: META } }) })
+      expect(oversized.status, "only execute gets the larger envelope").toBe(413)
       const run = async (code: string, signal?: AbortSignal) => {
         const { body } = await rpc(t, "tools/call", { name: "execute", arguments: { code } }, signal)
         const parts = body.result?.content.map((x: any) => x.text)
@@ -22090,7 +22096,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       const proposed = await run(`const p = ${ask}; return [p.status, p.proposal, p.url, ${report}]`)
       const id = proposed.value?.[1], link = `${ORIGIN}/approvals?id=${id}`
       expect(proposed.value, "proposal and continuation").toEqual(["waiting_for_approval", id, link, `report_show ran, ${SECRET}-result`])
-      expect(proposed.summary.proposals[0], "real approval link").toMatchObject({ proposal: id, approve_at: link })
+      expect(proposed.summary.proposals.map((p: any) => [p.proposal, p.approve_at]), "real approval link").toEqual([[id, link]])
       expect([await status(id), deleted().length]).toEqual(["open", 0])
       const failed = await run(`${ask}; throw new Error("Everything below: ${SECRET}")`)
       expect(failed.summary, "proposal survives failure").toMatchObject({ error: { code: "script_error", kind: "Error" }, calls: [{ app: A, tool: "ticket_delete", outcome: "needs_approval" }], proposals: [{ proposal: id, approve_at: link }] })
@@ -22116,6 +22122,9 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       onCall = async () => new Response(null, { status: 403 })
       expect((await run(caught)).value, "app refusal").toBe("app_refused")
       onCall = async () => {}
+      const refused = await run(`try { await call("${A}","ticket_show",{refuse:true}) } catch(e) { return [e.code,e.message] }`)
+      expect(refused.value, "bounded app error").toEqual(["app_error", `${SECRET}:`.padEnd(4096, "!")])
+      expect(JSON.stringify(refused.summary), "private app error").not.toContain(SECRET)
       const big = await run(`return await call("${A}","ticket_show",{large:true})`)
       expect(big.summary, "result budget").toMatchObject({ error: { code: "result_too_large" }, calls: [{ app: A, tool: "ticket_show", outcome: "ok" }] })
       const clientGone = new AbortController(), arrived = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
@@ -22155,7 +22164,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       }
       for (const child of [enabled, runner]) expect(JSON.stringify(serverTail.get(child)?.tail)).not.toContain(SECRET)
     } finally {
-      onCall = async () => {}; reqBase = base
+      onList = async () => {}; onCall = async () => {}; reqBase = base
       await stopServer(enabled); await stopServer(runner)
       await qa(`delete from mcp_limit where app=$1`, [A]); await qa(`delete from mcp_setting where user_id=$1`, [me])
       await dropOffice(org); await clean(); await none(); await fresh()
