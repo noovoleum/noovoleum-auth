@@ -16,7 +16,7 @@ import { approvalOwnedWrite, platformOrgGrantable, tenantGrantable } from "../sh
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
-export const MIGRATION_VERSION = 18
+export const MIGRATION_VERSION = 19
 
 // Better Auth checks role writes against ac.statements and authorizes builtin roles via role.statements.
 // Both are plain objects held by reference, so we mutate them in place when the catalog changes (no redeploy).
@@ -196,7 +196,7 @@ export async function migrate(backfillAudit = false) {
           where tool='' or not exists (select 1 from mcp_ask g where g.user_id=a.user_id and g.app=a.app and g.tool='');
       end if;
     end $$;
-    -- 18: additive. Older servers can run but cannot enforce organization limits.
+    -- 19: additive. Older servers can run but cannot enforce organization limits.
     create table if not exists mcp_limit (
       org_id text not null references organization(id) on delete cascade, app text not null references acl_app(app) on delete cascade,
       reads boolean not null, tool text not null, setting text not null check (setting in ('ask','block') or (tool<>'' and setting='allow')),

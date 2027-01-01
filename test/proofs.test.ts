@@ -21748,7 +21748,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     const body = { changes: [{ tool: "", reads: true, from: null, to: "block" }] }
     delete jar["__Host-noov.confirm.strong"]; delete jar["__Host-noov.confirm.pin"]
     try {
-      expect((await q(`select version from noov_schema_version where one`))[0].version, "limit schema").toBeGreaterThanOrEqual(18)
+      expect((await q(`select version from noov_schema_version where one`))[0].version, "limit schema").toBeGreaterThanOrEqual(19)
       const keys = await q(`select confdeltype from pg_constraint where conrelid='mcp_limit'::regclass and contype='f' order by confdeltype`)
       expect(keys.map((k) => k.confdeltype), "limit foreign keys").toEqual(["c", "c", "n"])
       expect((await req(host, path, { method: "PUT", jar, headers: { ...json(0), origin: "https://elsewhere.test" }, body: JSON.stringify(body) })).status).toBe(403)
