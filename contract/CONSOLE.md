@@ -136,6 +136,19 @@ These roles are shown only in Instance settings, never on an organization's own 
 Every page shows where each value comes from and when it was last checked (database, sink cursor,
 checkpoint job, key adapter). A page shows "unknown", never green, when its source is unreachable (C15).
 
+### Approval Settings (`/approvals/settings`)
+
+Two sides, kept in the address: Personal (the default) and Organization, the organization chosen in the top
+bar. The switch appears only for those who may set limits there: the organization's active owner or admin, or
+instance staff with `auth:org:manage` (only the latter for the platform organization). Opening the address
+without that right shows the personal side and asks nothing of the limits routes; a refusal from the server is
+said plainly. One editor serves both sides. The organization side says "Members choose" for no limit, "Always
+ask" and "Blocked". "Members choose" for a group
+needs no list from the app; a single exception under an asking or blocked group needs the live list this
+administrator can see here. The personal side shows an organization's ask as a locked lower bound ("Set by"
+and its name), and its block as a lock when it covers every organization the person has there, else as a
+note ("Blocked in" and its name).
+
 ## 3. Step-up and dangerous actions (C11, C12, C13)
 
 - **One rule for every write** (`stepUp` in `server/engine.ts`; the table is `server/confirmation.ts`): every write

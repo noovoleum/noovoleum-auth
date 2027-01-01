@@ -54,7 +54,15 @@ export const orgRef = (me: Me, id: string) => findOrg(me, id)?.slug ?? id
 export function useCurrentOrg(): { org: Org | undefined; inUrl: boolean; member: boolean } {
   const me = useMe()
   const { orgId } = useParams({ strict: false }) as { orgId?: string }
-  if (!orgId) return { org: rememberedOrg(me), inUrl: false, member: true }
+  // Select only the organization named on Approval Settings: a full location makes every render subscribe to every
+  // navigation, and a page that redirects on render would navigate again without end.
+  const chosen = useLocation({ select: (l: { pathname: string; search: unknown }) => l.pathname === "/approvals/settings" ? (l.search as { org?: string }).org : undefined })
+  if (!orgId) {
+    // An organization named on Approval Settings is never replaced by the remembered one: an address that names one we
+    // cannot find must not show another organization's limits.
+    if (chosen !== undefined) return { org: findOrg(me, chosen), inUrl: false, member: true }
+    return { org: rememberedOrg(me), inUrl: false, member: true }
+  }
   const fromUrl = findOrg(me, orgId)
   return { org: fromUrl ?? outsideOrg(orgId), inUrl: true, member: !!fromUrl }
 }
@@ -245,6 +253,11 @@ function Frame() {
   const [finding, setFinding] = React.useState(false)
   const find = React.useCallback(() => setFinding((o) => !o), [])
   React.useEffect(() => { if (inUrl && member && org) remember(me.user.id, org.id) }, [inUrl, member, org, me.user.id])
+  const chosenOrg = useLocation({ select: (l: { pathname: string; search: unknown }) => l.pathname === "/approvals/settings" ? (l.search as { org?: string }).org : undefined })
+  React.useEffect(() => {
+    const found = chosenOrg ? findOrg(me, chosenOrg) : undefined
+    if (found) remember(me.user.id, found.id)
+  }, [chosenOrg, me])
   React.useEffect(() => {
     // The address is already /dev while this frame is on its way out.
     if (/^\/dev(\/|$)/.test(pathname)) return
@@ -299,9 +312,15 @@ function Frame() {
     ]
   }
 
-  // Switching keeps the page when the other organization has it, else opens its overview.
+  // Switching keeps the page when the other organization has it, else opens its overview. Approval Settings keeps its
+  // side and app: its organization comes from this selector, and the address follows it so a draft asks before it changes.
   const selectOrg = (id: string) => {
     const to = me.orgs.find((o) => o.id === id)!
+    if (pathname === "/approvals/settings") {
+      const here = search as { app?: string; side?: "organization"; org?: string }
+      void navigate({ to: "/approvals/settings", search: { ...here, org: id } })
+      return
+    }
     remember(me.user.id, id)
     const pages = orgEntries(me, to).filter((e) => e.show)
     const here = inUrl ? inOrg.findIndex((e) => isAt(e, pathname)) : -1

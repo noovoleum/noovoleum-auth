@@ -118,7 +118,7 @@ export const mcpKind = async (clientId: unknown, c: Reader): Promise<McpKind | n
 const mcpApps = async (c: Reader) => (await c.query<{ audience: string }>(`select a.audience from acl_app a join "oauthClient" cl on cl."clientId"=a.client_id and not coalesce(cl.disabled,false)
     where a.mcp_url is not null`)).rows.map((r) => r.audience)
 /** The person's organization entries in these apps. Nothing for an inactive person. */
-async function appEntries(userId: string, c: Reader): Promise<OrgEntry[]> {
+export async function appEntries(userId: string, c: Reader): Promise<OrgEntry[]> {
   if (!await activeUser(userId, c)) return []
   const audiences = await mcpApps(c)
   return audiences.length ? orgAccess(userId, audiences, c) : []

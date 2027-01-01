@@ -12,7 +12,7 @@ import { mcpConnection, mcpSignedIn, type McpToken } from "./guards.ts"
 import { MCP_ADMIN_TOOLS, MCP_RESOURCE } from "./mcp-resource.ts"
 import { derivedKey, origin } from "./keys.ts"
 import { appsOf } from "./mcp-apps.ts"
-import { decide, callHash, saveSettings, sentMark, settings } from "./mcp-ask.ts"
+import { policy, callHash, saveSettings, sentMark, settings } from "./mcp-ask.ts"
 
 const refuse = (status: number, code: string): never => { throw new ManifestError(status, code) }
 const noStore = { "cache-control": "no-store" }
@@ -49,27 +49,26 @@ async function end(c: Reader, p: Row, from: "open" | "running", status: Status, 
 }
 /** Rule 6 for a request that has no token of its own: the same live connection, person and app as when it was proposed. Gives
  *  what the call would carry in that app, granted and still held; nothing when it may not be sent. */
-async function stillAllowed(c: Reader, p: Row): Promise<string[]> {
+const denied = { held: [] as string[], asks: [] as string[], canRemember: false }
+async function stillAllowed(c: Reader, p: Row) {
   const { rows: [m] } = await c.query(`select 1 from mcp_connection where id=$1 and code_identifier=$2 and user_id=$3`, [p.connection_id, p.code_identifier, p.user_id])
   const live = m ? await mcpConnection(c, tokenOf(p)) : null
-  if (!live || live.kind !== p.kind) return []
-  if (p.kind === "admin") {
-    const tool = adminTool(p.tool)
-    if (!tool || !live.permissions.includes(tool.permission) || !!tool.reads !== p.reads) return []
-    return decide(await settings(c, p.user_id, "auth"), p.tool, p.reads ? "reads" : "always") === "block" ? [] : [tool.permission]
-  }
-  if (!(await appsOf(c, live.permissions)).some((a) => a.app === p.app)) return []
-  if (decide(await settings(c, p.user_id, p.app), p.tool, p.reads ? "reads" : "runs") === "block") return []
-  return live.permissions.filter((x) => x.startsWith(`${p.app}:`))
+  if (!live || live.kind !== p.kind) return denied
+  const admin = p.kind === "admin" ? adminTool(p.tool) : undefined
+  if (p.kind === "admin" && (!admin || !live.permissions.includes(admin.permission) || !!admin.reads !== p.reads)) return denied
+  if (!admin && !live.permissions.some((x) => x.startsWith(`${p.app}:`))) return denied
+  const decision = (await policy(c, p.user_id, p.app, live.entries))(p.tool, p.reads ? "reads" : (p.critical ?? p.locked) ? "always" : "runs")
+  if (decision.choice === "block") return denied
+  return { held: admin ? [admin.permission] : [...new Set(decision.kept.flatMap((e) => e.permissions))],
+    asks: decision.asks, canRemember: decision.canRemember }
 }
-/** The same before a proposal is ended for it. Null = the agent is renewing its token right now: the old one is spent just before the
- *  new one is there, so for a moment nothing looks connected. A token that was never exchanged for a new one means that this is over. */
-async function allowedOrRenewing(c: Reader, p: Row): Promise<string[] | null> {
-  const held = await stillAllowed(c, p)
-  if (held.length) return held
+/** Null during renewal: the old token is spent just before the next one exists. */
+async function allowedOrRenewing(c: Reader, p: Row) {
+  const access = await stillAllowed(c, p)
+  if (access.held.length) return access
   const { rows: [t] } = await c.query<{ renewing: boolean | null }>(`select bool_or("rotatedAt">clock_timestamp()-interval '10 seconds') and not bool_or("rotatedAt" is null) renewing from "oauthRefreshToken"
     where "authorizationCodeId"=$1 and "userId"=$2 and "clientId"=$3`, [p.code_identifier, p.user_id, p.client_id])
-  return t!.renewing ? null : stillAllowed(c, p) // once more: the new token can have come between the two reads
+  return t!.renewing ? null : stillAllowed(c, p) // the new token can have come between the two reads
 }
 /** Good for a minute, and only inside Auth: it stands for the connection, and is never signed or sent. */
 const tokenOf = (p: Row): McpToken => ({ userId: p.user_id, clientId: p.client_id, exp: Math.floor(Date.now() / 1000) + 60, code: p.code_identifier })
@@ -80,7 +79,8 @@ export async function propose(token: McpToken, call: { app: string; tool: string
     const live = await mcpConnection(c, token)
     if (live?.kind !== "app") return refuse(401, "not_connected")
     const app = (await appsOf(c, live.permissions)).find((a) => a.app === call.app) ?? refuse(403, "no_permission")
-    if (decide(await settings(c, token.userId, call.app), call.tool, call.reads ? "reads" : "runs") === "block") return refuse(403, "blocked")
+    const decision = (await policy(c, token.userId, call.app, live.entries))(call.tool, call.reads ? "reads" : call.locked ? "always" : "runs")
+    if (decision.choice === "block") return refuse(403, "blocked")
     return store(c, token, live.name, { ...call, kind: "app", app_name: app.name, critical: call.locked, irreversible: call.locked,
       proof: call.locked ? "window" : "plain", facts: null })
   })
@@ -158,26 +158,29 @@ const isOpen = (p: Row, digest: unknown) => {
   if (p.status !== "open" || p.expires_at.getTime() <= Date.now()) return refuse(409, "proposal_closed")
   if (digest !== p.digest) return refuse(409, "proposal_changed")
 }
-/** Rule P15: "don't ask again" is not there for a tool that always asks, nor while every change asks. */
-const canRemember = async (c: Reader, p: Row) => !p.critical && !(await settings(c, p.user_id, p.app)).some((r) => !r.tool && r.reads === p.reads || r.tool === p.tool && r.setting === "block")
 /** What the person chose for this action, as a read and as a change: saving one takes the other away, so a newer one of either counts. */
 const chosenFor = async (c: Reader, p: Row) => (await settings(c, p.user_id, p.app)).filter((r) => r.tool === p.tool).sort((a, b) => Number(a.reads) - Number(b.reads))
 /** GET /v1/mcp/proposals: this person's own, 30 days. At most 200, but never without one that waits or whose outcome is unknown. Arguments while it can still be decided, and when its outcome is unknown. A row made by a release that knew no critical flag has only its locked one, which says the same. */
 export const listProposals = async (s: Session) => {
-  const { rows } = await pool.query<Row & { every: boolean }>(`select p.*,exists(select 1 from mcp_setting a where a.user_id=$1 and a.app=p.app and ((a.tool='' and a.reads=p.reads) or (a.tool=p.tool and a.setting='block'))) every from (select * from mcp_proposal where user_id=$1 and created_at>now()-interval '30 days'
-    order by status in ('open','running','unknown') desc,created_at desc,id limit 200) p order by created_at desc,id`, [s.user.id])
+  const rows = await readSnapshot(async (c) => {
+    const { rows } = await c.query<Row & { canRemember?: boolean }>(`select * from (select * from mcp_proposal where user_id=$1 and created_at>now()-interval '30 days'
+      order by status in ('open','running','unknown') desc,created_at desc,id limit 200) p order by created_at desc,id`, [s.user.id])
+    // Only open requests (at most ten) need the live policy. Release the snapshot before unsealing arguments.
+    for (const p of rows) if (p.status === "open" && !(p.critical ?? p.locked) && p.expires_at.getTime() > Date.now()) p.canRemember = (await stillAllowed(c, p)).canRemember
+    return rows
+  })
   return Response.json(await Promise.all(rows.map(async (p) => {
     const status = p.status === "open" && p.expires_at.getTime() <= Date.now() ? "expired" : p.status
     const critical = p.critical ?? p.locked
     return { id: p.id, app: p.app, app_name: p.app_name, tool: p.tool, title: p.title, agent: p.client_name, status, created_at: p.created_at, expires_at: p.expires_at, finished_at: p.finished_at,
       kind: p.kind, reads: p.reads, critical, irreversible: p.irreversible ?? p.locked, proof: p.proof,
       locked: critical, ...(status === "open" && { digest: p.digest, ...(p.facts && { facts: JSON.parse(await unseal(p.facts)) }),
-        strong: p.kind === "admin" && needsStrong(adminTool(p.tool) ? [adminTool(p.tool)!.permission] : []), can_remember: !critical && !p.every }), ...((status === "open" || status === "unknown") && { arguments: await unseal(p.arguments!) }) }
+        strong: p.kind === "admin" && needsStrong(adminTool(p.tool) ? [adminTool(p.tool)!.permission] : []), can_remember: !!p.canRemember }), ...((status === "open" || status === "unknown") && { arguments: await unseal(p.arguments!) }) }
   })), { headers: noStore })
 }
 
 /** Sends one approved call. Answers "tool_changed" without sending anything when the app's tool is no longer the one shown. */
-export type Runner = (token: McpToken, p: { app: string; tool: string; definition: string; args: string; reads?: boolean }) => Promise<{ status: "done" | "failed" | "not_sent" | "tool_changed"; result: string | null }>
+export type Runner = (token: McpToken, p: { app: string; tool: string; definition: string; args: string; reads?: boolean; asks?: string[] }) => Promise<{ status: "done" | "failed" | "not_sent" | "tool_changed"; result: string | null }>
 
 /** What a yes spends: the proof the browser gave, checked under the lock. */
 type Verify = (c: Reader, decision: { held?: string[]; locked?: boolean }) => Promise<void>
@@ -231,8 +234,9 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
     const p = await mine(c, s, id)
     isOpen(p, digest)
     if (p.kind === "admin" && !MCP_ADMIN_TOOLS) return refuse(409, "admin_unavailable")
-    if (remember && !await canRemember(c, p)) return refuse(409, "always_asks")
-    return { carried: await allowedOrRenewing(c, p) ?? refuse(503, "agent_renewing"), locked: p.proof === "window" }
+    const access = await allowedOrRenewing(c, p) ?? refuse(503, "agent_renewing")
+    if (remember && !access.canRemember) return refuse(409, "always_asks")
+    return { carried: access.held, locked: p.proof === "window" }
   })
   // No access means cancellation below. A plain approval still has a session check to run under the lock.
   const verify: Verify | undefined = !carried.length ? undefined : await asActor(actor, () => stepUp(userId, s.session.id, carried, { request: r, body: b!, cookies, locked }, async () => true))
@@ -242,17 +246,17 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
     const args = await unseal(p.arguments!)
     const facts = p.facts && await unseal(p.facts)
     if (digestOf(p, args, p.expires_at, facts) !== p.digest) return refuse(409, "proposal_changed")
-    const held = await allowedOrRenewing(c, p) ?? refuse(503, "agent_renewing") // the proof is not spent, and the person tries again
+    const { held, asks, canRemember } = await allowedOrRenewing(c, p) ?? refuse(503, "agent_renewing") // the proof is not spent, and the person tries again
     if (!held.length) {
       await end(c, p, "open", "cancelled")
       return null // returned, so the end is kept
     }
-    if (remember && !await canRemember(c, p)) return refuse(409, "always_asks")
+    if (remember && !canRemember) return refuse(409, "always_asks")
     if (p.kind === "admin") return decideAdmin(c, p, args, facts, { userId, actor, held, remember: !!remember, verify })
     await (verify ?? refuse(503, "agent_renewing"))(c, { held, locked: p.proof === "window" })
     await c.query(`update mcp_proposal set status='running',decided_at=clock_timestamp() where id=$1`, [id])
     await record(c, p, "approved")
-    return { p, args, before: await chosenFor(c, p) }
+    return { p, args, asks, before: await chosenFor(c, p) }
   }))
   const headers = { ...noStore, ...(cookies[0] && { "set-cookie": cookies[0] }) }
   if (!approved) return refuse(409, "proposal_cancelled")
@@ -260,7 +264,7 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
   if (!("p" in approved)) return Response.json({ status: approved.status, ...("remembered" in approved && { remembered: approved.remembered }) }, { headers })
   const { p, args, before } = approved
   // From here it may have happened: whatever is not a clear answer is `unknown`, and nothing sends it again.
-  const { status, result } = await run(tokenOf(p), { app: p.app, tool: p.tool, definition: p.definition, args, reads: p.reads }).catch((e) => {
+  const { status, result } = await run(tokenOf(p), { app: p.app, tool: p.tool, definition: p.definition, args, reads: p.reads, asks: approved.asks }).catch((e) => {
     console.error("mcp proposal outcome unknown", e instanceof Error ? e.name : "unknown")
     return { status: "unknown" as const, result: null }
   })
@@ -271,9 +275,10 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
   // On its own, so that it can never undo the record above. Only when it was sent, so for the version of the tool the person saw, and not over what they
   // chose on another page meanwhile, also when that is what it was before, or when every change asks since.
   const remembered = status !== "tool_changed" && status !== "not_sent" && await asActor(actor, () => transaction(async (c) => {
+    if (!(await stillAllowed(c, p)).canRemember) return false
     const now = await chosenFor(c, p)
     if (now.length === 1 && now[0]!.setting === "allow" && now[0]!.reads === p.reads) return true // already so, nothing to record
-    if (JSON.stringify(now) !== JSON.stringify(before) || !await canRemember(c, p)) return false
+    if (JSON.stringify(now) !== JSON.stringify(before)) return false
     await saveSettings(c, userId, p.app, [{ tool: p.tool, reads: p.reads, to: "allow" }])
     return true
   })).catch((e) => { console.error("mcp choice not saved", e instanceof Error ? e.name : "unknown"); return false })
@@ -292,7 +297,7 @@ export async function sweepProposals() {
     else if (p?.status === "open") {
       if (p.expires_at.getTime() <= Date.now()) await end(c, p, "open", "expired")
       // A server with MCP switched off knows no connection, so it cannot tell: next to one that has it on, it would end them all.
-      else if (MCP_RESOURCE && (p.kind !== "admin" || MCP_ADMIN_TOOLS) && (await allowedOrRenewing(c, p))?.length === 0) await end(c, p, "open", "cancelled")
+      else if (MCP_RESOURCE && (p.kind !== "admin" || MCP_ADMIN_TOOLS) && (await allowedOrRenewing(c, p))?.held.length === 0) await end(c, p, "open", "cancelled")
     }
   }))
   await pool.query(`update mcp_proposal set result=null where result is not null and

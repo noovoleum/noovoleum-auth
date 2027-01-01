@@ -131,6 +131,10 @@ org; no other org's ceiling may contain them.
      A plain `member` of the platform org holds nothing until a template is linked (§3.5),
      and cannot list the other members: only holders of a platform role can.
 
+   - Schema 19 adds `mcp_limit`. Organization owners and admins, or instance staff with `auth:org:manage`
+     (only the latter on the platform), may restrict agent actions, never grant permissions or waive confirmation.
+     See `designs/mcp-gateway.md` P19–P21. Finish rollout before setting limits: older servers still run but ignore them.
+
 ## 4. Access tokens (users)
 
 ### 4.1 Format and verification

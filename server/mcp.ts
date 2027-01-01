@@ -16,7 +16,7 @@ import { callGateway, gatewayTools, runApproved, type Asks, type GatewayApp } fr
 import { assertOffer, endTokens, mayUseMcp, mcpConfirmation, mcpConnection, mcpHeld, mcpInSession, mcpKind, mcpReach, mcpSignedIn, mcpTick, verifyMcpToken, type McpConfirmed, type McpKind, type McpToken } from "./guards.ts"
 import { origin } from "./keys.ts"
 import { appGrants, appsOf, openApp } from "./mcp-apps.ts"
-import { decide, settings, askTools, changeAsk, listAsks, settled } from "./mcp-ask.ts"
+import { policy, askTools, changeAsk, listAsks, settled } from "./mcp-ask.ts"
 import { MCP_RESOURCE, mcpMetadataUrl, MCP_SCOPES, onMcpHost } from "./mcp-resource.ts"
 import { proposeAdmin, decideProposal, listProposals, proposalOutcome, propose } from "./proposals.ts"
 import { queueOf, type Turn } from "./turn.ts"
@@ -96,12 +96,12 @@ export const endMcpConnection = (r: Request, connection: string) => consoleReque
 /** GET /v1/mcp/proposals and POST /v1/mcp/proposals/:id: what agents ask this person to approve, and the answer. */
 export const listMcpProposals = (r: Request) => consoleRequest(r, listProposals)
 export const decideMcpProposal = (r: Request, proposal: string) => consoleRequest(r, (s) => decideProposal(s, r, proposal,
-  (token, p) => runApproved(token.userId, () => openApp(token, p.app, true, p.tool, { approved: true, kind: p.reads ? "reads" : "runs", args: p.args }), p)))
+  (token, p) => runApproved(token.userId, () => openApp(token, p.app, true, p.tool, { approved: p.asks ?? [], kind: p.reads ? "reads" : "runs", args: p.args }), p)))
 
 /** GET /v1/mcp/asks, and POST and PUT /v1/mcp/asks/:app: what this person is asked about, an app's actions, and one change. */
-export const listMcpAsks = (r: Request) => consoleRequest(r, listAsks)
-export const mcpAskTools = (r: Request, app: string) => consoleRequest(r, (s) => askTools(s, app, r.signal))
-export const changeMcpAsk = (r: Request, app: string) => consoleRequest(r, (s) => changeAsk(s, r, app))
+export const listMcpAsks = (r: Request, org?: string) => consoleRequest(r, (s) => listAsks(s, org))
+export const mcpAskTools = (r: Request, app: string, org?: string) => consoleRequest(r, (s) => askTools(s, app, r.signal, org))
+export const changeMcpAsk = (r: Request, app: string, org?: string) => consoleRequest(r, (s) => changeAsk(s, r, app, org))
 
 // ---- the one confirmation (rule 6) --------------------------------------------------------------------------------------
 /** POST /v1/mcp/connections, from the consent page: {oauth_query, permissions, method, code}. Spends one step-up proof and
@@ -180,7 +180,7 @@ async function callTool(caller: Caller["Service"], name: string, input: unknown)
       const live = await mcpConnection(c, token)
       if (!live) return refuse(401, "not_connected")
       if (!live.permissions.includes(tool.permission)) return refuse(403, "no_permission")
-      const choice = decide(await settings(c, token.userId, "auth"), name, tool.reads ? "reads" : "always")
+      const { choice } = (await policy(c, token.userId, "auth", live.entries))(name, tool.reads ? "reads" : "always")
       if (choice === "block") return refuse(403, "blocked")
       if (!tool.reads || choice === "ask") return proposeAdmin(c, token, live.name, name, args.data)
       return tool.run(c, token.userId, await platformOrgId(c) ?? refuse(503, "unavailable"), args.data)
@@ -217,14 +217,18 @@ async function callApps(caller: Caller["Service"], name: string, input: unknown)
         const live = await mcpConnection(c, token)
         if (live?.kind !== "app") return refuse(401, "not_connected")
         if (!live.permissions.some((p) => p.startsWith(`${app}:`))) return refuse(403, "no_permission")
-        const rows = await settings(c, token.userId, app)
-        return (tool: string, kind: Asks) => decide(rows, tool, kind)
+        const decide = await policy(c, token.userId, app, live.entries)
+        return (tool: string, kind: Asks) => decide(tool, kind).choice
       })),
       propose: (call) => inPlace(() => propose(token, call)),
       outcome: (id) => inPlace(() => proposalOutcome(token, id)),
       // The gate and each database step have already given their places back. A record waits for its own, never refused.
-      done: (app, _kind, tool, outcome) => record(() => app === null ? auditRefused(as, outcome)
-        : asActor(as, () => writeAudit(pool, as.actor, "mcp.call", { userId: token.userId, app, ...(tool && { operation: tool }), status: outcome }))),
+      done: (app, _kind, tool, outcome, orgIds) => record(() => app === null ? auditRefused(as, outcome)
+        : asActor(as, async () => {
+          const detail = { userId: token.userId, app, ...(tool && { operation: tool }), status: outcome }
+          if (!orgIds) return writeAudit(pool, as.actor, "mcp.call", detail)
+          for (const orgId of orgIds) await writeAudit(pool, as.actor, "mcp.call", { ...detail, orgId })
+        })),
     }, name, input, caller.signal)
   } catch (e) {
     console.error("mcp app call failed", e instanceof Error ? e.name : "unknown")
@@ -281,9 +285,9 @@ async function answer(token: McpToken, r: Request, body: string, leave: () => vo
   const gate = await asActor(as, () => transaction(async (c) => {
     if (!await mcpTick(c, token)) return "limited" as const
     const live = await mcpConnection(c, token)
-    const rows = live?.kind === "admin" ? await settings(c, token.userId, "auth") : []
-    const blocked = live?.kind === "admin" ? Object.entries(TOOLS).filter(([name, t]) => live.permissions.includes(t.permission)
-      && decide(rows, name, t.reads ? "reads" : "always") === "block").map(([name]) => name) : []
+    const decide = live?.kind === "admin" ? await policy(c, token.userId, "auth", live.entries) : null
+    const blocked = decide && live ? Object.entries(TOOLS).filter(([name, t]) => live.permissions.includes(t.permission)
+      && decide(name, t.reads ? "reads" : "always").choice === "block").map(([name]) => name) : []
     return live && { ...live, blocked, apps: live.kind === "app" ? await appsOf(c, live.permissions) : [] }
   }))
   if (gate === "limited") return json(429, "rate_limited", { "retry-after": "60" })

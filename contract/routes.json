@@ -1341,6 +1341,21 @@
   },
   {
     "method": "GET",
+    "path": "/v1/mcp/limits/:orgId",
+    "class": "public-v1"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/mcp/limits/:orgId/:app",
+    "class": "public-v1"
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/mcp/limits/:orgId/:app",
+    "class": "public-v1"
+  },
+  {
+    "method": "GET",
     "path": "/v1/mcp/proposals",
     "class": "public-v1"
   },

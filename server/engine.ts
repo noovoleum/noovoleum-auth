@@ -530,7 +530,7 @@ async function revokeSession(actor: string, operatorSid: string, scope: "own" | 
   // The body, not a Response: each route returns reply(…) itself, the success shape the route inventory checker reads.
   return { ok: true, failed: 0 }
 }
-async function policyAdmin(user: string, org: string, c: Reader) {
+export async function policyAdmin(user: string, org: string, c: Reader) {
   if (!await activeUser(user,c)) return err(403,"forbidden")
   if (!(await chains([org], c)).get(org)?.eligible) return err(403, "forbidden")
   if (await platformCapability(user,"auth:org:manage",c)) return

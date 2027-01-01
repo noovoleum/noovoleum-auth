@@ -169,7 +169,7 @@ function Detail({ proposal: p }: { proposal: Proposal }) {
     try {
       const r = await json<{ remembered?: boolean }>(`/v1/mcp/proposals/${encodeURIComponent(p.id)}`, { method: "POST", body: JSON.stringify({ ...body, digest: p.digest, ...(remember && body.decision === "approve" && { remember }) }) })
       setConfirming(false); setUnsaved(r.remembered === false)
-      if (r.remembered) await cache.invalidateQueries({ queryKey: ["mcp-asks", me.user.id], exact: true })
+      if (r.remembered) await cache.invalidateQueries({ queryKey: ["mcp-asks", me.user.id] })
     } catch (e) {
       if (body.decision === "approve" && !confirming && e instanceof ApiError && e.code === "step_up_required") { setConfirming(true); return }
       setError(e instanceof Error ? e.message : "Could not send your answer. Try again."); setAttempt((n) => n + 1)
