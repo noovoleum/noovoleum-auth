@@ -39,7 +39,7 @@ export type GatewayCaller = {
 
 const refuse = (status: number, code: string): never => { throw new ManifestError(status, code) }
 /** Anything but a refusal is our own failure: logged by its kind only, because its message could hold what an app sent. */
-function refusal(e: unknown): ManifestError {
+export function refusal(e: unknown): ManifestError {
   if (e instanceof ManifestError) return e
   console.error("mcp gateway failed", e instanceof Error ? e.name : "unknown")
   return new ManifestError(503, "unavailable")
@@ -312,6 +312,7 @@ async function call(caller: GatewayCaller, name: string, toolName: string, args:
     }, { signal })
   } catch (e) {
     if (caller.script && left && !(e instanceof ManifestError)) { // our own failure after it was sent, such as its record
+      refusal(e) // logs it
       const unknown = new ManifestError(502, "unknown")
       recorded.add(unknown)
       throw unknown

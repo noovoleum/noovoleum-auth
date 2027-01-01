@@ -222,6 +222,7 @@ check("in a script, a sent call without a clear answer is unknown", async () => 
   const { caller } = person(["unclear"], { script: true, done: async (_, kind) => { if (kind === "call") await database() } })
   const lost = await scripted(caller, "unclear", undefined, 1000)
   assert.deepEqual(lost.calls, [{ app: "unclear", tool: "show", outcome: "unknown" }], "its record failed after it ran")
+  assert.deepEqual(printed.splice(0), ["mcp gateway failed Error"])
 })
 check("a database failure in a script is ours, and the list of proposals may be short", async () => {
   apps.asks = plain([{ name: "show", inputSchema: schema }])
@@ -230,6 +231,7 @@ check("a database failure in a script is ours, and the list of proposals may be 
   assert.deepEqual([stored.error.code, stored.proposals_complete, stored.calls[0].outcome], ["unavailable", false, "unavailable"])
   const closed = await scripted(caller, "asks", async () => { throw new Error("database") })
   assert.deepEqual([closed.error.code, closed.calls], ["unavailable", []])
+  assert.deepEqual(printed.splice(0), ["mcp gateway failed Error", "mcp gateway failed Error"])
 })
 
 // ---- the gateway's tools ------------------------------------------------------------------------------------------------

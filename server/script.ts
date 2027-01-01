@@ -4,7 +4,7 @@ import { request, type IncomingMessage } from "node:http"
 import { setTimeout as sleep } from "node:timers/promises"
 import { McpSchema } from "effect/ai"
 import { z } from "zod"
-import { invoke, labelText, plain, type GatewayApp, type GatewayCaller } from "./gateway.ts"
+import { invoke, labelText, plain, refusal, type GatewayApp, type GatewayCaller } from "./gateway.ts"
 import { ManifestError } from "./manifest-error.ts"
 import { lines, proof } from "./script-wire.ts"
 
@@ -112,7 +112,7 @@ export async function execute(runner: Runner, person: string, input: unknown, cl
             result = plain(answer.r)
           } else stop("runner_invalid")
         } catch (e) {
-          if (!(e instanceof ManifestError)) { signal.throwIfAborted(); throw new ManifestError(503, "unavailable") }
+          if (!(e instanceof ManifestError)) { signal.throwIfAborted(); throw refusal(e) }
           if (e.code === "unavailable") complete = false // the database may have stored a proposal before it failed
           if (e.code === "runner_invalid") throw e
           call.outcome = e.code
