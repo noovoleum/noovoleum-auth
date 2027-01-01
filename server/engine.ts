@@ -1256,8 +1256,11 @@ export const addMember = async (c: Reader, actor: string, org: string, b: Record
 export const changeMemberRoles = async (c: Reader, actor: string, org: string, member: string, b: Record<string,any>) => {
   const names = (v: unknown): string[] => v === undefined ? [] : Array.isArray(v) && v.length <= 64 && v.every((x) => typeof x === "string" && ROLE_NAME.test(x)) ? [...new Set(v as string[])] : err(400,"invalid_role")
   const add = names(b.add), remove = names(b.remove)
-  if (Object.keys(b).some((k) => !["add","remove"].includes(k)) || !(add.length + remove.length) || add.some((x) => remove.includes(x))) return err(400,"invalid_request")
+  if (Object.keys(b).some((k) => !["add","remove","uids"].includes(k)) || !(add.length + remove.length) || add.some((x) => remove.includes(x))) return err(400,"invalid_request")
+  const uids = b.uids
+  if (uids !== undefined && (!uids || typeof uids !== "object" || Array.isArray(uids) || Object.values(uids).some((v) => typeof v !== "string"))) return err(400,"invalid_request")
   const pinned = org === await platformOrgId(c)
+  if (!pinned && uids !== undefined) return err(400,"invalid_request")
   const operator = await platformCapability(actor,"auth:org:manage",c)
   if (!operator && !await orgMay(actor,org,"member:update",c)) return err(403,"forbidden")
   if (!(await chains([org],c)).get(org)?.eligible) return err(409,"inactive_org")
@@ -1267,6 +1270,13 @@ export const changeMemberRoles = async (c: Reader, actor: string, org: string, m
   const target = rows.find((row) => row.id === member)
   if (!target) return err(404,"not_found")
   if (pinned) {
+    if (uids !== undefined) {
+      const changed = [...add, ...remove]
+      const rows = (await c.query<{ id: string; uid: string }>(`select id,uid from acl_template where org_id=$1 and id=any($2)`,[org,changed])).rows
+      const seen = new Map(rows.map((r: { id: string; uid: string }) => [r.id, r.uid]))
+      if (changed.some((id) => !Object.hasOwn(uids, id))) return err(400,"invalid_request")
+      if (changed.some((id) => seen.get(id) !== (uids as Record<string, string>)[id])) return err(409,"template_changed")
+    }
     if ((await c.query(`select id from acl_template where org_id=$1 and id=any($2)`,[org,add])).rowCount !== add.length) return err(400,"invalid_role")
     await changeAppRoles(c,actor,org,member,add,remove)
     return { ok:true }
@@ -1291,19 +1301,21 @@ export const changeMemberRoles = async (c: Reader, actor: string, org: string, m
 const APP_ROLE_ID = /^[a-z][a-z0-9_-]{0,47}$/
 export const listAppRoles = async (c: Reader, actor: string, org: string) => {
   await policyAdmin(actor,org,c)
-  return {items:(await c.query(`select id,name,permissions,version,array(select member_id from acl_attachment a where a.org_id=t.org_id and a.template_id=t.id order by member_id) members from acl_template t where org_id=$1 order by id`,[org])).rows}
+  return {items:(await c.query(`select id,uid,name,permissions,version,array(select member_id from acl_attachment a where a.org_id=t.org_id and a.template_id=t.id order by member_id) members from acl_template t where org_id=$1 order by id`,[org])).rows}
 }
 export const saveAppRole = async (c: Reader, actor: string, org: string, id: string, b: Record<string,any>) => {
   await policyAdmin(actor,org,c)
   if (!APP_ROLE_ID.test(id)) return err(400,"invalid_template")
   if (!Array.isArray(b.permissions) || b.permissions.length>TEMPLATE_MAX || !b.permissions.every((p: unknown) => typeof p === "string" && p.length<=128 && PERM.test(p) && !/^(auth|platform|system):/.test(p) && !approvalOwnedWrite(p))
-    || typeof b.name !== "string" || !b.name.length || b.name.length>128 || !Number.isSafeInteger(b.version) || b.version<1) return err(400,"invalid_template")
+    || typeof b.name !== "string" || !b.name.length || b.name.length>128 || !Number.isSafeInteger(b.version) || b.version<1
+    || (b.uid !== undefined && (typeof b.uid !== "string" || !b.uid.length))) return err(400,"invalid_template")
   if (org === await platformOrgId(c) && !(b.permissions as string[]).every(platformOrgGrantable)) return err(400,"invalid_template")
   const ancestry = (await chains([org],c)).get(org)!
   const apps = [...new Set((b.permissions as string[]).map((p) => p.split(":")[0]!))]
   const allowed = new Set((await Promise.all(apps.map((app) => pathCeiling(ancestry.path,app,c)))).flat())
   if (!b.permissions.every((p: string) => allowed.has(p))) return err(403,"outside_ceiling")
-  const old = (await c.query(`select version from acl_template where org_id=$1 and id=$2`,[org,id])).rows[0]
+  const old = (await c.query(`select version,uid from acl_template where org_id=$1 and id=$2`,[org,id])).rows[0]
+  if (b.uid !== undefined && (!old || old.uid !== b.uid)) return err(409,"template_changed")
   if (old && old.version !== b.version-1) return err(409,"template_version")
   if (!old && b.version !== 1) return err(409,"template_version")
   await c.query(`insert into acl_template values($1,$2,$3,$4,$5) on conflict(org_id,id) do update set name=excluded.name,permissions=excluded.permissions,version=excluded.version`,[org,id,b.name,JSON.stringify([...new Set(b.permissions)].sort()),b.version])
