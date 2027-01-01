@@ -145,9 +145,9 @@ without that right shows the personal side and asks nothing of the limits routes
 said plainly. One editor serves both sides. The organization side says "Members choose" for no limit, "Always
 ask" and "Blocked". "Members choose" for a group
 needs no list from the app; a single exception under an asking or blocked group needs the live list this
-administrator can see here. The personal side shows an organization's ask as a locked lower bound ("Set by
-<organization>"), and its block as a lock when it covers every organization the person has there, else as a
-note ("Blocked in <organization>").
+administrator can see here. The personal side shows an organization's ask as a locked lower bound ("Set by"
+and its name), and its block as a lock when it covers every organization the person has there, else as a
+note ("Blocked in" and its name).
 
 ## 3. Step-up and dangerous actions (C11, C12, C13)
 
