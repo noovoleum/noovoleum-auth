@@ -319,6 +319,7 @@ Auth, oauth-provider or `/v1` route has no mapping.
 | Members / roles | `member.added\|removed\|role_changed\|app_roles_changed`, `invitation.created\|accepted\|revoked\|expired`, `role.created\|updated\|deleted` |
 | Apps / clients | `app.registered\|audience\|permission_removed\|permission_restored`, `app.directory` (app, before, after), `client.created\|updated\|secret_rotated\|disabled` |
 | Platform | `platform.staff_changed`, `platform.owner_change_requested\|approved`, `recovery.enabled\|used`, `settings.updated`, `key.rotated`, `key_rotation.requested`, `key_rotation.completed`, `key_rotation.failed`, `impersonation.enabled\|started\|ended` |
+| Agents | `mcp.script` (person, client, status and number of requests; no code, arguments or results) |
 | Audit | `audit.exported`, `audit.archived`, `audit.checkpoint_verified\|failed`, `audit.pii_erased`, `audit.split` (the one-way PII split of historical rows, `{ rows }`), `audit.unknown` (an unknown event name), `security.alert` (deduplicated detection output) |
 
 ### 4.2 Correctness (C07, N11)

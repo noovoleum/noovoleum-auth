@@ -104,6 +104,7 @@ const fields = {
   "app.mcp_url": { app: id, before: url, after: url },
   "mcp.connected": { userId: id, permissions, asked: permissions, askedOthers: count },
   "mcp.disconnected": { userId: id },
+  "mcp.script": { userId: id, status: identifier, requests: count },
   "mcp.refused": { userId: id, error: identifier },
   // The tool name is the app's own; gateway.ts only calls names of a fixed pattern. Arguments and results are never stored.
   "mcp.call": { orgId: id, userId: id, app: id, operation: verbatim, status: identifier },

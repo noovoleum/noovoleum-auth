@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """CI-only image acceptance. No source/dependencies are mounted into the container."""
+import base64
 import json
 import hashlib
 import re
@@ -116,8 +117,41 @@ def check_console(base, origin, app):
     assert separated.startswith('public asset separation verified: '), separated
 
 
+def check_runner(image, platform, suffix):
+    # The signing key stays outside the runner. Test the bundled child with no network or source tree.
+    pem = run('openssl', 'genpkey', '-algorithm', 'Ed25519') + '\n'
+    public = run('openssl', 'pkey', '-pubout', input=pem)
+    name = 'auth-ci-runner-' + suffix
+    try:
+        run('docker', 'run', '-d', '--rm', '--platform', platform, '--name', name, '--network', 'none',
+            '--read-only', '-e', 'SCRIPT_RUNNER_PUBLIC_KEY=' + public, image, 'node', 'dist/server/server/runner.js')
+        line = json.dumps({'source': 'return 6 * 7'})
+        stamp, nonce = str(int(time.time() * 1000)), secrets.token_hex(16)
+        message = '\n'.join(['noov-script-run-v1', stamp, nonce, hashlib.sha256(line.encode()).hexdigest()])
+        with tempfile.TemporaryDirectory() as folder:
+            payload = Path(folder) / 'message'
+            payload.write_text(message)
+            sig = subprocess.check_output(['openssl', 'pkeyutl', '-sign', '-rawin', '-inkey', '/dev/stdin',
+                                           '-in', str(payload)], input=pem.encode(), timeout=10)
+        header = ':'.join([stamp, nonce, base64.urlsafe_b64encode(sig).decode().rstrip('=')])
+        got = run('docker', 'exec', '-i', name, 'node', '--input-type=module', '-e', """
+            const base = 'http://127.0.0.1:3998'
+            for (let i = 0; i < 60; i++) {
+              if (await fetch(base + '/healthz').then(r => r.ok, () => false)) break
+              await new Promise(r => setTimeout(r, 100))
+            }
+            const r = await fetch(base + '/run', { method: 'POST', headers: { 'x-script-proof': process.argv[1] },
+              body: process.argv[2] + '\\n' })
+            console.log(await r.text())
+        """, header, line)
+        assert json.loads(got) == {'done': True, 'value': 42}
+    finally:
+        subprocess.run(['docker', 'rm', '-f', name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+
+
 def check(image, platform):
     suffix = secrets.token_hex(6)
+    check_runner(image, platform, suffix)
     network, pg, app = [f'auth-ci-{kind}-{suffix}' for kind in ('net', 'pg', 'app')]
     password, runtime_password = secrets.token_hex(24), secrets.token_hex(24)
     origin = 'https://auth.noovoleum.dev'
