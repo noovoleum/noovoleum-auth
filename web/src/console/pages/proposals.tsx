@@ -67,7 +67,7 @@ function Items({ title, items, selected }: { title: string; items: Proposal[]; s
         <Link to="/approvals" search={{ id: p.id }}
           className={cn("block px-3.5 py-2.5 text-sm outline-none hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset", p.id === selected && "md:bg-accent md:hover:bg-accent")}>
           <span className="flex justify-between gap-3"><span className="min-w-0 font-medium [overflow-wrap:anywhere]">{explain(p).headline}</span><span className={cn("shrink-0 text-xs leading-5 font-semibold", tone)}>{label}</span></span>
-          <span className="flex justify-between gap-3 text-[13px] text-muted-foreground"><span className="min-w-0 [overflow-wrap:anywhere]">{appLabel(p.app_name, p.app)} · <bdi>{agentOf(p)}</bdi></span>
+          <span className="flex justify-between gap-3 text-[13px] text-muted-foreground"><span className="min-w-0 [overflow-wrap:anywhere]"><bdi>{agentOf(p)}</bdi>{appBeside(p)}</span>
             {/* The waiting ones have their minutes left; the others would often read the same without it. */}
             {!waiting([p]).length && <time dateTime={p.created_at} className="shrink-0 tabular-nums">{time.format(new Date(p.created_at))}</time>}</span>
         </Link>
@@ -85,7 +85,7 @@ function Arguments({ value }: { value: string }) {
   const rows = Object.entries(JSON.parse(value) as Record<string, unknown>)
   if (!rows.length) return <p className="text-sm text-muted-foreground">Sent without any details.</p>
   return <dl className="@container min-w-0 rounded-lg border text-[13px]">
-    {rows.map(([k, v]) => <div key={k} className="grid border-t first:border-t-0 @sm:grid-cols-[minmax(0,30%)_minmax(0,1fr)]">
+    {rows.map(([k, v]) => <div key={k} className="grid border-t first:border-t-0 @xs:grid-cols-[minmax(0,30%)_minmax(0,1fr)]">
       <dt className="bg-muted/60 px-3 py-2 text-muted-foreground whitespace-pre-wrap [overflow-wrap:anywhere]">{plain(nameOf(k))}</dt>
       <dd className="px-3 py-2 font-mono whitespace-pre-wrap [overflow-wrap:anywhere]"><bdi>{(ADDRESS.has(k) ? ascii : plain)(written(v))}</bdi></dd>
     </div>)}
@@ -101,15 +101,17 @@ type Role = NonNullable<Proposal["facts"]>["roles"] extends (infer R)[] | undefi
 
 type Explanation = { headline: ReactNode; effect: ReactNode; undo: string }
 const appLabel = (name: string, id: string) => <>{quoted(name)}{idUnlessSame(id, name) && <> · <code>{plain(id)}</code></>}</>
+/** Beside the headline, which names the app of an app's action already: then only the ID, when the name says something else. */
+export const appBeside = (p: Proposal) => p.kind === "admin" ? <> · {appLabel(p.app_name, p.app)}</> : idUnlessSame(p.app, p.app_name) && <> · App ID <code>{plain(p.app)}</code></>
 const counts = (added: string[], removed: string[]) => `${added.length} added, ${removed.length} removed`
 
 /** Only sealed inputs here. In particular the agent's explanation is never part of the decision text. */
-function explain(p: Proposal): Explanation {
+export function explain(p: Proposal): Explanation {
   if (p.kind !== "admin") {
     const title = [...p.title]
     return {
-      headline: <>{quoted(title.slice(0, 160).join(""))}{title.length > 160 && " (title shortened)"} in {appLabel(p.app_name, p.app)}</>,
-      effect: <>Auth asks {quoted(p.app_name)} to run this action with your access.</>,
+      headline: <>{quoted(title.slice(0, 160).join(""))}{title.length > 160 && " (title shortened)"} in {quoted(p.app_name)}</>,
+      effect: <p>Auth asks {quoted(p.app_name)} to run this action with your access.</p>,
       undo: (p.irreversible ?? p.locked) ? "Always asks. The app does not say this can be undone." : "Check with the app before you approve.",
     }
   }
@@ -156,7 +158,7 @@ function explain(p: Proposal): Explanation {
       const holders = old?.members ?? 0
       return old ? {
         headline: <>Change the role {quoted(old.name)}: {counts(added, removed)}, {holders} {holders === 1 ? "person" : "people"}</>,
-        effect: <><p>Saving replaces the permission list for everyone with this role.</p>
+        effect: <><p>{!added.length && !removed.length ? "The permissions stay the same." : !holders ? "Nobody has this role now." : added.length ? "Everyone with this role gets the added permissions that are allowed now." : "Nobody gets new permissions."}</p>
           {removed.length > 0 && holders > 0 && <p className="text-tone-warning">Members lose the removed permissions from this role if the list is saved. Another role may still grant them.</p>}</>,
         undo: "Save the previous name and list again, if still allowed.",
       } : {
@@ -299,8 +301,7 @@ function Detail({ proposal: p }: { proposal: Proposal }) {
     <header>
       <div className="flex items-start justify-between gap-3"><h2 id="proposal" className="min-w-0 text-lg leading-tight font-semibold [overflow-wrap:anywhere]">{headline}</h2>
         <span role="status" className={cn("shrink-0 text-xs leading-6 font-semibold", state.tone)}>{state.label}</span></div>
-      <p className="mt-1 text-[13px] text-muted-foreground">Asked by <bdi>{agentOf(p)}</bdi>, as you · <time dateTime={p.created_at}>{time.format(new Date(p.created_at))}</time>
-        {p.kind === "admin" && <> · {appLabel(p.app_name, p.app)}</>}</p>
+      <p className="mt-1 text-[13px] text-muted-foreground">Asked by <bdi>{agentOf(p)}</bdi>, as you · <time dateTime={p.created_at}>{time.format(new Date(p.created_at))}</time>{appBeside(p)}</p>
     </header>
     {!open && error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     {!error && note && <p className={cn("rounded-lg border px-3 py-2.5 text-sm", state.tone === "text-tone-warning" && "border-tone-warning/45 bg-tone-warning/10")}>{note}</p>}
@@ -319,8 +320,8 @@ function Detail({ proposal: p }: { proposal: Proposal }) {
           {p.facts && !p.reads ? <Change proposal={p} /> : <Arguments value={p.arguments} />}
         </Card>
       </div>
-      <details className="space-y-2 rounded-lg border px-3 py-2 text-[13px]">
-        <summary className="cursor-pointer text-muted-foreground touch:min-h-11">Technical details</summary>
+      <details className="rounded-lg border px-3 text-[13px] open:space-y-2 open:pb-2">
+        <summary className="cursor-pointer py-2 text-muted-foreground touch:py-3">Technical details</summary>
         <p>Tool: {quoted(p.tool)} · App ID: {quoted(p.app)} · Request ID: {quoted(p.id)}</p>
         <p>Title: {quoted(p.title)}</p>
         {p.facts && <><h3 className="font-medium">Current details</h3><Arguments value={JSON.stringify(p.facts)} /></>}

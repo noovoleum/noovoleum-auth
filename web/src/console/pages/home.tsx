@@ -17,7 +17,7 @@ import { clientsQuery, isEmptyDiff, type Client } from "./applications"
 import { Initials } from "./audit"
 import { describeEvent, type Event } from "./audit-event"
 import { countdown, elevationsQuery, type Elevation } from "./approvals"
-import { left, plain } from "./proposals"
+import { appBeside, explain, left, plain } from "./proposals"
 import type { PersonalApp } from "../../../../shared/api.ts"
 
 type App = typeof PersonalApp.Type
@@ -131,17 +131,17 @@ function NeedsYou({ className }: { className?: string }) {
   const now = useClock()
   if (proposals.data === null && !canSee) return null
   const review = (go: ReactNode) => <Button asChild size="sm" variant="outline">{go}</Button>
-  const row = (key: string, title: string, meta: ReactNode, timeLeft: string, go: ReactNode) =>
+  const row = (key: string, title: ReactNode, meta: ReactNode, timeLeft: string, go: ReactNode) =>
     <li key={key} className="space-y-1.5 px-4 py-3">
-      <div className="flex items-start justify-between gap-3"><span className="min-w-0 text-sm font-medium [overflow-wrap:anywhere]">{title}</span><Badge tone="warning" className="shrink-0">{timeLeft}</Badge></div>
+      <div className="flex items-start justify-between gap-3"><span id={`needs-${key}`} className="min-w-0 text-sm font-medium [overflow-wrap:anywhere]">{title}</span><Badge tone="warning" className="shrink-0">{timeLeft}</Badge></div>
       <p className="text-[13px] text-muted-foreground [overflow-wrap:anywhere]">{meta}</p>
       {review(go)}
     </li>
   // The server's can_approve is the rule: it already refuses a person their own request where that must not be.
   const mine = (r: Elevation) => r.status === "pending" && r.can_approve && Date.parse(r.decision_deadline) > now
   const all = [
-    ...(proposals.isSuccess && proposals.data ? waiting(proposals.data).map((p) => ({ kind: "proposal" as const, at: p.expires_at, row: row(`p:${p.id}`, plain(p.title),
-      <><bdi>{plain(p.app_name)}</bdi> · <bdi>{plain(p.agent ?? "An agent")}</bdi></>, left(p), <Link to="/approvals" search={{ id: p.id }} aria-label={`Review ${plain(p.title)}`}>Review</Link>) })) : []),
+    ...(proposals.isSuccess && proposals.data ? waiting(proposals.data).map((p) => ({ kind: "proposal" as const, at: p.expires_at, row: row(`p:${p.id}`, explain(p).headline,
+      <><bdi>{plain(p.agent ?? "An agent")}</bdi>{appBeside(p)}</>, left(p), <Link to="/approvals" search={{ id: p.id }} id={`review-p:${p.id}`} aria-labelledby={`review-p:${p.id} needs-p:${p.id}`}>Review</Link>) })) : []),
     ...(canSee && elevations.isSuccess ? (elevations.data?.items ?? []).filter(mine).map((r) => ({ kind: "elevation" as const, at: r.decision_deadline, row: row(`e:${r.id}`,
       `${r.roles.map((role) => INSTANCE_ROLE[role] ?? role).join(", ")} for ${r.subject.name}`, `Requested by ${r.requester.name}`,
       `${countdown(r.decision_deadline, now).text} left`, <Link to="/system/staff" aria-label={`Review access request for ${r.subject.name}`}>Review</Link>) })) : []),

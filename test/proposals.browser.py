@@ -147,8 +147,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     entry = page.get_by_role("navigation").get_by_role("link", name="Approvals")
                     expect(entry).to_contain_text("2")
                     # The app cannot hide its ID behind another name.
-                    assert '"Merge tickets" in "Warden (Operations)" · warden' in rows.first.inner_text(), "app ID in list"
-                    assert '"Merge tickets" in "Warden (Operations)" · warden' in page.locator("#proposal").inner_text(), "app ID in detail"
+                    assert '"Merge tickets" in "Warden (Operations)"' in rows.first.inner_text() and "App ID warden" in rows.first.inner_text(), "app ID in list"
+                    assert "App ID warden" in page.get_by_role("article").locator("header").inner_text(), "app ID in detail"
 
                     # Every text is in quotes, so is an unusual name, and a character nobody can see has its number.
                     expect(page.get_by_text('"false"', exact=True)).to_be_visible()

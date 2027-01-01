@@ -290,12 +290,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             expect(needs_you()).to_contain_text("4")
             expect(waiting()).to_have_count(4)  # soonest first: 12 min, 18 min, 24 min, 45 min
             expect(waiting().nth(0)).to_contain_text("Assign ticket #4812 to Field Crew B")
-            expect(waiting().nth(0)).to_contain_text("Warden · Claude Code")
-            expect(waiting().nth(0).get_by_role("link", name="Review Assign ticket #4812 to Field Crew B", exact=True)).to_have_attribute("href", "/approvals?id=p1")
+            expect(waiting().nth(0)).to_contain_text("Claude Code")
+            expect(waiting().nth(0).get_by_role("link", name='Review "Assign ticket #4812 to Field Crew B" in "Warden"', exact=True)).to_have_attribute("href", "/approvals?id=p1")
             expect(waiting().nth(1)).to_contain_text("Auditor for Sinta Wijaya")
             expect(waiting().nth(1)).to_contain_text("Requested by Devi Lestari")
             expect(waiting().nth(1).get_by_role("link", name="Review access request for Sinta Wijaya", exact=True)).to_have_attribute("href", "/system/staff")
-            expect(waiting().nth(2).get_by_role("link", name="Review Restart telemetry stream on box #104", exact=True)).to_have_attribute("href", "/approvals?id=p2")
+            expect(waiting().nth(2).get_by_role("link", name='Review "Restart telemetry stream on box #104" in "Nexus"', exact=True)).to_have_attribute("href", "/approvals?id=p2")
             expect(waiting().nth(3)).to_contain_text("Support for Eko Prasetyo")
             expect(waiting().nth(3)).to_contain_text("Requested by Ratna Wibowo")
             expect(waiting().filter(has_text="Export monthly report")).to_have_count(0)  # decided: not waiting
@@ -401,7 +401,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
             state.update(me={**OWNER, "elevationDecide": False}, proposals=proposals(), elevations=elevations(), proposals_status=200)
             fresh_asks()
             page.goto(origin + "/")
-            expect(waiting().get_by_role("link", name="Review Restart telemetry stream on box #104", exact=True)).to_be_visible()  # the list is in
+            expect(waiting().get_by_role("link", name='Review "Restart telemetry stream on box #104" in "Nexus"', exact=True)).to_be_visible()  # the list is in
             assert not any(a.startswith("/v1/engine/elevation-requests") for a in asked), "R-home P13: access requests were read without elevationDecide"
             assert waiting().filter(has_text="Eko Prasetyo").count() == 0, "R-home P13: an access request is shown without elevationDecide"
             expect(waiting()).to_have_count(2)  # the two agent asks
