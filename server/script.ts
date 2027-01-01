@@ -1,10 +1,10 @@
 // Auth owns admission, the deadline, the conversation and the account of what happened. The runner has no credentials.
-import { createPrivateKey, randomBytes, sign } from "node:crypto"
+import { createPrivateKey, sign } from "node:crypto"
 import { request, type IncomingMessage } from "node:http"
 import { setTimeout as sleep } from "node:timers/promises"
 import { McpSchema } from "effect/ai"
 import { z } from "zod"
-import { invoke, label, plain, validOperation, type GatewayApp, type GatewayCaller } from "./gateway.ts"
+import { invoke, labelText, plain, validOperation, type GatewayApp, type GatewayCaller } from "./gateway.ts"
 import { ManifestError } from "./manifest-error.ts"
 import { lines, proof } from "./script-wire.ts"
 
@@ -27,15 +27,20 @@ const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
 const text = (value: unknown) => ({ type: "text" as const, text: JSON.stringify(value) })
 const parse = (line: Buffer) => JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(line))
 const message = z.strictObject({ id: z.int(), op: z.enum(["search", "describe", "call"]), args: z.array(z.unknown()).min(1).max(3) })
-const finished = z.union([z.strictObject({ done: z.literal(true), value: z.unknown() }), z.strictObject({ done: z.literal(true), error: z.literal("script_error") })])
+const finished = z.union([
+  z.strictObject({ done: z.literal(true), value: z.unknown() }),
+  z.strictObject({ done: z.literal(true), error: z.enum(["script_error", "compute_limit", "runner_timeout", "runner_output_limit"]),
+    kind: z.enum(["Error", "TypeError", "SyntaxError", "RangeError", "ReferenceError", "URIError", "InternalError"]).optional(),
+    line: z.int().min(1).max(65537).optional(), message: z.string().max(4096).optional() }),
+])
 
 /** Only a busy refusal is retried. Once admitted, even a broken connection can mean that a call ran. */
 async function connect(runner: Runner, code: string, signal: AbortSignal, wait: number) {
   const line = Buffer.from(JSON.stringify({ source: code })), until = performance.now() + wait
   for (;;) {
-    const time = String(Date.now()), nonce = randomBytes(16).toString("hex")
-    const signature = sign(null, proof(time, nonce, line), runner.key).toString("base64url")
-    const req = request(runner.url, { agent: false, method: "POST", signal, headers: { "x-script-proof": `${time}:${nonce}:${signature}`, "content-type": "application/x-ndjson" } })
+    const time = String(Date.now())
+    const signature = sign(null, proof(time, line), runner.key).toString("base64url")
+    const req = request(runner.url, { agent: false, method: "POST", signal, headers: { "x-script-proof": `${time}:${signature}`, "content-type": "application/x-ndjson" } })
     const response = await new Promise<IncomingMessage>((ok, no) => {
       req.once("response", ok).on("error", no).once("close", () => no(new Error()))
       req.write(line); req.write("\n")
@@ -55,6 +60,7 @@ export async function execute(runner: Runner, person: string, input: unknown, cl
   const apps = new Map<string, GatewayApp>(), omitted = new Set<string>()
   const timeout = AbortSignal.timeout(ms), signal = AbortSignal.any([client, timeout])
   let requests = 0, admitted = false, error: string | undefined, value: unknown = null
+  let kind: string | undefined, lineNumber: number | undefined, detail: string | undefined
   try {
     const { code } = source.safeParse(input).data ?? stop("invalid_arguments")
     if (Buffer.byteLength(code) > 64 * 1024) stop("source_too_large")
@@ -69,8 +75,9 @@ export async function execute(runner: Runner, person: string, input: unknown, cl
         const packet = parse(line)
         if (packet?.done === true) {
           const last = finished.safeParse(packet).data ?? stop("runner_invalid")
-          if ("error" in last) error = last.error
-          else {
+          if ("error" in last) {
+            error = last.error; kind = last.kind; lineNumber = last.line; detail = last.message
+          } else {
             if (!("value" in last)) stop("runner_invalid")
             if (size(last.value) > 256 * 1024) stop("return_too_large")
             value = last.value
@@ -106,8 +113,10 @@ export async function execute(runner: Runner, person: string, input: unknown, cl
           if (!(e instanceof ManifestError)) throw e
           if (e.code === "invalid_arguments" || e.code === "runner_invalid") stop("runner_invalid")
           call.outcome = e.code
+          if (e.code === "already_ran" && typeof e.extra.proposal === "string") proposals.push({ status: e.code, proposal: e.extra.proposal })
           if (op === "call") calls.push(call)
           if (e.code === "not_connected" || e.code === "unavailable") throw e
+          signal.throwIfAborted()
           req.write(JSON.stringify({ id, error: e.code }) + "\n")
           continue
         }
@@ -120,9 +129,12 @@ export async function execute(runner: Runner, person: string, input: unknown, cl
       if (!done) stop("runner_invalid")
     } finally { req.destroy() }
   } catch (e) {
+    kind = undefined; lineNumber = undefined; detail = undefined
     error = client.aborted ? "cancelled" : timeout.aborted ? "timeout" : e instanceof ManifestError ? e.code : "runner_invalid"
   } finally { if (admitted) running.delete(person) }
   await audit(error ?? "ok", requests)
-  return new McpSchema.CallToolResult({ isError: !!error, content: [text({ calls, proposals, omitted: [...omitted], error }),
-    label(apps.size ? [...apps.values()] : [{ app: "the script", name: "" }]), text(error ? null : value)] })
+  const summary = { calls, proposals, proposals_complete: true, omitted: [...omitted], error: error && { code: error, kind, line: lineNumber },
+    ...(calls.some(c => c.outcome === "unknown") && { warning: "An unknown call may have happened. Check before retrying." }) }
+  return new McpSchema.CallToolResult({ isError: !!error, content: [text(summary),
+    { type: "text", text: `${labelText([...apps.values()])}\n${JSON.stringify({ message: detail, value: error ? null : value })}` }] })
 }

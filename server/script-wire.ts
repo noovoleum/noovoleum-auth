@@ -1,8 +1,8 @@
 // The only shared code between Auth and the runner. The signature covers the original bytes, without the newline.
 import { createHash } from "node:crypto"
 
-export const proof = (time: string, nonce: string, line: Buffer) =>
-  Buffer.from(`noov-script-run-v1\n${time}\n${nonce}\n${createHash("sha256").update(line).digest("hex")}`)
+export const proof = (time: string, line: Buffer) =>
+  Buffer.from(`noov-script-run-v1\n${time}\n${createHash("sha256").update(line).digest("hex")}`)
 
 /** Bound memory even for a stream of single bytes without a newline. */
 export async function* lines(input: AsyncIterable<Buffer>) {

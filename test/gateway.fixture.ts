@@ -1,6 +1,9 @@
 // Run by gateway.test.ts: node gateway.fixture.ts <key> <certificate>. One HTTPS server plays every app, told apart by path.
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
+import { generateKeyPairSync } from "node:crypto"
+import { createServer as httpServer } from "node:http"
+import { execute } from "../server/script.ts"
 import type { IncomingHttpHeaders, ServerResponse } from "node:http"
 import { createServer } from "node:https"
 import type { AddressInfo } from "node:net"
@@ -62,7 +65,7 @@ function person(names: string[], change: Partial<GatewayCaller> = {}) {
     return r
   }
   const texts = (r: McpSchema.CallToolResult) => r.content.map((c) => c.type === "text" ? c.text : c.type)
-  return { log, use,
+  return { log, use, caller,
     call: async (app: string, tool = "show", args: Record<string, unknown> = {}, signal?: AbortSignal) => {
       const r = await use("call", { app, tool, arguments: args }, signal)
       const own = r.content.length === 1 && texts(r)[0]!.startsWith("{") ? JSON.parse(texts(r)[0]!) as { error?: string; status?: string } : {}
@@ -179,6 +182,26 @@ check("an app that never finishes stops at the time limit, and a caller who left
   await until(() => closed === 3)
   assert.equal(await code(callTool(to("slow"), "show", {}, gone.signal)), "cancelled")
   assert.equal(seen.slow!.length, before + 1)
+})
+
+check("cut after dispatch is unknown, not cancelled", async () => {
+  const blocked = held(), { caller, log } = person(["waiting"], { script: true })
+  apps.waiting = blocked.app
+  const runner = httpServer((req, res) => {
+    req.on("error", () => {})
+    req.once("data", () => res.write('{"id":1,"op":"call","args":["waiting","show"]}\n'))
+  })
+  await new Promise<void>((ok) => runner.listen(0, "127.0.0.1", ok))
+  try {
+    const url = new URL(`http://127.0.0.1:${(runner.address() as AddressInfo).port}/run`), key = generateKeyPairSync("ed25519").privateKey
+    const r = await execute({ url, key }, caller.person, { code: "" }, new AbortController().signal, async () => caller, async () => {}, 1000)
+    assert.equal(blocked.waiting.length, 1)
+    const first = r.content[0]
+    assert.ok(first?.type === "text")
+    const summary = JSON.parse(first.text)
+    assert.deepEqual([summary.error.code, summary.calls[0].outcome, log.at(-1)], ["timeout", "unknown", "done waiting call show unknown"])
+    assert.match(summary.warning, /may have happened/)
+  } finally { blocked.release(); runner.closeAllConnections(); runner.close() }
 })
 
 // ---- the gateway's tools ------------------------------------------------------------------------------------------------

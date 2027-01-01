@@ -126,14 +126,14 @@ def check_runner(image, platform, suffix):
         run('docker', 'run', '-d', '--rm', '--platform', platform, '--name', name, '--network', 'none',
             '--read-only', '-e', 'SCRIPT_RUNNER_PUBLIC_KEY=' + public, image, 'node', 'dist/server/server/runner.js')
         line = json.dumps({'source': 'return 6 * 7'})
-        stamp, nonce = str(int(time.time() * 1000)), secrets.token_hex(16)
-        message = '\n'.join(['noov-script-run-v1', stamp, nonce, hashlib.sha256(line.encode()).hexdigest()])
+        stamp = str(int(time.time() * 1000))
+        message = '\n'.join(['noov-script-run-v1', stamp, hashlib.sha256(line.encode()).hexdigest()])
         with tempfile.TemporaryDirectory() as folder:
             payload = Path(folder) / 'message'
             payload.write_text(message)
             sig = subprocess.check_output(['openssl', 'pkeyutl', '-sign', '-rawin', '-inkey', '/dev/stdin',
                                            '-in', str(payload)], input=pem.encode(), timeout=10)
-        header = ':'.join([stamp, nonce, base64.urlsafe_b64encode(sig).decode().rstrip('=')])
+        header = ':'.join([stamp, base64.urlsafe_b64encode(sig).decode().rstrip('=')])
         got = run('docker', 'exec', '-i', name, 'node', '--input-type=module', '-e', """
             const base = 'http://127.0.0.1:3998'
             for (let i = 0; i < 60; i++) {
