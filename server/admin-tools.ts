@@ -8,7 +8,7 @@ import { appDisplayName, changeApp, checkedIcon, addMember, changeMemberRoles, l
 import { byResource } from "./guards.ts"
 
 const refuse = (status: number, code: string): never => { throw new ManifestError(status, code) }
-type Tool = { route?: string; description: string; permission: string; reads?: true; input: z.ZodType<Record<string, unknown>>
+type Tool = { route?: string; description: string; permission: string; reads?: true; input: z.ZodObject
   run: (c: Reader, actor: string, org: string, a: any) => Promise<unknown> }
 const none = z.strictObject({})
 export const id = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/)
@@ -25,7 +25,7 @@ const secretKey = (pem: string) => {
 
 /** Every tool acts on the platform organization. The functions are the console's own (rule 9); what they leave to their
  *  caller is done here: the shape of each ID, the permission, and that an app exists. */
-export const TOOLS: Record<string, Tool> = {
+const tools = {
   apps_list: { description: "List the applications registered in Noovoleum Auth.", permission: "auth:app:read", reads: true, input: none, run: (c) => listApps(c) },
   app_get: { description: "Show one registered application.", permission: "auth:app:read", reads: true, input: z.strictObject({ app }),
     run: async (c, _actor, _org, a) => (await c.query(`select 1 from acl_app where app=$1 and client_id is not null`, [a.app])).rowCount ? readApp(c, a.app) : refuse(404, "not_found") },
@@ -71,7 +71,9 @@ export const TOOLS: Record<string, Tool> = {
   member_app_roles_change: { route: "PATCH /v1/engine/orgs/:org/members/:member/roles", description: "Give or take app roles for one member. Only the roles named are changed.", permission: "auth:org:manage",
     input: z.strictObject({ member: id.describe("member_id from org_get"), add: z.array(roleId).max(64).optional(), remove: z.array(roleId).max(64).optional() }),
     run: (c, actor, org, { member, ...b }) => changeMemberRoles(c, actor, org, member, b) },
-}
+} satisfies Record<string, Tool>
+export type AdminChange = { [K in keyof typeof tools]: typeof tools[K] extends { reads: true } ? never : K }[keyof typeof tools]
+export const TOOLS: Record<string, Tool> = tools
 export const adminTool = (name: string) => Object.hasOwn(TOOLS, name) ? TOOLS[name] : undefined
 export const keyHash = (pem: string) => createHash("sha256").update(secretKey(pem).export({ type: "spki", format: "der" })).digest("hex")
 

@@ -12,7 +12,7 @@ import { writeAudit } from "./audit-write.ts"
 import { auth } from "./auth.ts"
 import { activeUser, asActor, pool, poolMax, readSnapshot, type Actor, type Reader } from "./db.ts"
 import { boundedBody, stepUp, transaction } from "./engine.ts"
-import { callGateway, gatewayTools, runApproved, type GatewayCaller, type Asks, type GatewayApp } from "./gateway.ts"
+import { callGateway, gatewayTools, reason, runApproved, type GatewayCaller, type Asks, type GatewayApp } from "./gateway.ts"
 import { assertOffer, endTokens, mayUseMcp, mcpConfirmation, mcpConnection, mcpHeld, mcpInSession, mcpKind, mcpReach, mcpSignedIn, mcpTick, verifyMcpToken, type McpConfirmed, type McpKind, type McpToken } from "./guards.ts"
 import { origin } from "./keys.ts"
 import { appGrants, appsOf, openApp } from "./mcp-apps.ts"
@@ -146,7 +146,7 @@ export const confirmMcpConnection = (r: Request) => consoleRequest(r, async (s) 
 const resultInput = z.strictObject({ proposal: z.uuid() })
 const resultTool = new McpSchema.Tool({ name: "proposal_get", description: "Read a request's status and, while available, its result on this connection.", inputSchema: z.toJSONSchema(resultInput) as McpSchema.ToolJson })
 const listed = Object.entries(TOOLS).map(([name, t]) => ({ permission: t.permission,
-  tool: new McpSchema.Tool({ name, description: t.description, inputSchema: z.toJSONSchema(t.input) as McpSchema.ToolJson,
+  tool: new McpSchema.Tool({ name, description: t.description, inputSchema: z.toJSONSchema(t.reads ? t.input : t.input.safeExtend({ reason })) as McpSchema.ToolJson,
     annotations: { readOnlyHint: !!t.reads, destructiveHint: false, idempotentHint: false, openWorldHint: false } }) }))
 
 // ---- the endpoint -------------------------------------------------------------------------------------------------------
@@ -172,6 +172,14 @@ async function callTool(caller: Caller["Service"], name: string, input: unknown)
     if (!tool) { await auditRefused(as, "unknown_tool"); return undefined }
     if (!caller.permissions.includes(tool.permission)) return refuse(403, "no_permission")
     if (caller.blocked.includes(name)) return refuse(403, "blocked")
+    // A reason belongs to the request, never to the tool (including its preparation and sealed facts).
+    let why: string | undefined
+    if (!tool.reads) {
+      const { reason: value, ...rest } = (input ?? {}) as Record<string, unknown>
+      why = reason.safeParse(value).data
+      if (!why) { await auditRefused(as, "invalid_arguments"); return text({ error: "invalid_arguments", fields: ["reason"] }, true) }
+      input = rest
+    }
     const args = tool.input.safeParse(input)
     if (!args.success) { await auditRefused(as, "invalid_arguments"); return text({ error: "invalid_arguments", fields: [...new Set(args.error.issues.map((i) => i.path.join(".") || i.code))] }, true) }
     const { token } = caller
@@ -183,7 +191,7 @@ async function callTool(caller: Caller["Service"], name: string, input: unknown)
       if (!live.permissions.includes(tool.permission)) return refuse(403, "no_permission")
       const { choice } = (await policy(c, token.userId, "auth", live.entries))(name, tool.reads ? "reads" : "always")
       if (choice === "block") return refuse(403, "blocked")
-      if (!tool.reads || choice === "ask") return proposeAdmin(c, token, live.name, name, args.data)
+      if (!tool.reads || choice === "ask") return proposeAdmin(c, token, live.name, name, args.data, why)
       return tool.run(c, token.userId, await platformOrgId(c) ?? refuse(503, "unavailable"), args.data)
     })))
   } catch (e) {

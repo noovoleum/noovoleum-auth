@@ -18,7 +18,7 @@ export function runnerConfig(url?: string, pem?: string) {
 }
 type Runner = NonNullable<ReturnType<typeof runnerConfig>>
 const source = z.strictObject({ code: z.string() })
-export const executeTool = new McpSchema.Tool({ name: "execute", description: "Run a JavaScript async function body. Await search(query, app?), describe(app, tool), call(app, tool, args?). Return JSON. Catch errors by code. Give the person every approval link; do not repeat calls after a failure.",
+export const executeTool = new McpSchema.Tool({ name: "execute", description: "Run a JavaScript async function body. Await search(query, app?), describe(app, tool), call(app, tool, args?, reason?). Return JSON. Catch errors by code. Give the person every approval link; do not repeat calls after a failure.",
   inputSchema: z.toJSONSchema(source) as McpSchema.ToolJson, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } })
 
 const running = new Set<string>()
@@ -90,10 +90,10 @@ export async function execute(runner: Runner, person: string, input: unknown, cl
         if (requests >= 50) stop("too_many_requests")
         requests++
         if (args.some((a) => size(a) > 64 * 1024)) stop("arguments_too_large")
-        const [a, b, c] = args
+        const [a, b, c, reason] = args
         // Wrong arguments are ordinary tool errors. Send excess arguments through the same schema as missing ones.
-        const params = args.length > (op === "call" ? 3 : 2) ? null : op === "search" ? { query: a, app: b ?? undefined }
-          : { app: a, tool: b, ...(op === "call" && { arguments: c ?? undefined }) }
+        const params = args.length > (op === "call" ? 4 : 2) ? null : op === "search" ? { query: a, app: b ?? undefined }
+          : { app: a, tool: b, ...(op === "call" && { arguments: c ?? undefined, reason }) }
         const call = { app: a as string, tool: b as string, outcome: "ok" }
         let result: unknown, entered = false
         try {

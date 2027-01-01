@@ -16,7 +16,7 @@ import { approvalOwnedWrite, platformOrgGrantable, tenantGrantable } from "../sh
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
-export const MIGRATION_VERSION = 19
+export const MIGRATION_VERSION = 20
 
 // Better Auth checks role writes against ac.statements and authorizes builtin roles via role.statements.
 // Both are plain objects held by reference, so we mutate them in place when the catalog changes (no redeploy).
@@ -169,6 +169,7 @@ export async function migrate(backfillAudit = false) {
       add column if not exists critical boolean, add column if not exists irreversible boolean,
       add column if not exists proof text check (proof in ('plain','window')), add column if not exists facts text,
       add column if not exists first_read_at timestamptz, add column if not exists public_key_hash text;
+    alter table mcp_proposal add column if not exists reason text; -- old servers can still end a request without clearing it
     -- The previous digest did not cover the classification. Never accept it as a new approval.
     update mcp_proposal set critical=locked, irreversible=locked, proof=case when locked then 'window' else 'plain' end,
       arguments=case when status='open' then null else arguments end, finished_at=case when status='open' then now() else finished_at end,

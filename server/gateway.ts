@@ -32,7 +32,7 @@ export type GatewayCaller = {
    *  and once for a request refused before any open(): "ok" or a fixed code. `app` is null when the input did not even name one. */
   done(app: string | null, kind: Kind, tool: string | null, outcome: string, orgIds?: string[]): Promise<void>
   /** Rule 9. Keeps a destructive call for the person to decide, and answers what the agent is told. */
-  propose(call: { app: string; tool: string; title: string; definition: string; args: string; locked: boolean; reads: boolean }): Promise<Record<string, string>>
+  propose(call: { app: string; tool: string; title: string; definition: string; args: string; reason?: string; locked: boolean; reads: boolean }): Promise<Record<string, string>>
   /** Rule P7. How a proposal of this connection ended. */
   outcome(proposal: string): Promise<{ app: GatewayApp; status: string; result: string | null }>
 }
@@ -272,7 +272,7 @@ async function describe(caller: GatewayCaller, name: string, toolName: string, s
   return { apps: [from], value: { app: name, tool: t.name, title: t.title, description: t.description, input_schema: JSON.parse(t.schema), hints: t.hints, needs_approval } }
 }
 
-async function call(caller: GatewayCaller, name: string, toolName: string, args: Record<string, unknown>, signal?: AbortSignal) {
+async function call(caller: GatewayCaller, name: string, toolName: string, args: Record<string, unknown>, reason?: string, signal?: AbortSignal) {
   const from = appOf(caller, name)
   if (Buffer.byteLength(JSON.stringify(args)) > 64 * 1024) return refuse(413, "arguments_too_large")
   const sent = JSON.stringify(args), key = keyOf(caller, name)
@@ -320,7 +320,7 @@ async function call(caller: GatewayCaller, name: string, toolName: string, args:
     if (!(e instanceof ManifestError && e.code === "needs_approval")) throw e // nothing was sent
   }
   if (signal?.aborted) return refuse(499, "cancelled") // nobody is there to give the person the link
-  const answer = await caller.propose({ app: name, tool: toolName, title: t.title, definition: definitionOf(list.url, t), args: sent, locked: kind === "always", reads: kind === "reads" })
+  const answer = await caller.propose({ app: name, tool: toolName, title: t.title, definition: definitionOf(list.url, t), args: sent, reason, locked: kind === "always", reads: kind === "reads" })
   await caller.done(name, "call", toolName, "needs_approval")
   return { proposal: answer }
 }
@@ -387,14 +387,18 @@ export function plain(r: AppResult) {
 type Answer = Awaited<ReturnType<typeof search | typeof describe | typeof call>> | { result: McpSchema.CallToolResult }
 type Tool = { description: string; readOnly: boolean; input: z.ZodType<Record<string, unknown>>
   run: (caller: GatewayCaller, a: any, signal?: AbortSignal) => Promise<Answer> }
+// Reject controls before trimming (even a trailing newline). JSON Schema counts code points, not UTF-16 units.
+export const reason = z.string().refine((s) => !/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(s)).trim()
+  .refine((s) => { const n = [...s].length; return n >= 12 && n <= 200 })
+  .meta({ minLength: 12, maxLength: 200, description: "Tell the person why you are asking, in one line. Do not include secrets." })
 const TOOLS: Record<string, Tool> = {
   search: { description: "Find tools in the connected apps by words. Returns at most 20, best first, and names the apps that did not answer.", readOnly: true,
     input: z.strictObject({ query: z.string().min(1).max(500), app: app.optional() }), run: (caller, a, signal) => search(caller, a.query, a.app, signal) },
   describe: { description: "Show one tool of an app: its description, input schema and hints. Read it before the first call.", readOnly: true,
     input: z.strictObject({ app, tool }), run: (caller, a, signal) => describe(caller, a.app, a.tool, signal) },
   call: { description: "Call one tool of an app as the signed-in person. A tool that needs approval does not run: you get a proposal and a link. Give the person the link, then read the outcome with proposal_get. After denied_recently, stop: the person said no, and the same call is refused for 15 minutes. After already_ran, read the outcome with proposal_get and the proposal it names: the person approved this same call, it ran less than 15 minutes ago and is not repeated.", readOnly: false,
-    input: z.strictObject({ app, tool, arguments: z.record(z.string(), z.unknown()).optional().describe("Fits the tool's input schema") }),
-    run: (caller, a, signal) => call(caller, a.app, a.tool, a.arguments ?? {}, signal) },
+    input: z.strictObject({ app, tool, reason: reason.optional(), arguments: z.record(z.string(), z.unknown()).optional().describe("Fits the tool's input schema") }),
+    run: (caller, a, signal) => call(caller, a.app, a.tool, a.arguments ?? {}, a.reason, signal) },
   proposal_get: { description: "Show whether the person approved a proposal, and what the app answered. The answer is kept for 15 minutes. Never repeat a call whose status is unknown: it may have happened.", readOnly: true,
     input: z.strictObject({ proposal: z.uuid() }), run: async (caller, a) => ({ result: await outcome(caller, a.proposal) }) },
 }
