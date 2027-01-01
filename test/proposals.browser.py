@@ -238,7 +238,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 state["items"] = rename()
                 page.goto(origin + "/approvals?id=p-later")
                 expect(card).to_be_visible()
-                assert "Always asks. The app does not say this can be undone." in card.inner_text(), "app undo"
+                assert "Treat this as permanent. The app does not say it can be undone." in card.inner_text(), "app undo"
                 expect(card.get_by_role("checkbox")).to_have_count(0)
                 red = card.get_by_role("button", name="Approve").evaluate("e => getComputedStyle(e).backgroundColor")
                 shot("locked")
@@ -346,6 +346,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     ("allowed", "Change allowed permissions", "allowed_permissions_change", {"add": ["warden:report:read", "warden:report:read"], "remove": ["warden:ticket:merge", "warden:ticket:view", "warden:other:read"]},
                      {"org": ORG, "people": [devi], "roles": [{**review, "permissions": ["warden:ticket:view", "warden:ticket:merge"], "members": 1}], "apps": [warden],
                       "catalog": ["warden:report:read", "warden:ticket:merge", "warden:ticket:view"], "allowed": ["warden:ticket:view", "warden:ticket:merge"], "everything": False, "still_allowed": ["warden:ticket:view"]}, {}),
+                    ("role-saved", "Replace an app role", "app_role_save", {"role": "reviewer", "name": "Reviewer", "permissions": ["warden:ticket:view"], "version": 2},
+                     {"org": ORG, "people": [devi, sari], "roles": [{"uid": "r-review", "id": "reviewer", "version": 1, "name": "Reviewer", "permissions": ["warden:ticket:merge"], "members": 2}], "apps": [warden],
+                      "catalog": ["warden:ticket:merge", "warden:ticket:view"], "allowed": ["warden:ticket:view"], "everything": False}, {}),
+                    ("role-version", "Create an app role", "app_role_save", {"role": "agent", "name": "Desk", "permissions": [], "version": 2},
+                     {"org": ORG, "people": [], "roles": [], "apps": [], "catalog": [], "allowed": []}, {}),
                     ("new-role", "Create an app role", "app_role_save", {"role": "agent", "name": "Desk", "permissions": [], "version": 1},
                      {"org": ORG, "people": [], "roles": [], "apps": [], "catalog": [], "allowed": []}, {}),
                 ]
@@ -356,7 +361,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     "switch-on": ('Switch "Example" on', "request tokens", "off again"),
                     "member": ('Add "Sari Wijaya" to Noovoleum', "plain member", "Remove the member"),
                     "member-roles": ('Give "Sari Wijaya" "Reviewer" and take away "Operations"', "They lose access", "Reverse the changes"),
-                    "role-replaced": ('Change the role "Reviewer": 3 added, 1 removed, 2 people', "Members lose", "previous name and list"),
+                    "role-replaced": ('Change the role "Reviewer": 3 added, 1 removed, 2 people', "Auth will refuse this request", "Nothing to undo"),
+                    "role-saved": ('Change the role "Reviewer": 1 added, 1 removed, 2 people', "Everyone with this role gets the added permissions.", "previous name and list"),
+                    "role-version": ('Create the role "Desk"', "Auth will refuse this request", "Nothing to undo"),
                     "allowed": ("Change what roles may grant: 1 added, 1 removed", "stop working in every role", "roles that still list it"),
                     "new-role": ('Create the role "Desk"', "does not give anyone", "Delete it on the Roles page"),
                 }
@@ -415,6 +422,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         expect(card).to_contain_text("Change the name to \"Read only\".")  # the role is named as it is now, its new name apart
                         expect(card.get_by_role("region", name="Check this").get_by_text("Added:")).to_have_text("Added: warden:ticket:close (not allowed now), warden:report:read (not allowed now), warden:ticket:shred (not a permission of any app)")  # each once
                         assert "Removed: warden:ticket:merge" in boxes[1] and "not allowed now" in boxes[1] and "not a permission of any app" in boxes[1], "visible warnings"
+                        assert "gets the added" not in boxes[0] and "Members lose" not in boxes[0], "a refused list changes nothing"
                         expect(card.get_by_text("warden:ticket:view", exact=True)).not_to_be_visible()  # folded with its number
                         card.get_by_text("Unchanged: 1 permission").click()
                         expect(card.get_by_text("warden:ticket:view", exact=True)).to_be_visible()
@@ -428,6 +436,12 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         expect(card).to_contain_text("Person: \"Devi Lestari\" · devi@example.test · Active")
                     shot("admin-" + kind)
 
+                # Ended: what it was about is gone, its name and an unknown one stay readable.
+                state["items"] = [{k: v for k, v in admin("ended", "Long description", tool, {}, {}, status="done", finished_at=iso()).items() if k not in ("digest", "arguments", "facts")} | {"id": tool} for tool in ("app_register", "later_tool")]
+                page.goto(origin + "/approvals?id=app_register")
+                expect(page.get_by_role("article", name="Register an app")).to_be_visible()
+                page.goto(origin + "/approvals?id=later_tool")
+                expect(page.get_by_role("article", name="later tool")).to_be_visible()
                 state["items"] = [{**proposals()[0], "title": "X" * 2048}]
                 page.goto(origin + "/approvals?id=p-later")
                 expect(card).to_be_visible()

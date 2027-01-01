@@ -93,7 +93,7 @@ export async function execute(runner: Runner, person: string, input: unknown, cl
         const [a, b, c, reason] = args
         // Wrong arguments are ordinary tool errors. Send excess arguments through the same schema as missing ones.
         const params = args.length > (op === "call" ? 4 : 2) ? null : op === "search" ? { query: a, app: b ?? undefined }
-          : { app: a, tool: b, ...(op === "call" && { arguments: c ?? undefined, reason }) }
+          : { app: a, tool: b, ...(op === "call" && { arguments: c ?? undefined, reason: reason ?? undefined }) }
         const call = { app: a as string, tool: b as string, outcome: "ok" }
         let result: unknown, entered = false
         try {

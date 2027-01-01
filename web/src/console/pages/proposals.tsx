@@ -97,13 +97,24 @@ const ascii = (s: string) => plain(s).replace(/[^\x20-\x7e]/gu, (c) => `\\u{${c.
 const address = (s: string) => { try { return ascii(new URL(s).href) } catch { return ascii(s) } }
 const quoted = (s: string) => <bdi className="font-medium">{plain(JSON.stringify(s))}</bdi>
 type Args = { app?: string; display_name?: string | null; icon?: string | null; disabled?: boolean; permissions?: string[]; name?: string; role?: string; version?: number; member?: string; add?: string[]; remove?: string[] }
-type Role = NonNullable<Proposal["facts"]>["roles"] extends (infer R)[] | undefined ? R : never
+type Facts = NonNullable<Proposal["facts"]>
+type Role = Facts["roles"] extends (infer R)[] | undefined ? R : never
 
 type Explanation = { headline: ReactNode; effect: ReactNode; undo: string }
 const appLabel = (name: string, id: string) => <>{quoted(name)}{idUnlessSame(id, name) && <> · <code>{plain(id)}</code></>}</>
 /** Beside the headline, which names the app of an app's action already: then only the ID, when the name says something else. */
 export const appBeside = (p: Proposal) => p.kind === "admin" ? <> · {appLabel(p.app_name, p.app)}</> : idUnlessSame(p.app, p.app_name) && <> · App ID <code>{plain(p.app)}</code></>
 const counts = (added: string[], removed: string[]) => `${added.length} added, ${removed.length} removed`
+
+/** The name of a finished change. What it was about is deleted when it ends. */
+const ENDED_CHANGE: Record<AdminChange, string> = { app_register: "Register an app", app_change: "Change an app’s name or icon", app_disable: "Switch an app on or off",
+  allowed_permissions_change: "Change what roles may grant", app_role_save: "Save a role", member_add: "Add a member", member_app_roles_change: "Change a member’s roles" }
+// With everything allowed there is nothing to mark.
+const notAllowed = (f: Facts, x: string) => !f.everything && !f.allowed?.includes(x)
+const notKnown = (f: Facts, x: string) => !!f.catalog && !f.catalog.includes(x)
+/** What saveAppRole (engine.ts) refuses: the whole list for one permission out of reach, and any version but the next. */
+const wrongVersion = (f: Facts, a: Args) => a.version !== (f.roles?.[0]?.version ?? 0) + 1
+const outOfReach = (f: Facts, a: Args) => !!a.permissions?.some((x) => notAllowed(f, x) || notKnown(f, x))
 
 /** Only sealed inputs here. In particular the agent's explanation is never part of the decision text. */
 export function explain(p: Proposal): Explanation {
@@ -112,17 +123,18 @@ export function explain(p: Proposal): Explanation {
     return {
       headline: <>{quoted(title.slice(0, 160).join(""))}{title.length > 160 && " (title shortened)"} in {quoted(p.app_name)}</>,
       effect: <p>Auth asks {quoted(p.app_name)} to run this action with your access.</p>,
-      undo: (p.irreversible ?? p.locked) ? "Always asks. The app does not say this can be undone." : "Check with the app before you approve.",
+      undo: (p.irreversible ?? p.locked) ? "Treat this as permanent. The app does not say it can be undone."
+        : p.reads ? "Nothing to undo: the app says this only reads." : "The app does not mark this as permanent. Check there how to undo it.",
     }
   }
-  if (!p.arguments || !p.facts) return { headline: plain(p.tool).replaceAll("_", " "), effect: "Check the exact request.", undo: "Not known." }
+  if (!p.arguments || !p.facts) return { headline: Object.hasOwn(ENDED_CHANGE, p.tool) ? ENDED_CHANGE[p.tool as AdminChange] : plain(p.tool).replaceAll("_", " "), effect: "Check the exact request.", undo: "Not known." }
   if (p.reads) return {
     headline: plain(p.title),
     effect: "The agent can read the requested information as you. Nothing is changed.",
     undo: "You cannot take back information already shared.",
   }
   const { app, roles, people, redirects, everything, allowed, still_allowed } = p.facts
-  const a = JSON.parse(p.arguments) as Args
+  const a = JSON.parse(p.arguments) as Args, off = app?.disabled ?? false // null is on, as for the server
   const changes: Record<AdminChange, () => Explanation> = {
     app_register: () => ({
       headline: <>Register a new app: {quoted(a.app!)}</>,
@@ -137,9 +149,9 @@ export function explain(p: Proposal): Explanation {
       undo: a.icon === undefined ? "Set the old name again." : "Restore the defaults or set the old values again. Keep a copy of any custom icon.",
     }),
     app_disable: () => ({
-      headline: <>{app!.disabled === a.disabled ? "Keep" : "Switch"} {appLabel(app!.name, app!.app)} {a.disabled ? "off" : "on"}</>,
+      headline: <>{off === a.disabled ? "Keep" : "Switch"} {appLabel(app!.name, app!.app)} {a.disabled ? "off" : "on"}</>,
       effect: a.disabled ? "Nobody can sign in to the app while it is off." : "This lets the app request tokens. Sign-in still requires access and a callback.",
-      undo: app!.disabled === a.disabled ? "Already set this way." : `Switch the app ${a.disabled ? "on" : "off"} again.`,
+      undo: off === a.disabled ? "Already set this way." : `Switch the app ${a.disabled ? "on" : "off"} again.`,
     }),
     allowed_permissions_change: () => {
       const added = everything ? [] : unique(a.add).filter((x) => !allowed?.includes(x))
@@ -156,14 +168,15 @@ export function explain(p: Proposal): Explanation {
     app_role_save: () => {
       const old = roles?.[0], { added, removed } = roleDiff(old, a)
       const holders = old?.members ?? 0
+      const refused = (wrongVersion(p.facts!, a) || outOfReach(p.facts!, a)) && { effect: "Auth will refuse this request as it is. Nothing will change.", undo: "Nothing to undo." }
       return old ? {
         headline: <>Change the role {quoted(old.name)}: {counts(added, removed)}, {holders} {holders === 1 ? "person" : "people"}</>,
-        effect: <><p>{!added.length && !removed.length ? "The permissions stay the same." : !holders ? "Nobody has this role now." : added.length ? "Everyone with this role gets the added permissions that are allowed now." : "Nobody gets new permissions."}</p>
-          {removed.length > 0 && holders > 0 && <p className="text-tone-warning">Members lose the removed permissions from this role if the list is saved. Another role may still grant them.</p>}</>,
-        undo: "Save the previous name and list again, if still allowed.",
+        effect: <><p>{!added.length && !removed.length ? "The permissions stay the same." : !holders ? "Nobody has this role now." : added.length ? "Everyone with this role gets the added permissions." : "Nobody gets new permissions."}</p>
+          {removed.length > 0 && holders > 0 && <p className="text-tone-warning">Members lose the removed permissions from this role. Another role may still grant them.</p>}</>,
+        undo: "Save the previous name and list again, if still allowed.", ...refused,
       } : {
         headline: <>Create the role {quoted(a.name!)}</>, effect: "This saves a permission list. It does not give anyone the role.",
-        undo: "Delete it on the Roles page.",
+        undo: "Delete it on the Roles page.", ...refused,
       }
     },
     member_add: () => {
@@ -215,9 +228,7 @@ function Change({ proposal: p }: { proposal: Proposal }) {
   for (const k of ["permissions", "add", "remove"] as const) if (a[k]) a[k] = unique(a[k])
   const picture = (label: string, png?: string | null) => <figure className="space-y-1"><figcaption>{label}</figcaption>{png
     ? <img alt={label} src={`data:image/png;base64,${png}`} className="size-14 rounded-lg object-contain" /> : <span>Default icon</span>}</figure>
-  // Permissions the organization does not allow now are marked where they are named; with everything allowed there is nothing to mark.
-  const short = (permission: string) => !facts.everything && !facts.allowed?.includes(permission)
-  const unknown = (permission: string) => !!facts.catalog && !facts.catalog.includes(permission)
+  const short = (permission: string) => notAllowed(facts, permission), unknown = (permission: string) => notKnown(facts, permission)
   const permissions = (items: string[]) => items.length
     ? <span className="[overflow-wrap:anywhere]">{items.map((x, i) => <Fragment key={x}>{i > 0 && ", "}<code>{plain(x)}</code>{(unknown(x) || short(x)) && <span className="text-tone-warning"> ({unknown(x) ? "not a permission of any app" : "not allowed now"})</span>}</Fragment>)}</span>
     : <span className="text-muted-foreground">none</span>
@@ -250,8 +261,8 @@ function Change({ proposal: p }: { proposal: Proposal }) {
       {(a.add ?? []).map((id) => given(id, "allows"))}
       {(a.remove ?? []).map((id) => given(id, "allowed"))}
     </>}
-    {p.tool === "app_role_save" && a.version !== (facts.roles?.[0]?.version ?? 0) + 1 && <p className="text-tone-warning">Wrong role version. Auth will refuse this request.</p>}
-    {p.tool === "app_role_save" && a.permissions?.some((x) => short(x) || unknown(x)) && <p className="text-tone-warning">Auth cannot save this list while it includes unavailable permissions.</p>}
+    {p.tool === "app_role_save" && wrongVersion(facts, a) && <p className="text-tone-warning">Wrong role version. Auth will refuse this request.</p>}
+    {p.tool === "app_role_save" && outOfReach(facts, a) && <p className="text-tone-warning">Auth cannot save this list while it includes unavailable permissions.</p>}
     {p.tool === "app_role_save" && (facts.roles?.length
       ? <>
         <p>Replace role {quoted(facts.roles[0]!.name)} · <code>{a.role}</code> · version {a.version}{facts.roles[0]!.members !== undefined && <> · {facts.roles[0]!.members} {facts.roles[0]!.members === 1 ? "member" : "members"}</>}</p>

@@ -19494,6 +19494,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
       control: why + "\n", hidden: why + "\u200b", line: why + "\u2028", paragraph: why + "\u2029", surrogate: why + "\ud800" })) {
       expect((await tool(token, "app_disable", { ...args, reason })).value, `reject ${rule}`).toEqual({ error: "invalid_arguments", fields: ["reason"] })
     }
+    expect((await tool(token, "apps_list", { reason: why })).value.error, "a read takes no reason").toBe("invalid_arguments")
     expect(await q(`select id from mcp_proposal where user_id=$1 order by id`, [me]), "nothing stored").toEqual(before)
     const ask = (reason: string) => tool(token, "app_disable", { ...args, reason }).then((r) => r.value)
     const first = await ask(`  ${why}  `)
@@ -22188,6 +22189,9 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
       const id = proposed.value?.[1], link = `${ORIGIN}/approvals?id=${id}`
       expect(proposed.value, "proposal and continuation").toEqual(["waiting_for_approval", id, link, `report_show ran, ${SECRET}-result`])
       expect((await proposals()).find((p) => p.id === id)?.reason, "fourth call argument").toBe("Remove the duplicate ticket.")
+      const wrong = await run(`const out = []; for (const more of [[undefined], [7], ["Remove the duplicate ticket.", 1]])
+        try { out.push(await call("${A}","ticket_show",{},...more)) } catch(e) { out.push(e.code) }; return out`)
+      expect(wrong.value, "reason left out, not text, one argument too many").toEqual([`ticket_show ran, ${SECRET}-result`, "invalid_arguments", "invalid_arguments"])
       expect(proposed.summary.proposals.map((p: any) => [p.proposal, p.approve_at]), "real approval link").toEqual([[id, link]])
       expect([await status(id), deleted().length]).toEqual(["open", 0])
       const failed = await run(`${ask}; throw new Error("Everything below: ${SECRET}")`)
