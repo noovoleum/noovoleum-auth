@@ -160,15 +160,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     r.fulfill(json={"ok": True, "failed": 0})
 
                 def sessions(r):
-                    # This browser's cookie is the device label the server stores; the fixture marks rows as "mine" with it.
+                    # The server stores the browser's label once, at sign-in: a "mine" row takes the first cookie seen and keeps it.
                     found = re.search(r"(?:^|;\s*)noov_device_id=([^;]+)", r.request.headers.get("cookie", ""))
                     device = found.group(1) if found else None
                     rows = []
                     for s in state["sessions"]:
-                        row = {k: v for k, v in s.items() if k != "mine"}
-                        if s.get("mine"):
-                            row["device_id"] = device
-                        rows.append(row)
+                        if s.get("mine") and not s["device_id"]:
+                            s["device_id"] = device
+                        rows.append({k: v for k, v in s.items() if k != "mine"})
                     r.fulfill(json=rows)
 
                 page.route("**/v1/engine/me/sessions", sessions)
@@ -381,6 +380,11 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 load("Devices")
                 fresh = [c["value"] for c in context.cookies(origin) if c["name"] == "noov_device_id"]
                 assert len(fresh) == 1 and fresh[0] != mine and re.fullmatch(r"[0-9a-f-]{36}", fresh[0]), fresh
+                # The earlier sign-ins keep the old label, so none of them is this device any more.
+                expect(rows).to_have_count(4)
+                expect(table.get_by_text("This device", exact=True)).to_have_count(0)
+                assert [s["device_id"] for s in state["sessions"] if s.get("mine")] == [mine, mine], state["sessions"]
+                state["sessions"] = fresh_state()["sessions"]
                 load()
 
                 # 2. Remove a passkey: it takes a confirmation, and removes exactly that passkey.
