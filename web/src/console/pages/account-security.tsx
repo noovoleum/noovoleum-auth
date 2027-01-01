@@ -2,9 +2,12 @@ import { useState, type FormEvent } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react"
 import { AsyncResult } from "effect/reactivity"
-import { Building2, Fingerprint, Monitor, Smartphone } from "lucide-react"
+import { createColumnHelper, tableFeatures, useTable } from "@tanstack/react-table"
+import { Building2, Fingerprint, Monitor } from "lucide-react"
+import { DataTable, type ColumnMeta } from "@noovoleum/ui/table"
+import { clock, day, When } from "../components/when"
 import {
-  Button, Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Field, FieldLabel, Input,
+  Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, EmptyState, Field, FieldLabel, Input, QueryState,
 } from "@noovoleum/ui"
 import { ConfirmButton } from "../confirm"
 import { CopyValue, SettingRow, SettingsCard } from "../components/setting-row"
@@ -15,6 +18,8 @@ import { Code, SOCIAL, passkeySupported, ssoDomain } from "../sign-in"
 import { AddPasskey, ConfirmIdentity, MailedCodePrompt, PinForm, useMailedCode, type Proof } from "./access"
 import { ApiError, json } from "../directory-data"
 import type { Grant } from "../components/grant-picker"
+import type { MySession } from "../../../../shared/api.ts"
+import { deviceId } from "../device-id"
 
 const call = async <A,>(path: string, body?: unknown): Promise<A> => {
   const r = await fetch(`/api/auth${path}`, { method: body === undefined ? "GET" : "POST", cache: "no-store", headers: { "content-type": "application/json" }, ...(body !== undefined && { body: JSON.stringify(body) }) })
@@ -52,19 +57,37 @@ export function AccountGeneral() {
   const refreshMe = useAtomRefresh(meAtom)
   const { busy, done, error, run } = useAction()
   const [name, setName] = useState(user.name), [username, setUsername] = useState(user.username ?? "")
-  const changed = name.trim() !== user.name || username !== (user.username ?? "")
+  const [asking, setAsking] = useState(false)
+  const rename = username !== (user.username ?? "")
+  const changed = name.trim() !== user.name || rename
+  const save = () => run(async () => {
+    if (!name.trim()) throw new Error("Enter a name.")
+    if (rename) await json("/v1/engine/me", { method: "PATCH", body: JSON.stringify({ username }) })
+    try {
+      if (name.trim() !== user.name) await call("/update-user", { name: name.trim() })
+      setName(name.trim())
+      return "Saved."
+    } finally { refreshMe() }
+  })
   return <>
     <PageHeader title="General" description="Your profile in every Noovoleum app." />
+    <Dialog open={asking} onOpenChange={setAsking}><DialogContent>
+      <DialogHeader>
+        <DialogTitle>Change username?</DialogTitle>
+        <DialogDescription className="[overflow-wrap:anywhere]">
+          Change <strong>{user.username}</strong> to <strong>{username}</strong>? Links with your old username will keep working.
+        </DialogDescription>
+      </DialogHeader>
+      <p className="text-sm">{user.usernamesUsed != null ? `${user.usernamesUsed} of 10 usernames used.` : "You can use up to 10 usernames."} You can reuse a previous name.</p>
+      <DialogFooter>
+        <Button variant="outline" onClick={() => setAsking(false)}>Cancel</Button>
+        <Button onClick={() => { setAsking(false); void save() }}>Change username</Button>
+      </DialogFooter>
+    </DialogContent></Dialog>
     <form onSubmit={(event) => {
       event.preventDefault()
-      void run(async () => {
-        if (!name.trim()) throw new Error("Enter a name.")
-        if (username !== (user.username ?? "")) await json("/v1/engine/me", { method: "PATCH", body: JSON.stringify({ username }) })
-        if (name.trim() !== user.name) await call("/update-user", { name: name.trim() })
-        setName(name.trim())
-        refreshMe()
-        return "Saved."
-      })
+      if (rename && name.trim()) setAsking(true)
+      else void save()
     }}>
       <SettingsCard footer={<><Notes done={done} error={error} /><Button className="ml-auto" disabled={busy || !changed}>{busy ? "Saving…" : "Save changes"}</Button></>}>
         <SettingRow label="Avatar" hint="Shown in Auth, cropped to a square">
@@ -72,7 +95,7 @@ export function AccountGeneral() {
         </SettingRow>
         <SettingRow label="Display name" htmlFor="account-name"><Input id="account-name" value={name} onChange={(e) => setName(e.target.value)} maxLength={120} autoComplete="name" required className="max-w-sm" /></SettingRow>
         <SettingRow label="Username" htmlFor="account-username" hint="Lowercase letters, numbers and hyphens">
-          <Input id="account-username" value={username} onChange={(e) => setUsername(e.target.value.toLowerCase())} maxLength={39} autoCapitalize="none" spellCheck={false} className="max-w-sm font-mono text-sm" />
+          <Input id="account-username" required={rename} minLength={2} value={username} onChange={(e) => setUsername(e.target.value.toLowerCase())} maxLength={39} autoCapitalize="none" spellCheck={false} className="max-w-sm font-mono text-sm" />
         </SettingRow>
         <SettingRow label="Email address" hint="You sign in with this, so it can’t be changed here"><span className="[overflow-wrap:anywhere]">{user.email}</span></SettingRow>
         <SettingRow label="User ID" hint="For support and integrations"><CopyValue value={user.id} label="user ID" /></SettingRow>
@@ -197,52 +220,90 @@ function SignInMethods({ email }: { email: string }) {
   </section>
 }
 
-/** Browser and system from the user agent: enough to recognise a device, never the address it came from. */
-export const device = (ua?: string | null) => {
-  const browser = !ua ? "Browser" : /Edg\//.test(ua) ? "Edge" : /OPR\//.test(ua) ? "Opera" : /Firefox\/|FxiOS/.test(ua) ? "Firefox" : /Chrome\/|CriOS/.test(ua) ? "Chrome" : /Safari\//.test(ua) ? "Safari" : "Browser"
-  const system = !ua ? "" : /iPhone|iPad/.test(ua) ? "iOS" : /Android/.test(ua) ? "Android" : /Windows/.test(ua) ? "Windows" : /Mac OS X/.test(ua) ? "macOS" : /CrOS/.test(ua) ? "ChromeOS" : /Linux/.test(ua) ? "Linux" : ""
-  return { browser, label: system ? `${browser} on ${system}` : browser, phone: /iPhone|Android.*Mobile/.test(ua ?? "") }
+const features = tableFeatures({ columnMeta: {} as ColumnMeta })
+const col = createColumnHelper<typeof features, MySession>()
+const sessionsPath = "/v1/engine/me/sessions"
+
+function SessionTime({ label, iso }: { label: string; iso: string }) {
+  return <When iso={iso}><span className="lg:hidden">{label} </span>{day(iso)} <span className="text-muted-foreground">{clock(iso)}</span></When>
 }
 
-const when = (iso: string) => new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })
+/** "City, Country"; "Region, Country" without a city; "Country" alone; "—" when nothing is known. */
+function place(s: MySession) {
+  const parts = s.city ? [s.city, s.country] : s.region ? [s.region, s.country] : [s.country]
+  const shown = parts.filter((p): p is string => !!p)
+  return shown.length ? shown.join(", ") : "—"
+}
 
-/** Where you're signed in, with sign-out for one device or for all the others. The page never shows an IP address. */
+/** The address as the provider stores it. It cuts an IPv6 address to its first 64 bits, so that one is shown compressed
+ *  (`2001:db8:85a3:8d3::`); anything else is shown as it is. */
+const shownIp = (ip: string) => /^([0-9a-f]{1,4}:){7}[0-9a-f]{1,4}$/i.test(ip) ? ip.replace(/(^|:)0+(?=[0-9a-f])/g, "$1").replace(/(:0){4}$/, "::") : ip
+
+/** The opened row: the session's own id and its browser label, both copyable, and the address. */
+function SessionDetail({ s }: { s: MySession }) {
+  return <div className="space-y-2 py-1 text-sm">
+    <div className="flex min-w-0 flex-wrap items-center gap-x-8 gap-y-2">
+      <span className="flex items-center gap-2"><span className="text-muted-foreground">Session ID</span><CopyValue value={s.id} label="session ID" /></span>
+      <span className="flex items-center gap-2"><span className="text-muted-foreground">Device ID</span>
+        {s.device_id ? <CopyValue value={s.device_id} label="device ID" /> : <span className="text-muted-foreground">—</span>}</span>
+    </div>
+    <div className="flex flex-wrap items-center gap-x-6 gap-y-1 text-xs text-muted-foreground">
+      <span>IP address <code className="font-mono text-foreground [overflow-wrap:anywhere]">{s.ip ? shownIp(s.ip) : "—"}</code></span>
+      <span className="lg:hidden"><SessionTime label="Signed in" iso={s.created_at} /></span>
+      <span className="lg:hidden"><SessionTime label="Expires" iso={s.expires_at} /></span>
+    </div>
+  </div>
+}
+
 export function AccountDevices() {
-  const sessions = useQuery({
-    queryKey: ["my-sessions"],
-    queryFn: async () => {
-      const [list, current] = await Promise.all([
-        call<{ id: string; token: string; createdAt: string; expiresAt: string; userAgent?: string | null }[]>("/list-sessions"),
-        call<{ session?: { id: string } } | null>("/get-session"),
-      ])
-      return { list: Array.isArray(list) ? list : [], current: current?.session?.id }
-    },
-  })
+  const { user } = useMe()
+  const mine = deviceId()
+  const sessions = useQuery({ queryKey: ["my-sessions", user.id], queryFn: () => json<MySession[]>(sessionsPath) })
   const connections = useQuery(connectionsQuery)
   const { busy, done, error, run } = useAction()
-  const list = sessions.data?.list ?? []
+  const [openId, setOpenId] = useState<string | null>(null)
+  const list = sessions.data ?? []
+  const refresh = () => Promise.all([sessions.refetch(), connections.refetch()])
+  const columns = col.columns([
+    // The browser's own sign-ins are marked beside the name, on a phone first in the second line, where it is never cut off;
+    // the action column then holds one thing only.
+    // Inline content, so the row toggle's own truncation ends a long name with an ellipsis instead of cutting it.
+    col.display({ id: "browser", header: "Browser and system", meta: { phone: "primary", className: "font-medium" },
+      cell: ({ row: { original: s } }) => <>{s.browser}
+        {mine && s.device_id === mine && <Badge tone="neutral" className="ml-2 align-middle max-lg:hidden">This device</Badge>}</> }),
+    // On a phone the row also says when the sign-in happened; the exact time is one tap away.
+    col.display({ id: "location", header: "Location", meta: { phone: "secondary", className: "w-[18%] max-lg:!pl-0 max-lg:text-xs" },
+      cell: ({ row: { original: s } }) => <span className="block truncate">{mine && s.device_id === mine && <span className="lg:hidden"><span className="font-medium text-foreground">This device</span> · </span>}<span>{place(s)}</span><span className="lg:hidden"> · {day(s.created_at)}</span></span> }),
+    // On a phone the address takes at most 7rem, so the name column keeps room for a long browser name. The rows have no menu:
+    // address and action take that column too.
+    col.display({ id: "ip", header: "IP address", meta: { phone: "status", className: "w-[15%] max-lg:col-span-2" },
+      cell: ({ row: { original: s } }) => s.ip
+        ? <span className="block truncate font-mono text-xs max-lg:ml-auto max-lg:max-w-[7rem]">{shownIp(s.ip)}</span>
+        : <span className="block max-lg:text-right">—</span> }),
+    col.display({ id: "start", header: "Signed in", meta: { className: "w-[14%]" },
+      cell: ({ row }) => <SessionTime label="Signed in" iso={row.original.created_at} /> }),
+    col.display({ id: "expiry", header: "Expires", meta: { className: "w-[14%]" },
+      cell: ({ row }) => <SessionTime label="Expires" iso={row.original.expires_at} /> }),
+    col.display({ id: "action", header: () => <span className="sr-only">Sign out</span>,
+      meta: { phone: "time", className: "w-36 text-right max-lg:w-auto max-lg:col-span-2" },
+      cell: ({ row: { original: s } }) => s.current ? <Badge tone="info">Current session</Badge>
+        : <ConfirmButton size="sm" variant="outline" mode="double" label="Sign out" aria-label={`Sign out ${s.browser}`} disabled={busy}
+            className="max-lg:w-24 max-lg:whitespace-normal max-lg:leading-tight max-lg:h-11"
+            description="Apps and agents approved in this sign-in disconnect."
+            onConfirm={() => run(async () => { await json(`${sessionsPath}/${encodeURIComponent(s.id)}/end`, { method: "POST", body: "{}" }); if (openId === s.id) setOpenId(null); await refresh(); return "Device signed out." })} /> }),
+  ])
+  const table = useTable({ features, columns, data: list, getRowId: (s) => s.id })
   // No MCP address answers an empty list: then nothing can be connected.
   const someConnection = !!connections.data?.length
-  return <><PageHeader title="Devices" description="Where you’re signed in. Sign out any you don’t recognize." /><section className="max-w-3xl space-y-3 rounded-lg border bg-card p-4">
-    {sessions.isPending ? <p role="status" className="text-sm text-muted-foreground">Loading sessions…</p>
-      : sessions.isError ? <p role="alert" className="text-sm text-destructive">{sessions.error instanceof Error ? sessions.error.message : "Could not load your sessions."}</p>
-      : <ul className="divide-y rounded-md border">
-        {list.map((s) => {
-          const { label, phone } = device(s.userAgent), here = s.id === sessions.data?.current, Icon = phone ? Smartphone : Monitor
-          return <li key={s.id} className="flex flex-wrap items-center gap-3 p-3 text-sm">
-            <Icon aria-hidden className="size-4" />
-            <span className="min-w-0 flex-1">{label}{here && <span className="ml-2 rounded-full border px-2 py-0.5 text-xs">This device</span>}
-              <span className="block text-xs text-muted-foreground">Signed in {when(s.createdAt)} · expires {when(s.expiresAt)}</span></span>
-            {!here && <ConfirmButton size="sm" variant="outline" mode="double" label="Sign out" aria-label={`Sign out ${label}`} disabled={busy}
-              description="Apps and agents approved in this sign-in disconnect."
-              onConfirm={() => run(async () => { await call("/revoke-session", { token: s.token }); await Promise.all([sessions.refetch(), connections.refetch()]); return "Device signed out." })} />}
-          </li>
-        })}
-      </ul>}
-    {/* The list fails when this sign-in is older than a day; ending the others still works then, and also when the connections cannot be read. */}
+  return <><PageHeader title="Devices" description="Where you’re signed in. Sign out any you don’t recognize." /><section className="space-y-4">
+    <QueryState pending={sessions.isPending} pendingLabel="Loading sessions" error={sessions.error} errorTitle="Could not load your sessions"
+      onRetry={() => void sessions.refetch()} retrying={sessions.isFetching} isEmpty={!list.length} empty={<EmptyState icon={Monitor} title="No active sessions" description="Sign in to see your devices." />}>
+      <DataTable table={table} label="Active sessions" tableClassName="table-fixed"
+        detail={{ openId, onOpenChange: setOpenId, content: (s) => <SessionDetail s={s} /> }} />
+    </QueryState>
     {(list.length > 1 || sessions.isError || connections.isError || someConnection) && <ConfirmButton variant="outline" mode="double" label="Sign out everywhere else" disabled={busy}
       description="Also disconnects apps and agents with access to your apps."
-      onConfirm={() => run(async () => { await call("/revoke-other-sessions", {}); await Promise.all([sessions.refetch(), connections.refetch()]); return "Signed out everywhere else." })} />}
+      onConfirm={() => run(async () => { await call("/revoke-other-sessions", {}); await refresh(); return "Signed out everywhere else." })} />}
     <Notes done={done} error={error} />
   </section></>
 }

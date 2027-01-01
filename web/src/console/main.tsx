@@ -6,6 +6,9 @@ import { RouterProvider } from "@tanstack/react-router"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { Toaster, TooltipProvider } from "@noovoleum/ui"
 import { router } from "./router"
+import { deviceId } from "./device-id"
+
+deviceId()
 
 const queryClient = new QueryClient({
   defaultOptions: { queries: { staleTime: 30_000, retry: 1, refetchOnWindowFocus: false } },

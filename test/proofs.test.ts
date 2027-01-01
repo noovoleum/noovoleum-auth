@@ -5039,6 +5039,7 @@ describe("P25 step-up v2: a critical action takes a passkey, an authenticator co
       await check("POST /v1/audit/export", "window")
       await check("POST /v1/orgs/:orgId/audit/export", "window")
       await check("POST /v1/engine/system/key-rotation-requests", "window", { alg: "ES256" })
+      await check("POST /v1/engine/me/sessions/:id/end", "plain", {}, 200, { id: await sessionOf(await signIn(A_HOST, operator)) })
       await check("PATCH /v1/engine/me", "session", { username: `window-${hex}` })
       await check("POST /v1/engine/orgs", "session", { name: "New", slug: `new-${hex}` }, 201)
       await check("PUT /v1/orgs/:orgId/ceiling", "session", { permissions: {} })
@@ -9778,6 +9779,7 @@ describe("F5 account: self-service sign-in methods, sessions and name", () => {
     expect(await set(a.jar, { username: `d-${hex}-more` })).toEqual([409, "username_limit"])
     expect((await set(a.jar, { username: `d-${hex}` }))[0]).toBe(200)
     const logged = await q(`select detail from acl_audit where what='user.username_changed' and actor=$1`, [`user:${a.id}`])
+    expect((await (await req(A_HOST, "/v1/me", { jar: a.jar })).json()).user.usernamesUsed).toBe(10)
     expect(logged).toHaveLength(11)
     expect(logged[0]).toEqual({ detail: { userId: a.id } }) // no name in the log
     if (/^[a-z0-9][a-z0-9-]{0,37}[a-z0-9]$/.test(b.id)) expect(await set(a.jar, { username: b.id })).toEqual([409, "username_taken"])
@@ -9785,27 +9787,170 @@ describe("F5 account: self-service sign-in methods, sessions and name", () => {
 
   test("my sessions: list, sign out one device, sign out the others; never another user's", async () => {
     const email = `f5-${hex}-sess@noov.test`, id = await cli("user", email, "F5 sess")
-    const here = await signIn(A_HOST, email), second = await signIn(A_HOST, email), third = await signIn(A_HOST, email)
-    const stranger = await signIn(A_HOST, `f5-${hex}-name@noov.test`)
-    const list = async (who: Jar) => (await (await req(A_HOST, "/api/auth/list-sessions", { jar: who })).json()) as { id: string; token: string }[]
-    const mine = await list(here)
-    expect(mine).toHaveLength(3)
-    // Another user's token revokes nothing.
-    expect((await auth("/revoke-session", { token: mine[0]!.token }, stranger)).status).toBe(200)
-    expect(await list(here)).toHaveLength(3)
-    // One device: the one `second` holds.
-    const secondId = ((await (await req(A_HOST, "/api/auth/get-session", { jar: second })).json()).session as { id: string }).id
-    const other = mine.find((s) => s.id === secondId)!
-    // One device.
-    expect((await auth("/revoke-session", { token: other.token }, here)).status).toBe(200)
-    expect(await q(`select 1 from session where "userId"=$1`, [id])).toHaveLength(2)
-    // The others.
+    const here = await signIn(A_HOST, email)
+    const path = "/v1/engine/me/sessions"
+    const sid = async (jar: Jar) => (await (await req(A_HOST, "/api/auth/get-session", { jar })).json()).session.id as string
+    const another = async () => sid(await signIn(A_HOST, email))
+    const current = await sid(here), other = await another(), last = await another(), expired = await another()
+    const foreign = await sid((await passwordless("foreign")).who)
+    const end = (target: string) => req(A_HOST, `${path}/${target}/end`, { method: "POST", jar: here, headers: { ...json(0), origin: ORIGIN }, body: "{}" })
+    expect((await req(A_HOST, "/api/auth/list-sessions", { jar: here })).status).toBe(404)
+    expect((await req(A_HOST, path)).status).toBe(401)
+    // A session id is not a credential: sent where the signed session token belongs it is refused.
+    const [cookieName] = Object.keys(here)
+    expect((await req(A_HOST, path, { headers: { cookie: `${cookieName}=${current}` } })).status).toBe(401)
+    await qa(`update session set "expiresAt"=now()-interval '1 minute' where id=$1`, [expired])
+    await qa(`update session set "createdAt"=now()-interval '30 hours', "expiresAt"=now()+interval '5 days',
+      "ipAddress"='192.0.2.91', "userAgent"='Firefox/123 Windows 192.0.2.91' where id=$1`, [current])
+    const response = await req(A_HOST, path, { jar: here }), body = await response.text()
+    expect(response.status).toBe(200)
+    expect(response.headers.getSetCookie()).toEqual([])
+    for (const { token } of await q<{ token: string }>(`select token from session where "userId"=$1 or id=$2`, [id, foreign])) expect(body.includes(token)).toBe(false)
+    expect(body.includes(foreign)).toBe(false)
+    const mine = JSON.parse(body) as { id: string; current: boolean; browser: string; created_at: string; expires_at: string;
+      ip: string | null; city: string | null; region: string | null; country: string | null; device_id: string | null }[]
+    expect(mine.map((s) => s.id).sort()).toEqual([current, other, last].sort())
+    expect(mine[0]).toEqual({ id: current, current: true, browser: "Firefox on Windows", created_at: expect.any(String), expires_at: expect.any(String),
+      ip: "192.0.2.91", city: null, region: null, country: null, device_id: null })
+    expect(mine.slice(1).every((s) => !s.current && s.city === null && s.region === null && s.country === null && s.device_id === null
+      && (s.ip === null || typeof s.ip === "string"))).toBe(true)
+    for (const target of [foreign, randomUUID(), expired]) expect(await outcome(await end(target))).toEqual([404, "not_found"])
+    expect(await outcome(await end(current))).toEqual([409, "current"])
+    expect((await end(other)).status).toBe(200)
+    expect(await outcome(await end(other))).toEqual([404, "not_found"])
+    expect((await q(`select id from session where id=any($1)`, [[foreign, current, other, last]])).map((r) => r.id).sort()).toEqual([foreign, current, last].sort())
+    expect(await q(`select actor from acl_audit where what='session.ended' and detail->>'sessionId'=$1`, [other])).toEqual([{ actor: `user:${id}` }])
     expect((await auth("/revoke-other-sessions", {}, here)).status).toBe(200)
-    const remaining = await q<{ id: string }>(`select id from session where "userId"=$1`, [id])
-    expect(remaining).toHaveLength(1)
-    expect((await req(A_HOST, "/v1/me", { jar: here })).status).toBe(200)
-    void third
+    expect(await q(`select id from session where "userId"=$1 and "expiresAt">now()`, [id])).toEqual([{ id: current }])
   })
+
+  test("a sign-in stores city, region and country from its address; private, unknown and a missing database are null", async () => {
+    const port = await freePort()
+    const places = { "203.0.113.5": { city: "Jakarta", region: "DKI Jakarta", country: "Indonesia" },
+      "10.0.0.1": { city: "Local", region: "Local", country: "Local" }, "100.64.0.1": { city: "Local", region: "Local", country: "Local" },
+      "0000:0000:0000:0000:0000:0000:0000:0001": { city: "Local", region: "Local", country: "Local" }, "0000:0000:0000:0000:0000:0000:0000:0000": { city: "Local", region: "Local", country: "Local" },
+      "::ffff:10.0.0.1": { city: "Local", region: "Local", country: "Local" } }
+    const srv = await spawn(port, { GEOIP_MAP: JSON.stringify(places), GEOIP_DB: "" })
+    try {
+      reqBase = `http://127.0.0.1:${port}`
+      const email = `f5-${hex}-geo@noov.test`, id = await cli("user", email, "F5 geo")
+      const signInFrom = async (ip: string) => {
+        const jar: Jar = {}
+        const r = await req(A_HOST, "/api/auth/sign-in/email", { method: "POST", jar,
+          headers: { ...json(0), origin: `http://${A_HOST}`, "x-forwarded-for": ip }, body: JSON.stringify({ email, password: PW }) })
+        expect(r.status).toBe(200)
+        return (await (await req(A_HOST, "/api/auth/get-session", { jar })).json()).session.id as string
+      }
+      const known = await signInFrom("203.0.113.5")
+      expect((await q(`select city, region, country from session where id=$1`, [known]))[0]).toEqual({ city: "Jakarta", region: "DKI Jakarta", country: "Indonesia" })
+      // A private, shared or loopback address stays null even if the lookup maps it, in the spelling Better Auth stores
+      // (IPv4-mapped becomes dotted IPv4, other IPv6 is expanded and cut to its first 64 bits); an unknown address is null.
+      for (const ip of ["10.0.0.1", "100.64.0.1", "0000:0000:0000:0000:0000:0000:0000:0001", "::ffff:10.0.0.1", "198.51.100.7"]) {
+        const sid = await signInFrom(ip)
+        expect((await q(`select city, region, country from session where id=$1`, [sid]))[0]).toEqual({ city: null, region: null, country: null })
+      }
+      const jar = await signIn(A_HOST, email)
+      const rows = await (await req(A_HOST, "/v1/engine/me/sessions", { jar })).json() as { id: string; city: string | null; region: string | null; country: string | null }[]
+      expect(rows.find((r) => r.id === known)).toMatchObject({ city: "Jakarta", region: "DKI Jakarta", country: "Indonesia" })
+      expect(rows.filter((r) => r.id !== known).every((r) => r.city === null && r.region === null && r.country === null)).toBe(true)
+      expect((await q(`select 1 from session where "userId"=$1`, [id])).length).toBeGreaterThan(0)
+    } finally { reqBase = BASE; await stopServer(srv) }
+    // No database file: sign-in works and the place columns are null, with one log line.
+    const port2 = await freePort()
+    const srv2 = await spawn(port2, { GEOIP_DB: "/nonexistent/dbip-city-lite.mmdb", GEOIP_MAP: "" })
+    try {
+      reqBase = `http://127.0.0.1:${port2}`
+      const email = `f5-${hex}-nodb@noov.test`, id = await cli("user", email, "F5 nodb")
+      for (const ip of ["203.0.113.5", "203.0.113.6"]) {
+        const jar: Jar = {}
+        const r = await req(A_HOST, "/api/auth/sign-in/email", { method: "POST", jar,
+          headers: { ...json(0), origin: `http://${A_HOST}`, "x-forwarded-for": ip }, body: JSON.stringify({ email, password: PW }) })
+        expect(r.status).toBe(200)
+        const sid = (await (await req(A_HOST, "/api/auth/get-session", { jar })).json()).session.id as string
+        expect((await q(`select city, region, country from session where id=$1`, [sid]))[0]).toEqual({ city: null, region: null, country: null })
+      }
+      expect((await q(`select id from session where "userId"=$1`, [id])).length).toBe(2)
+      const log = serverTail.get(srv2!)?.tail.err ?? ""
+      expect(log.match(/geoip: city database not loaded/g)?.length).toBe(1)
+    } finally { reqBase = BASE; await stopServer(srv2) }
+  })
+
+  test("a sign-in stores the device cookie's UUID once; malformed values and later cookies change nothing", async () => {
+    const email = `f5-${hex}-device@noov.test`, id = await cli("user", email, "F5 device")
+    const path = "/v1/engine/me/sessions"
+    // This server is HTTPS, so the browser's label cookie is __Host-noov_device_id, as the console sets it.
+    const DEVICE = "__Host-noov_device_id"
+    const signInWith = async (device?: string, name: string = DEVICE) => {
+      const jar: Jar = device ? { [name]: device } : {}
+      const r = await req(A_HOST, "/api/auth/sign-in/email", { method: "POST", jar,
+        headers: { ...json(0), origin: `http://${A_HOST}` }, body: JSON.stringify({ email, password: PW }) })
+      expect(r.status).toBe(200)
+      return { jar, id: (await (await req(A_HOST, "/api/auth/get-session", { jar })).json()).session.id as string }
+    }
+    const device = randomUUID()
+    const { jar, id: sid } = await signInWith(device)
+    expect((await q(`select "deviceId" from session where id=$1`, [sid]))[0]).toEqual({ deviceId: device })
+    for (const bad of ["not-a-uuid", "a".repeat(37), randomUUID().replace(/-/g, ""), `${device}x`]) {
+      const one = await signInWith(bad)
+      expect((await q(`select "deviceId" from session where id=$1`, [one.id]))[0]).toEqual({ deviceId: null })
+    }
+    // A cookie under the plain name, which a sibling subdomain could set, is not read on an HTTPS server.
+    const tossed = await signInWith(randomUUID(), "noov_device_id")
+    expect((await q(`select "deviceId" from session where id=$1`, [tossed.id]))[0]).toEqual({ deviceId: null })
+    // No row is updated after creation: a later request with another device cookie changes neither the label nor the row.
+    const before = await q(`select id,"deviceId","updatedAt" from session where "userId"=$1 order by id`, [id])
+    const listed = await req(A_HOST, path, { headers: { cookie: cookie({ ...jar, [DEVICE]: randomUUID() }) } })
+    expect(listed.status).toBe(200)
+    expect((await listed.json() as { id: string; device_id: string | null }[]).find((s) => s.id === sid)?.device_id).toBe(device)
+    expect(await q(`select id,"deviceId","updatedAt" from session where "userId"=$1 order by id`, [id])).toEqual(before)
+    // No route body writes the four fields: the provider refuses them and the row stays as it was made.
+    const written = await req(A_HOST, "/api/auth/update-session", { method: "POST", jar, headers: { ...json(0), origin: `http://${A_HOST}` },
+      body: JSON.stringify({ city: "Jakarta", country: "Indonesia", deviceId: randomUUID() }) })
+    expect(written.status).toBe(400)
+    expect((await q(`select "deviceId", city, country from session where id=$1`, [sid]))[0]).toEqual({ deviceId: device, city: null, country: null })
+  })
+
+  test("migration: schema 17 adds session deviceId, city, region and country as nullable text, keeping rows", async () => {
+    const database = `f5_session_${randomBytes(8).toString("hex")}`
+    const url = new URL(DB)
+    url.pathname = `/${database}`
+    const migration = { DATABASE_URL: url.href, RUN_MIGRATIONS: "1" }
+    await db.query(`create database ${database}`)
+    const scratch = new pg.Pool({ connectionString: url.href })
+    const write = async (sql: string, values: unknown[] = []) => {
+      const c = await scratch.connect()
+      try {
+        await c.query("begin")
+        await c.query("select set_config('noov.actor','test:fixture',true)")
+        const r = await c.query(sql, values)
+        await c.query("commit")
+        return r
+      } catch (e) { await c.query("rollback").catch(() => {}); throw e } finally { c.release() }
+    }
+    try {
+      await sh([NODE, "dist/server/server/cli.js", "migrate"], migration)
+      const userId = await sh([NODE, "dist/server/server/cli.js", "user", `f5-${hex}-upgrade@noov.test`, "F5 upgrade"], migration)
+      // Put the copy back at schema 17: the four columns gone, a row written in the old shape.
+      await scratch.query(`alter table session drop column "deviceId", drop column city, drop column region, drop column country`)
+      await scratch.query(`update noov_schema_version set version=17 where one`)
+      const [sessionId, token] = [randomUUID(), randomUUID()]
+      await write(`insert into session(id,token,"userId","expiresAt","createdAt","updatedAt") values($1,$2,$3,now()+interval '7 days',now(),now())`, [sessionId, token, userId])
+      await sh([NODE, "dist/server/server/cli.js", "migrate"], migration)
+      const { MIGRATION_VERSION } = await import("../server/acl.ts")
+      expect((await scratch.query(`select version from noov_schema_version where one`)).rows[0].version).toBe(MIGRATION_VERSION)
+      const columns = (await scratch.query(`select column_name, is_nullable, data_type from information_schema.columns
+        where table_name='session' and column_name = any($1) order by column_name`, [["deviceId", "city", "region", "country"]])).rows
+      expect(columns).toEqual(["city", "country", "deviceId", "region"].map((column_name) => ({ column_name, is_nullable: "YES", data_type: "text" })))
+      expect((await scratch.query(`select id,token,"deviceId",city,region,country from session where id=$1`, [sessionId])).rows)
+        .toEqual([{ id: sessionId, token, deviceId: null, city: null, region: null, country: null }])
+      // Undo: drop the four nullable columns (the old rows stay).
+      await scratch.query(`alter table session drop column "deviceId", drop column city, drop column region, drop column country`)
+      expect((await scratch.query(`select id from session where id=$1`, [sessionId])).rows).toEqual([{ id: sessionId }])
+    } finally {
+      await scratch.end()
+      await db.query(`drop database ${database}`)
+    }
+  }, 120_000)
 })
 
 // ---- F4: audit filters, keyset paging, masking and export ---------------------------------------------------------
@@ -17197,6 +17342,8 @@ describe("f elevation: owner and platform-role elevation requests (AUTH-47, Deci
       await attempt(() => qaRepair(`insert into member(id,"organizationId","userId",role,"createdAt") values($1,$2,$3,$4,$5) on conflict(id) do nothing`,
         [row.id, row.organizationId, row.userId, row.role, row.createdAt]))
     }
+    // The enrolled owners are gone again: without a usable one left, the next describe could add no owner.
+    await attempt(() => qaRepair(`update noov_platform p set owner_enrolled=false where (select usable from noov_count_platform_owners(p.org_id)) < 1`))
     await app.end().catch(() => {})
     if (errors.length) throw new AggregateError(errors, "f elevation teardown failed")
   }, 60_000)
@@ -21696,8 +21843,10 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     try {
       // One device: the agents approved there, by the person or by an admin; the others go on.
       const lost = spare.shift()!, here = await agentIn(jar)
-      const there = await agentIn(lost), token = (await q<{ token: string }>(`select token from session where id=$1`, [await sidOf(lost)]))[0]!.token
-      expect((await own("/revoke-session", { token })).status).toBe(200)
+      const there = await agentIn(lost)
+      expect((await req(host, `/v1/engine/me/sessions/${await sidOf(lost)}/end`, {
+        method: "POST", jar, headers: { ...json(0), origin: ORIGIN }, body: "{}",
+      })).status).toBe(200)
       expect([await goesOn(there), await goesOn(here)]).toEqual([ENDED, GOES_ON])
       const seized = spare.shift()!, taken = await agentIn(seized)
       expect(await asBoss(`sessions/${await sidOf(seized)}/end`, {})).toBe(200)

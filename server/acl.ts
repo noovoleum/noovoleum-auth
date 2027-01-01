@@ -16,7 +16,7 @@ import { approvalOwnedWrite, platformOrgGrantable, tenantGrantable } from "../sh
 
 type Perms = Record<string, string[]>
 /** Additive migration revision exposed to operators; increment only when this migration gains schema work. */
-export const MIGRATION_VERSION = 17
+export const MIGRATION_VERSION = 18
 
 // Better Auth checks role writes against ac.statements and authorizes builtin roles via role.statements.
 // Both are plain objects held by reference, so we mutate them in place when the catalog changes (no redeploy).
@@ -119,6 +119,7 @@ export async function migrate(backfillAudit = false) {
     await client.query("begin")
     await client.query(`
     -- 17: older servers can still read and write this schema. A conflicting name now fails at the database too.
+    -- 18: older servers can still read and write this schema: four new columns on session, all nullable.
     lock table "organizationRole" in share row exclusive mode;
     do $$ begin
       if exists (select 1 from "organizationRole" group by "organizationId", role having count(*) > 1) then

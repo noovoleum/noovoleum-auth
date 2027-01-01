@@ -16,6 +16,7 @@ import { ManifestError, getManifest, ceiling, loadCatalog, migrate, orgAccess, r
 import { instanceAdmin, requireInstanceAdminDomains } from "./instance-admin.ts"
 import { activeUser, asActor, discoveryPool, pool, readSnapshot, type Actor } from "./db.ts"
 import { issuer, jwks, migrateKeys, origin, requireIdTokenKey } from "./keys.ts"
+import { openGeo } from "./geo.ts"
 import { assertOffer, authorizeWireCheck, evaluate, hasAppAccess, MAX_AUTH_AGE_MS, mcpHeld, mcpKind, nullIfRefused, offerRedirect, verifyClientBasic, verifyMachineToken, verifyUserToken } from "./guards.ts"
 import { besideGrants, changeMcpAsk, confirmMcpConnection, decideMcpProposal, endMcpConnection, grantsFor, listMcpAsks, listMcpConnections, listMcpProposals, mcp, mcpAskTools, mcpMetadata } from "./mcp.ts"
 import { appsUnasked } from "./mcp-ask.ts"
@@ -117,7 +118,8 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
         return yield* db(() => readSnapshot(async (c) => {
           const entries = await orgAccess(user.id, null, c)
           const image = (path: string, at: Date | null) => at ? `/v1/engine/${path}/avatar?v=${at.getTime()}` : undefined
-          const mine = (await c.query<{ username: string | null; at: Date | null }>(`select ${usernameOf("$1")} username,(select updated_at from user_avatar where id=$1) at`,[user.id])).rows[0]!
+          const mine = (await c.query<{ username: string | null; used: number; at: Date | null }>(`select ${usernameOf("$1")} username,
+            (select count(*)::int from user_handle where user_id=$1) used,(select updated_at from user_avatar where id=$1) at`,[user.id])).rows[0]!
           const { rows } = await c.query<{ id: string; slug: string; aliases: string[]; name: string; role: string; at: Date | null }>(
             `select o.id, o.slug, array(select a.slug from org_slug_alias a where a.org_id = o.id) aliases, (select updated_at from org_avatar v where v.id = o.id) at, o.name, m.role from member m join organization o on o.id = m."organizationId" where m."userId" = $1 order by o.name`, [user.id])
           const pin = await platformOrgId(c)
@@ -136,7 +138,7 @@ const ConsoleLive = HttpApiBuilder.group(Api, "console", (h) =>
           const authenticator = (await c.query(`select 1 from "twoFactor" where "userId"=$1 and verified is true limit 2`,[user.id])).rows.length === 1
           const passkey = !!(await c.query(`select 1 from passkey where "userId"=$1 limit 1`,[user.id])).rowCount
           const hasPin = !!(await c.query(`select 1 from user_pin where user_id=$1`,[user.id])).rowCount
-          return { user: { ...user, username: mine.username ?? undefined, image: image("me", mine.at) }, orgs, mfaEnabled, authenticator, passkey, pin: hasPin, platformOwner: instanceRoles.includes("platform_owner"),
+          return { user: { ...user, username: mine.username ?? undefined, usernamesUsed: mine.used, image: image("me", mine.at) }, orgs, mfaEnabled, authenticator, passkey, pin: hasPin, platformOwner: instanceRoles.includes("platform_owner"),
             platformDeveloper: instanceRoles.includes("platform_developer"),
             appRead: permissions.has("auth:app:read"), appManage: permissions.has("auth:app:manage"),
             settingsRead: permissions.has("auth:settings:read"), settingsManage: permissions.has("auth:settings:manage"), auditRead: permissions.has("auth:audit:read"),
@@ -979,6 +981,7 @@ const boot = Effect.promise(async () => {
     await loadCatalog()
     await writeAudit(pool, "system", "boot", { version: "0.2.0" })
   })
+  await openGeo()
   startRegistryRefresh()
   startOutboxWorker()
   startDetectionWorker()
