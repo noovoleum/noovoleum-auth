@@ -20802,7 +20802,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
   const outcomeOf = async (token: string, id: string) => (await rpc(token, "tools/call", { name: "proposal_get", arguments: { proposal: id } })).body.result.content.map((c: any) => c.text) as string[]
 
   test("app approval reasons stay with the request, never the app", () => at(async () => {
-    await fresh(); seen = []
+    await fresh(); await steps.reset(); seen = []
     const { access_token: token } = await connect([aView, aEdit])
     const schema = (await rpc(token, "tools/list")).body.result.tools.find((t: any) => t.name === "call").inputSchema
     expect(schema.properties.reason, "optional reason listed").toMatchObject({ minLength: 12, maxLength: 200 })
