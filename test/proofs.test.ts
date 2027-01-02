@@ -110,6 +110,8 @@ const cli = async (...args: string[]) => {
   return out
 }
 type Child = ReturnType<typeof Bun.spawn>
+/** Everything the servers print while a proof that looks for a leak listens; the tail alone could miss it. */
+let heard: { out: string; err: string } | undefined
 const serverTail = new WeakMap<Child, { tail: { out: string; err: string }; stdoutFile?: string }>(), serverDrained = new WeakMap<Child, Promise<void>>()
 /** Every proof that runs a server spawns it here: stderr stays visible in the run log, and the last 4 KB of stdout and of stderr are
  *  kept, so a server that dies (or never opens its port) can say why (the untraced "server did not start" flake, PR #103).
@@ -124,6 +126,7 @@ const spawnServer = (cmd: string[], serverEnv: Record<string, string | undefined
       const text = decoder.decode(chunk, { stream: true })
       if (which === "err") process.stderr.write(text)
       tail[which] = tail[which].concat(text).slice(-4000)
+      if (heard) heard[which] += text
     }
   }
   serverDrained.set(child, Promise.all([...(stdout ? [] : [drain(child.stdout as ReadableStream<Uint8Array>, "out")]), drain(child.stderr as ReadableStream<Uint8Array>, "err")]).then(() => {}, () => {}))
@@ -19479,6 +19482,7 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
 
   test("approval reasons: validation, identity, storage and release compatibility", () => at(async () => {
     await fresh(); await steps.reset()
+    heard = { out: "", err: "" }
     const token = (await connect()).access_token, app = `why${hex}`
     await newApp(app)
     const listed = (await answer(await raw(token, { jsonrpc: "2.0", id: 1, method: "tools/list" }))).result.tools
@@ -19541,7 +19545,9 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
     for (const table of ["acl_audit", "acl_audit_pii", "audit_event", "event_outbox"]) {
       expect(await q(`select 1 from ${table} x where to_jsonb(x)::text like $1 limit 1`, [`%${why}%`]), `no reason in ${table}`).toEqual([])
     }
-    expect(JSON.stringify(serverTail.get(srv)!.tail), "no reason in logs").not.toContain(why)
+    expect(heard.out.length, "the log was read").toBeGreaterThan(0)
+    expect(heard.out + heard.err, "no reason in logs").not.toContain(why)
+    heard = undefined
   }), 60_000)
 
   test("a denied registration stays refused for the day, whatever key the agent brings", () => at(async () => {
@@ -20357,7 +20363,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
   const at = <T,>(f: () => Promise<T>) => { reqBase = base; return f().finally(() => { reqBase = BASE }) }
 
   // Two stand-in apps on one HTTPS server. They check Auth's token the way an app has to, and keep what they were sent.
-  type Seen = { app: string; method: string; name?: string; args?: unknown; token: string; claims: Record<string, any> }
+  type Seen = { app: string; method: string; name?: string; args?: unknown; params: unknown; token: string; claims: Record<string, any> }
   let apps: ReturnType<typeof Bun.serve>, seen: Seen[] = [], onList: (id: string) => Promise<unknown> = async () => {}, deletes = "Deletes a ticket", renames = "Renames a ticket", undoable = true, destroys = true, garbled = false, paged = false, onCall: (args: unknown) => Promise<Response | void> = async () => {}
   let ses: ReturnType<typeof Bun.serve>, mail: string[] = []
   const urlOf = (app: string) => `https://localhost:${apps.port}/${app}`
@@ -20372,7 +20378,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     const m = await r.json() as { id: string; method: string; params: { name?: string; arguments?: unknown } }
     const claims = await jwtVerify(token, keys, { issuer: ISSUER, audience: urlOf(app), algorithms: ["ES256"], typ: "at+jwt" }).then((v) => v.payload, () => null)
     if (!claims) return Response.json({ error: "invalid_token" }, { status: 401 })
-    seen.push({ app, method: m.method, name: m.params.name, args: m.params.arguments, token, claims })
+    seen.push({ app, method: m.method, name: m.params.name, args: m.params.arguments, params: m.params, token, claims })
     if (m.method === "tools/list") {
       const response = await onList(m.id)
       if (response instanceof Response) return response
@@ -20805,7 +20811,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
   const outcomeOf = async (token: string, id: string) => (await rpc(token, "tools/call", { name: "proposal_get", arguments: { proposal: id } })).body.result.content.map((c: any) => c.text) as string[]
 
   test("app approval reasons stay with the request, never the app", () => at(async () => {
-    await fresh(); await steps.reset(); seen = []
+    await fresh(); await steps.reset(); seen = []; heard = { out: "", err: "" }
     const { access_token: token } = await connect([aView, aEdit])
     const schema = (await rpc(token, "tools/list")).body.result.tools.find((t: any) => t.name === "call").inputSchema
     expect(schema.properties.reason, "optional reason listed").toMatchObject({ minLength: 12, maxLength: 200 })
@@ -20823,7 +20829,10 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     try { expect(await approve(first.proposal, await steps.next())).toEqual([200, "unknown"]) } finally { garbled = false }
     expect((await shown()).reason, "unknown keeps reason").toBe(why)
     expect(deleted().map((s) => s.args), "approved arguments").toEqual([args])
-    expect(JSON.stringify(serverTail.get(srv)!.tail), "app reason not logged").not.toContain(why)
+    expect(JSON.stringify(seen.map((s) => s.params)), "nowhere in what the app was sent").not.toContain(why)
+    expect(heard.out.length, "the log was read").toBeGreaterThan(0)
+    expect(heard.out + heard.err, "app reason not logged").not.toContain(why)
+    heard = undefined
     expect(await q(`select 1 from acl_audit x where to_jsonb(x)::text like $1`, [`%${why}%`]), "app reason not audited").toEqual([])
   }), 60_000)
 
@@ -20985,7 +20994,8 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
 
     const [stuck, finished, ancient, waits] = mine as [string, string, string, string]
     await qa(`update mcp_proposal set status='running',decided_at=clock_timestamp()-interval '3 minutes' where id=$1`, [stuck])
-    await qa(`update mcp_proposal set status='done',arguments=null,result='sealed',finished_at=clock_timestamp()-interval '16 minutes' where id=$1`, [finished])
+    await qa(`update mcp_proposal set reason=arguments where id=any($1)`, [[finished, stuck]])
+    await qa(`update mcp_proposal set status='done',arguments=null,result='sealed',finished_at=clock_timestamp()-interval '16 minutes' where id=$1`, [finished]) // as a server that knows no reason ends it
     await qa(`update mcp_proposal set status='denied',arguments=null,finished_at=now(),created_at=now()-interval '31 days' where id=$1`, [ancient])
     // An unknown outcome stays on the page, however many proposals came after it.
     await qa(`insert into mcp_proposal select (jsonb_populate_record(p,jsonb_build_object('id',p.id||n,'created_at',clock_timestamp()+interval '1 minute'))).* from mcp_proposal p,generate_series(1,200) n where p.id=$1`, [mine[8]])
@@ -21001,6 +21011,7 @@ describe("MCP gateway: an agent reaches the granted apps as its person, and stop
     const read = (exp: string) => `await proposalOutcome({ ...${JSON.stringify(open)}, exp: ${exp} }, "${mine[5]}").then((o) => o.status, (e) => e.code)`
     expect(await inServer(`await sweepProposals(); console.log(${read("Date.now() / 1000 + 60")}, ${read("1")})`)).toBe("open not_connected")
     expect([(await newest(stuck))!.status, (await newest(finished))!.result, await newest(ancient), (await newest(waits))!.status]).toEqual(["unknown", null, undefined, "cancelled"])
+    expect(await q(`select status,reason is not null kept from mcp_proposal where id=any($1) order by status`, [[finished, stuck]]), "a reason left behind").toEqual([{ status: "done", kept: false }, { status: "unknown", kept: true }])
     expect((await q(`select id from mcp_proposal where user_id=$1 and id like 'long-%' and status='open'`, [me]))).toHaveLength(200)
     await qa(`delete from mcp_proposal where user_id=$1 and id like 'long-%'`, [me])
     expect(await status(stuck)).toBe("unknown")

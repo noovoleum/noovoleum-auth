@@ -305,6 +305,8 @@ export async function sweepProposals() {
   await pool.query(`update mcp_proposal set result=null where result is not null and
     (finished_at<=clock_timestamp()-case when kind='admin' then interval '24 hours' else interval '15 minutes' end
       or first_read_at<=clock_timestamp()-interval '15 minutes')`)
+  // A server from before schema 20, next to this one during a release, ends a request without knowing its reason.
+  await pool.query(`update mcp_proposal set reason=null where reason is not null and status not in ('open','running','unknown')`)
   await pool.query(`delete from mcp_proposal where created_at<now()-interval '30 days' and status not in ('open','running')`)
   await pool.query(`delete from verification where starts_with(identifier,$1) and "expiresAt"<=clock_timestamp()`, [sentMark("")])
   // Rule 18: no session takes an app agent's connection along, so one whose tokens ran out goes here. Not one that is being made or
