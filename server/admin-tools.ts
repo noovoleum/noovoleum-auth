@@ -1,6 +1,6 @@
 import { createHash, constants, createPublicKey, publicEncrypt } from "node:crypto"
 import { z } from "zod"
-import { platformOrgGrantable, TEMPLATE_MAX } from "../shared/grants.ts"
+import { platformOrgGrantable, TEMPLATE_MAX, type AdminChange } from "../shared/grants.ts"
 import { platformOrgId, ceiling, ManifestError, replaceCeiling } from "./acl.ts"
 import { confirmationRoute } from "./confirmation.ts"
 import type { Reader } from "./db.ts"
@@ -72,7 +72,9 @@ const tools = {
     input: z.strictObject({ member: id.describe("member_id from org_get"), add: z.array(roleId).max(64).optional(), remove: z.array(roleId).max(64).optional() }),
     run: (c, actor, org, { member, ...b }) => changeMemberRoles(c, actor, org, member, b) },
 } satisfies Record<string, Tool>
-export type AdminChange = { [K in keyof typeof tools]: typeof tools[K] extends { reads: true } ? never : K }[keyof typeof tools]
+type Change = { [K in keyof typeof tools]: typeof tools[K] extends { reads: true } ? never : K }[keyof typeof tools]
+// The console explains every change: one that is missing in the shared list, or left over there, fails the type check.
+true satisfies [Change, AdminChange] extends [AdminChange, Change] ? true : false
 export const TOOLS: Record<string, Tool> = tools
 export const adminTool = (name: string) => Object.hasOwn(TOOLS, name) ? TOOLS[name] : undefined
 export const keyHash = (pem: string) => createHash("sha256").update(secretKey(pem).export({ type: "spki", format: "der" })).digest("hex")

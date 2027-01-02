@@ -12,3 +12,6 @@ export const tenantGrantable = (p: string) => !/^(auth|platform|system):/.test(p
 /** What a template may grant in the platform org (CONTRACT §3.5): app permissions only. Auth administration, `sso:` (sign-in
  *  connections) included, comes from platform roles alone. */
 export const platformOrgGrantable = (p: string) => !/^(auth|platform|system|sso):/.test(p) && !approvalOwnedWrite(p)
+
+/** What an agent can ask to change in Auth itself (server/admin-tools.ts). The approval page explains each one. */
+export type AdminChange = "app_register" | "app_change" | "app_disable" | "allowed_permissions_change" | "app_role_save" | "member_add" | "member_app_roles_change"
