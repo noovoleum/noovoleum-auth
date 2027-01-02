@@ -307,6 +307,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 card.get_by_text("Technical details").click()
                 assert json.loads(card.locator("pre").inner_text())["icon"] == json.loads(state["items"][0]["arguments"])["icon"], "complete PNG"
 
+                state["items"][0]["facts"]["app"]["disabled"] = True
                 state["items"][0].update(title="Switch on", tool="app_disable", proof="window", strong=True, arguments=json.dumps({"app":"example", "disabled":False}))
                 page.reload()
                 card = page.get_by_role("article", name="Switch")
