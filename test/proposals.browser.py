@@ -238,7 +238,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 state["items"] = rename()
                 page.goto(origin + "/approvals?id=p-later")
                 expect(card).to_be_visible()
-                assert "Treat this as permanent. The app does not say it can be undone." in card.inner_text(), "app undo"
+                assert "Treat this as permanent. The app does not clearly say it can be undone." in card.inner_text(), "app undo"
                 expect(card.get_by_role("checkbox")).to_have_count(0)
                 red = card.get_by_role("button", name="Approve").evaluate("e => getComputedStyle(e).backgroundColor")
                 shot("locked")
@@ -338,6 +338,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                      {"org": ORG, "audience": look_alike, "redirects": callbacks, "registry": "https://example.test/permissions.json"}, {"mcp_host": "tools.example.test", "proof": "window", "strong": True}),
                     ("change", "Change an app", "app_change", {"app": "example", "display_name": "New \"Example\""}, {"org": ORG, "app": {**example, "icon_hash": "ab12"}}, {}),
                     ("switch-on", "Switch an app on", "app_disable", {"app": "example", "disabled": False}, {"org": ORG, "app": {**example, "disabled": True}}, {"proof": "window", "strong": True}),
+                    ("already-on", "Switch an app on", "app_disable", {"app": "example", "disabled": False}, {"org": ORG, "app": {**example, "disabled": None}}, {}),  # never set is on
                     ("member", "Add a member", "member_add", {"email": "s\u0430ri@example.test"}, {"org": ORG, "people": [{**sari, "email": "s\u0430ri@example.test", "member": None, "roles": []}], "roles": [], "apps": [], "catalog": [], "allowed": [], "everything": False}, {}),
                     ("member-roles", "Change a member's app roles", "member_app_roles_change", {"member": "m-sari", "add": ["reviewer"], "remove": ["ops"]},
                      {"org": ORG, "people": [sari], "roles": [ops, review], "apps": [warden], "catalog": ["warden:report:read", "warden:ticket:edit", "warden:ticket:view"], "allowed": ["warden:ticket:view"], "everything": False}, {}),
@@ -360,6 +361,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     "register": ('Register a new app: "example"', "No one can open it yet", "but not delete it"),
                     "change": ('Change the name of "Example"', "address and access stay the same", "Set the old name"),
                     "switch-on": ('Switch "Example" on', "request tokens", "off again"),
+                    "already-on": ('Keep "Example" on', "request tokens", "Already set this way"),
                     "member": ('Add "Sari Wijaya" to Noovoleum', "plain member", "Remove the member"),
                     "member-roles": ('Give "Sari Wijaya" "Reviewer" and take away "Operations"', "They lose access", "Reverse the changes"),
                     "role-replaced": ('Change the role "Reviewer": 3 added, 1 removed, 2 people', "Auth will refuse this request", "Nothing to undo"),

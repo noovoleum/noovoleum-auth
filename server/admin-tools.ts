@@ -1,6 +1,6 @@
 import { createHash, constants, createPublicKey, publicEncrypt } from "node:crypto"
 import { z } from "zod"
-import { platformOrgGrantable } from "../shared/grants.ts"
+import { platformOrgGrantable, TEMPLATE_MAX } from "../shared/grants.ts"
 import { platformOrgId, ceiling, ManifestError, replaceCeiling } from "./acl.ts"
 import { confirmationRoute } from "./confirmation.ts"
 import type { Reader } from "./db.ts"
@@ -64,7 +64,7 @@ const tools = {
   app_roles_list: { description: "List the app roles of the Noovoleum organization, with their permissions, version and members.", permission: "auth:org:manage", reads: true, input: none,
     run: (c, actor, org) => listAppRoles(c, actor, org) },
   app_role_save: { route: "PUT /v1/engine/orgs/:org/templates/:id", description: "Create an app role (version 1), or replace one: send its current version plus 1.", permission: "auth:org:manage",
-    input: z.strictObject({ role: roleId, name: z.string().min(1).max(128).regex(/^[^\p{Cc}\p{Cf}]+$/u), permissions: z.array(z.string().max(128)).max(1000).describe("Full permission names"), version: z.int().min(1) }),
+    input: z.strictObject({ role: roleId, name: z.string().min(1).max(128).regex(/^[^\p{Cc}\p{Cf}]+$/u), permissions: z.array(z.string().max(128)).max(TEMPLATE_MAX).describe("Full permission names"), version: z.int().min(1) }),
     run: (c, actor, org, { role, ...b }) => saveAppRole(c, actor, org, role, b) },
   member_add: { route: "POST /v1/engine/orgs/:org/members", description: "Add an existing user to the Noovoleum organization as a plain member.", permission: "auth:org:manage", input: z.strictObject({ email: z.string().max(254) }),
     run: (c, actor, org, a) => addMember(c, actor, org, { email: a.email, role: "member" }) },

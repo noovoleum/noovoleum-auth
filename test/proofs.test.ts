@@ -19494,6 +19494,8 @@ describe("MCP admin tools act as the person who confirmed the client, and stop w
       control: why + "\n", hidden: why + "\u200b", line: why + "\u2028", paragraph: why + "\u2029", surrogate: why + "\ud800" })) {
       expect((await tool(token, "app_disable", { ...args, reason })).value, `reject ${rule}`).toEqual({ error: "invalid_arguments", fields: ["reason"] })
     }
+    expect((await tool(token, "app_role_save", { role: "desk", name: "Desk", permissions: Array(513).fill(`${app}:desk:read`), version: 1 })).value, "a role list Auth would refuse is never asked")
+      .toEqual({ error: "invalid_arguments", fields: ["permissions"] })
     expect((await tool(token, "apps_list", { reason: why })).value.error, "a read takes no reason").toBe("invalid_arguments")
     expect(await q(`select id from mcp_proposal where user_id=$1 order by id`, [me]), "nothing stored").toEqual(before)
     const ask = (reason: string) => tool(token, "app_disable", { ...args, reason }).then((r) => r.value)

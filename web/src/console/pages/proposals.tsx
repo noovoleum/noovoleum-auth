@@ -123,7 +123,7 @@ export function explain(p: Proposal): Explanation {
     return {
       headline: <>{quoted(title.slice(0, 160).join(""))}{title.length > 160 && " (title shortened)"} in {quoted(p.app_name)}</>,
       effect: <p>Auth asks {quoted(p.app_name)} to run this action with your access.</p>,
-      undo: (p.irreversible ?? p.locked) ? "Treat this as permanent. The app does not say it can be undone."
+      undo: (p.irreversible ?? p.locked) ? "Treat this as permanent. The app does not clearly say it can be undone."
         : p.reads ? "Nothing to undo: the app says this only reads." : "The app does not mark this as permanent. Check there how to undo it.",
     }
   }
