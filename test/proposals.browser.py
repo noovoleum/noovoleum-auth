@@ -77,12 +77,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # The browser's passkey prompt, answered by the test (as in step-up.browser.py; e2e/journeys.spec.ts runs the real one).
                 page.add_init_script("""PublicKeyCredential.parseRequestOptionsFromJSON = (o) => o
                     navigator.credentials.get = async ({ publicKey }) => ({ toJSON: () => ({ id: 'key-1', challenge: publicKey.challenge }) })""")
-                errors, posts, mails, asked, state = [], [], [], [], {"items": proposals(), "recent": 0}
+                errors, posts, mails, asked = [], [], [], []
+                state: dict = {"items": proposals(), "recent": 0}
                 asks = {"choices": [{"tool": "warden_ticket_update_title", "reads": False, "setting": "ask"}]}
                 page.on("pageerror", lambda e: errors.append(str(e)))
                 page.route("**/v1/me", lambda r: r.fulfill(json={"user": {"id": "sari", "name": "Sari Wijaya", "email": EMAIL, "platformAdmin": False}, "passkey": True, "pin": True, "orgs": [
                     {"id": "noovoleum", "slug": "noovoleum", "name": "Noovoleum", "role": "member", "permissions": []}]}))
-                page.route("**/v1/meta", lambda r: r.fulfill(json={"issuer": "https://auth.noovoleum.example/api/auth", "sso": False, "ssoProvider": "authentik",
+                page.route("**/v1/meta", lambda r: r.fulfill(json={"issuer": "https://auth.dev.example/api/auth", "sso": False, "ssoProvider": "authentik",
                                                                     "emailCode": True, "accessTokenTtlSeconds": 300, "refreshTokenTtlSeconds": 2592000}))
                 page.route("**/v1/setup", lambda r: r.fulfill(status=404, json={"code": "not_found"}))
                 page.route("**/v1/me/apps", lambda r: r.fulfill(json=[]))
@@ -113,7 +114,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     status = "denied" if body["decision"] == "deny" else "done"
                     if body.get("remember") and state.get("remembered", True):
                         asks["choices"] = [{"tool": "warden_ticket_update_title", "reads": False, "setting": "allow"}]
-                    state["items"] = [{k: v for k, v in p.items() if k not in ("digest", "arguments")} | {"status": status, "finished_at": iso()} if p["id"] == id else p for p in state["items"]]
+                    state["items"] = [{k: v for k, v in p.items() if k not in ("digest", "arguments", "facts", "reason")} | {"status": status, "finished_at": iso()} if p["id"] == id else p for p in state["items"]]
                     r.fulfill(json={"status": status, **({"remembered": state.get("remembered", True)} if body.get("remember") else {})})
 
                 page.route("**/v1/step-up/email-code", mail)
@@ -145,8 +146,10 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 else:
                     entry = page.get_by_role("navigation").get_by_role("link", name="Approvals")
                     expect(entry).to_contain_text("2")
-                    # The app's ID stands beside the tool when its name says something else.
-                    expect(page.get_by_role("article", name="Merge tickets").get_by_text("warden · ticket_merge", exact=True)).to_be_visible()
+                    # The app cannot hide its ID behind another name.
+                    assert '"Merge tickets" in "Warden (Operations)"' in rows.first.inner_text() and "App ID warden" in rows.first.inner_text(), "app ID in list"
+                    assert "App ID warden" in page.get_by_role("article").locator("header").inner_text(), "app ID in detail"
+
                     # Every text is in quotes, so is an unusual name, and a character nobody can see has its number.
                     expect(page.get_by_text('"false"', exact=True)).to_be_visible()
                     expect(page.locator("dt").get_by_text('"note "', exact=True)).to_be_visible()
@@ -157,8 +160,14 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 rows.nth(1).click()
                 expect(page).to_have_url(origin + "/approvals?id=p-later")
                 card = page.get_by_role("article", name="Delete ticket")
-                expect(card).to_contain_text("Hermes asks to do this in Warden, as you.")
-                expect(card.get_by_text("ticket_delete", exact=True)).to_be_visible()  # no ID beside a name that is the ID
+                expect(card).to_contain_text("Asked by Hermes, as you")
+                assert '"Delete ticket" in "Warden"' == card.locator("h2").inner_text(), "quoted app title"
+                assert "Why, in the agent’s words" not in card.inner_text(), "legacy request"
+                assert not card.get_by_text('"ticket_delete"', exact=True).is_visible(), "technical fold"
+                card.get_by_text("Technical details").click()
+                assert card.get_by_text('"ticket_delete"', exact=True).is_visible(), "technical tool"
+                card.get_by_text("Technical details").click()
+
                 expect(card).to_contain_text("⟨U+202E⟩ on 22 December. <b>Approve</b>")
                 expect(card.locator("b")).to_have_count(0)
                 if not phone:  # the open one is marked in the list, and only that one
@@ -223,12 +232,13 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 # The app chooses its own name: nothing in it can turn the sentence around, and a typed mark is no real one.
                 state["items"] = [{**proposals()[0], "app_name": "War\u202eden ⟨U+202E⟩"}]
                 page.goto(origin + "/approvals?id=p-later")
-                expect(page.get_by_role("article")).to_contain_text("Hermes asks to do this in War⟨U+202E⟩den ⟨U+27E8⟩U+202E⟩, as you.")
+                expect(page.get_by_role("article")).to_contain_text("War⟨U+202E⟩den ⟨U+27E8⟩U+202E⟩")
 
                 # 6. What cannot be undone always asks, and has the red button. What can be put back has the box, and one yes for both.
                 state["items"] = rename()
                 page.goto(origin + "/approvals?id=p-later")
-                expect(card).to_contain_text("Always asks: this can’t be undone.")
+                expect(card).to_be_visible()
+                assert "Treat this as permanent. The app does not clearly say it can be undone." in card.inner_text(), "app undo"
                 expect(card.get_by_role("checkbox")).to_have_count(0)
                 red = card.get_by_role("button", name="Approve").evaluate("e => getComputedStyle(e).backgroundColor")
                 shot("locked")
@@ -286,19 +296,21 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     "facts": {"org": "test", "app": {"name": special, "app": "example", "icon": "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR4nGOoML+DFTEMLQkAfQJiwSibVOQAAAAASUVORK5CYII="}},
                     "arguments": json.dumps({"app": "example", "display_name": 'New "Example"', "icon": "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR4nGPgijqBFTEMLQkAHvtLASub/+UAAAAASUVORK5CYII="})}])
                 page.goto(origin + "/approvals?id=p-later")
-                card = page.get_by_role("article", name="Change an app")
+                card = page.get_by_role("article", name="Change the name and icon")
                 expect(card).to_contain_text("12 hours left")
                 expect(card).to_contain_text("Example⟨U+000A⟩\"⟨U+0009⟩⟨U+202E⟩")
                 expect(card).not_to_contain_text("can’t be undone")
                 expect(card.get_by_role("checkbox")).to_have_count(0)
-                expect(card.get_by_role("img")).to_have_count(2)
+                assert card.get_by_role("img").count() == 2, "both icons"
                 assert card.get_by_role("button", name="Approve").evaluate("e => getComputedStyle(e).backgroundColor") != red
                 shot("admin-app")
-                card.get_by_text("Show PNG data").click()
-                expect(card.get_by_text('"iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR4nGPgijqBFTEMLQkAHvtLASub/+UAAAAASUVORK5CYII="', exact=True)).to_be_visible()
+                card.get_by_text("Technical details").click()
+                assert json.loads(card.locator("pre").inner_text())["icon"] == json.loads(state["items"][0]["arguments"])["icon"], "complete PNG"
+
+                state["items"][0]["facts"]["app"]["disabled"] = True
                 state["items"][0].update(title="Switch on", tool="app_disable", proof="window", strong=True, arguments=json.dumps({"app":"example", "disabled":False}))
                 page.reload()
-                card = page.get_by_role("article", name="Switch on")
+                card = page.get_by_role("article", name="Switch")
                 card.get_by_role("button", name="Approve").click()
                 expect(card.get_by_role("button", name="Confirm with passkey")).to_be_visible()
                 expect(card.get_by_role("button", name="Use your PIN")).to_have_count(0)
@@ -313,7 +325,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                 ops = {"uid": "r-ops", "id": "ops", "version": 3, "name": "Operations", "permissions": ["warden:ticket:edit"]}
                 example = {"app": "example", "name": "Example", "original_name": "example", "display_name_override": None, "icon": None, "icon_hash": None}
                 look_alike = "https://\u0430pp.example.test"  # a Cyrillic a where a Latin one is expected
-                callbacks = ["https://example.test/sign-in", "https://example.test/\u00e2n"]
+                callbacks = ["https://example.test/sign-in", "https://example.test/\u00e2n", look_alike + "/same", look_alike + ":8443/other",
+                             "https://auth.dev.example/cb", "https://tools.example.test/cb"]
 
                 def admin(kind, title, tool, args, facts, **more):
                     return {"id": f"a-{kind}", "app": "auth", "app_name": "Auth", "title": title, "tool": tool, "agent": "Hermes", "status": "open", "kind": "admin",
@@ -321,35 +334,77 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                             "created_at": iso(minutes=-40), "expires_at": iso(hours=20), "finished_at": None, "facts": facts, "arguments": json.dumps(args), **more}
 
                 kinds = [
-                    ("register", "Register an application", "app_register", {"app": "example", "audience": look_alike, "redirects": callbacks, "registry_url": "https://example.test/permissions.json"},
-                     {"org": ORG, "audience": look_alike, "redirects": callbacks, "registry": "https://example.test/permissions.json"}, {"proof": "window", "strong": True}),
+                    ("register", "Register an application", "app_register", {"app": "example", "secret_key": "public fixture key", "audience": look_alike, "redirects": callbacks, "registry_url": "https://example.test/permissions.json"},
+                     {"org": ORG, "audience": look_alike, "redirects": callbacks, "registry": "https://example.test/permissions.json"}, {"mcp_host": "tools.example.test", "proof": "window", "strong": True}),
                     ("change", "Change an app", "app_change", {"app": "example", "display_name": "New \"Example\""}, {"org": ORG, "app": {**example, "icon_hash": "ab12"}}, {}),
                     ("switch-on", "Switch an app on", "app_disable", {"app": "example", "disabled": False}, {"org": ORG, "app": {**example, "disabled": True}}, {"proof": "window", "strong": True}),
+                    ("already-on", "Switch an app on", "app_disable", {"app": "example", "disabled": False}, {"org": ORG, "app": {**example, "disabled": None}}, {}),  # never set is on
                     ("member", "Add a member", "member_add", {"email": "s\u0430ri@example.test"}, {"org": ORG, "people": [{**sari, "email": "s\u0430ri@example.test", "member": None, "roles": []}], "roles": [], "apps": [], "catalog": [], "allowed": [], "everything": False}, {}),
                     ("member-roles", "Change a member's app roles", "member_app_roles_change", {"member": "m-sari", "add": ["reviewer"], "remove": ["ops"]},
                      {"org": ORG, "people": [sari], "roles": [ops, review], "apps": [warden], "catalog": ["warden:report:read", "warden:ticket:edit", "warden:ticket:view"], "allowed": ["warden:ticket:view"], "everything": False}, {}),
                     ("role-replaced", "Replace an app role", "app_role_save", {"role": "reviewer", "name": "Read only", "permissions": ["warden:ticket:view", "warden:ticket:close", "warden:report:read", "warden:ticket:shred", "warden:ticket:view", "warden:ticket:close"], "version": 2},
                      {"org": ORG, "people": [devi, sari], "roles": [{"uid": "r-review", "id": "reviewer", "version": 1, "name": "Reviewer", "permissions": ["warden:ticket:view", "warden:ticket:merge"], "members": 2}], "apps": [warden],
                       "catalog": ["warden:report:read", "warden:ticket:close", "warden:ticket:merge", "warden:ticket:view"], "allowed": ["warden:ticket:view", "warden:ticket:merge"], "everything": False}, {}),
-                    ("allowed", "Change allowed permissions", "allowed_permissions_change", {"add": ["warden:report:read"], "remove": ["warden:ticket:merge", "warden:ticket:view"]},
+                    ("allowed", "Change allowed permissions", "allowed_permissions_change", {"add": ["warden:report:read", "warden:report:read"], "remove": ["warden:ticket:merge", "warden:ticket:view", "warden:other:read"]},
                      {"org": ORG, "people": [devi], "roles": [{**review, "permissions": ["warden:ticket:view", "warden:ticket:merge"], "members": 1}], "apps": [warden],
                       "catalog": ["warden:report:read", "warden:ticket:merge", "warden:ticket:view"], "allowed": ["warden:ticket:view", "warden:ticket:merge"], "everything": False, "still_allowed": ["warden:ticket:view"]}, {}),
+                    ("role-saved", "Replace an app role", "app_role_save", {"role": "reviewer", "name": "Reviewer", "permissions": ["warden:ticket:view"], "version": 2},
+                     {"org": ORG, "people": [devi, sari], "roles": [{"uid": "r-review", "id": "reviewer", "version": 1, "name": "Reviewer", "permissions": ["warden:ticket:merge"], "members": 2}], "apps": [warden],
+                      "catalog": ["warden:ticket:merge", "warden:ticket:view"], "allowed": ["warden:ticket:view"], "everything": False}, {}),
+                    ("role-version", "Create an app role", "app_role_save", {"role": "agent", "name": "Desk", "permissions": [], "version": 2},
+                     {"org": ORG, "people": [], "roles": [], "apps": [], "catalog": [], "allowed": []}, {}),
+                    ("new-role", "Create an app role", "app_role_save", {"role": "agent", "name": "Desk", "permissions": [], "version": 1},
+                     {"org": ORG, "people": [], "roles": [], "apps": [], "catalog": [], "allowed": []}, {}),
                 ]
+                # Auth writes the headline, effect and undo, regardless of what the agent claims.
+                copy = {
+                    "register": ('Register a new app: "example"', "No one can open it yet", "but not delete it"),
+                    "change": ('Change the name of "Example"', "address and access stay the same", "Set the old name"),
+                    "switch-on": ('Switch "Example" on', "request tokens", "off again"),
+                    "already-on": ('Keep "Example" on', "request tokens", "Already set this way"),
+                    "member": ('Add "Sari Wijaya" to Noovoleum', "plain member", "Remove the member"),
+                    "member-roles": ('Give "Sari Wijaya" "Reviewer" and take away "Operations"', "They lose access", "Reverse the changes"),
+                    "role-replaced": ('Change the role "Reviewer": 3 added, 1 removed, 2 people', "Auth will refuse this request", "Nothing to undo"),
+                    "role-saved": ('Change the role "Reviewer": 1 added, 1 removed, 2 people', "Everyone with this role gets the added permissions.", "previous name and list"),
+                    "role-version": ('Create the role "Desk"', "Auth will refuse this request", "Nothing to undo"),
+                    "allowed": ("Change what roles may grant: 1 added, 1 removed", "stop working in every role", "roles that still list it"),
+                    "new-role": ('Create the role "Desk"', "does not give anyone", "Delete it on the Roles page"),
+                }
                 for kind, title, tool, args, facts, more in kinds:
-                    state["items"] = [admin(kind, title, tool, args, facts, **more)]
+                    reason = 'Just a "harmless" <b>cleanup</b>.\u3164'
+                    state["items"] = [admin(kind, title, tool, args, facts, reason=reason, **more)]
                     page.goto(origin + "/approvals?id=a-" + kind)
-                    card = page.get_by_role("article", name=title)
+                    card = page.get_by_role("article")
                     expect(card).to_be_visible()
+                    headline, effect, undo = copy[kind]
+                    assert card.locator("h2").inner_text() == headline, (kind, "headline", card.locator("h2").inner_text())
+                    if not phone:
+                        assert headline in rows.first.inner_text() and "harmless" not in rows.first.inner_text(), "list headline"
+                    assert "Why, in the agent’s words" in card.inner_text(), "labelled reason"
+                    assert json.dumps(reason, ensure_ascii=False).replace("\u3164", "⟨U+3164⟩") in card.inner_text() and not card.locator("b").count(), "quoted reason"
+                    boxes = card.get_by_role("region").all_inner_texts()
+                    assert len(boxes) == 2 and "If you approve" in boxes[0] and "Check this" in boxes[1], "visible boxes"
+                    assert "harmless" not in str(boxes), "reason isolated"
+                    assert effect in boxes[0], (kind, "effect", boxes[0])
+                    assert "Undo:" in boxes[0] and undo in boxes[0], (kind, "undo", boxes[0])
+                    assert "Exact request" not in card.inner_text() and "public fixture key" not in card.inner_text(), "folded request"
+                    card.get_by_text("Technical details").click()
+                    assert card.locator("pre").inner_text() == json.dumps(args), "complete request"
+                    card.get_by_text("Technical details").click()
+                    assert page.locator('[data-slot="badge"]:visible').filter(has_text="dev · auth.dev.example").count() == 1, "issuer badge"
+
                     expect(card.get_by_text("can’t be undone")).to_have_count(0)  # critical, not irreversible
                     expect(card.get_by_role("checkbox")).to_have_count(0)  # never "don't ask again"
                     if kind == "register":
-                        expect(card).to_contain_text("Address: https://xn--")  # the host as a browser goes there
+                        expect(card).to_contain_text("App address: https://xn--")  # the host as a browser goes there
                         expect(card).not_to_contain_text("\u0430pp")
-                        expect(card).to_contain_text("Sign-in callbacks:")
+                        expect(card).to_contain_text("After sign-in, people go to:")
                         expect(card.get_by_text("https://example.test/sign-in", exact=True)).to_be_visible()
                         expect(card.get_by_text("https://example.test/%C3%A2n", exact=True)).to_be_visible()
-                        expect(card).to_contain_text("Registry: https://example.test/permissions.json")
-                        expect(card.locator(":scope > dl dd").filter(has_text="\\u{430}")).to_have_count(1)  # the request's own address, outside ASCII by its number
+                        assert "Permission registry: https://example.test/permissions.json" in boxes[1], "registry visible"
+                        assert boxes[1].count("Different host.") == 5 and boxes[1].count("Same host as the app address") == 1, "host and port"
+                        assert "goes to the Auth host" in boxes[1] and "goes to the MCP host" in boxes[1], "reserved hosts"
+                        assert "public key it sent" in boxes[0] and "organization owners and admins" in boxes[0], "registration scope"
                     elif kind == "change":
                         expect(card).to_contain_text("Change the name to \"New \\\"Example\\\"\".")
                         expect(card).to_contain_text("Current app: \"Example\" · example · On")
@@ -359,7 +414,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                         expect(card.get_by_text("Confirm with a passkey or authenticator, not a PIN.")).to_be_visible()
                     elif kind == "member":
                         expect(card).to_contain_text("Person: \"Sari Wijaya\" · s\\u{430}ri@example.test · Active")
-                        expect(card.locator(":scope > dl dd")).to_have_text(["\"s\\u{430}ri@example.test\""])  # and in the exact request
+
                     elif kind == "member-roles":
                         expect(card).to_contain_text("Change the app roles for member \"Sari Wijaya\" · " + EMAIL + ":")
                         expect(card).to_contain_text("Give role \"Reviewer\" · reviewer, which allows warden:ticket:view, warden:report:read (not allowed now)")
@@ -368,8 +423,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     elif kind == "role-replaced":
                         expect(card).to_contain_text("Replace role \"Reviewer\" · reviewer · version 2 · 2 members")
                         expect(card).to_contain_text("Change the name to \"Read only\".")  # the role is named as it is now, its new name apart
-                        expect(card.get_by_text("Added:")).to_have_text("Added: warden:ticket:close (not allowed now), warden:report:read (not allowed now), warden:ticket:shred (not a permission of any app)")  # each once
-                        expect(card).to_contain_text("Removed: warden:ticket:merge")
+                        expect(card.get_by_role("region", name="Check this").get_by_text("Added:")).to_have_text("Added: warden:ticket:close (not allowed now), warden:report:read (not allowed now), warden:ticket:shred (not a permission of any app)")  # each once
+                        assert "Removed: warden:ticket:merge" in boxes[1] and "not allowed now" in boxes[1] and "not a permission of any app" in boxes[1], "visible warnings"
+                        assert "gets the added" not in boxes[0] and "Members lose" not in boxes[0], "a refused list changes nothing"
                         expect(card.get_by_text("warden:ticket:view", exact=True)).not_to_be_visible()  # folded with its number
                         card.get_by_text("Unchanged: 1 permission").click()
                         expect(card.get_by_text("warden:ticket:view", exact=True)).to_be_visible()
@@ -377,11 +433,22 @@ with ThreadingHTTPServer(("127.0.0.1", 0), lambda *a: Site(*a, directory=web)) a
                     elif kind == "allowed":
                         expect(card).to_contain_text("Allow: warden:report:read")
                         expect(card.get_by_text("Stop allowing:")).to_have_text("Stop allowing: warden:ticket:merge")  # only what really ends
-                        expect(card.get_by_text("Still allowed after this")).to_have_text("Still allowed after this, because a wider entry covers it: warden:ticket:view")
+                        assert "Still allowed after this, because a wider entry covers it: warden:ticket:view" in boxes[1], "wildcard warning"
                         expect(card).to_contain_text("Current role: \"Reviewer\" · reviewer · version 1 · 1 member")
                         expect(card).to_contain_text("Named here: warden:ticket:merge")
                         expect(card).to_contain_text("Person: \"Devi Lestari\" · devi@example.test · Active")
                     shot("admin-" + kind)
+
+                # Ended: what it was about is gone, its name and an unknown one stay readable.
+                state["items"] = [{k: v for k, v in admin("ended", "Long description", tool, {}, {}, status="done", finished_at=iso()).items() if k not in ("digest", "arguments", "facts")} | {"id": tool} for tool in ("app_register", "later_tool")]
+                page.goto(origin + "/approvals?id=app_register")
+                expect(page.get_by_role("article", name="Register an app")).to_be_visible()
+                page.goto(origin + "/approvals?id=later_tool")
+                expect(page.get_by_role("article", name="later tool")).to_be_visible()
+                state["items"] = [{**proposals()[0], "title": "X" * 2048}]
+                page.goto(origin + "/approvals?id=p-later")
+                expect(card).to_be_visible()
+                assert "title shortened" in card.locator("h2").inner_text(), "title disclosure"
 
                 # 9. "Don't ask again" refreshes the cached approval settings list when it is already in memory.
                 state.update(items=rename(), recent=0, remembered=True)

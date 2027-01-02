@@ -24,13 +24,13 @@ type Status = "open" | "running" | "done" | "failed" | "unknown" | "not_sent" | 
 type Row = {
   id: string; user_id: string; connection_id: string; code_identifier: string; client_id: string; client_name: string | null
   app: string; app_name: string; tool: string; title: string; definition: string; call_hash: string; digest: string; arguments: string | null; result: string | null
-  kind: "app" | "admin"; critical: boolean | null; irreversible: boolean | null; locked: boolean; proof: "plain" | "window" | null; facts: string | null
+  kind: "app" | "admin"; critical: boolean | null; irreversible: boolean | null; locked: boolean; proof: "plain" | "window" | null; facts: string | null; reason: string | null
   reads: boolean; status: Status; created_at: Date; expires_at: Date; finished_at: Date | null
 }
 /** What a person says yes to. The end time is in it, so nothing about a stored proposal can move after it was shown. Keyed, like the
  *  call's own hash: it outlives the arguments, which can be short enough to guess from a plain one. */
-const digestOf = (p: Pick<Row, "id" | "user_id" | "connection_id" | "code_identifier" | "client_id" | "app" | "tool" | "definition" | "kind" | "reads" | "critical" | "irreversible" | "proof" | "title" | "app_name" | "client_name">, args: string, expires: Date, facts: string | null) =>
-  createHmac("sha256", key()).update(JSON.stringify([p.id, p.user_id, p.connection_id, p.code_identifier, p.client_id, p.app, p.tool, p.definition, p.kind, p.reads, p.critical, p.irreversible, p.proof, p.title, p.app_name, p.client_name, facts, args, expires.toISOString()])).digest("hex")
+const digestOf = (p: Pick<Row, "id" | "user_id" | "connection_id" | "code_identifier" | "client_id" | "app" | "tool" | "definition" | "kind" | "reads" | "critical" | "irreversible" | "proof" | "title" | "app_name" | "client_name">, args: string, expires: Date, facts: string | null, reason?: string | null) =>
+  createHmac("sha256", key()).update(JSON.stringify([p.id, p.user_id, p.connection_id, p.code_identifier, p.client_id, p.app, p.tool, p.definition, p.kind, p.reads, p.critical, p.irreversible, p.proof, p.title, p.app_name, p.client_name, facts, args, expires.toISOString(), ...(reason == null ? [] : [reason])])).digest("hex")
 
 const as = (p: Pick<Row, "client_id" | "client_name" | "tool">) => ({ mcp: { client: p.client_id, name: p.client_name, tool: p.tool } })
 const record = (c: Reader, p: Pick<Row, "user_id" | "app" | "tool" | "client_id" | "client_name">, event: "proposed" | "approved" | "denied" | "expired" | "cancelled" | "outcome", status?: Status) =>
@@ -39,7 +39,7 @@ const record = (c: Reader, p: Pick<Row, "user_id" | "app" | "tool" | "client_id"
 /** The one way a proposal ends. False when another request ended it first. The arguments go, except when nobody knows whether it
  *  happened: the person has to check that in the app, and needs to see what was asked. */
 async function end(c: Reader, p: Row, from: "open" | "running", status: Status, result: string | null = null) {
-  const { rowCount } = await c.query(`update mcp_proposal set status=$3,facts=null,arguments=case when $3='unknown' then arguments end,result=$4,finished_at=clock_timestamp() where id=$1 and status=$2`, [p.id, from, status, result])
+  const { rowCount } = await c.query(`update mcp_proposal set status=$3,facts=null,arguments=case when $3='unknown' then arguments end,reason=case when $3='unknown' then reason end,result=$4,finished_at=clock_timestamp() where id=$1 and status=$2`, [p.id, from, status, result])
   if (!rowCount) return false
   // The same call, asked again with a yes, ran: that settles one that got lost before (rule P13). A failure says nothing about it.
   if (status === "done" && !p.reads) await c.query(`delete from verification where identifier=$1`, [sentMark(p.call_hash)])
@@ -74,7 +74,7 @@ async function allowedOrRenewing(c: Reader, p: Row) {
 const tokenOf = (p: Row): McpToken => ({ userId: p.user_id, clientId: p.client_id, exp: Math.floor(Date.now() / 1000) + 60, code: p.code_identifier })
 
 /** Rule P1, for the agent: the proposal for exactly this call that is open or on its way, or a new one. */
-export async function propose(token: McpToken, call: { app: string; tool: string; title: string; definition: string; args: string; locked: boolean; reads: boolean }) {
+export async function propose(token: McpToken, call: { app: string; tool: string; title: string; definition: string; args: string; reason?: string; locked: boolean; reads: boolean }) {
   return transaction(async (c) => {
     const live = await mcpConnection(c, token)
     if (live?.kind !== "app") return refuse(401, "not_connected")
@@ -86,15 +86,15 @@ export async function propose(token: McpToken, call: { app: string; tool: string
   })
 }
 
-export async function proposeAdmin(c: Reader, token: McpToken, client: string | null, name: string, args: Record<string, unknown>) {
+export async function proposeAdmin(c: Reader, token: McpToken, client: string | null, name: string, args: Record<string, unknown>, reason?: string) {
   const tool = adminTool(name) ?? refuse(404, "unknown_tool")
   const facts = JSON.stringify(await describeChange(c, name, args))
   return store(c, token, client, { kind: "admin", app: "auth", app_name: "Noovoleum Auth", tool: name, title: tool.description,
     reads: !!tool.reads, critical: !tool.reads, irreversible: false, proof: proofFor(tool, args), definition: tool.permission,
-    args: JSON.stringify(args), facts, keyHash: name === "app_register" ? keyHash(String(args.secret_key)) : undefined })
+    args: JSON.stringify(args), facts, reason, keyHash: name === "app_register" ? keyHash(String(args.secret_key)) : undefined })
 }
 
-type Call = Pick<Row, "kind" | "app" | "app_name" | "tool" | "title" | "definition" | "reads" | "critical" | "irreversible" | "proof" | "facts"> & { args: string; keyHash?: string }
+type Call = Pick<Row, "kind" | "app" | "app_name" | "tool" | "title" | "definition" | "reads" | "critical" | "irreversible" | "proof" | "facts"> & { args: string; reason?: string; keyHash?: string }
 async function store(c: Reader, token: McpToken, client: string | null, call: Call) {
   const ttl = call.kind === "admin" ? 1440 : 15
   const found = await findOrMake()
@@ -122,9 +122,9 @@ async function store(c: Reader, token: McpToken, client: string | null, call: Ca
       kind: call.kind, reads: call.reads, critical: call.critical, irreversible: call.irreversible, proof: call.proof }
     const expires = new Date(Date.now() + ttl * 60_000)
     const { rows: [made] } = await c.query<Row>(`insert into mcp_proposal(id,user_id,connection_id,code_identifier,client_id,client_name,app,app_name,tool,title,definition,
-      kind,reads,critical,irreversible,proof,call_hash,digest,arguments,expires_at,locked,facts,public_key_hash)
-      values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23) returning *`,
-    [...Object.values(p), hash, digestOf(p, call.args, expires, call.facts), await seal(call.args), expires, p.critical, call.facts && await seal(call.facts), call.keyHash])
+      kind,reads,critical,irreversible,proof,call_hash,digest,arguments,expires_at,locked,facts,public_key_hash,reason)
+      values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24) returning *`,
+    [...Object.values(p), hash, digestOf(p, call.args, expires, call.facts, call.reason), await seal(call.args), expires, p.critical, call.facts && await seal(call.facts), call.keyHash, call.reason && await seal(call.reason)])
     await record(c, p, "proposed")
     return made!
   }
@@ -174,8 +174,10 @@ export const listProposals = async (s: Session) => {
     const critical = p.critical ?? p.locked
     return { id: p.id, app: p.app, app_name: p.app_name, tool: p.tool, title: p.title, agent: p.client_name, status, created_at: p.created_at, expires_at: p.expires_at, finished_at: p.finished_at,
       kind: p.kind, reads: p.reads, critical, irreversible: p.irreversible ?? p.locked, proof: p.proof,
+      ...(status === "open" && p.kind === "admin" && p.tool === "app_register" && MCP_RESOURCE && { mcp_host: new URL(MCP_RESOURCE).hostname }),
       locked: critical, ...(status === "open" && { digest: p.digest, ...(p.facts && { facts: JSON.parse(await unseal(p.facts)) }),
-        strong: p.kind === "admin" && needsStrong(adminTool(p.tool) ? [adminTool(p.tool)!.permission] : []), can_remember: !!p.canRemember }), ...((status === "open" || status === "unknown") && { arguments: await unseal(p.arguments!) }) }
+        strong: p.kind === "admin" && needsStrong(adminTool(p.tool) ? [adminTool(p.tool)!.permission] : []), can_remember: !!p.canRemember }), ...((status === "open" || status === "unknown") && {
+          arguments: await unseal(p.arguments!), ...(p.reason && { reason: await unseal(p.reason) }) }) }
   })), { headers: noStore })
 }
 
@@ -245,7 +247,7 @@ export async function decideProposal(s: Session, r: Request, id: string, run: Ru
     isOpen(p, digest)
     const args = await unseal(p.arguments!)
     const facts = p.facts && await unseal(p.facts)
-    if (digestOf(p, args, p.expires_at, facts) !== p.digest) return refuse(409, "proposal_changed")
+    if (digestOf(p, args, p.expires_at, facts, p.reason && await unseal(p.reason)) !== p.digest) return refuse(409, "proposal_changed")
     const { held, asks, canRemember } = await allowedOrRenewing(c, p) ?? refuse(503, "agent_renewing") // the proof is not spent, and the person tries again
     if (!held.length) {
       await end(c, p, "open", "cancelled")
@@ -303,6 +305,8 @@ export async function sweepProposals() {
   await pool.query(`update mcp_proposal set result=null where result is not null and
     (finished_at<=clock_timestamp()-case when kind='admin' then interval '24 hours' else interval '15 minutes' end
       or first_read_at<=clock_timestamp()-interval '15 minutes')`)
+  // A server from before schema 20, next to this one during a release, ends a request without knowing its reason.
+  await pool.query(`update mcp_proposal set reason=null where reason is not null and status not in ('open','running','unknown')`)
   await pool.query(`delete from mcp_proposal where created_at<now()-interval '30 days' and status not in ('open','running')`)
   await pool.query(`delete from verification where starts_with(identifier,$1) and "expiresAt"<=clock_timestamp()`, [sentMark("")])
   // Rule 18: no session takes an app agent's connection along, so one whose tokens ran out goes here. Not one that is being made or

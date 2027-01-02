@@ -148,6 +148,11 @@ roles, owners, sessions, SSO, settings and signing keys. `tools/list` shows only
 ## Requests
 
 Reads run unless the person chose to block them or ask first. A change never runs in the tool request.
+Every change requires a `reason` alongside the tool inputs. Reads do not take one. Auth checks this one-line explanation
+as in mcp-gateway.md P1 and removes it before preparing the action. Invalid or missing reasons return `invalid_arguments`
+with `fields: ["reason"]`. The page quotes it as the agent's words, separate from Auth's explanation. It is encrypted,
+covered by the digest when present, never logged or passed to a tool, and discarded with the arguments. Rewording it
+neither changes an open request nor avoids a denial. Requests made without it before the upgrade remain valid.
 The agent receives a link and a proposal ID, not a confirmation method. Requests last one day; denial suppresses the same call on the connection for a day.
 For a registration the key is not part of the call: the same app, address, callbacks and registry asked again with another key gets the open request back
 unchanged, and a no counts for the day whatever key comes next.

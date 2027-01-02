@@ -1,6 +1,6 @@
 import { createHash, constants, createPublicKey, publicEncrypt } from "node:crypto"
 import { z } from "zod"
-import { platformOrgGrantable } from "../shared/grants.ts"
+import { platformOrgGrantable, TEMPLATE_MAX, type AdminChange } from "../shared/grants.ts"
 import { platformOrgId, ceiling, ManifestError, replaceCeiling } from "./acl.ts"
 import { confirmationRoute } from "./confirmation.ts"
 import type { Reader } from "./db.ts"
@@ -8,7 +8,7 @@ import { appDisplayName, changeApp, checkedIcon, addMember, changeMemberRoles, l
 import { byResource } from "./guards.ts"
 
 const refuse = (status: number, code: string): never => { throw new ManifestError(status, code) }
-type Tool = { route?: string; description: string; permission: string; reads?: true; input: z.ZodType<Record<string, unknown>>
+type Tool = { route?: string; description: string; permission: string; reads?: true; input: z.ZodObject
   run: (c: Reader, actor: string, org: string, a: any) => Promise<unknown> }
 const none = z.strictObject({})
 export const id = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/)
@@ -25,7 +25,7 @@ const secretKey = (pem: string) => {
 
 /** Every tool acts on the platform organization. The functions are the console's own (rule 9); what they leave to their
  *  caller is done here: the shape of each ID, the permission, and that an app exists. */
-export const TOOLS: Record<string, Tool> = {
+const tools = {
   apps_list: { description: "List the applications registered in Noovoleum Auth.", permission: "auth:app:read", reads: true, input: none, run: (c) => listApps(c) },
   app_get: { description: "Show one registered application.", permission: "auth:app:read", reads: true, input: z.strictObject({ app }),
     run: async (c, _actor, _org, a) => (await c.query(`select 1 from acl_app where app=$1 and client_id is not null`, [a.app])).rowCount ? readApp(c, a.app) : refuse(404, "not_found") },
@@ -64,14 +64,18 @@ export const TOOLS: Record<string, Tool> = {
   app_roles_list: { description: "List the app roles of the Noovoleum organization, with their permissions, version and members.", permission: "auth:org:manage", reads: true, input: none,
     run: (c, actor, org) => listAppRoles(c, actor, org) },
   app_role_save: { route: "PUT /v1/engine/orgs/:org/templates/:id", description: "Create an app role (version 1), or replace one: send its current version plus 1.", permission: "auth:org:manage",
-    input: z.strictObject({ role: roleId, name: z.string().min(1).max(128).regex(/^[^\p{Cc}\p{Cf}]+$/u), permissions: z.array(z.string().max(128)).max(1000).describe("Full permission names"), version: z.int().min(1) }),
+    input: z.strictObject({ role: roleId, name: z.string().min(1).max(128).regex(/^[^\p{Cc}\p{Cf}]+$/u), permissions: z.array(z.string().max(128)).max(TEMPLATE_MAX).describe("Full permission names"), version: z.int().min(1) }),
     run: (c, actor, org, { role, ...b }) => saveAppRole(c, actor, org, role, b) },
   member_add: { route: "POST /v1/engine/orgs/:org/members", description: "Add an existing user to the Noovoleum organization as a plain member.", permission: "auth:org:manage", input: z.strictObject({ email: z.string().max(254) }),
     run: (c, actor, org, a) => addMember(c, actor, org, { email: a.email, role: "member" }) },
   member_app_roles_change: { route: "PATCH /v1/engine/orgs/:org/members/:member/roles", description: "Give or take app roles for one member. Only the roles named are changed.", permission: "auth:org:manage",
     input: z.strictObject({ member: id.describe("member_id from org_get"), add: z.array(roleId).max(64).optional(), remove: z.array(roleId).max(64).optional() }),
     run: (c, actor, org, { member, ...b }) => changeMemberRoles(c, actor, org, member, b) },
-}
+} satisfies Record<string, Tool>
+type Change = { [K in keyof typeof tools]: typeof tools[K] extends { reads: true } ? never : K }[keyof typeof tools]
+// The console explains every change: one that is missing in the shared list, or left over there, fails the type check.
+true satisfies [Change, AdminChange] extends [AdminChange, Change] ? true : false
+export const TOOLS: Record<string, Tool> = tools
 export const adminTool = (name: string) => Object.hasOwn(TOOLS, name) ? TOOLS[name] : undefined
 export const keyHash = (pem: string) => createHash("sha256").update(secretKey(pem).export({ type: "spki", format: "der" })).digest("hex")
 
